@@ -13,7 +13,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from sqlalchemy.orm import Session
 
@@ -259,7 +259,15 @@ def build_debug_feedback_envelope(
     changed_files: Optional[Iterable[str]] = None,
     expected_files: Optional[Iterable[str]] = None,
     workspace_path: Any = "",
+    verification_refusal: Optional[Mapping[str, Any]] = None,
 ) -> DebugFeedbackEnvelope:
+    """Build the envelope; a typed verification refusal decides the class.
+
+    P44-CORE-01: a verification that never started is not a source defect,
+    whatever its message says, so its class is never one of
+    ``ELIGIBLE_DEBUG_FAILURE_CLASSES``.
+    """
+
     reasons = [str(reason) for reason in (validator_reasons or []) if str(reason)]
     stdout_excerpt = _excerpt(stdout)
     stderr_excerpt = _excerpt(stderr)
@@ -278,12 +286,16 @@ def build_debug_feedback_envelope(
         changed_files=[str(path) for path in (changed_files or []) if str(path)][:20],
         expected_files=[str(path) for path in (expected_files or []) if str(path)][:20],
         workspace_path=str(workspace_path or ""),
-        failure_class=classify_debug_failure(
-            failed_command=failed_command,
-            stdout=stdout_excerpt,
-            stderr=stderr_excerpt,
-            validator_reasons=reasons,
-            return_code=return_code,
+        failure_class=(
+            f"verification_refused_{verification_refusal.get('refusal_class')}"
+            if verification_refusal
+            else classify_debug_failure(
+                failed_command=failed_command,
+                stdout=stdout_excerpt,
+                stderr=stderr_excerpt,
+                validator_reasons=reasons,
+                return_code=return_code,
+            )
         ),
     )
 
@@ -2272,6 +2284,37 @@ def bounded_debug_repair_ops_authority_rejection(
             or observation.symlink_segment
         ):
             return "unauthorized_source_path"
+    return None
+
+
+def bounded_debug_repair_route_rejection(
+    debug_data: Mapping[str, Any], *, project_dir: Path
+) -> Optional[str]:
+    """Reject a repair whose commands the active execution route cannot run.
+
+    P44-CORE-01: a repair's ``verification`` (and a ``command_fix`` command)
+    replaces the step's own, and the retried step applies its ops before that
+    verification runs. In C2 mode the same route predicates as Plan admission
+    therefore decide here, before any repair mutation. Outside C2 mode both
+    predicates admit everything the local executor already admits.
+    """
+
+    from app.services.orchestration.validation.validator import ValidatorService
+
+    verification = str(debug_data.get("verification") or "").strip()
+    if verification and not ValidatorService.route_admits_verification(
+        verification, project_dir
+    ):
+        return "unsupported_verification_command"
+    command = str(debug_data.get("fix") or "").strip()
+    if (
+        debug_data.get("fix_type") == "command_fix"
+        and command
+        and not ValidatorService.route_admits_step_commands(
+            [command], verification or None, project_dir
+        )
+    ):
+        return "unsupported_step_command"
     return None
 
 

@@ -66,6 +66,12 @@ RECOVERY_POLICY_V1: dict[str, PolicyRule] = {
         consumes_budget=False,
         note="bounded debug repair timeout — no recovery",
     ),
+    "execution_route_refused": PolicyRule(
+        failure_class="execution_route_refused",
+        strategy=STRATEGY_TERMINAL,
+        consumes_budget=False,
+        note="P44-CORE-01: C2 route refused local execution — no recovery",
+    ),
     "planning_lock_contention": PolicyRule(
         failure_class="planning_lock_contention",
         strategy=STRATEGY_TERMINAL,

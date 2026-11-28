@@ -29,6 +29,7 @@ from app.services.orchestration.events.telemetry import emit_phase_event
 from app.services.orchestration.diagnostics.debug_feedback import (
     _debug_repair_normalization_rejected,
     bounded_debug_repair_ops_authority_rejection,
+    bounded_debug_repair_route_rejection,
     build_bounded_debug_repair_prompt_with_metadata,
     build_bounded_debug_repair_changed_file_context,
     build_bounded_debug_repair_observability,
@@ -452,6 +453,110 @@ def _fail_unsupported_step_commands(
         "reason": "execution_capability_unsupported",
         "failure_category": "validation_failure",
         "unsupported_commands": unsupported[:5],
+    }
+
+
+# P44-CORE-01: terminal outcome per refusal class of a never-started
+# verification: (TaskExecution failure_category, terminal reason).
+_VERIFICATION_REFUSAL_TERMINALS = {
+    "unsupported_operation": (
+        "validation_failure",
+        "verification_unsupported_operation",
+    ),
+    "workspace_boundary": (
+        "workspace_contract_failure",
+        "verification_workspace_boundary_refused",
+    ),
+    "authority": ("runtime_error", "verification_authority_refused"),
+    "runtime_admission": ("runtime_error", "verification_runtime_admission_refused"),
+    "infrastructure": ("runtime_error", "verification_infrastructure_unavailable"),
+}
+
+
+def _fail_verification_not_started(
+    *,
+    db: Any,
+    session: Any,
+    project: Any,
+    task: Any,
+    session_task_link: Any,
+    session_id: int,
+    task_id: int,
+    prompt: str,
+    task_execution_id: Optional[int],
+    orchestration_state: Any,
+    step_index: int,
+    step_record: Any,
+    refusal: dict[str, str],
+    emit_live: Any,
+    restore_workspace_snapshot_if_needed: Any,
+    write_project_state_snapshot_fn: Any,
+) -> dict[str, Any]:
+    """End the attempt after a verification the route refused to start.
+
+    P44-CORE-01: the refusal is typed by the producer's evidence record, so
+    neither source-editing Debug Repair nor a legacy debugging prompt runs.
+    The workspace is restored, as for any terminal step failure.
+    """
+
+    refusal_class = str(refusal.get("refusal_class") or "runtime_admission")
+    failure_category, reason = _VERIFICATION_REFUSAL_TERMINALS.get(
+        refusal_class, _VERIFICATION_REFUSAL_TERMINALS["runtime_admission"]
+    )
+    terminal_message = (
+        f"Verification not started on step {step_index + 1}: the execution route "
+        f"refused `{refusal.get('command', '')[:200]}` "
+        f"({refusal_class}: {refusal.get('reason', '')}); no repair can run it"
+    )
+    step_record.error_message = terminal_message
+    orchestration_state.status = OrchestrationStatus.ABORTED
+    orchestration_state.abort_reason = terminal_message
+    orchestration_state.record_failure(step_record)
+    save_orchestration_checkpoint(db, session_id, task_id, prompt, orchestration_state)
+    _persist_terminal_execution_failure(
+        db=db,
+        session=session,
+        task=task,
+        session_task_link=session_task_link,
+        task_execution_id=task_execution_id,
+        error_message=terminal_message,
+        failure_category=failure_category,
+    )
+    emit_live(
+        "ERROR",
+        terminal_message,
+        metadata={
+            "phase": "execution",
+            "step_index": step_index + 1,
+            "failure_category": failure_category,
+            "reason": reason,
+            "verification_refusal": dict(refusal),
+        },
+    )
+    try:
+        append_orchestration_event(
+            project_dir=control_state_of(orchestration_state),
+            session_id=session_id,
+            task_id=task_id,
+            event_type=EventType.PHASE_FINISHED,
+            details={
+                "phase": "executing",
+                "status": "verification_not_started",
+                "step_index": step_index + 1,
+                "failure_category": failure_category,
+                "reason": reason,
+                "verification_refusal": dict(refusal),
+            },
+        )
+    except Exception:
+        pass
+    restore_workspace_snapshot_if_needed(reason)
+    write_project_state_snapshot_fn(db, project, task, session_id)
+    return {
+        "status": "failed",
+        "reason": reason,
+        "failure_category": failure_category,
+        "verification_refusal": dict(refusal),
     }
 
 
@@ -1768,6 +1873,7 @@ def execute_step_loop(
                 changed_files=step_record.files_changed,
                 expected_files=expected_files,
                 workspace_path=orchestration_state.project_dir,
+                verification_refusal=assessment.verification_refusal,
             )
         step_finished_event = None
         try:
@@ -1869,6 +1975,35 @@ def execute_step_loop(
                 metadata={"phase": "executing", "step_index": step_index + 1},
             )
             continue
+
+        if step_status == "failed" and assessment.verification_refusal:
+            # P44-CORE-01: the verification never started, so no source edit
+            # can resolve it. Keep cancellation first, as at every boundary.
+            lost_status = _reserve_mutation_authority(db, session_id, task_id)
+            if lost_status is not None:
+                return _cancel_for_session_stop(
+                    lost_status, f"after step {step_index + 1} verification refusal"
+                )
+            return _fail_verification_not_started(
+                db=db,
+                session=session,
+                project=project,
+                task=task,
+                session_task_link=session_task_link,
+                session_id=session_id,
+                task_id=task_id,
+                prompt=prompt,
+                task_execution_id=ctx.task_execution_id,
+                orchestration_state=orchestration_state,
+                step_index=step_index,
+                step_record=step_record,
+                refusal=assessment.verification_refusal,
+                emit_live=emit_live,
+                restore_workspace_snapshot_if_needed=(
+                    restore_workspace_snapshot_if_needed
+                ),
+                write_project_state_snapshot_fn=write_project_state_snapshot_fn,
+            )
 
         if _is_terminal_verification_only_failure(
             step=step,
@@ -3115,6 +3250,16 @@ def execute_step_loop(
                     if ops_authority_rejection:
                         normalization_result = _debug_repair_normalization_rejected(
                             parsed_repair, ops_authority_rejection
+                        )
+                        success = False
+                        debug_data = None
+                if success and debug_data is not None:
+                    route_rejection = bounded_debug_repair_route_rejection(
+                        debug_data, project_dir=Path(orchestration_state.project_dir)
+                    )
+                    if route_rejection:
+                        normalization_result = _debug_repair_normalization_rejected(
+                            parsed_repair, route_rejection
                         )
                         success = False
                         debug_data = None

@@ -47,6 +47,8 @@ class StepExecutionAssessment:
     correction_hints: List[str]
     verification_output: str = ""
     validation_verdict: Optional[ValidationVerdict] = None
+    # P44-CORE-01: set when the failing verification never started.
+    verification_refusal: Optional[Dict[str, str]] = None
 
 
 @dataclass
@@ -660,6 +662,70 @@ def execute_verification_command(
         )
 
 
+# P44-CORE-01: the reasons ``resolve_attempt_authority`` and the Gateway's
+# post-result fence check return when this attempt no longer holds authority.
+_ATTEMPT_AUTHORITY_REFUSALS = frozenset(
+    {
+        "task_execution_missing",
+        "task_execution_binding_mismatch",
+        "task_execution_cancelled",
+        "task_execution_not_running",
+        "dispatch_not_claimed",
+        "session_generation_mismatch",
+        "stale_attempt",
+        "worker_ownership_mismatch",
+        "session_not_running",
+        "task_not_running",
+    }
+)
+_INFRASTRUCTURE_REFUSALS = frozenset({"host_unavailable", "sandbox_result_missing"})
+
+
+def _verification_refusal_class(capture_error: str, reason: str) -> str:
+    if (
+        capture_error == "structured_verification_capability_rejected"
+        or reason == "unsupported_operation"
+    ):
+        return "unsupported_operation"
+    if capture_error == "workspace_boundary_rejected":
+        return "workspace_boundary"
+    if reason in _ATTEMPT_AUTHORITY_REFUSALS or reason.startswith("late_result:"):
+        return "authority"
+    if reason in _INFRASTRUCTURE_REFUSALS or reason.startswith(
+        ("host_rejected:", "bridge_result_invalid:")
+    ):
+        return "infrastructure"
+    # trusted_execution_context_missing, Bridge configuration and snapshot
+    # admission reasons.
+    return "runtime_admission"
+
+
+def verification_refusal(result: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """The typed refusal of a failed verification that never started.
+
+    P44-CORE-01: read from the evidence record every refusal producer of
+    ``execute_verification_command`` already writes, never from the output
+    text. ``None`` for a command that ran, whatever its outcome.
+    """
+
+    evidence = result.get("verification_evidence")
+    if result.get("success") or not isinstance(evidence, dict):
+        return None
+    if (
+        evidence.get("command_execution_status") != "rejected"
+        or evidence.get("execution_kind") != "not_started"
+    ):
+        return None
+    capture_error = str(evidence.get("capture_error") or "")
+    reason = str(result.get("sandbox_rejection") or capture_error)
+    return {
+        "refusal_class": _verification_refusal_class(capture_error, reason),
+        "reason": reason,
+        "capture_error": capture_error,
+        "command": str(result.get("command") or "")[:500],
+    }
+
+
 _MAX_VERIFICATION_OUTPUT_BYTES = 4096
 _MAX_VERIFICATION_COMMAND_BYTES = 4096
 
@@ -1036,6 +1102,9 @@ def assess_step_execution(
         else "failed"
     )
     error_message = str(step_result.get("error", ""))
+    refusal = (
+        step_result.get("verification_refusal") if step_status == "failed" else None
+    )
     missing_files: List[str] = []
     tool_failures: List[str] = []
     correction_hints: List[str] = []
@@ -1145,6 +1214,7 @@ def assess_step_execution(
                 "Step verification command failed"
                 f" (`{verification_command}`): {verification_output[:500]}"
             )
+            refusal = verification_refusal(verification_result)
 
     if step_status == "success":
         validation_verdict = ValidatorService.validate_step_success(
@@ -1174,6 +1244,7 @@ def assess_step_execution(
         correction_hints=correction_hints,
         verification_output=verification_output,
         validation_verdict=validation_verdict,
+        verification_refusal=refusal if step_status == "failed" else None,
     )
 
 

@@ -70,7 +70,9 @@ def step_unexecutable_mutating_commands(
         command_text = str(command or "").strip()
         if not command_text or not command_requires_mutation(command_text):
             continue
-        if local_shell_command_is_executable(command_text, project_dir):
+        if local_shell_command_is_executable(
+            command_text, project_dir
+        ) and c2_sandbox_route_admits_step_commands([command_text], None, project_dir):
             continue
         findings.append(command_text)
     return findings
@@ -99,6 +101,40 @@ def c2_sandbox_route_admits_verification(command: Any, project_dir: Path) -> boo
     return (
         sandboxable_python_script(text) is not None
         or sandbox_pytest_arguments(text, Path(project_dir)) is not None
+    )
+
+
+def c2_sandbox_route_admits_step_commands(
+    commands: List[Any], verification: Any, project_dir: Path
+) -> bool:
+    """Whether the active route has a channel for this step's ``commands``.
+
+    P44-CORE-01: in C2 mode the execution loop sends an inspection-only step
+    to the Sandbox Gateway, which refuses it (``unsupported_operation``), and
+    the safe-shell channel raises ``SandboxLocalExecutionRefused``. The only
+    command channel left is the simple-verification one, which runs exactly
+    the command ``_simple_verification_command_to_run`` selects. Outside C2
+    mode this adds nothing to the local predicates.
+    """
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        sandbox_c2_mode_enabled,
+    )
+    from app.services.orchestration.phases.execution_local_steps import (
+        _is_read_only_inspection_command,
+        _simple_verification_command_to_run,
+    )
+
+    if not sandbox_c2_mode_enabled():
+        return True
+    texts = [str(command or "").strip() for command in commands or []]
+    if texts and all(_is_read_only_inspection_command(text) for text in texts):
+        return False
+    command_to_run = _simple_verification_command_to_run(
+        Path(project_dir), texts, verification
+    )
+    return command_to_run is not None and c2_sandbox_route_admits_verification(
+        command_to_run, project_dir
     )
 
 
@@ -187,11 +223,17 @@ def plan_steps_with_unsupported_commands(
             continue
         if step_unexecutable_mutating_commands(step, resolved_dir):
             continue
-        if local_step_commands_are_executable(
-            project_dir=resolved_dir,
-            commands=commands,
-            verification_command=step.get("verification"),
-        ) and not _c2_refused_verification_commands(commands, resolved_dir):
+        if (
+            local_step_commands_are_executable(
+                project_dir=resolved_dir,
+                commands=commands,
+                verification_command=step.get("verification"),
+            )
+            and not _c2_refused_verification_commands(commands, resolved_dir)
+            and c2_sandbox_route_admits_step_commands(
+                commands, step.get("verification"), resolved_dir
+            )
+        ):
             continue
         try:
             step_number = int(step.get("step_number", index))
@@ -247,6 +289,10 @@ def describe_unsupported_step_commands(
         ),
         None,
     ) or next(iter(_c2_refused_verification_commands(commands, project_dir)), None)
+    if rejected is None and not c2_sandbox_route_admits_step_commands(
+        commands, None, project_dir
+    ):
+        rejected = commands[0] if commands else None
     if rejected is None:
         return (
             f"{prefix}step {step_number} commands fit no single admitted channel "
@@ -341,6 +387,7 @@ def local_executor_command_examples(project_dir: Path) -> tuple[list[str], list[
         command
         for command in inspection_candidates
         if _is_read_only_inspection_command(command)
+        and c2_sandbox_route_admits_step_commands([command], None, Path(project_dir))
         and local_step_commands_are_executable(
             project_dir=Path(project_dir),
             commands=[command],
@@ -403,22 +450,41 @@ def render_planning_execution_capability_contract(
     source_ops = ", ".join(sorted(CONTENT_FILE_OPS | {"replace_in_file"}))
     inspect_forms = "; ".join(inspections[:2]) or "none admitted"
     verify_forms = "; ".join(verifications[:3]) or "none admitted"
+    if c2_sandbox_route_admits_step_commands(["ls"], None, Path(project_dir)):
+        channel_rules = (
+            "A step's full `commands` list must fit one admitted channel: admitted inspection commands may share a step, "
+            "a verification command must be the only command in its step, and safe local shell commands keep their own admission rules. "
+            "Do not mix inspection and verification commands in one step; put them in separate steps. "
+        )
+        inspection_line = (
+            f"Local inspection forms admitted by this executor: {inspect_forms}. "
+        )
+        inline_python_line = (
+            "Inline Python `-c` is "
+            "limited to the constrained read-only file checks admitted by this executor. "
+        )
+    else:
+        # P44-CORE-01: the C2 route has only the verification channel.
+        channel_rules = (
+            "This route admits no inspection or shell commands: a step's `commands` may hold only "
+            "its one admitted verification command. Read source from the provided context. "
+        )
+        inspection_line = ""
+        inline_python_line = ""
     return (
         "## EXECUTION CAPABILITY CONTRACT\n"
         f"Resolved topology: structured orchestrator; this runtime has no native command tools ({', '.join(missing)}). "
         "Step shape: `commands` carries command work, `ops` carries deterministic file operations, and `verification` is a separate check. "
         "A `verification` value alone does not make a step runnable; a Structured step needs an admitted command or at least one operation. "
         "When `commands` carries verification work, use exactly one admitted verification command in that step. "
-        "A step's full `commands` list must fit one admitted channel: admitted inspection commands may share a step, "
-        "a verification command must be the only command in its step, and safe local shell commands keep their own admission rules. "
-        "Do not mix inspection and verification commands in one step; put them in separate steps. "
+        f"{channel_rules}"
         "Put multiple pytest node IDs in one supported pytest invocation, or use separate steps for distinct invocations. "
         f"Plan ops from {{{source_ops}}} are source edits, subject to APA, grounding, and GR2. "
-        f"Local inspection forms admitted by this executor: {inspect_forms}. "
+        f"{inspection_line}"
         f"Verification forms admitted by this executor: {verify_forms}. "
         "These examples still require command/path admission. Arbitrary shell and "
-        "project-importing inline Python are not available. Inline Python `-c` is "
-        "limited to the constrained read-only file checks admitted by this executor. "
+        "project-importing inline Python are not available. "
+        f"{inline_python_line}"
         "Preserve the objective, "
         "source scope, and verification checks. Do not drop work or relabel an "
         "edit as verification."

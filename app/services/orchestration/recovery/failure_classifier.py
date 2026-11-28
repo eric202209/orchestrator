@@ -132,6 +132,23 @@ class FailureClassifier:
         except ImportError:
             pass
 
+        # P44-CORE-01: the C2 route refused a model-influenced local execution
+        # (shell, structured ops without attempt authority, runtime dispatch).
+        # Deterministic: a reflection prompt cannot make the route admit it.
+        try:
+            from app.services.orchestration.execution.sandbox_gateway import (
+                SandboxLocalExecutionRefused,
+            )
+
+            if isinstance(exc, SandboxLocalExecutionRefused):
+                return make_failure_event(
+                    failure_class="execution_route_refused",
+                    source="execution",
+                    **common,
+                )
+        except ImportError:
+            pass
+
         # Rule 3: bounded_debug_repair_timeout
         try:
             from app.services.orchestration.phases.failure_flow import (

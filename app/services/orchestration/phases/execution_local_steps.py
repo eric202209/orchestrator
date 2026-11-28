@@ -18,6 +18,7 @@ from app.services.orchestration.execution.sandbox_gateway import (
 )
 from app.services.orchestration.execution.execution_flow import (
     execute_verification_command,
+    verification_refusal,
     workspace_python_command_env,
 )
 from app.services.orchestration.validation.local_command_policy import (
@@ -572,6 +573,7 @@ def _execute_read_only_inspection_step(
             project_dir=project_dir,
             command=str(command),
             timeout_seconds=settings.READ_ONLY_INSPECTION_TIMEOUT_SECONDS,
+            include_evidence=True,
             execution_topology=execution_topology,
             check_structured_verification=False,
         )
@@ -591,6 +593,7 @@ def _execute_read_only_inspection_step(
                 "output": result.get("output", ""),
                 "error": result.get("output", "read-only inspection command failed"),
                 "files_changed": [],
+                "verification_refusal": verification_refusal(result),
             }
         command_output = str(result.get("output") or "").strip()
         if command_output:
@@ -760,4 +763,5 @@ def _execute_simple_verification_step(
             if isinstance(result.get("verification_evidence"), dict)
             else []
         ),
+        "verification_refusal": verification_refusal(result),
     }

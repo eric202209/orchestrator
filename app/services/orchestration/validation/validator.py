@@ -181,6 +181,8 @@ from .rules.core_file_ops import (
     _step_is_readonly_inspection,
 )
 from .rules.core_execution_capability import (
+    c2_sandbox_route_admits_step_commands,
+    c2_sandbox_route_admits_verification,
     command_requires_mutation,
     describe_unsupported_step_commands,
     plan_steps_with_unsupported_commands,
@@ -1142,6 +1144,9 @@ class ValidatorService:
     """Deterministic plan and completion validation."""
 
     _planning_response_json_schema = staticmethod(planning_response_json_schema)
+    # P44-CORE-01: the active-route predicates Debug Repair admission reuses.
+    route_admits_verification = staticmethod(c2_sandbox_route_admits_verification)
+    route_admits_step_commands = staticmethod(c2_sandbox_route_admits_step_commands)
     _render_planning_execution_capability_contract = staticmethod(
         render_planning_execution_capability_contract
     )
