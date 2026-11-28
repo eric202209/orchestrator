@@ -2302,7 +2302,7 @@ def bounded_debug_repair_route_rejection(
     from app.services.orchestration.validation.validator import ValidatorService
 
     verification = str(debug_data.get("verification") or "").strip()
-    if verification and not ValidatorService.route_admits_verification(
+    if verification and not ValidatorService._route_admits_verification(
         verification, project_dir
     ):
         return "unsupported_verification_command"
@@ -2310,7 +2310,7 @@ def bounded_debug_repair_route_rejection(
     if (
         debug_data.get("fix_type") == "command_fix"
         and command
-        and not ValidatorService.route_admits_step_commands(
+        and not ValidatorService._route_admits_step_commands(
             [command], verification or None, project_dir
         )
     ):
