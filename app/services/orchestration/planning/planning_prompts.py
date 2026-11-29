@@ -15,15 +15,18 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 from app.services.orchestration.planning.prompt_contracts import (
+    C2_VALID_MINIMAL_JSON_EXAMPLE,
     OPERATOR_GUIDANCE_PRECEDENCE_LINE,
     extract_operator_guidance_block,
     render_operation_choice_contract as _render_operation_choice_contract,
     render_existing_file_mutation_contract as _render_existing_file_mutation_contract,
+    render_final_verification_examples as _render_final_verification_examples,
     render_ops_first_contract as _render_ops_first_contract,
     render_source_edit_decision_contract as _render_source_edit_decision_contract,
     render_shell_fallback_limits as _render_shell_fallback_limits,
     render_test_scaffold_contract as _render_test_scaffold_contract,
     render_verification_contract as _render_verification_contract,
+    route_admits_command_inspection,
 )
 from app.services.project.index_service import (
     build_project_index,
@@ -68,6 +71,14 @@ VERIFICATION_PROFILE_PLANNING_CONTRACT_LINE = (
     "Verification-profile task: use read-only inspection and verification "
     "commands only; do not alter project files."
 )
+
+
+def render_valid_minimal_json_example() -> str:
+    """The example plan for the active route (P44-CORE-01-R1)."""
+
+    if route_admits_command_inspection():
+        return PLANNING_VALID_MINIMAL_JSON_EXAMPLE
+    return C2_VALID_MINIMAL_JSON_EXAMPLE
 
 
 def _render_operator_guidance_prompt_block(project_context: str | None) -> str:
@@ -235,6 +246,18 @@ def build_minimal_planning_prompt(
     workspace_prefix_prohibition = _render_workspace_prefix_prohibition(
         project_dir, display_project_dir, workspace_identity
     )
+    if route_admits_command_inspection():
+        existing_files_rule = (
+            "start by inspecting or extending them before re-scaffolding"
+        )
+        sequence_rule = "Prefer an inspect -> edit -> verify sequence grounded in the current workspace"
+    else:
+        existing_files_rule = (
+            "extend them from the provided source context before re-scaffolding"
+        )
+        sequence_rule = (
+            "Prefer an edit -> verify sequence grounded in the provided source context"
+        )
     prompt = f"""Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
 
@@ -273,13 +296,13 @@ Rules:
 17. {verification_contract}
 18. {test_scaffold_contract}
 19. Do not create or cd into a nested project folder; run directly from {display_project_dir}. {workspace_prefix_prohibition}
-20. Include exactly one final meaningful verification/build step such as `npm run build`, `pytest`, or `python -m pytest`
+20. Include exactly one final meaningful verification/build step such as {_render_final_verification_examples()}
 21. Prefer package-manager/editor-friendly commands and one-file-at-a-time edits
 22. Preserve the JSON-only output mode from the first instruction.
-23. If the workspace already has files, start by inspecting or extending them before re-scaffolding
+23. If the workspace already has files, {existing_files_rule}
 24. For implementation steps with expected_files, include at least one command or file-mutating `ops` entry with actions that materially write or edit file contents, not just mkdir/touch.
 25. Use only verification forms admitted by the resolved execution capability contract. For implementation-heavy steps, verify behavior or content using current workspace evidence; inline Python must follow the exact limits stated by that contract.
-26. Prefer an inspect -> edit -> verify sequence grounded in the current workspace
+26. {sequence_rule}
 27. If a scaffold command is genuinely required, run it in the current workspace and use `ops` for any follow-up source edits.
 28. For Python projects with existing tests, preserve those tests unless coverage is missing; prefer source edits under src/ that make the existing assertions pass.
 29. Do not rewrite Python tests to satisfy imports or behavior when the source module can be fixed instead.
@@ -291,7 +314,7 @@ Invalid outputs:
 - Fields such as payloads, text, finalAssistantVisibleText, notes, rationale, or status
 
 Valid minimal JSON example:
-{PLANNING_VALID_MINIMAL_JSON_EXAMPLE}
+{render_valid_minimal_json_example()}
 
 Return only a JSON array matching this shape. No markdown. No prose.
 """
@@ -379,6 +402,11 @@ def build_ultra_minimal_planning_prompt(
     workspace_prefix_prohibition = _render_workspace_prefix_prohibition(
         project_dir, display_project_dir, workspace_identity
     )
+    ultra_existing_files_rule = (
+        "inspect or extend them before re-scaffolding"
+        if route_admits_command_inspection()
+        else "extend them from the provided source context before re-scaffolding"
+    )
     prompt = f"""Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
 
@@ -405,7 +433,7 @@ Requirements:
 10. verification must be one shell string or null; rollback is optional and, when supplied, must be one shell string or null
 11. No background processes, &, nohup, disown, or dev servers.
 12. Keep each command short and machine-runnable
-13. If the workspace already has files, inspect or extend them before re-scaffolding
+13. If the workspace already has files, {ultra_existing_files_rule}
 14. For implementation steps with expected_files, include at least one command or file-mutating `ops` entry that writes real file content, not just mkdir/touch
 15. Use only verification forms admitted by the resolved execution capability contract, and prove behavior or content using current workspace evidence. Inline Python must follow the exact limits stated by that contract.
 16. Commands must be runnable shell, not pseudo-commands like `write file: ...`, `create files`, `set up project`, or `implement component`
@@ -420,7 +448,7 @@ Invalid outputs:
 - Fields such as payloads, text, finalAssistantVisibleText, notes, rationale, or status
 
 Valid minimal JSON example:
-{PLANNING_VALID_MINIMAL_JSON_EXAMPLE}
+{render_valid_minimal_json_example()}
 
 Return only a JSON array matching this shape. No markdown. No prose.
 """

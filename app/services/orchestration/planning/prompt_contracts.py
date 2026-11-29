@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from app.services.orchestration.operations.file_ops_contract import (
     render_supported_file_ops,
 )
@@ -167,7 +169,58 @@ def render_existing_file_write_contract() -> str:
     )
 
 
+def route_admits_command_inspection() -> bool:
+    """Whether the active execution route runs inspection/shell Plan commands.
+
+    P44-CORE-01-R1: read from the Plan-admission predicate the capability
+    contract already uses; False only on the C2 Sandbox route, whose sole Plan
+    command channel is the step's admitted verification.
+    """
+
+    from app.services.orchestration.validation.validator import ValidatorService
+
+    return ValidatorService._route_admits_step_commands(["ls"], None, Path("."))
+
+
+C2_PLAN_COMMANDS_RULE = (
+    "This route runs no inspection, shell, install, or build commands; "
+    "`commands` may hold only the step's one admitted verification command."
+)
+
+
+# The C2 example plan: every command and verification is one the C2 route
+# admits (checked against the admission predicates in the R1 regression).
+C2_VALID_MINIMAL_JSON_EXAMPLE = """[
+  {
+    "description": "Create the smallest required implementation files",
+    "ops": [
+      {"op": "write_file", "path": "README.md", "content": "# Project Notes\\n\\nInitial implementation notes.\\n"}
+    ],
+    "commands": [],
+    "verification": null,
+    "expected_files": ["README.md"]
+  },
+  {
+    "description": "Run a one-shot verification",
+    "commands": ["python -m pytest -q tests"],
+    "verification": "python -m pytest -q tests",
+    "expected_files": []
+  }
+]"""
+
+
+def render_final_verification_examples() -> str:
+    if not route_admits_command_inspection():
+        return "`pytest` or `python -m pytest`"
+    return "`npm run build`, `pytest`, or `python -m pytest`"
+
+
 def render_shell_fallback_limits() -> str:
+    if not route_admits_command_inspection():
+        return (
+            f"{C2_PLAN_COMMANDS_RULE} No heredocs or pseudo-commands. "
+            "Put file content in `ops`."
+        )
     return (
         "Shell is only for installs, builds, tests, inspection, and small commands; "
         "keep under 900 chars, relative, runnable. "
@@ -177,8 +230,13 @@ def render_shell_fallback_limits() -> str:
 
 
 def render_test_scaffold_contract() -> str:
+    lead = (
+        "Tests: inspect tests; compile Python."
+        if route_admits_command_inspection()
+        else "Tests: read the provided tests."
+    )
     return (
-        "Tests: inspect tests; compile Python. Explicit new/regression intent "
+        f"{lead} Explicit new/regression intent "
         "require a supported test mutation (append_file, replace_in_file, or authorized "
         "write_file) per target; inspection, verification, or expected_files alone "
         "do not satisfy it. Never invent paths."

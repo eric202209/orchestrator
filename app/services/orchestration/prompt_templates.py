@@ -25,10 +25,14 @@ from app.services.orchestration.operations.file_ops_contract import (
     render_supported_file_ops,
 )
 from app.services.orchestration.planning.prompt_contracts import (
+    C2_PLAN_COMMANDS_RULE,
+    C2_VALID_MINIMAL_JSON_EXAMPLE,
+    render_final_verification_examples,
     render_operator_guidance_precedence,
     render_operation_choice_contract,
     render_source_edit_decision_contract,
     render_verification_contract,
+    route_admits_command_inspection,
 )
 from app.services.workspace.control_state_paths import (
     ControlStateLocation,
@@ -337,6 +341,32 @@ class PromptTemplates:
 
     # ── 1. PLANNING (Concise version) ─────────────────────────────────────────
 
+    # P44-CORE-01-R1: the route-specific TASK_PLANNING slots. The local
+    # values are the template's previous text, unchanged.
+    TASK_PLANNING_LOCAL_JSON_EXAMPLE = """[
+  {
+    "description": "Inspect the current workspace",
+    "commands": ["rg --files . | sort"],
+    "verification": "python -m pytest --version",
+    "expected_files": []
+  },
+  {
+    "description": "Create required files",
+    "ops": [
+      {"op": "write_file", "path": "README.md", "content": "# Project Notes\\n\\nInitial implementation notes.\\n"}
+    ],
+    "commands": [],
+    "verification": "python -c \\"import pathlib; assert pathlib.Path('README.md').exists()\\"",
+    "expected_files": ["README.md"]
+  },
+  {
+    "description": "Run verification",
+    "commands": ["npm run build"],
+    "verification": "npm run build",
+    "expected_files": []
+  }
+]"""
+
     TASK_PLANNING = """Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
 
@@ -384,11 +414,11 @@ No prose. No markdown fences. No plan.json. No explanation.
 2. Incremental: create dirs first, one file at a time, install deps in a separate step from code changes.
 3. Relative paths everywhere; no `cd ... && ...`, nested project folders, or `{project_dir}/` prefixes in `expected_files`.
 4. No background processes, &, nohup, disown, dev servers, or long commands.
-5. Don't assume files exist; inspect before editing. Each command is a standalone shell command (no comma-joining).
+5. {source_before_edit_rule} Each command is a standalone shell command (no comma-joining).
 6. If prior artifacts are mentioned in context, extend them instead of recreating parallel implementations.
 7. For file changes, use `ops` instead of shell file bodies. Select `write_file`, `append_file`, or `replace_in_file` according to the source-edit decision contract and its evidence requirements; do not shell-quote file bodies.
-8. Keep `commands` for shell tasks such as installs, builds, tests, inspection, and verification. Never use heredoc syntax. Use `ops` for file bodies and deterministic file mutations.
-9. Include exactly one final meaningful verification/build step such as `npm run build`, `pytest`, or `python -m pytest`.
+8. {commands_rule} Never use heredoc syntax. Use `ops` for file bodies and deterministic file mutations.
+9. Include exactly one final meaningful verification/build step such as {final_verification_examples}.
 10. {verification_contract}
 11. If a scaffold command is genuinely required, run it in the current workspace and use `ops` for any follow-up source edits.
 12. When the task asks you to correct existing product behavior, tests are verification, not the repair. The plan must include an `ops` mutation of the implementation, configuration, or data that actually changes the behavior; a plan whose only mutations are test files does not complete such a task.
@@ -402,29 +432,7 @@ No prose. No markdown fences. No plan.json. No explanation.
 Invalid: Objects like {{"steps": [...]}} instead of a top-level array.
 
 **Valid Minimal JSON Example:**
-[
-  {{
-    "description": "Inspect the current workspace",
-    "commands": ["rg --files . | sort"],
-    "verification": "python -m pytest --version",
-    "expected_files": []
-  }},
-  {{
-    "description": "Create required files",
-    "ops": [
-      {{"op": "write_file", "path": "README.md", "content": "# Project Notes\\n\\nInitial implementation notes.\\n"}}
-    ],
-    "commands": [],
-    "verification": "python -c \\"import pathlib; assert pathlib.Path('README.md').exists()\\"",
-    "expected_files": ["README.md"]
-  }},
-  {{
-    "description": "Run verification",
-    "commands": ["npm run build"],
-    "verification": "npm run build",
-    "expected_files": []
-  }}
-]
+{valid_json_example}
 
 Return only a JSON array matching this shape. No markdown. No prose.
 """
@@ -1117,7 +1125,28 @@ Examples:
                 else ""
             ),
             "verification_contract": render_verification_contract(),
+            "final_verification_examples": render_final_verification_examples(),
         }
+        if route_admits_command_inspection():
+            context.update(
+                source_before_edit_rule=(
+                    "Don't assume files exist; inspect before editing."
+                ),
+                commands_rule=(
+                    "Keep `commands` for shell tasks such as installs, builds, "
+                    "tests, inspection, and verification."
+                ),
+                valid_json_example=cls.TASK_PLANNING_LOCAL_JSON_EXAMPLE,
+            )
+        else:
+            context.update(
+                source_before_edit_rule=(
+                    "Don't assume files exist; read the provided source context "
+                    "before editing."
+                ),
+                commands_rule=C2_PLAN_COMMANDS_RULE,
+                valid_json_example=C2_VALID_MINIMAL_JSON_EXAMPLE,
+            )
 
         prompt = cls.render("task_planning", **context)
         from app.task_intent import render_create_only_guidance

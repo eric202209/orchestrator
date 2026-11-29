@@ -21,6 +21,7 @@ from app.services.orchestration.planning.prompt_contracts import (
     render_shell_fallback_limits,
     render_test_scaffold_contract,
     render_verification_contract,
+    route_admits_command_inspection,
 )
 from app.services.orchestration.planning.repair_strategies import (
     build_specialized_repair_prompt,
@@ -833,6 +834,11 @@ def build_planning_repair_prompt_with_metadata(
     shell_fallback_limits = render_shell_fallback_limits()
     verification_contract = render_verification_contract()
     test_scaffold_contract = render_test_scaffold_contract()
+    verification_preference = (
+        "python3 -m pytest -q or python3 -m py_compile <file>"
+        if route_admits_command_inspection()
+        else "python3 -m pytest -q"
+    )
     json_content_contract = (
         "write_file.content and append_file.content must be JSON strings; "
         "newline characters must be escaped as \\n; do not use raw "
@@ -965,7 +971,7 @@ Rules:
 12. No /root/write_file.py, /tmp helpers, absolute helper scripts, outside files.
 13. If scaffolding is required, run it in the current workspace and use ops for follow-up edits.
 14. Stale replace fixes: use only identifiers/paths present in current evidence. Do not invent helper variables.
-15. No heredocs, multiline shell file bodies, or nested python -c one-liners for file writes; use ops.write_file or ops.replace_in_file instead; prefer python3 -m pytest -q or python3 -m py_compile <file> for verification.
+15. No heredocs, multiline shell file bodies, or nested python -c one-liners for file writes; use ops.write_file or ops.replace_in_file instead; prefer {verification_preference} for verification.
 16. No pass, TODO, empty function stubs, or comment-only bodies; write_file content must be behaviorally complete; if full repair is impossible in one pass, make the first implementation step concrete.
 17. Each step is a separate JSON object. Never merge steps.
 18. Do not remove, comment out, or weaken existing test assertions; test-modifying ops must preserve all original assertions unless the task explicitly requests test changes.
@@ -1999,7 +2005,11 @@ def _build_python_source_syntax_repair_guidance(
             "- Do not return partial Python fragments that only make sense inside an existing block.",
             "- If generated code contains literal backslash-n text, fix the JSON string so file content decodes to real newline characters instead of leaving `\\n` inside Python syntax.",
             "- Prefer ops.write_file with complete grounded file content when repairing broad syntax damage.",
-            "- Verify changed Python files with `python3 -m py_compile <file>` or the project pytest command.",
+            (
+                "- Verify changed Python files with `python3 -m py_compile <file>` or the project pytest command."
+                if route_admits_command_inspection()
+                else "- Verify changed Python files with the project pytest command."
+            ),
         ]
     )
 

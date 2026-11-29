@@ -366,6 +366,25 @@ def _sandbox_execution_context(
     )
 
 
+def _debug_repair_command_is_admitted(command: str, project_dir: Any) -> bool:
+    """Whether a Debug Repair's changed command or verification can run.
+
+    P44-CORE-01-R1: the local executor admission alone let a legacy repair
+    write a verification or command the active C2 route refuses, so the step
+    was mutated and retried before the refusal. The active-route predicate
+    (true outside C2) is checked here, before any repair mutation, for both
+    bounded and legacy repairs.
+    """
+
+    return local_step_commands_are_executable(
+        project_dir=project_dir,
+        commands=[command],
+        verification_command=command,
+    ) and ValidatorService._route_admits_step_commands(
+        [command], command, Path(project_dir)
+    )
+
+
 def _execution_topology_for_runtime(runtime_service: Any) -> Any:
     """Resolve the dispatching runtime's execution topology (deferred import).
 
@@ -3382,10 +3401,8 @@ def execute_step_loop(
                 command_authority_rejection = bounded_debug_repair_command_authority_rejection(
                     debug_data,
                     accepted_step_snapshot,
-                    command_is_admitted=lambda command: local_step_commands_are_executable(
-                        project_dir=orchestration_state.project_dir,
-                        commands=[command],
-                        verification_command=command,
+                    command_is_admitted=lambda command: _debug_repair_command_is_admitted(
+                        command, orchestration_state.project_dir
                     ),
                 )
                 if command_authority_rejection:
