@@ -1,0 +1,46 @@
+"""Independent pagekit page_window acceptance (operator-owned). Public interface only."""
+
+import pytest
+
+import pagekit
+from pagekit import Page, page_window, paginate
+
+HUNDRED = list(range(100))
+
+
+def _page(number: int, total_pages: int) -> Page:
+    return Page(number=number, per_page=10, total_items=total_pages * 10)
+
+
+def test_window_is_centred_on_current_page() -> None:
+    assert page_window(paginate(HUNDRED, 5, 10), 2) == [3, 4, 5, 6, 7]
+    assert page_window(_page(6, 20), 1) == [5, 6, 7]
+
+
+def test_window_shifts_at_the_start() -> None:
+    assert page_window(_page(1, 10), 2) == [1, 2, 3, 4, 5]
+    assert page_window(_page(2, 10), 2) == [1, 2, 3, 4, 5]
+
+
+def test_window_shifts_at_the_end() -> None:
+    assert page_window(_page(10, 10), 2) == [6, 7, 8, 9, 10]
+    assert page_window(_page(9, 10), 3) == [4, 5, 6, 7, 8, 9, 10]
+
+
+def test_window_is_bounded_by_total_pages() -> None:
+    assert page_window(_page(2, 3), 2) == [1, 2, 3]
+    assert page_window(paginate([], 1, 5), 4) == [1]
+    assert page_window(paginate(list(range(7)), 3, 3), 1) == [1, 2, 3]
+
+
+def test_zero_radius_returns_current_page_only() -> None:
+    assert page_window(_page(4, 9), 0) == [4]
+
+
+def test_negative_radius_is_rejected() -> None:
+    with pytest.raises(ValueError, match="radius must be non-negative"):
+        page_window(_page(1, 3), -1)
+
+
+def test_page_window_is_exported() -> None:
+    assert "page_window" in pagekit.__all__

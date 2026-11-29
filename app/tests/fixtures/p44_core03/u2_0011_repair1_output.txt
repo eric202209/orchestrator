@@ -1,0 +1,39 @@
+[
+  {
+    "description": "Fix parse_amount to handle accounting parentheses as negative amounts",
+    "ops": [
+      {
+        "op": "replace_in_file",
+        "path": "ledgerlite/parsing.py",
+        "target_id": "tgt_c89894019cbd1989ff404c08",
+        "new": "def parse_amount(text: str) -> int:\n    \"\"\"Parse ``\"1,234.56\"``, ``\"-12.50\"`` or ``\"7\"`` into integer cents.\"\"\"\n    raw = text.strip()\n    \n    # Check for accounting parentheses\n    has_parens = raw.startswith(\"(\") and raw.endswith(\")\")\n    \n    # Validate parentheses structure\n    if has_parens:\n        inner = raw[1:-1]\n        # Check for malformed: nested, empty, or combined with minus\n        if \"(\" in inner or \")\" in inner or not inner or inner.startswith(\"-\"):\n            raise ValueError(f\"invalid amount: {text!r}\")\n        cleaned = inner.replace(\",\", \"\")\n        negative = True\n    else:\n        cleaned = raw.replace(\",\", \"\")\n        negative = cleaned.startswith(\"-\")\n        if negative:\n            cleaned = cleaned[1:]\n    \n    whole, _, frac = cleaned.partition(\".\")\n    if not whole.isdigit() or (frac and (not frac.isdigit() or len(frac) > 2)):\n        raise ValueError(f\"invalid amount: {text!r}\")\n    cents = int(whole) * 100 + int(frac.ljust(2, \"0\") or \"0\")\n    return -cents if negative else cents"
+      }
+    ],
+    "commands": [],
+    "verification": "python3 -m py_compile ledgerlite/parsing.py",
+    "expected_files": [
+      "ledgerlite/parsing.py"
+    ]
+  },
+  {
+    "description": "Add focused regression tests for accounting parentheses parsing",
+    "ops": [
+      {
+        "op": "write_file",
+        "path": "tests/test_parsing_parentheses.py",
+        "content": "\"\"\"Regression tests for accounting parentheses in parse_amount.\"\"\"\n\nimport pytest\nfrom ledgerlite import parse_amount\n\n\ndef test_parentheses_are_negative() -> None:\n    assert parse_amount(\"(12.50)\") == -1250\n    assert parse_amount(\"(1,234.56)\") == -123456\n    assert parse_amount(\" (0.75) \") == -75\n    assert parse_amount(\"(7)\") == -700\n\n\ndef test_malformed_parentheses_rejected() -> None:\n    with pytest.raises(ValueError, match=\"invalid amount\"):\n        parse_amount(\"(12.50\")\n    with pytest.raises(ValueError, match=\"invalid amount\"):\n        parse_amount(\"12.50)\")\n    with pytest.raises(ValueError, match=\"invalid amount\"):\n        parse_amount(\"-(12.50)\")\n    with pytest.raises(ValueError, match=\"invalid amount\"):\n        parse_amount(\"((12.50))\")\n    with pytest.raises(ValueError, match=\"invalid amount\"):\n        parse_amount(\"()\")\n\n\ndef test_plain_amounts_unchanged() -> None:\n    assert parse_amount(\"40.00\") == 4000\n    assert parse_amount(\"-3.05\") == -305\n"
+      }
+    ],
+    "commands": [],
+    "verification": "python3 -m pytest tests/test_parsing_parentheses.py -q",
+    "expected_files": [
+      "tests/test_parsing_parentheses.py"
+    ]
+  },
+  {
+    "description": "Run full acceptance tests to verify fix",
+    "commands": [],
+    "verification": "python3 -m pytest tests/test_ledgerlite_acceptance.py -q",
+    "expected_files": []
+  }
+]

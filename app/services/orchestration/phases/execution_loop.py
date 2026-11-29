@@ -172,6 +172,7 @@ from app.services.orchestration.phases.execution_local_steps import (
 )
 from app.services.orchestration.phases.execution_debug_repair import (
     _bounded_debug_repair_output_observability,
+    _bounded_debug_repair_accepted_operations,
     _bounded_debug_repair_prior_source_paths,
     debug_repair_evidence_options,
     debug_repair_provider_response_details,
@@ -2727,6 +2728,9 @@ def execute_step_loop(
                         prior_source_paths=authorized_source_paths,
                         allowed_source_paths=authorized_source_paths,
                         allowed_generated_test_paths=generated_test_paths,
+                        accepted_operations=_bounded_debug_repair_accepted_operations(
+                            orchestration_state, step_index
+                        ),
                     )
                 )
                 context_paths = list(
@@ -2789,6 +2793,9 @@ def execute_step_loop(
                     ),
                     authorized_generated_test_paths=generated_test_paths,
                     task_description=prompt,
+                    accepted_operations=_bounded_debug_repair_accepted_operations(
+                        orchestration_state, step_index
+                    ),
                 )
                 debug_prompt = debug_prompt_result.prompt
                 debug_source_api_contract_metadata = dict(

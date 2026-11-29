@@ -644,10 +644,13 @@ def test_intact_json_plan_is_not_truncated_in_repair_excerpt():
 
 
 def test_oversized_json_plan_still_truncates():
+    # P44-CORE-03 (D2): an oversized parseable Plan is no longer cut by
+    # character offset; it is summarized within the existing intact-Plan bound.
     plan_text = _plan_json_of_length(PLANNING_REPAIR_INTACT_PLAN_MAX_CHARS + 500)
     excerpt = compact_invalid_output_excerpt(plan_text)
-    assert "...<truncated malformed planning output>..." in excerpt
-    assert len(excerpt) <= PLANNING_REPAIR_MAX_MALFORMED_OUTPUT_CHARS + 80
+    assert excerpt != plan_text
+    assert excerpt.startswith("[REJECTED PLAN SUMMARY:")
+    assert len(excerpt) <= PLANNING_REPAIR_INTACT_PLAN_MAX_CHARS
 
 
 def test_non_plan_json_over_limit_still_truncates():

@@ -1,0 +1,10 @@
+"""Navigation helpers built on :class:`Page`."""
+
+from typing import List
+
+from .paging import Page
+
+
+def page_numbers(page: Page) -> List[int]:
+    """All page numbers a pager control should render, in order."""
+    return list(range(1, page.total_pages + 1))

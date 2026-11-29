@@ -402,11 +402,13 @@ def build_bounded_debug_repair_prompt_with_metadata(
     prior_source_paths: Optional[Iterable[str]] = None,
     authorized_generated_test_paths: Optional[Iterable[str]] = None,
     task_description: Optional[str] = None,
+    accepted_operations: Optional[Iterable[Mapping[str, Any]]] = None,
 ) -> DebugRepairPromptBuildResult:
     """Render the bounded debug repair prompt with source/API metadata.
 
     ``task_description`` is the accepted Task text of the running execution.
     It is rendered as behavioral context only and grants no authority.
+    ``accepted_operations`` only locate changed regions of truncated files.
     """
 
     workspace = "current Runtime Workspace"
@@ -450,6 +452,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
             envelope,
             prior_source_paths=prior_source_paths,
             allowed_generated_test_paths=authorized_generated_test_paths,
+            accepted_operations=accepted_operations,
         )
     )
     task_contract_section, task_contract_metadata = (
@@ -705,12 +708,17 @@ def build_bounded_debug_repair_changed_file_context(
     prior_source_paths: Optional[Iterable[str]] = None,
     allowed_source_paths: Optional[Iterable[str]] = None,
     allowed_generated_test_paths: Optional[Iterable[str]] = None,
+    accepted_operations: Optional[Iterable[Mapping[str, Any]]] = None,
 ) -> tuple[str, dict[str, Any]]:
     """Render bounded current source content for a Phase 7F repair prompt.
 
     Earlier source writes are supplied by the execution loop because a failing
     verification step normally reports no writes of its own. Traceback paths are
     appended after those prior paths so the prompt retains execution order.
+
+    P44-CORE-03 (G2): when the failure output names no usable line of a
+    truncated file, ``accepted_operations`` (the Plan's file ops in accepted
+    order) locate its changed region; see ``_accepted_operation_anchor_lines``.
     """
 
     metadata: dict[str, Any] = {
@@ -800,6 +808,17 @@ def build_bounded_debug_repair_changed_file_context(
     complete_paths: list[str] = []
     truncated_paths: list[str] = []
     line_references = _traceback_line_references(envelope, project_dir)
+    path_operations: dict[str, list[Mapping[str, Any]]] = {}
+    for operation in accepted_operations or ():
+        if not isinstance(operation, Mapping):
+            continue
+        operation_path = _normalize_bounded_debug_repair_source_path(
+            operation.get("path"), project_dir
+        ) or _normalize_bounded_debug_repair_generated_test_path(
+            operation.get("path"), project_dir
+        )
+        if operation_path:
+            path_operations.setdefault(operation_path, []).append(operation)
     windows: dict[str, dict[str, Any]] = {}
     # P43-REPAIR-01: chars a call-chain window adds over the single-frame
     # window it replaces.  Every other file keeps the legacy total budget.
@@ -861,22 +880,54 @@ def build_bounded_debug_repair_changed_file_context(
             _truncated_window_label(len(content), len(content), line_count, line_count)
         )
         frame_lines = line_references.get(relative_path) or []
+        window_budget = min(
+            content_limit - 3,
+            remaining
+            - len(section_header)
+            - window_label_reserve
+            - 2 * boundary_reserve
+            - 5,
+        )
         window = _traceback_local_source_window(
             content,
             frame_lines[-1] if frame_lines else None,
-            min(
-                content_limit - 3,
-                remaining
-                - len(section_header)
-                - window_label_reserve
-                - 2 * boundary_reserve
-                - 5,
-            ),
+            window_budget,
         )
+        window_metadata: dict[str, Any] = {"selection": "traceback_local"}
+        changed_region_fallback: Optional[str] = None
+        if window is None and relative_path in path_operations:
+            anchor_lines, changed_region_fallback = _accepted_operation_anchor_lines(
+                content, path_operations[relative_path]
+            )
+            if len(anchor_lines) > 1:
+                # Same fixed window budget; the earliest ops are dropped first.
+                anchor_chain = _traceback_call_chain_source_window(
+                    content, anchor_lines, window_budget
+                )
+                if anchor_chain is not None:
+                    window, kept, dropped = anchor_chain
+                    window_metadata = {
+                        "selection": "changed_region",
+                        "operation_lines": kept,
+                        "dropped_operation_lines": dropped,
+                    }
+            if window is None and anchor_lines:
+                window = _traceback_local_source_window(
+                    content, anchor_lines[-1], window_budget
+                )
+                window_metadata = {
+                    "selection": "changed_region",
+                    "operation_lines": anchor_lines[-1:],
+                }
+                if len(anchor_lines) > 1:
+                    window_metadata["dropped_operation_lines"] = anchor_lines[:-1]
+            if window is None and anchor_lines:
+                changed_region_fallback = "operation_region_not_windowable"
         if window is not None:
-            window_metadata: dict[str, Any] = {"selection": "traceback_local"}
             block = _source_window_block(section_header, len(content), window)
-            if any(not window[3] <= line <= window[4] for line in frame_lines):
+            if window_metadata["selection"] == "traceback_local" and any(
+                not window[3] <= line <= window[4] for line in frame_lines
+            ):
                 # P43-REPAIR-01: outer frames lie outside the single-frame
                 # window; show the call chain when the larger bound allows.
                 call_chain_budget = min(
@@ -914,6 +965,11 @@ def build_bounded_debug_repair_changed_file_context(
             included_paths.append(relative_path)
             truncated_paths.append(relative_path)
             continue
+        if changed_region_fallback:
+            windows[relative_path] = {
+                "selection": "prefix",
+                "changed_region": changed_region_fallback,
+            }
         # Same visible prefix as ``_excerpt``; the bare "..." suffix is replaced
         # by an explicit boundary line.
         visible = str(content).strip()[: content_limit - 3].rstrip()
@@ -963,6 +1019,49 @@ def build_bounded_debug_repair_changed_file_context(
         }
     )
     return rendered, metadata
+
+
+def _accepted_operation_anchor_lines(
+    content: str, operations: list[Mapping[str, Any]]
+) -> tuple[list[int], Optional[str]]:
+    """Lines where one file's accepted ops start in its current content.
+
+    Only ops after the file's last ``write_file`` count (a whole-file write
+    has no region).  ``append_file`` is located by its ``content`` and
+    ``replace_in_file`` (legacy or semantic) by its ``new`` text, each only
+    when that text occurs exactly once.  If any counted op cannot be located,
+    no line is returned, so an excerpt is never presented as the changed
+    region on partial evidence.  Returns ``(lines, fallback_reason)`` with the
+    lines in accepted order.
+    """
+
+    from app.services.orchestration.operations.file_ops_contract import (
+        normalize_replace_in_file_aliases,
+    )
+
+    counted = list(operations)
+    for index in range(len(counted) - 1, -1, -1):
+        if counted[index].get("op") == "write_file":
+            counted = counted[index + 1 :]
+            break
+    if not counted:
+        return [], None
+    lines: list[int] = []
+    for operation in counted:
+        if operation.get("op") == "append_file":
+            text = operation.get("content")
+        else:
+            text = normalize_replace_in_file_aliases(operation).get("new")
+        if not isinstance(text, str) or not text.strip():
+            return [], "operation_anchor_unavailable"
+        occurrences = content.count(text)
+        if occurrences == 0:
+            return [], "operation_anchor_not_found"
+        if occurrences > 1:
+            return [], "operation_anchor_ambiguous"
+        start = content.index(text) + len(text) - len(text.lstrip())
+        lines.append(content.count("\n", 0, start) + 1)
+    return lines, None
 
 
 def _traceback_line_references(

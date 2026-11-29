@@ -207,6 +207,29 @@ def _bounded_debug_repair_prior_source_paths(
     return paths
 
 
+def _bounded_debug_repair_accepted_operations(
+    orchestration_state: Any,
+    failed_step_index: int,
+) -> list[dict[str, Any]]:
+    """File ops of the Plan up to and including the failed step, in order.
+
+    P44-CORE-03 (G2): they locate the changed region of a truncated source
+    window when the failure output names no line of it.  They select what is
+    shown only; they grant no authority.
+    """
+
+    return [
+        operation
+        for step in (getattr(orchestration_state, "plan", []) or [])[
+            : failed_step_index + 1
+        ]
+        if isinstance(step, dict)
+        for operation in step.get("ops") or []
+        if isinstance(operation, dict)
+        and operation.get("op") in {"write_file", "append_file", "replace_in_file"}
+    ]
+
+
 def _bounded_debug_repair_prompt_manifest(metadata: dict[str, Any]) -> dict[str, Any]:
     """Select non-sensitive changed-file context fields for prompt observability."""
 

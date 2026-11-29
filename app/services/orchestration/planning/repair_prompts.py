@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.config import settings
+from app.services.orchestration.operations.file_ops_contract import (
+    REPLACE_IN_FILE_NEW_ALIASES,
+    REPLACE_IN_FILE_OLD_ALIASES,
+)
 from app.services.orchestration.planning.prompt_contracts import (
     render_operation_choice_contract,
     render_existing_file_mutation_contract,
@@ -346,21 +350,46 @@ def render_repair_knowledge_block(knowledge_context: Any) -> str:
     return "\n".join(lines).strip()
 
 
-def compact_invalid_output_excerpt(malformed_output: str) -> str:
+def compact_invalid_output_excerpt(
+    malformed_output: str,
+    *,
+    max_chars: Optional[int] = None,
+    rejection_reasons: Optional[list[str]] = None,
+) -> str:
+    """Model-visible excerpt of a rejected planning output.
+
+    ``max_chars`` is a caller's smaller excerpt bound.  It is used only for a
+    parseable rejected Plan over ``PLANNING_REPAIR_INTACT_PLAN_MAX_CHARS``,
+    which is summarized within it; every other result is unchanged and the
+    caller cuts it as before.
+    """
+
     sanitized = sanitize_malformed_repair_output(malformed_output)
     if len(sanitized) <= PLANNING_REPAIR_MAX_MALFORMED_OUTPUT_CHARS:
         return sanitized
 
-    if len(sanitized) <= PLANNING_REPAIR_INTACT_PLAN_MAX_CHARS:
-        try:
-            parsed = json.loads(sanitized)
-        except Exception:
-            parsed = None
-        if isinstance(parsed, list):
+    try:
+        parsed = json.loads(sanitized)
+    except Exception:
+        parsed = None
+    if isinstance(parsed, list):
+        if len(sanitized) <= PLANNING_REPAIR_INTACT_PLAN_MAX_CHARS:
             # Keep semantically rejected but structurally intact plans whole
             # so the repair pass can patch the flagged issue instead of
             # regenerating the plan from a mangled head/tail excerpt.
             return sanitized
+        # P44-CORE-03 (D2): a character-offset cut of a parseable Plan hides
+        # whole steps and their ops; summarize its structure instead.
+        return _rejected_plan_summary(
+            parsed,
+            len(sanitized),
+            (
+                min(max_chars, PLANNING_REPAIR_INTACT_PLAN_MAX_CHARS)
+                if max_chars is not None
+                else PLANNING_REPAIR_INTACT_PLAN_MAX_CHARS
+            ),
+            rejection_reasons,
+        )
 
     head_chars = PLANNING_REPAIR_MAX_MALFORMED_OUTPUT_CHARS // 2
     tail_chars = PLANNING_REPAIR_MAX_MALFORMED_OUTPUT_CHARS - head_chars - 80
@@ -369,6 +398,164 @@ def compact_invalid_output_excerpt(malformed_output: str) -> str:
         + "\n...<truncated malformed planning output>...\n"
         + sanitized[-tail_chars:].lstrip()
     )
+
+
+# P44-CORE-03 (D2): operation bodies; a long value is shown only as its length.
+_REJECTED_PLAN_BODY_FIELDS = frozenset(
+    {
+        "content",
+        "new",
+        "old",
+        *REPLACE_IN_FILE_OLD_ALIASES,
+        *REPLACE_IN_FILE_NEW_ALIASES,
+    }
+)
+# Identity fields are never shortened.
+_REJECTED_PLAN_IDENTITY_FIELDS = frozenset(
+    {"op", "path", "target_id", "step_number", "expected_files", "canonical_path"}
+)
+_REJECTED_PLAN_SHORT_BODY_CHARS = 40
+# Descriptive-text limits, tried in order before whole steps are omitted.
+_REJECTED_PLAN_TEXT_LIMITS = (160, 60, 24)
+
+
+def _rejected_plan_value(key: str, value: Any, text_limit: int) -> str:
+    if isinstance(value, str):
+        if key in _REJECTED_PLAN_BODY_FIELDS:
+            if len(value) <= _REJECTED_PLAN_SHORT_BODY_CHARS and "\n" not in value:
+                return json.dumps(value, ensure_ascii=True)
+            return f"<{len(value)} chars>"
+        if key in _REJECTED_PLAN_IDENTITY_FIELDS or len(value) <= text_limit:
+            return json.dumps(value, ensure_ascii=True)
+        return (
+            json.dumps(value[:text_limit], ensure_ascii=True)
+            + f"<+{len(value) - text_limit} chars>"
+        )
+    if isinstance(value, list):
+        return (
+            "["
+            + ", ".join(_rejected_plan_value(key, item, text_limit) for item in value)
+            + "]"
+        )
+    if isinstance(value, dict):
+        return (
+            "{"
+            + ", ".join(
+                f"{json.dumps(str(child_key), ensure_ascii=True)}: "
+                f"{_rejected_plan_value(str(child_key), child, text_limit)}"
+                for child_key, child in value.items()
+            )
+            + "}"
+        )
+    return json.dumps(value, ensure_ascii=True)
+
+
+def _rejected_plan_step_lines(index: int, step: Any, text_limit: int) -> list[str]:
+    if not isinstance(step, dict):
+        return [
+            f"step {index}: <non-object {type(step).__name__}: "
+            f"{_rejected_plan_value('', step, text_limit)}>"
+        ]
+    ops = step.get("ops")
+    fields = [
+        f"{key}={_rejected_plan_value(str(key), value, text_limit)}"
+        for key, value in step.items()
+        if not (key == "ops" and isinstance(ops, list))
+    ]
+    lines = [f"step {index}: " + "; ".join(fields)]
+    for op_index, operation in enumerate(ops if isinstance(ops, list) else [], 1):
+        label = f"  op {index}.{op_index}: "
+        if isinstance(operation, dict):
+            lines.append(
+                label
+                + " ".join(
+                    f"{key}={_rejected_plan_value(str(key), value, text_limit)}"
+                    for key, value in operation.items()
+                )
+            )
+        else:
+            lines.append(
+                label
+                + f"<non-object {type(operation).__name__}: "
+                + f"{_rejected_plan_value('', operation, text_limit)}>"
+            )
+    return lines
+
+
+def _rejected_plan_step_priority(step: Any, rejection_text: str) -> int:
+    """2: an op path the rejection names; 1: a test-path op; 0: other."""
+
+    priority = 0
+    ops = step.get("ops") if isinstance(step, dict) else None
+    for operation in ops if isinstance(ops, list) else []:
+        path = operation.get("path") if isinstance(operation, dict) else None
+        if not isinstance(path, str) or not path.strip():
+            continue
+        if path.strip() in rejection_text:
+            return 2
+        name = Path(path.strip()).name
+        if (
+            "tests/" in path.replace("\\", "/")
+            or name.startswith("test_")
+            or name.endswith("_test.py")
+        ):
+            priority = 1
+    return priority
+
+
+def _rejected_plan_summary(
+    plan: list[Any],
+    total_chars: int,
+    budget: int,
+    rejection_reasons: Optional[list[str]] = None,
+) -> str:
+    """Operation-preserving summary of a rejected Plan within ``budget``.
+
+    Bodies become ``<N chars>`` markers, then descriptive text is shortened,
+    then whole steps are omitted (unrelated steps first, later steps first),
+    and the omission is stated.  It is labelled as not an executable Plan and
+    never adds a field the output did not have.  Returns ``""`` when even the
+    header and the omission line do not fit.
+    """
+
+    header = (
+        f"[REJECTED PLAN SUMMARY: {len(plan)} steps, {total_chars} chars of "
+        "rejected output; not an executable plan and not JSON; <N chars> marks "
+        "an omitted value of that length]"
+    )
+    rejection_text = "\n".join(str(reason or "") for reason in rejection_reasons or ())
+    drop_order = sorted(
+        range(len(plan)),
+        key=lambda index: (
+            _rejected_plan_step_priority(plan[index], rejection_text),
+            -index,
+        ),
+    )
+
+    def render(text_limit: int, omitted: set[int]) -> str:
+        lines = [header]
+        for index, step in enumerate(plan):
+            if index not in omitted:
+                lines.extend(_rejected_plan_step_lines(index + 1, step, text_limit))
+        if omitted:
+            numbers = sorted(index + 1 for index in omitted)
+            lines.append(
+                f"[OMITTED within the excerpt bound: steps "
+                f"{', '.join(map(str, numbers))} ({len(numbers)} of {len(plan)})]"
+            )
+        return "\n".join(lines)
+
+    for text_limit in _REJECTED_PLAN_TEXT_LIMITS:
+        rendered = render(text_limit, set())
+        if len(rendered) <= budget:
+            return rendered
+    omitted: set[int] = set()
+    for index in drop_order:
+        omitted.add(index)
+        rendered = render(_REJECTED_PLAN_TEXT_LIMITS[-1], omitted)
+        if len(rendered) <= budget:
+            return rendered
+    return ""
 
 
 def strip_repair_context_fields(value: Any) -> Any:
@@ -449,7 +636,9 @@ def build_planning_repair_prompt_with_metadata(
         # Repeated validator feedback adds no repair value and can crowd the
         # bounded prompt. Preserve first-seen order while keeping each reason once.
         rejection_reasons = list(dict.fromkeys(rejection_reasons))
-    broken_output = compact_invalid_output_excerpt(malformed_output)
+    broken_output = compact_invalid_output_excerpt(
+        malformed_output, rejection_reasons=rejection_reasons
+    )
     knowledge_block = render_repair_knowledge_block(knowledge_context)
     source_context_block = build_python_test_source_context_block(
         project_dir=project_dir,
@@ -2480,7 +2669,9 @@ def build_compact_planning_repair_prompt(
             f"- {str(reason or '')[:reason_limits[index]]}"
             for index, reason in enumerate((rejection_reasons or [])[:4])
         )
-        malformed_excerpt = compact_invalid_output_excerpt(malformed_output)
+        malformed_excerpt = compact_invalid_output_excerpt(
+            malformed_output, max_chars=300, rejection_reasons=rejection_reasons
+        )
         if len(malformed_excerpt) > 300:
             malformed_excerpt = (
                 f"{malformed_excerpt[:140]}\n...<truncated>...\n"
@@ -2538,7 +2729,11 @@ Rules: output 3-4 JSON steps with description, commands, verification, expected_
         reason_chars: int,
         current_source_api_contract_block: str,
     ) -> str:
-        broken_output = compact_invalid_output_excerpt(malformed_output)[:output_chars]
+        broken_output = compact_invalid_output_excerpt(
+            malformed_output,
+            max_chars=output_chars,
+            rejection_reasons=rejection_reasons,
+        )[:output_chars]
         reason_lines = "\n".join(
             f"- {reason[:reason_chars]}" for reason in (rejection_reasons or [])[:4]
         )
@@ -2645,7 +2840,9 @@ def _compose_source_api_protected_compact_repair_prompt(
         if len(str(malformed_output or ""))
         > PLANNING_REPAIR_COMPACT_MALFORMED_OUTPUT_CHARS
         else "Invalid output excerpt:\n"
-        + compact_invalid_output_excerpt(malformed_output)[:120]
+        + compact_invalid_output_excerpt(
+            malformed_output, max_chars=120, rejection_reasons=rejection_reasons
+        )[:120]
     )
     return f"""Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
@@ -3195,7 +3392,9 @@ def build_compact_stale_replace_repair_prompt(
         current_guidance_block: str,
         current_source_materialization_block: str,
     ) -> str:
-        broken_output = compact_invalid_output_excerpt(malformed_output)[:output_chars]
+        broken_output = compact_invalid_output_excerpt(
+            malformed_output, max_chars=output_chars, rejection_reasons=clean_reasons
+        )[:output_chars]
         reason_lines = "\n".join(
             f"- {reason[:reason_chars]}" for reason in clean_reasons[:4]
         )
