@@ -29,6 +29,7 @@ from app.services.orchestration.planning.prompt_contracts import (
     C2_VALID_MINIMAL_JSON_EXAMPLE,
     render_final_verification_examples,
     render_operator_guidance_precedence,
+    render_required_test_work,
     render_operation_choice_contract,
     render_source_edit_decision_contract,
     render_verification_contract,
@@ -421,7 +422,7 @@ No prose. No markdown fences. No plan.json. No explanation.
 9. Include exactly one final meaningful verification/build step such as {final_verification_examples}.
 10. {verification_contract}
 11. If a scaffold command is genuinely required, run it in the current workspace and use `ops` for any follow-up source edits.
-12. When the task asks you to correct existing product behavior, tests are verification, not the repair. The plan must include an `ops` mutation of the implementation, configuration, or data that actually changes the behavior; a plan whose only mutations are test files does not complete such a task.
+12. When the task asks you to correct existing product behavior, tests are verification, not the repair. The plan must include an `ops` mutation of the implementation, configuration, or data that actually changes the behavior; a plan whose only mutations are test files does not complete such a task.{required_test_rule}
 
 **Execution Profile Rules:**
 {execution_profile_rules}
@@ -1090,6 +1091,8 @@ Examples:
                 )
             )
 
+        # P44-CORE-02: read from the full Task text, not the compact copy.
+        required_test_work = render_required_test_work(task_description)
         context = {
             "task_description": compact_task_description,
             "execution_profile": execution_profile,
@@ -1126,6 +1129,9 @@ Examples:
             ),
             "verification_contract": render_verification_contract(),
             "final_verification_examples": render_final_verification_examples(),
+            "required_test_rule": (
+                f"\n13. {required_test_work}" if required_test_work else ""
+            ),
         }
         if route_admits_command_inspection():
             context.update(

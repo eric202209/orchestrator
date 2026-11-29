@@ -73,9 +73,13 @@ PAGING = (
     "@dataclass(frozen=True)\nclass Page:\n    number: int\n    per_page: int\n"
     "    total_items: int\n    items: List[Any] = field(default_factory=list)\n"
 )
+# These cases test verification-route admission of the retained U3 steps,
+# which add no test file. P44-CORE-02 made "add focused tests" an enforced
+# requirement (covered in test_p44_core02_canonical_test_intent), so the Task
+# here omits it.
 TASK = (
-    "Add `page_window(page, radius)` next to `page_numbers`, export it from the "
-    "`pagekit` package, and add focused tests. Independent acceptance contract "
+    "Add `page_window(page, radius)` next to `page_numbers` and export it from "
+    "the `pagekit` package. Independent acceptance contract "
     "(required): - `python -m pytest tests/test_page_window_acceptance.py -q`"
 )
 

@@ -243,6 +243,30 @@ def render_test_scaffold_contract() -> str:
     )
 
 
+def render_required_test_work(task_text: str | None) -> str:
+    """The Task's explicit new-test requirement, for the Plan contract.
+
+    P44-CORE-02: read from the same requirement the Bootstrap and Validator
+    gates enforce, so first-pass Planning is told before it plans. Empty when
+    the Task states no such requirement.
+    """
+
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        explicit_test_writing_requirement,
+    )
+
+    sentences = explicit_test_writing_requirement(task_text or "").sentences
+    if not sentences:
+        return ""
+    quoted = "; ".join(f'"{sentence[:160]}"' for sentence in sentences[:2])
+    return (
+        f"Required test work ({quoted}): add or extend a test file with an op "
+        "(a new test path in that step's expected_files, or an existing test "
+        "that is not an acceptance test) and verify by running it; running "
+        "existing tests alone does not satisfy it."
+    )
+
+
 def render_verification_contract() -> str:
     return (
         "`verification` is separate from the step; alone, it does not make a "

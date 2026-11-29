@@ -18,6 +18,7 @@ from app.services.orchestration.planning.prompt_contracts import (
     render_existing_file_mutation_contract,
     render_existing_file_write_contract,
     render_ops_first_contract,
+    render_required_test_work,
     render_shell_fallback_limits,
     render_test_scaffold_contract,
     render_verification_contract,
@@ -85,12 +86,6 @@ _TEST_DELIVERABLE_REJECTION_MARKERS = (
     "task1_bootstrap_expected_test_not_generated",
     "bootstrap prompt asks for tests but no test files",
 )
-_TEST_REQUIREMENT_RE = re.compile(
-    r"\b(?:new|regression|unit)\s+tests?\b"
-    r"|\b(?:add|write|create|provide|include)\b[^.;]{0,40}\btests?\b",
-    re.I,
-)
-_NEGATED_REQUIREMENT_RE = re.compile(r"^(?:do not|don't|never)\b", re.I)
 # The handle line both provider-safe source renderers emit for one
 # Orchestrator-issued semantic target.
 _ISSUED_TARGET_ID_LINE_RE = re.compile(
@@ -834,6 +829,8 @@ def build_planning_repair_prompt_with_metadata(
     shell_fallback_limits = render_shell_fallback_limits()
     verification_contract = render_verification_contract()
     test_scaffold_contract = render_test_scaffold_contract()
+    required_test_work = render_required_test_work(task_description)
+    required_test_rule = f"2e. {required_test_work}\n" if required_test_work else ""
     verification_preference = (
         "python3 -m pytest -q or python3 -m py_compile <file>"
         if route_admits_command_inspection()
@@ -960,7 +957,7 @@ Rules:
 2b. {verification_contract}
 2c. {test_scaffold_contract}
 2d. {json_content_contract}
-3. `verification` is a check, not the step's execution action. Supply a meaningful check when needed and ensure each step has a runnable execution channel allowed by the resolved runtime.
+{required_test_rule}3. `verification` is a check, not the step's execution action. Supply a meaningful check when needed and ensure each step has a runnable execution channel allowed by the resolved runtime.
 4. expected_files: relative path array.
 5. Relative paths only; no absolute, .., ~, frontend/src/frontend/src, backend/src/backend/src; rooted exactly once.
 6. No nested project folder; use workspace.
@@ -2370,6 +2367,10 @@ def build_compact_planning_repair_prompt(
     shell_fallback_limits = render_shell_fallback_limits()
     verification_contract = render_verification_contract()
     test_scaffold_contract = render_test_scaffold_contract()
+    compact_required_test_work = render_required_test_work(task_description)
+    compact_required_test_rule = (
+        f"- {compact_required_test_work}\n" if compact_required_test_work else ""
+    )
     json_content_contract = (
         "write_file.content and append_file.content must be JSON strings; "
         "newline characters must be escaped as \\n; do not use raw "
@@ -2570,7 +2571,7 @@ Rules:
 - {verification_contract}
 - {test_scaffold_contract}
 - {json_content_contract}
-- verification is a separate check, not runnable step work; ensure each step has an execution channel allowed by the resolved runtime.
+{compact_required_test_rule}- verification is a separate check, not runnable step work; ensure each step has an execution channel allowed by the resolved runtime.
 - expected_files must be relative paths only.
 - expected_files steps must write real content; no touch-only, pass, stubs, or placeholder-only implementation; write_file content must be behaviorally complete.
 - no heredocs, multiline shell file bodies, or nested python -c one-liners for file writes; use ops.write_file or ops.replace_in_file instead; prefer python3 -m pytest -q for verification.
@@ -2677,17 +2678,17 @@ def _is_test_deliverable_rejection(rejection_reasons: Optional[list[str]]) -> bo
 
 
 def _task_test_requirement_lines(task_description: str, limit: int = 3) -> list[str]:
-    """Task sentences that request new tests, verbatim and bounded."""
+    """Task sentences that request new tests, verbatim and bounded.
 
-    lines: list[str] = []
-    for raw_line in str(task_description or "").splitlines():
-        for sentence in re.split(r"(?<=[.!?])\s+", raw_line.strip()):
-            text = sentence.strip().lstrip("-* ").strip()
-            if not text or _NEGATED_REQUIREMENT_RE.search(text):
-                continue
-            if _TEST_REQUIREMENT_RE.search(text):
-                lines.append(text[:240])
-    return list(dict.fromkeys(lines))[:limit]
+    P44-CORE-02: the same sentences the requested-test gate decided on, so
+    repair cannot quote a different requirement than the one it repairs.
+    """
+
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        explicit_test_writing_requirement,
+    )
+
+    return list(explicit_test_writing_requirement(task_description).sentences)[:limit]
 
 
 def _new_test_path_pattern(test_files: list[str]) -> str:

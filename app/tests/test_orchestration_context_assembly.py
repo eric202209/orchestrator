@@ -178,7 +178,9 @@ def test_assembled_prompts_trim_dense_context_but_keep_workspace_inventory(tmp_p
     assert "4. verify_dev_startup" in planning_prompt
     # Slice H raised the project_context budget from 280 → 800 chars.
     # The prompt is now larger but must stay well under DIRECT_PLANNING_PROMPT_CHAR_CAP=12000.
-    assert len(planning_prompt) < 9000
+    # P44-CORE-02: this Task says "with tests", so the prompt also carries the
+    # one-line required-test rule (~300 chars); the entering prompt was 8954.
+    assert len(planning_prompt) < 9500
     assert "Current workspace inventory:" in execution_prompt
     assert "tests/main.test.ts" in execution_prompt
     assert len(execution_prompt) < 7600

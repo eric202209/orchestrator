@@ -589,6 +589,18 @@ def _verification_commands(plan: list[dict[str, Any]]) -> list[str]:
 
 
 def _has_explicit_code_test_intent(task_prompt: str) -> bool:
+    """Broad greenfield test intent: the Task concerns tests at all.
+
+    Deliberately wider than the explicit new-test requirement (a greenfield
+    Task that names pytest needs a test file to run). It does not override an
+    explicit "do not add tests" / "no additional tests are required".
+    """
+
+    requirement = explicit_test_writing_requirement(task_prompt)
+    if requirement.required:
+        return True
+    if requirement.prohibited:
+        return False
     prompt_lower = str(task_prompt or "").lower()
     positive_test_intent_text = re.sub(
         r"\b(?:do not|don't|without)\s+"
@@ -620,48 +632,160 @@ def _has_explicit_code_test_intent(task_prompt: str) -> bool:
     )
 
 
-def _has_explicit_new_test_writing_intent(task_prompt: str) -> bool:
-    """Strict check for prompts that explicitly ask to WRITE new test files.
+# P44-CORE-02: the one interpretation of an explicit new-test requirement.
+# Bootstrap, the Validator requested-test gate, first-pass Planning and
+# Planning Repair all read it from ``explicit_test_writing_requirement``.
+# The shapes are bounded; this is not a general language parser.
+_TEST_NOUN = (
+    r"(?:test\s+(?:cases?|coverage|files?|suite)|tests?|cases|coverage)"
+    # Not a path such as ``tests/test_x.py`` or ``tests.py``.
+    r"(?![/\w]|\.\w)"
+)
+# A directive verb, an optional article, up to two free modifiers, a noun.
+_TEST_DIRECTIVE_RE = re.compile(
+    r"\b(?P<verb>add|write|create|provide|include|extend|update)\s+"
+    r"(?:(?:a|an|some|more|new|additional|extra)\s+)?"
+    r"(?P<mods>(?:[a-z0-9-]+\s+){0,2}?)" + _TEST_NOUN + r"\b"
+)
+_TEST_WITH_RE = re.compile(
+    r"\bwith\s+(?:(?:new|focused|regression|unit)\s+){0,2}"
+    r"(?:tests?|test\s+coverage)(?![/\w]|\.\w)"
+)
+# "the new tests must fail ...", "New unit tests should cover ..."
+_NEW_TESTS_MANDATE_RE = re.compile(
+    r"\bnew\s+(?:[a-z-]+\s+)?tests?\s+(?:must|should|shall|need\s+to|will)\b"
+)
+# "Extend the existing test suite with cases ..."
+_EXTEND_SUITE_RE = re.compile(
+    r"\bextend\s+(?:the\s+)?(?:existing\s+|current\s+)?(?:[a-z-]+\s+)?"
+    r"(?:test\s+suite|test\s+files?|tests)\b"
+)
+# Modifiers that make the noun phrase refer to tests that already exist.
+_EXISTING_TEST_MODIFIERS = frozenset(
+    {"the", "existing", "current", "failing", "old", "original", "acceptance"}
+    | {"protected", "provided", "given", "baseline", "those", "these", "all"}
+)
+_TEST_PROHIBITION_RE = re.compile(
+    r"\b(?:do\s+not|don't|never|without|no\s+need\s+to)\s+"
+    r"(?:create|creating|write|writing|add|adding|include|including|"
+    r"provide|providing|implement|implementing)\b[^.;\n]*?"
+    + _TEST_NOUN
+    + r"|\bno\s+(?:new\s+|additional\s+|extra\s+|further\s+|more\s+)?tests?\s+"
+    r"(?:are\s+|is\s+)?(?:required|needed|necessary)\b"
+    r"|\btests?\s+(?:are|is)\s+not\s+(?:required|needed|necessary)\b"
+)
+_OPTIONAL_TEST_RE = re.compile(
+    r"\b(?:optional(?:ly)?|if\s+(?:needed|necessary|appropriate|applicable|"
+    r"possible|desired|useful|you\s+(?:want|like|wish))|where\s+(?:appropriate|"
+    r"applicable|needed)|as\s+(?:needed|appropriate)|you\s+(?:may|can|could|"
+    r"might)|feel\s+free|consider)\b"
+)
+_CONDITIONAL_CLAUSE_RE = re.compile(r"^(?:if|when|unless|whenever)\b")
+_HYPOTHETICAL_RE = re.compile(
+    r"\b(?:would|could|might|used\s+to|previously|usually|typically|"
+    r"historically|often|sometimes)\b"
+)
 
-    Used only when existing tests are already present. Stricter than
-    `_has_explicit_code_test_intent` to avoid false positives from:
-      - verification commands ("verify with python3 -m pytest -q")
-      - references to the existing test suite ("so the existing tests pass")
-      - directory scope instructions ("scoped to the src/ and tests/ files")
 
-    Only matches unambiguous new-test-writing directives such as
-    "with unit tests", "add tests", "include test coverage", "tests for X".
+@dataclass(frozen=True)
+class ExplicitTestRequirement:
+    """Whether the Task explicitly requires new or extended tests.
+
+    ``sentences`` are the Task's own sentences that state the requirement,
+    verbatim and bounded. ``prohibited`` records an explicit "do not add
+    tests" / "no additional tests are required" with no requirement beside
+    it in the same sentence; it only vetoes the broad greenfield reading. A
+    prohibition against *modifying* existing tests is neither.
     """
-    prompt_lower = str(task_prompt or "").lower()
-    positive_text = re.sub(
-        r"\b(?:do not|don't|without)\s+"
-        r"(?:create|write|add|implement|include|use|update|provide)\b"
-        r"[^.;\n]*(?:tests?|pytest|unit\s+tests?|test\s+files?)",
-        " ",
-        prompt_lower,
+
+    sentences: tuple[str, ...] = ()
+    prohibited: bool = False
+
+    @property
+    def required(self) -> bool:
+        return bool(self.sentences)
+
+
+def _task_sentences(task_text: str) -> list[str]:
+    sentences: list[str] = []
+    for raw_line in str(task_text or "").splitlines():
+        for sentence in re.split(r"(?<=[.!?])\s+", raw_line.strip()):
+            text = sentence.strip().lstrip("-* ").strip()
+            if text:
+                sentences.append(text)
+    return sentences
+
+
+def _clause_requires_new_tests(clause: str) -> bool:
+    if (
+        not clause
+        or _CONDITIONAL_CLAUSE_RE.search(clause)
+        or _OPTIONAL_TEST_RE.search(clause)
+    ):
+        return False
+    text = _TEST_PROHIBITION_RE.sub(" ", clause)
+    for match in _TEST_DIRECTIVE_RE.finditer(text):
+        modifiers = set(match.group("mods").split())
+        if match.group("verb") != "extend" and modifiers & _EXISTING_TEST_MODIFIERS:
+            continue
+        if _HYPOTHETICAL_RE.search(text[max(0, match.start() - 40) : match.start()]):
+            continue
+        return True
+    return bool(
+        _TEST_WITH_RE.search(text)
+        or _NEW_TESTS_MANDATE_RE.search(text)
+        or _EXTEND_SUITE_RE.search(text)
     )
-    positive_text = re.sub(
-        r"\b(?:pytest|unit\s+tests?|tests?|test\s+files?|test\s+coverage)\b"
-        r"\s*,?\s+(?:if|when|where|as)\s+"
-        r"(?:needed|necessary|appropriate|applicable|required)\b",
-        " ",
-        positive_text,
+
+
+def requirement_satisfying_test_paths(paths: Any, task_text: str) -> list[str]:
+    """Planned test paths that can satisfy an explicit new-test requirement.
+
+    The Task's independent acceptance files never count: adding tests does not
+    authorize editing them (completion rejects a changed acceptance file).
+    """
+
+    from app.services.orchestration.planning.source_materialization import (
+        _independent_acceptance_file_paths,
     )
-    strict_patterns = [
-        # "add tests", "with unit tests", "include test coverage", etc.
-        r"\b(?:with|include|add|write|create|update|provide)\s+"
-        r"(?:pytest|unit\s+tests?|tests?|test\s+files?|test\s+coverage)\b",
-        r"\b(?:with|include|add|write|create|update|provide)\s+"
-        r"(?:new\s+)?(?:regression\s+)?(?:tests?|coverage)\b",
-        # "add a regression test", "add focused regression tests": one article
-        # and at most one free modifier, only before the unambiguous nouns.
-        r"\b(?:add|write|create|provide)\s+"
-        r"(?:(?:a|an|some|more|new|additional)\s+)?(?:[a-z-]+\s+)?"
-        r"(?:regression|unit)\s+tests?\b",
-        # "tests for the feature", "tests that verify", etc.
-        r"\btests?\s+(?:for|that|cover|exercise|import)\b",
-    ]
-    return any(re.search(pattern, positive_text) for pattern in strict_patterns)
+
+    protected = set(_independent_acceptance_file_paths(task_text))
+    return sorted(
+        path for path in paths or () if _is_test_path(path) and path not in protected
+    )
+
+
+def explicit_test_writing_requirement(task_text: str) -> ExplicitTestRequirement:
+    """The canonical reading of the Task's explicit new-test requirement."""
+
+    sentences: list[str] = []
+    prohibited = False
+    for sentence in _task_sentences(task_text):
+        lowered = sentence.lower()
+        clauses = [clause.strip() for clause in re.split(r";", lowered)]
+        if any(_TEST_PROHIBITION_RE.search(clause) for clause in clauses):
+            prohibited = prohibited or not any(
+                _clause_requires_new_tests(_TEST_PROHIBITION_RE.sub(" ", clause))
+                for clause in clauses
+            )
+        if any(_clause_requires_new_tests(clause) for clause in clauses):
+            sentences.append(sentence[:240])
+    return ExplicitTestRequirement(
+        sentences=tuple(dict.fromkeys(sentences)), prohibited=prohibited
+    )
+
+
+def _has_explicit_new_test_writing_intent(task_prompt: str) -> bool:
+    """Whether the Task explicitly asks to write new or extended tests.
+
+    Unlike `_has_explicit_code_test_intent`, this does not fire for
+    verification commands ("verify with python3 -m pytest -q"), references to
+    the existing suite ("so the existing tests pass"), directory scope
+    ("scoped to the src/ and tests/ files"), optional or conditional wording
+    ("add tests if needed"), or explicit prohibitions.
+    """
+
+    return explicit_test_writing_requirement(task_prompt).required
 
 
 def _expected_test_reason(
@@ -1176,7 +1300,9 @@ def validate_task1_bootstrap_contract(
         != EXPECTED_TEST_REASON_ARTIFACT_ONLY_NO_CODE_TEST_INTENT
         and contract.expected_test_reason
         != EXPECTED_TEST_REASON_EXISTING_PROJECT_TESTS_PRESENT
-        and not any(_is_test_path(path) for path in _materialized_file_targets(plan))
+        and not requirement_satisfying_test_paths(
+            _materialized_file_targets(plan), task_prompt
+        )
     ):
         violations.append(
             "Task 1 bootstrap prompt asks for tests but no test files are materialized"

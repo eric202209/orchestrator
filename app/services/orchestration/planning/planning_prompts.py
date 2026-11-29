@@ -22,6 +22,7 @@ from app.services.orchestration.planning.prompt_contracts import (
     render_existing_file_mutation_contract as _render_existing_file_mutation_contract,
     render_final_verification_examples as _render_final_verification_examples,
     render_ops_first_contract as _render_ops_first_contract,
+    render_required_test_work as _render_required_test_work,
     render_source_edit_decision_contract as _render_source_edit_decision_contract,
     render_shell_fallback_limits as _render_shell_fallback_limits,
     render_test_scaffold_contract as _render_test_scaffold_contract,
@@ -246,6 +247,8 @@ def build_minimal_planning_prompt(
     workspace_prefix_prohibition = _render_workspace_prefix_prohibition(
         project_dir, display_project_dir, workspace_identity
     )
+    required_test_work = _render_required_test_work(task_description)
+    required_test_rule = f"18a. {required_test_work}\n" if required_test_work else ""
     if route_admits_command_inspection():
         existing_files_rule = (
             "start by inspecting or extending them before re-scaffolding"
@@ -295,7 +298,7 @@ Rules:
 16. Commands must be runnable shell, not prose. Do not emit pseudo-commands like `write file: ...`, `create files`, `set up project`, or `implement component`
 17. {verification_contract}
 18. {test_scaffold_contract}
-19. Do not create or cd into a nested project folder; run directly from {display_project_dir}. {workspace_prefix_prohibition}
+{required_test_rule}19. Do not create or cd into a nested project folder; run directly from {display_project_dir}. {workspace_prefix_prohibition}
 20. Include exactly one final meaningful verification/build step such as {_render_final_verification_examples()}
 21. Prefer package-manager/editor-friendly commands and one-file-at-a-time edits
 22. Preserve the JSON-only output mode from the first instruction.
@@ -402,6 +405,10 @@ def build_ultra_minimal_planning_prompt(
     workspace_prefix_prohibition = _render_workspace_prefix_prohibition(
         project_dir, display_project_dir, workspace_identity
     )
+    ultra_required_test_work = _render_required_test_work(task_description)
+    ultra_required_test_rule = (
+        f"6b. {ultra_required_test_work}\n" if ultra_required_test_work else ""
+    )
     ultra_existing_files_rule = (
         "inspect or extend them before re-scaffolding"
         if route_admits_command_inspection()
@@ -427,7 +434,7 @@ Requirements:
 {existing_file_mutation_rule}{source_edit_decision_rule}5. Shell fallback limits: {shell_fallback_limits}
 6. {verification_contract}
 6a. {test_scaffold_contract}
-7. Each step must contain description, commands, verification, and expected_files; optional keys are step_number, rollback, and ops
+{ultra_required_test_rule}7. Each step must contain description, commands, verification, and expected_files; optional keys are step_number, rollback, and ops
 8. Array order is authoritative; any supplied step_number is normalized to 1, 2, 3... before execution
 9. commands must be a JSON array of shell strings; it may be empty when `ops` contains deterministic file operations
 10. verification must be one shell string or null; rollback is optional and, when supplied, must be one shell string or null

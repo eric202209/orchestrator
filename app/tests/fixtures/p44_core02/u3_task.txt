@@ -1,0 +1,13 @@
+Add a windowed pager helper to the pagekit library. A pager control for a result set with many pages should render only the pages near the current page, not every page number. Add `page_window(page, radius)` next to the existing navigation helper `page_numbers`, export it from the `pagekit` package, and add focused tests. Preserve existing behavior.
+
+Requirements:
+- `page_window(page, radius)` returns an ascending list of page numbers containing `page.number`, with at most `2 * radius + 1` entries, all between 1 and `page.total_pages`.
+- The window is centred on `page.number` where possible. Near the first or last page it shifts so that it still contains `min(2 * radius + 1, page.total_pages)` pages.
+- `radius == 0` returns `[page.number]`; a negative `radius` raises `ValueError("radius must be non-negative")`.
+- `page_window` is importable as `from pagekit import page_window` and listed in `pagekit.__all__`.
+- Preserve all existing behavior, including `page_numbers`, `paginate` and `Page`.
+- The new tests must fail on the current code and pass after the change.
+- Do not modify `tests/test_page_window_acceptance.py`.
+
+Independent acceptance contract (required):
+- `python -m pytest tests/test_page_window_acceptance.py -q`

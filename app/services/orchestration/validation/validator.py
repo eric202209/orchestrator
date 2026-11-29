@@ -81,7 +81,7 @@ from app.services.orchestration.planning.behavioral_repair_contract import (
 from app.services.orchestration.planning.task_bootstrap_contract import (
     BootstrapTaskType,
     _has_explicit_new_test_writing_intent,
-    _is_test_path,
+    requirement_satisfying_test_paths,
     build_task1_bootstrap_contract,
     validate_task1_bootstrap_contract,
 )
@@ -2761,8 +2761,8 @@ class ValidatorService:
             and planner_contract is None
             and _has_explicit_new_test_writing_intent(requested_test_text)
         ):
-            test_mutation_paths = sorted(
-                path for path in materialized_targets if _is_test_path(path)
+            test_mutation_paths = requirement_satisfying_test_paths(
+                materialized_targets, requested_test_text
             )
             details["requested_test_deliverable"] = {
                 "requested": True,
