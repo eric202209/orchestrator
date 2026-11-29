@@ -90,6 +90,8 @@ NO_NEW_TEST_REQUIREMENT = (
     "The existing focused tests cover the parser.",
     "Run the tests for the parser module.",
     "Fix the failing tests.",
+    # Modifying existing tests is a different responsibility (LWA1 fixture D).
+    "Update automated tests.",
     "Verify with python -m pytest -q.",
 )
 

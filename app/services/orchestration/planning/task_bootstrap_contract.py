@@ -728,6 +728,10 @@ def _clause_requires_new_tests(clause: str) -> bool:
         modifiers = set(match.group("mods").split())
         if match.group("verb") != "extend" and modifiers & _EXISTING_TEST_MODIFIERS:
             continue
+        # "update tests" keeps its pre-CORE-02 meaning; "update automated
+        # tests" asks to modify existing tests, not to add new ones.
+        if match.group("verb") == "update" and modifiers:
+            continue
         if _HYPOTHETICAL_RE.search(text[max(0, match.start() - 40) : match.start()]):
             continue
         return True
