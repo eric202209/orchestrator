@@ -18,6 +18,28 @@ and not a general HTTP proxy.
   deadline file, nor after the deadline. Each upstream exchange is bounded
   by the remaining evaluation time.
 
+P44-EVAL-01-R1 adds an opt-in evaluation policy; without its variables the
+historical PRODUCT-23C contract above is unchanged.
+
+* ``P43_RELAY_MAX_COMPLETIONS`` selects the completion ceiling (1-32).
+* ``P43_RELAY_COMPLETION_TOKEN_BUDGET`` with ``P43_RELAY_MAX_OUTPUT_TOKENS``
+  enables a cumulative completion-token *admission* budget. Before forwarding,
+  the relay reserves ``min(requested max_tokens, per-request allowance,
+  remaining budget)``, rewrites ``max_tokens`` to that value when it differs
+  (recorded), and reconciles after the exchange: reported ``usage`` releases
+  the unused part; a timeout, interruption, error or missing usage keeps the
+  whole reservation charged. A request is refused once nothing remains. It
+  bounds what the relay *asks* for; whether the upstream honours
+  ``max_tokens`` is observed per call (``usage_exceeded_reservation``), not
+  assumed.
+* Every completion records distinct durable events: ``completion_attempted``,
+  ``completion_admitted`` (with the reservation), ``forward_started`` (the
+  upstream exchange was initiated, nothing more), the ``completion`` outcome
+  and ``reservation_reconciled``. A Host-written ``<deadline>.closed`` file
+  closes admission. ``--summarize STATE_DIR`` reports the counts and every
+  exchange that started but has no outcome (unresolved), and exits 3 while
+  any is unresolved, so evidence is never copied mid-exchange.
+
 The listener binds only the address the container has when it starts
 (``P43_RELAY_BIND=self``): the Host starts the relay on the internal network
 and attaches the provider network afterwards, so clients on the provider
@@ -56,6 +78,11 @@ CLIENT_SOCKET_SECONDS = 30.0
 MODELS_PATH = "/v1/models"
 COMPLETIONS_PATH = "/v1/chat/completions"
 _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
+# P44-EVAL-01-R1 evaluation-policy bounds (opt-in; defaults are historical).
+MAX_SELECTABLE_COMPLETIONS = 32
+MAX_TOKEN_BUDGET = 1_000_000
+MAX_OUTPUT_TOKEN_ALLOWANCE = 8192
+UNRESOLVED_EXIT = 3
 
 
 class RelayConfigurationError(ValueError):
@@ -99,6 +126,36 @@ def validate_model(value: str) -> str:
     return model
 
 
+def validate_policy(
+    max_completions: Any, token_budget: Any, max_output_tokens: Any
+) -> tuple[int, int | None, int | None]:
+    """Bounded evaluation policy; the token budget needs a per-request cap."""
+
+    def bounded(value: Any, upper: int, reason: str) -> int:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 1 <= value <= upper
+        ):
+            raise RelayConfigurationError(reason)
+        return value
+
+    calls = bounded(
+        max_completions, MAX_SELECTABLE_COMPLETIONS, "max_completions_invalid"
+    )
+    if token_budget is None:
+        if max_output_tokens is not None:
+            raise RelayConfigurationError("max_output_tokens_requires_token_budget")
+        return calls, None, None
+    budget = bounded(token_budget, MAX_TOKEN_BUDGET, "completion_token_budget_invalid")
+    if max_output_tokens is None:
+        raise RelayConfigurationError("token_budget_requires_max_output_tokens")
+    allowance = bounded(
+        max_output_tokens, MAX_OUTPUT_TOKEN_ALLOWANCE, "max_output_tokens_invalid"
+    )
+    return calls, budget, allowance
+
+
 class Deadline:
     """The Host-written evaluation deadline, read once and then fixed."""
 
@@ -123,6 +180,12 @@ class Deadline:
     def remaining(self) -> float | None:
         value = self.value()
         return None if value is None else value - self._clock()
+
+    def closed(self) -> bool:
+        """A Host-written ``<deadline>.closed`` file ends admission for good."""
+
+        marker = self._path.with_name(self._path.name + ".closed")
+        return marker.is_symlink() or marker.exists()
 
 
 class Ledger:
@@ -165,9 +228,15 @@ class Relay:
         state_dir: Path,
         deadline_file: Path,
         clock: Callable[[], float] = time.time,
+        max_completions: int = MAX_COMPLETIONS,
+        completion_token_budget: int | None = None,
+        max_output_tokens: int | None = None,
     ):
         self.host, self.port = parse_upstream(upstream)
         self.model = validate_model(model)
+        self.max_completions, self.token_budget, self.max_output_tokens = (
+            validate_policy(max_completions, completion_token_budget, max_output_tokens)
+        )
         self.ledger = Ledger(state_dir)
         self.deadline = Deadline(deadline_file, clock)
         self.clock = clock
@@ -175,6 +244,9 @@ class Relay:
         self._sequence = 0
         self._completions = 0
         self._model_lists = 0
+        self._charged_tokens = 0
+        self._reserved_tokens = 0
+        self._reservations: dict[int, int] = {}
         self._slots = threading.BoundedSemaphore(MAX_CONCURRENCY)
         self.ledger.append(
             {
@@ -182,8 +254,11 @@ class Relay:
                 "at": clock(),
                 "upstream": f"http://{self.host}:{self.port}",
                 "model": self.model,
-                "max_completions": MAX_COMPLETIONS,
+                "max_completions": self.max_completions,
                 "max_concurrency": MAX_CONCURRENCY,
+                "completion_token_budget": self.token_budget,
+                "max_output_tokens": self.max_output_tokens,
+                "policy": "historical" if self.token_budget is None else "p44_eval",
             }
         )
 
@@ -194,36 +269,110 @@ class Relay:
             self._sequence += 1
             return self._sequence
 
-    def admit_completion(self, sequence: int) -> tuple[int, float]:
+    def admit_completion(
+        self, sequence: int, requested_tokens: int | None = None
+    ) -> tuple[int, float]:
         """Atomically consume one completion slot and record it durably.
 
-        Raises ``Refused`` (nothing consumed) when unarmed or past the
-        deadline, and when the budget is exhausted.
+        Raises ``Refused`` (nothing consumed) when unarmed, closed or past the
+        deadline, and when the call or token budget is exhausted. With a token
+        budget, ``self.reservation(sequence)`` is the reserved allowance.
         """
 
         with self._lock:
+            if self.deadline.closed():
+                raise Refused(503, "evaluation_admission_closed")
             remaining = self.deadline.remaining()
             if remaining is None:
                 raise Refused(503, "evaluation_not_armed")
             if remaining <= 0:
                 raise Refused(503, "evaluation_deadline_exhausted")
-            if self._completions >= MAX_COMPLETIONS:
+            if self._completions >= self.max_completions:
                 raise Refused(429, "completion_budget_exhausted")
+            reserved = None
+            available = None
+            if self.token_budget is not None:
+                available = (
+                    self.token_budget - self._charged_tokens - self._reserved_tokens
+                )
+                if available <= 0:
+                    raise Refused(429, "completion_token_budget_exhausted")
+                allowance = int(self.max_output_tokens or 0)
+                if requested_tokens is not None:
+                    allowance = min(allowance, int(requested_tokens))
+                reserved = min(allowance, available)
+                self._reserved_tokens += reserved
+                self._reservations[sequence] = reserved
             self._completions += 1
             index = self._completions
-            self.ledger.append(
-                {
-                    "event": "completion_admitted",
-                    "sequence": sequence,
-                    "completion_index": index,
-                    "at": self.clock(),
-                    "remaining_seconds": round(remaining, 3),
-                }
-            )
+            record: dict[str, Any] = {
+                "event": "completion_admitted",
+                "sequence": sequence,
+                "completion_index": index,
+                "at": self.clock(),
+                "remaining_seconds": round(remaining, 3),
+            }
+            if reserved is not None:
+                record.update(
+                    requested_max_tokens=requested_tokens,
+                    reserved_tokens=reserved,
+                    available_tokens_before=available,
+                )
+            self.ledger.append(record)
             return index, remaining
+
+    def reservation(self, sequence: int) -> int | None:
+        with self._lock:
+            return self._reservations.get(sequence)
+
+    def reconcile(
+        self, sequence: int, outcome: str, usage: Any
+    ) -> dict[str, Any] | None:
+        """Charge a reservation once; release only against reported usage.
+
+        Only a completed exchange with an integer ``usage.completion_tokens``
+        releases the unused part. Anything else keeps the reservation charged:
+        a local timeout does not prove the upstream stopped generating.
+        """
+
+        with self._lock:
+            reserved = self._reservations.pop(sequence, None)
+            if reserved is None:
+                return None
+            reported = (
+                usage.get("completion_tokens") if isinstance(usage, Mapping) else None
+            )
+            if (
+                outcome == "completed"
+                and isinstance(reported, int)
+                and not isinstance(reported, bool)
+                and reported >= 0
+            ):
+                charged, basis = max(reported, 0), "reported_usage"
+            else:
+                charged, basis = reserved, "reservation_retained"
+            self._reserved_tokens -= reserved
+            self._charged_tokens += charged
+            record = {
+                "event": "reservation_reconciled",
+                "sequence": sequence,
+                "reserved_tokens": reserved,
+                "reported_completion_tokens": reported,
+                "charged_tokens": charged,
+                "released_tokens": max(reserved - charged, 0),
+                "basis": basis,
+                "usage_exceeded_reservation": isinstance(reported, int)
+                and reported > reserved,
+                "charged_total": self._charged_tokens,
+                "at": self.clock(),
+            }
+            self.ledger.append(record)
+            return record
 
     def admit_model_list(self) -> float:
         with self._lock:
+            if self.deadline.closed():
+                raise Refused(503, "evaluation_admission_closed")
             remaining = self.deadline.remaining()
             if remaining is not None and remaining <= 0:
                 raise Refused(503, "evaluation_deadline_exhausted")
@@ -232,7 +381,9 @@ class Relay:
             self._model_lists += 1
             return MODEL_LIST_SECONDS if remaining is None else remaining
 
-    def validate_completion(self, body: bytes) -> None:
+    def validate_completion(self, body: bytes) -> int | None:
+        """Validate the request; return its requested ``max_tokens`` (or None)."""
+
         try:
             payload = json.loads(body)
         except (UnicodeDecodeError, ValueError) as exc:
@@ -247,6 +398,32 @@ class Relay:
             raise Refused(400, "multiple_choices_not_supported")
         if not isinstance(payload.get("messages"), list):
             raise Refused(400, "messages_required")
+        if self.token_budget is None:
+            return None
+        if "max_completion_tokens" in payload:
+            # One output-allowance field only, so the rewrite is unambiguous.
+            raise Refused(400, "max_completion_tokens_not_supported")
+        requested = payload.get("max_tokens")
+        if requested is None:
+            return None
+        if (
+            not isinstance(requested, int)
+            or isinstance(requested, bool)
+            or requested <= 0
+        ):
+            raise Refused(400, "max_tokens_invalid")
+        return requested
+
+    def effective_body(self, body: bytes, reserved: int | None) -> bytes:
+        """The forwarded body: ``max_tokens`` set to the reservation if needed."""
+
+        if reserved is None:
+            return body
+        payload = json.loads(body)
+        if payload.get("max_tokens") == reserved:
+            return body
+        payload["max_tokens"] = reserved
+        return json.dumps(payload, separators=(",", ":")).encode()
 
     # -- upstream ----------------------------------------------------------
 
@@ -425,8 +602,17 @@ class Handler(BaseHTTPRequestHandler):
             self._refuse(sequence, "completion", error)
             return
         digest = _sha256(body)
+        self._record(
+            {
+                "event": "completion_attempted",
+                "sequence": sequence,
+                "at": relay.clock(),
+                "request_bytes": len(body),
+                "request_sha256": digest,
+            }
+        )
         try:
-            relay.validate_completion(body)
+            requested_tokens = relay.validate_completion(body)
         except Refused as error:
             self._refuse(sequence, "completion", error, request_sha256=digest)
             return
@@ -438,15 +624,43 @@ class Handler(BaseHTTPRequestHandler):
                 request_sha256=digest,
             )
             return
+        outcome = "not_forwarded"
+        usage: Any = None
         try:
             try:
-                index, remaining = relay.admit_completion(sequence)
+                index, remaining = relay.admit_completion(sequence, requested_tokens)
             except Refused as error:
                 self._refuse(sequence, "completion", error, request_sha256=digest)
                 return
-            relay.ledger.body(f"{sequence:04d}.request.json", body)
+            reserved = relay.reservation(sequence)
+            forwarded_body = relay.effective_body(body, reserved)
+            forwarded_digest = _sha256(forwarded_body)
+            if forwarded_body is not body:
+                relay.ledger.body(f"{sequence:04d}.request.original.json", body)
+                self._record(
+                    {
+                        "event": "request_rewritten",
+                        "sequence": sequence,
+                        "field": "max_tokens",
+                        "from": requested_tokens,
+                        "to": reserved,
+                        "original_sha256": digest,
+                        "forwarded_sha256": forwarded_digest,
+                        "at": relay.clock(),
+                    }
+                )
+            relay.ledger.body(f"{sequence:04d}.request.json", forwarded_body)
             timeout = min(MAX_UPSTREAM_SECONDS, remaining)
             started = relay.clock()
+            self._record(
+                {
+                    "event": "forward_started",
+                    "sequence": sequence,
+                    "completion_index": index,
+                    "at": started,
+                    "request_sha256": forwarded_digest,
+                }
+            )
             record: dict[str, Any] = {
                 "event": "completion",
                 "sequence": sequence,
@@ -454,11 +668,15 @@ class Handler(BaseHTTPRequestHandler):
                 "forwarded": True,
                 "at": started,
                 "timeout_seconds": round(timeout, 3),
-                "request_bytes": len(body),
-                "request_sha256": digest,
+                "request_bytes": len(forwarded_body),
+                "request_sha256": forwarded_digest,
             }
+            if forwarded_body is not body:
+                record["original_request_sha256"] = digest
             try:
-                status, data = relay.exchange("POST", COMPLETIONS_PATH, body, timeout)
+                status, data = relay.exchange(
+                    "POST", COMPLETIONS_PATH, forwarded_body, timeout
+                )
                 relay.ledger.body(f"{sequence:04d}.response.json", data)
                 record.update(
                     upstream_status=status,
@@ -479,15 +697,27 @@ class Handler(BaseHTTPRequestHandler):
                 record.update(outcome=error.reason)
                 reply, status_out = _json_error(error.reason), error.status
             except (OSError, ValueError, http.client.HTTPException) as error:
-                reason = "upstream_timeout" if _is_timeout(error) else "upstream_error"
+                if _is_timeout(error):
+                    reason = "upstream_timeout"
+                elif isinstance(error, (ConnectionError, http.client.IncompleteRead)):
+                    reason = "upstream_interrupted"
+                else:
+                    reason = "upstream_error"
                 record.update(outcome=reason, error_type=type(error).__name__)
                 reply = _json_error(reason)
                 status_out = 504 if reason == "upstream_timeout" else 502
+            outcome = str(record.get("outcome"))
+            usage = record.get("usage")
+            # Charge before replying, so a following request is admitted
+            # against the reconciled budget, never against a stale one.
+            relay.reconcile(sequence, outcome, usage)
             record["duration_seconds"] = round(relay.clock() - started, 3)
             record["http_status"] = status_out
             record["client_delivered"] = self._send(status_out, reply)
             self._record(record)
         finally:
+            # Charged exactly once, whatever ended the exchange.
+            relay.reconcile(sequence, outcome, usage)
             relay._slots.release()
 
     def _method_not_allowed(self) -> None:
@@ -509,14 +739,112 @@ def build_server(relay: Relay, address: tuple[str, int]) -> ThreadingHTTPServer:
     return server
 
 
-def main(environ: Mapping[str, str] | None = None) -> int:
+def summarize(state_dir: Path) -> dict[str, Any]:
+    """Bounded ledger summary (no bodies): counts, charges and unresolved.
+
+    ``unresolved`` lists every admitted completion whose exchange has no
+    recorded outcome: in flight, or cut off by teardown. It is evidence of
+    a gap, never a completed inference.
+    """
+
+    events = [
+        json.loads(line)
+        for line in (state_dir / "ledger.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    by_event: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        by_event.setdefault(str(event.get("event")), []).append(event)
+    started = next(iter(by_event.get("relay_started", [])), {})
+    outcomes: dict[str, int] = {}
+    finished = set()
+    for event in by_event.get("completion", []):
+        finished.add(event.get("sequence"))
+        key = str(event.get("outcome"))
+        outcomes[key] = outcomes.get(key, 0) + 1
+    refused: dict[str, int] = {}
+    for event in by_event.get("refused", []):
+        if event.get("kind") == "completion":
+            key = str(event.get("reason"))
+            refused[key] = refused.get(key, 0) + 1
+    admitted = [e.get("sequence") for e in by_event.get("completion_admitted", [])]
+    forward_started = {e.get("sequence") for e in by_event.get("forward_started", [])}
+    unresolved = [
+        {
+            "sequence": sequence,
+            "state": "forward_started" if sequence in forward_started else "admitted",
+        }
+        for sequence in admitted
+        if sequence not in finished
+    ]
+    reconciled = by_event.get("reservation_reconciled", [])
+    usage = [
+        (e.get("usage") or {})
+        for e in by_event.get("completion", [])
+        if isinstance(e.get("usage"), dict)
+    ]
+
+    def total(key: str) -> int:
+        return sum(int(u.get(key) or 0) for u in usage if isinstance(u.get(key), int))
+
+    return {
+        "policy": started.get("policy", "historical"),
+        "max_completions": started.get("max_completions"),
+        "completion_token_budget": started.get("completion_token_budget"),
+        "max_output_tokens": started.get("max_output_tokens"),
+        "completions_attempted": len(by_event.get("completion_attempted", [])),
+        "completions_admitted": len(admitted),
+        "forwards_started": len(forward_started),
+        "completions_finished": len(finished),
+        "outcomes": dict(sorted(outcomes.items())),
+        "refused": dict(sorted(refused.items())),
+        "requests_rewritten": len(by_event.get("request_rewritten", [])),
+        "charged_tokens": sum(int(e.get("charged_tokens") or 0) for e in reconciled),
+        "reported_prompt_tokens": total("prompt_tokens"),
+        "reported_completion_tokens": total("completion_tokens"),
+        "completions_without_usage": len(finished) - len(usage),
+        "usage_exceeded_reservation": sum(
+            1 for e in reconciled if e.get("usage_exceeded_reservation")
+        ),
+        "model_lists": len(by_event.get("model_list", [])),
+        "unresolved": unresolved,
+    }
+
+
+def _optional_int(environ: Mapping[str, str], name: str) -> int | None:
+    raw = environ.get(name)
+    if raw is None or raw == "":
+        return None
+    if not re.fullmatch(r"[0-9]{1,7}", raw):
+        raise RelayConfigurationError(f"{name.lower()}_invalid")
+    return int(raw)
+
+
+def main(
+    environ: Mapping[str, str] | None = None, argv: list[str] | None = None
+) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--summarize"] and len(argv) == 2:
+        summary = summarize(Path(argv[1]))
+        print(json.dumps(summary, indent=1, sort_keys=True))
+        return UNRESOLVED_EXIT if summary["unresolved"] else 0
     environ = os.environ if environ is None else environ
     try:
+        max_completions = _optional_int(environ, "P43_RELAY_MAX_COMPLETIONS")
         relay = Relay(
             upstream=environ.get("P43_RELAY_UPSTREAM", ""),
             model=environ.get("P43_RELAY_MODEL", ""),
             state_dir=Path(environ.get("P43_RELAY_STATE_DIR", "")),
             deadline_file=Path(environ.get("P43_RELAY_DEADLINE_FILE", "")),
+            max_completions=(
+                MAX_COMPLETIONS if max_completions is None else max_completions
+            ),
+            completion_token_budget=_optional_int(
+                environ, "P43_RELAY_COMPLETION_TOKEN_BUDGET"
+            ),
+            max_output_tokens=_optional_int(environ, "P43_RELAY_MAX_OUTPUT_TOKENS"),
         )
         port = int(environ.get("P43_RELAY_PORT", "8000"))
         bind = str(environ.get("P43_RELAY_BIND", "self"))
@@ -529,7 +857,8 @@ def main(environ: Mapping[str, str] | None = None) -> int:
     print(
         f"p43-c2-relay listening bind={bind} port={port} "
         f"upstream=http://{relay.host}:{relay.port} "
-        f"model={relay.model} max_completions={MAX_COMPLETIONS}",
+        f"model={relay.model} max_completions={relay.max_completions} "
+        f"completion_token_budget={relay.token_budget}",
         flush=True,
     )
     server.serve_forever()

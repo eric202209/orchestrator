@@ -1,0 +1,5 @@
+Add select_columns(rows, names, *, missing="error") next to rename_columns in tablekit/columns.py and export it from the tablekit package. It returns new rows holding only the named columns, in the order of names; a repeated name appears once. With missing="error" a column absent from a row raises KeyError naming the first missing column; missing="skip" leaves absent columns out of that row; any other missing value raises ValueError. Input rows must not be modified.
+
+Add tests in a new tests/test_select_columns.py.
+
+Acceptance: python -m pytest tests/test_select_acceptance.py -q

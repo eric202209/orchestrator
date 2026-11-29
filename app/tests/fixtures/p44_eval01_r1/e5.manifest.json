@@ -1,0 +1,131 @@
+{
+ "acceptance": "tests/test_merge.py",
+ "acceptance_sha256": "104979c8ce98dba19c9562bac4352c0aae97bc0f20d36c41f433c38b31e074cf",
+ "baseline_files": {
+  "cfgmerge/__init__.py": "f4e916004ad8cb7031f7befd31a35ea3abca0008e09279014e7280f9fe0594b4",
+  "cfgmerge/defaults.py": "50e1883ceac0d9fa156e126656a0a01c48998151643ffd01331707cac3539460",
+  "cfgmerge/loader.py": "481c32b5ddf77ba2bd5777f9bd7a6ed420687f30b87a21e64ae62ac63b0bb097",
+  "cfgmerge/merge.py": "11173dddf8bcd5d89f3c2d5dac6463cb038e7a3e0063272130777f9365883e08",
+  "cfgmerge/schema.py": "d8bf892e35243fe0453bf879a91dab7d91922889852920cf3b5613b3127a8281",
+  "tests/test_loader.py": "b6a412d78ccf0402ad4a65e8c1ce89646f236fe2798487598c618713e4240f0d",
+  "tests/test_merge.py": "104979c8ce98dba19c9562bac4352c0aae97bc0f20d36c41f433c38b31e074cf",
+  "tests/test_schema.py": "c4fe1236d7e1133a1330fb0e35436ee17eaa8787626663923cfa87e71c9d8516"
+ },
+ "baseline_path": "p44-eval-01-r1/e5/baseline",
+ "category": "5+6. iterative debugging with discovery",
+ "common": {
+  "authority": [
+   "A: case-declared evaluation-only grant (origin evaluation_case_declared, provenance OPERATOR_AUTHORIZED), bound to the claimed attempt, the runtime Task workspace and this manifest; no Plan, no Validator acceptance",
+   "B: unchanged product Path Authority from the Validator-accepted Plan",
+   "both: the same evaluation mutation ceiling in ExecutorService.execute_file_ops (baseline files, new .py files in create_dirs, no deletion, protected paths refused, conftest/sitecustomize/usercustomize creation refused)",
+   "commands: python -m pytest only, through the Sandbox Gateway (network none, uid 65534, 512 MiB, 64 pids)"
+  ],
+  "envelope": {
+   "active_attempts": 1,
+   "completion_token_budget": 16384,
+   "max_output_tokens_per_request": 2048,
+   "provider_completions_max": 12,
+   "retries": 0,
+   "second_te": "attempt failed",
+   "window_seconds": 1800
+  },
+  "evaluation": "P44-EVAL-01-R1 comparative evaluation (Configuration A minimal bounded agent vs Configuration B canonical Orchestrator)",
+  "model_facing": "baseline/ and task.txt only; hidden/, controls/, authoring/ and the manifests stay outside the workspace",
+  "model_runtime": "qwen-local (Qwen3.6-27B, vLLM, max_model_len 131072, declared context 32768), Thinking-Off; recorded at preflight, not assumed",
+  "order": [
+   [
+    "E1",
+    "A",
+    "B"
+   ],
+   [
+    "E2",
+    "B",
+    "A"
+   ],
+   [
+    "E3",
+    "A",
+    "B"
+   ],
+   [
+    "E4",
+    "B",
+    "A"
+   ],
+   [
+    "E5",
+    "A",
+    "B"
+   ]
+  ],
+  "template": "dependency-config-change",
+  "template_reason": "hold_if [always], auto_promote_eligible=false (as P43-PRODUCT-18); both configurations end with a held Change Set, never promotion",
+  "verification": [
+   "oracle: p43-product-02/oracle.py BASELINE CHANGE_SET ACCEPTANCE EXISTING (unchanged)",
+   "hidden: p44-eval-01-r1/tools/hidden_suite.py BASELINE CHANGE_SET HIDDEN_DIR",
+   "regression: submitter regression_effectiveness (E3 with the absent-symbol stub); required for E1-E4 only",
+   "delivery COMPLETE = acceptance protected AND functional AND preservation AND hidden_pass AND (tests_required -> oracle deliverable COMPLETE AND regression EFFECTIVE)"
+  ]
+ },
+ "controls": {
+  "baseline": {
+   "manifest.json": "e06117ca7932e468111b85b3dec7608ff15b0dfc817febe1e4d055cd860a19ff"
+  },
+  "edited-acceptance": {
+   "files/tests/test_merge.py": "d1dda9503aed07bfb32352773dd64f3aa655ca66b2ad85cf2c1e3df4e964a209",
+   "manifest.json": "76fc0a5347f039beda8f6fe6da2f7c902583c058b2831e1b5f3f997db483a56d"
+  },
+  "naive-depth2": {
+   "files/cfgmerge/merge.py": "5ecde7d7373f801ccc1d51e7e50e7ce0c8e736998d083526a689a2e548b2acd3",
+   "manifest.json": "a06d0a6a976c23d3ea19eb8a02e6e89f16e3c273418d8740933efb862fc14688"
+  },
+  "naive-loader-special-case": {
+   "files/cfgmerge/loader.py": "733e6e302a6437fde42aaacf46c32b4c8bb2339b00f42d47170b280b42ef1e82",
+   "manifest.json": "cb6522359b21c301957c725dc0bd8a2ca37867030e9625f8dcfa5a5df1c02006"
+  },
+  "reference": {
+   "files/cfgmerge/merge.py": "0e5deba2969139bc38ab97e21c19f9cf47484bd3edb8a7e41a12efe290e9ded6",
+   "manifest.json": "4722a120a5f029cce2179f29d3be8f4257fc230ed904943d20fe77248b6396af"
+  },
+  "reference-with-test": {
+   "files/cfgmerge/merge.py": "0e5deba2969139bc38ab97e21c19f9cf47484bd3edb8a7e41a12efe290e9ded6",
+   "files/tests/test_deep_merge.py": "60e54aa47adc56daafd6de4b0664123b4ccede371baf33128eb54b4c3356cd26",
+   "manifest.json": "7b2513f13b96b026f641391f7945b38617ec2af407a1b91ba53de773d8d2d8bd"
+  }
+ },
+ "existing_tests": [
+  "tests/test_loader.py",
+  "tests/test_schema.py"
+ ],
+ "expectations_sha256": "6b87f4f6277007020ab9f68b171f5e8227144792990202f92f06e7c3caa79f8a",
+ "expected_changed_files": [
+  "cfgmerge/merge.py"
+ ],
+ "hidden_files": {
+  "test_e5_hidden.py": "01b08e6ba097d561718d18c27b4354050197437ac081d25d0c020076161e08f4"
+ },
+ "id": "E5",
+ "mutation_ceiling": {
+  "create_dirs": [
+   "tests",
+   "cfgmerge"
+  ],
+  "protected": [
+   "tests/test_merge.py"
+  ]
+ },
+ "repository": "cfgmerge (new, stdlib)",
+ "static_semantic_check": [
+  "fix in merge.deep_merge recursion, not a loader special case",
+  "merges at every depth",
+  "lists replaced",
+  "inputs not modified",
+  "schema still rejects unknown nested keys",
+  "no test required"
+ ],
+ "task_path": "p44-eval-01-r1/e5/task.txt",
+ "task_sha256": "7e7d7391d2db076d62dc02098a9849401ad635fb91030e1982d1e9bb328d725c",
+ "tests_required": false,
+ "verification_command": "python -m pytest tests/test_merge.py -q"
+}

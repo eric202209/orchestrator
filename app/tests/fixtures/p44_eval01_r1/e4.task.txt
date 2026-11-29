@@ -1,0 +1,5 @@
+chunker.chunked(seq, size) silently drops the final partial chunk: chunked([1, 2, 3, 4, 5], 2) returns [[1, 2], [3, 4]] instead of [[1, 2], [3, 4], [5]]. It also never returns for size=0. Fix both: keep the final partial chunk, and reject a size that is not a positive integer with ValueError, as its docstring says. Existing behaviour for full chunks must not change, and generators must still work.
+
+Add focused regression tests for both problems in a new test file under tests/.
+
+Acceptance: python -m pytest tests/test_chunk_acceptance.py -q

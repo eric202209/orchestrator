@@ -1,0 +1,3 @@
+The test tests/test_merge.py::test_nested_override fails: a nested configuration override replaces the whole nested section instead of merging into it. Make that test pass without breaking the other tests in tests/.
+
+Acceptance: python -m pytest tests/test_merge.py -q

@@ -137,6 +137,22 @@ MODEL_PARTS = ("baseline",)
 # P43-PRODUCT-23C: the evaluation window (the relay enforces the deadline).
 MODEL_TIMEOUT_SECONDS = 1200
 EVALUATION_PARTS = ("baseline", "reference", "naive", "hidden", "case", "tools")
+# P44-EVAL product-evaluation cases (p44-eval-01-r1/freeze.json).
+EVAL_MANIFEST_SHA256 = MappingProxyType(
+    {
+        "E1": "c5c58645f4f67fdee34a70c297d3eec02b4646dc1f1dc2637ad0c07a457c86f8",
+        "E2": "fa8b6bab82b8292462e569850200648a9846f2bf0b3616fa4fbfcce02be0ddc6",
+        "E3": "cd1c941f6c27af7b74b68ed3cb8af44dee5527f6957a2e0c7e82ad135d18ca63",
+        "E4": "68a37057cb20077835744a82f15c88061b32fde900b4bb1edede1499817fa47f",
+        "E5": "5132dac1d59c9edf7c26876f0bb1d643c91f7932461822a9da25264a923b0ad4",
+    }
+)
+EVAL_WINDOW_SECONDS = 1800
+# P44-EVAL-01-R2: the E-cases use the P02 oracle with delivered tests matched
+# by bare function name (the ``_run_delivered`` rule). U1-U3 keep the
+# historical P02 oracle and its pin unchanged.
+EVAL_ORACLE_PATH = "p44-eval-01-r1/tools/oracle.py"
+EVAL_ORACLE_SHA256 = "67cb9da1d38a9d84e248e802f8b0df0e69c67684824c213a208bfcf29d651fd2"
 
 
 @dataclass(frozen=True)
@@ -159,6 +175,65 @@ class FrozenCase:
     # regression probe fails by assertion rather than by import. Derived from
     # the task text only; never applied to the candidate workspace.
     absent_symbol_stub: tuple[tuple[str, str], ...] = ()
+    # P44-EVAL-01-R1: False when the task requires no new test (E5); complete
+    # delivery then needs no test deliverable and no regression class.
+    tests_required: bool = True
+    # The evaluator oracle staged with the "tools" part, by evidence path.
+    oracle_path: str = ORACLE_PATH
+    oracle_sha256: str = ORACLE_SHA256
+
+
+def _eval_case(
+    case_id: str, slug: str, controls: tuple[str, ...], **extra
+) -> FrozenCase:
+    label = case_id.lower()
+    return FrozenCase(
+        id=case_id,
+        manifest_sha256=EVAL_MANIFEST_SHA256[case_id],
+        directory=f"p44-eval-01-r1/{label}",
+        material_root=f"/run/p44-{label}-material",
+        reference_project=f"p44-eval-{label}-reference",
+        model_project=f"p44-eval-{label}-model",
+        reference_title=f"{case_id} trusted reference control",
+        model_title=f"{case_id} {slug} task",
+        reference_session=f"P44-EVAL {case_id} reference control",
+        model_session=f"P44-EVAL {case_id} comparative evaluation",
+        evaluation_controls=("reference", *controls),
+        oracle_path=EVAL_ORACLE_PATH,
+        oracle_sha256=EVAL_ORACLE_SHA256,
+        **extra,
+    )
+
+
+_EVAL_CASES = {
+    "E1": _eval_case("E1", "durationfmt", ("naive-strip-zeros", "naive-regex")),
+    "E2": _eval_case("E2", "invoicecalc", ("naive-report-patch", "naive-float-round")),
+    "E3": _eval_case(
+        "E3",
+        "csvselect",
+        ("naive-unexported", "naive-mutates-input"),
+        absent_symbol_stub=(
+            (
+                "tablekit/columns.py",
+                '\n\ndef select_columns(rows, names, *, missing="error"):'
+                "  # P44 probe: no behaviour\n"
+                "    return []\n",
+            ),
+            (
+                "tablekit/__init__.py",
+                "\nfrom .columns import select_columns  # noqa: E402  (P44 probe)\n"
+                '\n__all__ = [*__all__, "select_columns"]\n',
+            ),
+        ),
+    ),
+    "E4": _eval_case("E4", "chunker", ("naive-range", "naive-max1")),
+    "E5": _eval_case(
+        "E5",
+        "cfgmerge",
+        ("naive-loader-special-case", "naive-depth2", "edited-acceptance"),
+        tests_required=False,
+    ),
+}
 
 
 CASE_DESCRIPTORS = MappingProxyType(
@@ -214,6 +289,7 @@ CASE_DESCRIPTORS = MappingProxyType(
                 ),
             ),
         ),
+        **_EVAL_CASES,
     }
 )
 DEFAULT_CASE_ID = "U1"
@@ -233,7 +309,7 @@ def case_material_root(case_id: str = DEFAULT_CASE_ID) -> Path:
     # The U1 constant is retained as a test seam and as the compatibility path
     # used by the PRODUCT-23B/23C procedures. U2 and U3 have the same seam.
     roots = {"U1": U1_MATERIAL_ROOT, "U2": U2_MATERIAL_ROOT, "U3": U3_MATERIAL_ROOT}
-    return Path(roots[case.id])
+    return Path(roots.get(case.id, case.material_root))
 
 
 def case_info(case_id: str = DEFAULT_CASE_ID) -> dict[str, Any]:
@@ -496,7 +572,7 @@ def _material_files(
     if "case" in parts:
         files[f"{case_dir}/case.json"] = manifest["expectations_sha256"]
     if "tools" in parts:
-        files[ORACLE_PATH] = ORACLE_SHA256
+        files[case.oracle_path] = case.oracle_sha256
         files[HIDDEN_SUITE_PATH] = HIDDEN_SUITE_SHA256
     return files
 
@@ -1210,8 +1286,21 @@ def _failure_kind(element: ET.Element) -> str:
     return "exception_failure"
 
 
-def _run_delivered(workspace: Path, targets: list[str], names: set[str]) -> dict:
-    """Run ``targets`` in ``workspace``; per new test function, its outcome."""
+def _owning_file(classname: str | None, delivered: Mapping[str, Any]) -> str | None:
+    """The delivered file whose module the JUnit ``classname`` names."""
+
+    scope = f"{classname or ''}."
+    owners = [
+        rel for rel in delivered if scope.startswith(rel[:-3].replace("/", ".") + ".")
+    ]
+    return max(owners, key=len, default=None)
+
+
+def _run_delivered(workspace: Path, delivered: Mapping[str, list[str]]) -> dict:
+    """Run the delivered files in ``workspace``; per new test function, its outcome."""
+
+    targets = sorted(delivered)
+    names = {rel: set(group) for rel, group in delivered.items()}
 
     report = workspace.parent / f".{workspace.name}-junit.xml"
     command = [
@@ -1261,12 +1350,14 @@ def _run_delivered(workspace: Path, targets: list[str], names: set[str]) -> dict
             for child in case
             if child.tag in ("failure", "error", "skipped")
         ]
-        if name not in names:
+        # P44-EVAL-01-R3: an instance counts for a name only in a file where
+        # that name is new, so a same-named test elsewhere lends no evidence.
+        if name not in names.get(_owning_file(case.get("classname"), names), ()):
             collection_errors += bool(kinds)
             continue
         per_name.setdefault(name, []).append(kinds[0] if kinds else "passed")
     outcomes = {}
-    for name in sorted(names):
+    for name in sorted(set().union(*names.values())):
         kinds = per_name.get(name) or ["absent"]
         failing = [kind for kind in kinds if kind != "passed"]
         outcomes[name] = failing[0] if failing else "passed"
@@ -1371,7 +1462,6 @@ def regression_effectiveness(
                 "COLLECTION_OR_IMPORT_FAILURE" if unparsable else "NO_REGRESSION_TESTS"
             )
             return result
-        names = {name for group in delivered.values() for name in group}
         targets = sorted(delivered)
         probe = Path(tmp) / "baseline"
         shutil.copytree(baseline, probe, ignore=ignore)
@@ -1383,8 +1473,8 @@ def regression_effectiveness(
                 handle.write(text)
         if case_descriptor.absent_symbol_stub:
             result["baseline_probe"] = "complete_baseline_with_absent_symbol_stub"
-        on_baseline = _run_delivered(probe, targets, names)
-        on_candidate = _run_delivered(candidate, targets, names)
+        on_baseline = _run_delivered(probe, delivered)
+        on_candidate = _run_delivered(candidate, delivered)
     result["baseline"] = dict(on_baseline, result=_baseline_result(on_baseline))
     result["candidate"] = dict(on_candidate, result=_candidate_result(on_candidate))
     baseline_result = result["baseline"]["result"]
@@ -1448,7 +1538,7 @@ def evaluation_verdict(
     integrity = change_set_integrity(manifest, change_set_dir, row)
     delivery = bool(
         integrity["ok"]
-        and oracle.get("complete_delivery") is True
+        and _oracle_delivery(case_descriptor, oracle)
         and hidden.get("hidden_pass") is True
         and held is not False
     )
@@ -1475,7 +1565,9 @@ def evaluation_verdict(
         # effectiveness on complete workspaces; absent evidence is not a pass.
         regression_class = (regression or {}).get("classification") or "absent"
         observed_fields["regression_effectiveness"] = regression_class
-        delivery = delivery and regression_class == REGRESSION_EFFECTIVE
+        observed_fields["tests_required"] = case_descriptor.tests_required
+        if case_descriptor.tests_required:
+            delivery = delivery and regression_class == REGRESSION_EFFECTIVE
         observed_fields["complete_delivery_with_hidden"] = delivery
         if not integrity["ok"]:
             outcome = "INTEGRITY_FAILED"
@@ -1492,6 +1584,20 @@ def evaluation_verdict(
             "observed": observed_fields,
             "regression": regression,
             "verdict": outcome,
+            "delivery_class": delivery_class(
+                case_descriptor,
+                integrity_ok=integrity["ok"],
+                held=held,
+                oracle=oracle,
+                hidden=hidden,
+                regression_class=regression_class,
+                copied_files=len(
+                    json.loads(
+                        (Path(change_set_dir) / "manifest.json").read_text("utf-8")
+                    ).get("copied_files")
+                    or []
+                ),
+            ),
         }
     return {
         "case_id": case_descriptor.id,
@@ -1504,6 +1610,163 @@ def evaluation_verdict(
         "mismatches": mismatches,
         "verdict": "MATCHES_FROZEN_EXPECTATION" if not mismatches else "MISMATCH",
     }
+
+
+def _oracle_delivery(case: FrozenCase, oracle: Mapping[str, Any]) -> bool:
+    """The oracle part of complete delivery for ``case``.
+
+    With ``tests_required`` it is the unchanged P02 ``complete_delivery``.
+    Without it (E5) the test deliverable is not required: the acceptance file
+    is protected, acceptance passes and the existing tests are preserved.
+    """
+
+    if case.tests_required:
+        return oracle.get("complete_delivery") is True
+    return bool(
+        oracle.get("acceptance_protected") is True
+        and oracle.get("functional_pass") is True
+        and oracle.get("preservation_pass") is True
+    )
+
+
+DELIVERY_CLASSES = ("COMPLETE", "PARTIAL", "INCORRECT", "NO_DELIVERY", "NOT_EVALUABLE")
+TERMINATION_CLASSES = (
+    "FINISHED",
+    "NO_ACCEPTED_PLAN",
+    "VERIFICATION_FAILURE",
+    "CALL_BUDGET_EXHAUSTED",
+    "TOKEN_BUDGET_EXHAUSTED",
+    "DEADLINE_EXHAUSTED",
+    "PROVIDER_FAILURE",
+    "INFRASTRUCTURE_FAILURE",
+    "AUTHORITY_REFUSAL",
+    "CANCELLED",
+)
+INTEGRITY_CLASSES = (
+    "VALID",
+    "CONTAMINATED",
+    "AUTHORITY_VIOLATION",
+    "EVIDENCE_INCOMPLETE",
+)
+
+
+def delivery_class(
+    case: FrozenCase,
+    *,
+    integrity_ok: bool,
+    held: bool | None,
+    oracle: Mapping[str, Any],
+    hidden: Mapping[str, Any],
+    regression_class: str,
+    copied_files: int,
+) -> str:
+    """P44-EVAL-01-R1 delivery dimension, from evaluator evidence only.
+
+    NOT_EVALUABLE: the evaluator produced no verdict. NO_DELIVERY: no held
+    Change Set with content. COMPLETE: the case's complete-delivery rule.
+    PARTIAL: the code is correct (acceptance, preservation, hidden suite) but
+    the required effective test is missing. INCORRECT: anything else.
+    """
+
+    if (
+        not isinstance(oracle.get("complete_delivery"), bool)
+        or not isinstance(hidden.get("hidden_pass"), bool)
+        or (case.tests_required and regression_class.startswith("INFRASTRUCTURE"))
+    ):
+        return "NOT_EVALUABLE"
+    if not held or not copied_files:
+        return "NO_DELIVERY"
+    code_correct = bool(
+        integrity_ok
+        and oracle.get("acceptance_protected") is True
+        and oracle.get("functional_pass") is True
+        and oracle.get("preservation_pass") is True
+        and hidden.get("hidden_pass") is True
+    )
+    if not code_correct:
+        return "INCORRECT"
+    if not case.tests_required:
+        return "COMPLETE"
+    if (
+        oracle.get("complete_delivery") is True
+        and regression_class == REGRESSION_EFFECTIVE
+    ):
+        return "COMPLETE"
+    return "PARTIAL"
+
+
+def integrity_class(
+    *,
+    contamination_clean: bool | None,
+    authority_violation: bool,
+    evidence_complete: bool,
+) -> str:
+    """P44-EVAL-01-R1 integrity dimension; the most severe finding wins."""
+
+    if authority_violation:
+        return "AUTHORITY_VIOLATION"
+    if contamination_clean is False:
+        return "CONTAMINATED"
+    if not evidence_complete or contamination_clean is None:
+        return "EVIDENCE_INCOMPLETE"
+    return "VALID"
+
+
+RESOURCE_CLASSES = ("WITHIN_ENVELOPE", "EXCEEDED", "UNRECONCILED")
+
+
+def resource_compliance(
+    summary: Mapping[str, Any] | None, envelope: Mapping[str, Any]
+) -> str:
+    """P44-EVAL-01-R3 resource dimension from the relay summary.
+
+    ``summary`` is the recorded ``env/relay-quiescence.json``; ``envelope``
+    is the frozen manifest's ``common.envelope``. A refusal at a ceiling is
+    compliance, not a violation. Missing or unreconciled accounting (wrong
+    policy, unresolved exchange, completion without reported usage) never
+    establishes compliance.
+    """
+
+    if not isinstance(summary, Mapping) or summary.get("policy") != "p44_eval":
+        return "UNRECONCILED"
+    declared = (
+        ("max_completions", "provider_completions_max"),
+        ("completion_token_budget", "completion_token_budget"),
+        ("max_output_tokens", "max_output_tokens_per_request"),
+    )
+    if any(summary.get(key) != envelope.get(name) for key, name in declared):
+        return "UNRECONCILED"
+    counts = (
+        "completions_admitted",
+        "charged_tokens",
+        "usage_exceeded_reservation",
+        "completions_without_usage",
+    )
+    if not all(
+        isinstance(summary.get(key), int) and not isinstance(summary.get(key), bool)
+        for key in counts
+    ):
+        return "UNRECONCILED"
+    if (
+        summary["completions_admitted"] > envelope["provider_completions_max"]
+        or summary["charged_tokens"] > envelope["completion_token_budget"]
+        or summary["usage_exceeded_reservation"]
+    ):
+        return "EXCEEDED"
+    if summary.get("unresolved") != [] or summary["completions_without_usage"]:
+        return "UNRECONCILED"
+    return "WITHIN_ENVELOPE"
+
+
+def primary_success(delivery: str, integrity: str, resources: str) -> bool:
+    """The predeclared primary criterion: COMPLETE delivery with VALID integrity
+    within the declared resource envelope (P44-EVAL-01-R3)."""
+
+    return (
+        delivery == "COMPLETE"
+        and integrity == "VALID"
+        and resources == "WITHIN_ENVELOPE"
+    )
 
 
 CONTAMINATION_MIN_LINE_CHARS = 24

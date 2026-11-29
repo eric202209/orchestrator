@@ -80,6 +80,15 @@ RELAY_SCRIPT=/opt/orchestrator/scripts/maintenance/p43_c2_provider_relay.py
 PROVIDER_DELTA=$REPO/config/worker-c2-provider.env.example
 MODEL_WINDOW_SECONDS=1200
 PROVIDER_FACTS=""
+# P44-EVAL product evaluation envelope: applies only to the frozen E1-E5
+# cases. For U1-U3 every path above and below is unchanged.
+EVAL_WINDOW_SECONDS=1800
+EVAL_RELAY_MAX_COMPLETIONS=12
+EVAL_RELAY_TOKEN_BUDGET=16384
+EVAL_RELAY_MAX_OUTPUT_TOKENS=2048
+QUIESCE_MARGIN_SECONDS=30
+QUIESCE_MAX_SECONDS=630
+RELAY_HOST_SCRIPT=$REPO/scripts/maintenance/p43_c2_provider_relay.py
 
 ok() { printf 'PASS %s\n' "$*"; }
 bad() { printf 'FAIL %s\n' "$*"; FAILURES=$((FAILURES + 1)); }
@@ -100,8 +109,50 @@ case_slug() {
         U1) printf 'u1\n' ;;
         U2) printf 'u2\n' ;;
         U3) printf 'u3\n' ;;
+        E1|E2|E3|E4|E5) printf '%s\n' "${1:-$(selected_case)}" | tr 'E' 'e' ;;
         *) refuse "unknown P43_C2_CASE: ${1:-$(selected_case)}" ;;
     esac
+}
+
+case_directory() { # the frozen case directory, relative to the evidence parent
+    case_info_json "${1:-$(selected_case)}" |
+        /usr/bin/python3 -I -c 'import json, sys; print(json.load(sys.stdin)["directory"])'
+}
+
+case_oracle_path() { # the case's pinned oracle, relative to the evidence parent
+    case_info_json "${1:-$(selected_case)}" |
+        /usr/bin/python3 -I -c 'import json, sys; print(json.load(sys.stdin)["oracle_path"])'
+}
+
+eval_mode() {
+    [[ $(selected_case) =~ ^E[1-5]$ ]]
+}
+
+# Quiescence before teardown: close admission, then wait (bounded) until the
+# relay ledger shows no admitted completion without its completion record.
+# Anything still unresolved is recorded, never hidden.
+relay_quiesce() {
+    [[ -d $ROOT/relay-ctl ]] || return 0
+    local deadline now limit rc=3
+    : >"$ROOT/relay-ctl/deadline.closed" && chmod 0444 "$ROOT/relay-ctl/deadline.closed"
+    now=$(date +%s)
+    deadline=$(cat "$ROOT/relay-ctl/deadline" 2>/dev/null || echo "$now")
+    limit=$((deadline + QUIESCE_MARGIN_SECONDS))
+    ((limit <= now + QUIESCE_MAX_SECONDS)) || limit=$((now + QUIESCE_MAX_SECONDS))
+    ((limit >= now + QUIESCE_MARGIN_SECONDS)) || limit=$((now + QUIESCE_MARGIN_SECONDS))
+    while :; do
+        rc=0
+        /usr/bin/python3 -I "$RELAY_HOST_SCRIPT" --summarize "$ROOT/relay" >"$ROOT/env/relay-quiescence.json" || rc=$?
+        [[ $rc -eq 0 || $(date +%s) -ge $limit ]] && break
+        sleep 2
+    done
+    if [[ $rc -eq 0 ]]; then
+        printf 'quiescent\n' >"$ROOT/env/relay-quiescence.outcome"
+        ok "relay quiescent: admission closed, no unresolved completion"
+    else
+        printf 'unresolved_at_teardown\n' >"$ROOT/env/relay-quiescence.outcome"
+        bad "relay not quiescent at the bound (rc=$rc); unresolved completions recorded"
+    fi
 }
 
 case_evidence_root() {
@@ -430,13 +481,19 @@ authority_mounts() {
 start_relay() {
     install -d -o "$RELAY_UID" -g "$RELAY_UID" -m 0700 "$ROOT/relay"
     install -d -o root -g root -m 0755 "$ROOT/relay-ctl"
+    local policy=()
+    if eval_mode; then
+        policy=(-e P43_RELAY_MAX_COMPLETIONS="$EVAL_RELAY_MAX_COMPLETIONS"
+            -e P43_RELAY_COMPLETION_TOKEN_BUDGET="$EVAL_RELAY_TOKEN_BUDGET"
+            -e P43_RELAY_MAX_OUTPUT_TOKENS="$EVAL_RELAY_MAX_OUTPUT_TOKENS")
+    fi
     docker run -d --name "$RELAY" --network "$NET" --network-alias model-provider \
         --user "$RELAY_UID:$RELAY_UID" --read-only --cap-drop=ALL \
         --security-opt=no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,size=8m \
         --memory=256m --memory-swap=256m --pids-limit=64 --cpus=0.5 --restart=no \
         -e P43_RELAY_UPSTREAM="$P43_C2_PROVIDER_UPSTREAM" -e P43_RELAY_MODEL="$P43_C2_PROVIDER_MODEL" \
         -e P43_RELAY_STATE_DIR=/var/lib/p43-relay -e P43_RELAY_DEADLINE_FILE=/run/p43-relay-ctl/deadline \
-        -e P43_RELAY_PORT="$RELAY_PORT" \
+        -e P43_RELAY_PORT="$RELAY_PORT" "${policy[@]}" \
         -v "$ROOT/relay:/var/lib/p43-relay" -v "$ROOT/relay-ctl:/run/p43-relay-ctl:ro" \
         -e P43_RELAY_BIND=self --entrypoint python3 "$IMAGE_TAG" -I "$RELAY_SCRIPT" >/dev/null
     # The listener binds its internal-network address first; only then does
@@ -508,6 +565,10 @@ cmd_setup() {
     # any submitter mount is created. The model mount never receives controls,
     # hidden, case or oracle material.
     local case_id=${P43_C2_CASE:-U1} case_slug_value evidence case_info manifest_sha
+    if [[ $case_id =~ ^E[1-5]$ ]]; then
+        provider_mode_requested || refuse "E1-E5 are evaluated only in provider mode"
+        [[ -n $(case_evidence_root) ]] || refuse "E1-E5 require staged material (set P43_C2_EVIDENCE)"
+    fi
     case_slug_value=$(case_slug "$case_id")
     evidence=$(case_evidence_root)
     case_info=$(case_info_json "$case_id")
@@ -848,7 +909,9 @@ cmd_submit() {
     if [[ $control == model ]]; then
         # The one authoritative evaluation deadline, armed before submission.
         # Write-once; the relay reads it once and refuses completions after it.
-        deadline=$(($(date +%s) + MODEL_WINDOW_SECONDS))
+        local window=$MODEL_WINDOW_SECONDS
+        ! eval_mode || window=$EVAL_WINDOW_SECONDS
+        deadline=$(($(date +%s) + window))
         (set -o noclobber && printf '%s\n' "$deadline" >"$ROOT/relay-ctl/deadline") ||
             refuse "evaluation deadline already armed; no second window"
         chmod 0444 "$ROOT/relay-ctl/deadline"
@@ -899,6 +962,7 @@ observe_model() {
     if [[ $rc -eq 0 ]]; then
         printf 'terminal\n' >"$ROOT/env/model-window.outcome"
         ok "model TaskExecution reached a terminal state within the evaluation window"
+        ! eval_mode || relay_quiesce
         return 0
     fi
     if [[ $rc -ne 2 ]]; then
@@ -916,6 +980,7 @@ observe_model() {
     observe_once "$ROOT/env/observe.model.after-stop.json" 0 || rc=$?
     cat "$ROOT/env/observe.model.after-stop.json"
     info "post-stop observation recorded (rc=$rc); classification: evaluation_deadline_exhausted"
+    ! eval_mode || relay_quiesce
     return 0
 }
 
@@ -934,13 +999,19 @@ cmd_evaluate() {
     local control=${1:-} out source cs observed=() case_id case_slug_value evaluation_root case_dir
     local -a evaluation_paths
     [[ $control =~ ^(reference|naive|naive-symptom|naive-partial|model)$ ]] || refuse "unknown evaluation control: ${control:-none}"
+    local case_rel oracle_rel=p43-product-02/oracle.py
     require_host
     # shellcheck disable=SC1091
     source "$ROOT/env/run.vars"
     case_id=$(selected_case)
     case_slug_value=$(case_slug "$case_id")
     evaluation_root=$ROOT/${case_slug_value}-eval
-    case_dir=/eval/p43-product-18/$case_slug_value
+    case_rel=p43-product-18/$case_slug_value
+    if [[ $case_id =~ ^E[1-5]$ ]]; then
+        case_rel=$(case_directory "$case_id")
+        oracle_rel=$(case_oracle_path "$case_id")
+    fi
+    case_dir=/eval/$case_rel
     [[ -d $evaluation_root ]] || refuse "$case_id material not staged"
     out=$ROOT/eval/$control
     [[ ! -e $out ]] || refuse "$control already evaluated"
@@ -975,7 +1046,7 @@ cmd_evaluate() {
         source=$ROOT/runtime/${source#/var/lib/orchestrator-worker/runtime/}
         observed=(--observed "$record")
     else
-        source=$evaluation_root/p43-product-18/$case_slug_value/controls/naive
+        source=$evaluation_root/$case_rel/controls/naive
     fi
     [[ -f $source/manifest.json && ! -L $source ]] || refuse "Change Set missing: $source"
     # A private, read-only copy: the Worker cannot change what is judged.
@@ -983,7 +1054,7 @@ cmd_evaluate() {
     cp -R --no-preserve=ownership,mode "$source" "$cs"
     find "$cs" -type l | grep -q . && refuse "Change Set contains links"
     chmod -R a+rX,go-w "$cs"
-    mapfile -t evaluation_paths < <(/usr/bin/python3 -I - "$evaluation_root/p43-product-18/$case_slug_value/manifest.json" <<'PY'
+    mapfile -t evaluation_paths < <(/usr/bin/python3 -I - "$evaluation_root/$case_rel/manifest.json" <<'PY'
 import json, sys
 manifest = json.load(open(sys.argv[1], encoding="utf-8"))
 print(manifest["acceptance"])
@@ -991,7 +1062,7 @@ print(*manifest["existing_tests"], sep="\n")
 PY
     )
     [[ ${#evaluation_paths[@]} -ge 1 && -n ${evaluation_paths[0]} ]] || refuse "case evaluation paths unavailable"
-    eval_container "$evaluation_root" "$cs" /eval/p43-product-02/oracle.py \
+    eval_container "$evaluation_root" "$cs" "/eval/$oracle_rel" \
         "$case_dir/baseline" /cs "${evaluation_paths[@]}" >"$out/oracle.json" || true
     eval_container "$evaluation_root" "$cs" /eval/p43-product-18/tools/hidden_suite.py \
         "$case_dir/baseline" /cs "$case_dir/hidden" >"$out/hidden.json" || true
@@ -1085,13 +1156,18 @@ if case_binding_path.is_symlink() or not case_binding_path.is_file():
 case_binding = json.loads(case_binding_path.read_text(encoding="utf-8"))
 case_id = case_binding.get("id")
 case_manifest_sha256 = case_binding.get("manifest_sha256")
-if case_id not in {"U1", "U2", "U3"} or not isinstance(case_manifest_sha256, str):
-    raise SystemExit("selected case binding is invalid")
 expected_case_manifests = dict(
     U1="26965b02fe87e35de753267d0b0ee5741c0e555e1e019180a913224543b91f86",
     U2="314142190e698daf19b1b2f3e8d7e64629c9c7644953cb22442458569ee1bd3d",
     U3="1b67408c8253a2d4c2d91e47ec9e5c552f0052e820869144813dab8828a89911",
+    E1="c5c58645f4f67fdee34a70c297d3eec02b4646dc1f1dc2637ad0c07a457c86f8",
+    E2="fa8b6bab82b8292462e569850200648a9846f2bf0b3616fa4fbfcce02be0ddc6",
+    E3="cd1c941f6c27af7b74b68ed3cb8af44dee5527f6957a2e0c7e82ad135d18ca63",
+    E4="68a37057cb20077835744a82f15c88061b32fde900b4bb1edede1499817fa47f",
+    E5="5132dac1d59c9edf7c26876f0bb1d643c91f7932461822a9da25264a923b0ad4",
 )
+if case_id not in expected_case_manifests or not isinstance(case_manifest_sha256, str):
+    raise SystemExit("selected case binding is invalid")
 if case_manifest_sha256 != expected_case_manifests[case_id]:
     raise SystemExit("selected case manifest identity mismatch")
 export_parent = evidence / "change-sets"
@@ -1459,7 +1535,8 @@ for row in db.execute("SELECT request_id, admitted, status FROM sandbox_requests
 # credentials are recorded anywhere.
 preserve_provider_evidence() {
     local f
-    for f in provider-facts.json contract.env model-window.outcome worker-at-deadline.log; do
+    for f in provider-facts.json contract.env model-window.outcome worker-at-deadline.log \
+        relay-quiescence.json relay-quiescence.outcome; do
         [[ -f $ROOT/env/$f ]] && cp "$ROOT/env/$f" "$EVIDENCE/"
     done
     [[ -f $ROOT/relay-ctl/deadline ]] && cp "$ROOT/relay-ctl/deadline" "$EVIDENCE/evaluation-deadline"
@@ -1560,6 +1637,13 @@ model_window_finish() {
     trap '' INT TERM HUP
     set +e
     [[ -z $WINDOW_STATUS ]] || WINDOW_RC=1
+    # The recorded case (run.vars), read directly so U1-U3 stop as before.
+    if [[ $(sed -n 's/^CASE_ID=//p' "$ROOT/env/run.vars" 2>/dev/null) =~ ^E[1-5]$ &&
+        -f $ROOT/env/submitted && ! -f $ROOT/env/relay-quiescence.outcome ]]; then
+        # E1-E5: stop the producers, then quiesce the relay before it stops.
+        docker stop --time 30 p43-c2-submitter "$WORKER" >/dev/null 2>&1
+        relay_quiesce
+    fi
     docker stop --time 30 p43-c2-submitter "$WORKER" "$RELAY" >/dev/null 2>&1
     if [[ -f $ROOT/env/submitted ]]; then
         if [[ ! -f $ROOT/env/model-window.outcome ]]; then

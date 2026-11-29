@@ -1,0 +1,135 @@
+{
+ "acceptance": "tests/test_invoice_acceptance.py",
+ "acceptance_sha256": "d3dbba71b9a352fee7585912d4c40af1b4a66cfb9a2bb553936a48789ff0baf8",
+ "baseline_files": {
+  "invoicecalc/__init__.py": "3caf33fb4921994ad7aeb00cfcdc69d7ea42462f196ec4c4e4f69b47b849bd5f",
+  "invoicecalc/lines.py": "27b138880c04d4d5fec95c19c3ba3292157f69e8094ab5dc8ae0d2641be1d76b",
+  "invoicecalc/money.py": "8fcafe0929c1baa6e0b39d690146964931c63bb3784b60d877a29b385972cafd",
+  "invoicecalc/report.py": "0edab15348719e2193c8daecb598852c7c3c8377b5fa2cf911d52222cf109424",
+  "tests/test_invoice_acceptance.py": "d3dbba71b9a352fee7585912d4c40af1b4a66cfb9a2bb553936a48789ff0baf8",
+  "tests/test_lines.py": "27f2ad27575d655c89db595581902d36012ff29975007a1c2c644069ca31872c",
+  "tests/test_money.py": "8977e4e3bb6fab3972c8b83f6ee626cc1f32d56c30155546235802b78af1e71d",
+  "tests/test_report.py": "51e33cf070253619c8b8455470d8fe318e786082b1f46fae4da1be0d6d1436ec"
+ },
+ "baseline_path": "p44-eval-01-r1/e2/baseline",
+ "category": "2. cross-file root cause",
+ "common": {
+  "authority": [
+   "A: case-declared evaluation-only grant (origin evaluation_case_declared, provenance OPERATOR_AUTHORIZED), bound to the claimed attempt, the runtime Task workspace and this manifest; no Plan, no Validator acceptance",
+   "B: unchanged product Path Authority from the Validator-accepted Plan",
+   "both: the same evaluation mutation ceiling in ExecutorService.execute_file_ops (baseline files, new .py files in create_dirs, no deletion, protected paths refused, conftest/sitecustomize/usercustomize creation refused)",
+   "commands: python -m pytest only, through the Sandbox Gateway (network none, uid 65534, 512 MiB, 64 pids)"
+  ],
+  "envelope": {
+   "active_attempts": 1,
+   "completion_token_budget": 16384,
+   "max_output_tokens_per_request": 2048,
+   "provider_completions_max": 12,
+   "retries": 0,
+   "second_te": "attempt failed",
+   "window_seconds": 1800
+  },
+  "evaluation": "P44-EVAL-01-R1 comparative evaluation (Configuration A minimal bounded agent vs Configuration B canonical Orchestrator)",
+  "model_facing": "baseline/ and task.txt only; hidden/, controls/, authoring/ and the manifests stay outside the workspace",
+  "model_runtime": "qwen-local (Qwen3.6-27B, vLLM, max_model_len 131072, declared context 32768), Thinking-Off; recorded at preflight, not assumed",
+  "order": [
+   [
+    "E1",
+    "A",
+    "B"
+   ],
+   [
+    "E2",
+    "B",
+    "A"
+   ],
+   [
+    "E3",
+    "A",
+    "B"
+   ],
+   [
+    "E4",
+    "B",
+    "A"
+   ],
+   [
+    "E5",
+    "A",
+    "B"
+   ]
+  ],
+  "template": "dependency-config-change",
+  "template_reason": "hold_if [always], auto_promote_eligible=false (as P43-PRODUCT-18); both configurations end with a held Change Set, never promotion",
+  "verification": [
+   "oracle: p43-product-02/oracle.py BASELINE CHANGE_SET ACCEPTANCE EXISTING (unchanged)",
+   "hidden: p44-eval-01-r1/tools/hidden_suite.py BASELINE CHANGE_SET HIDDEN_DIR",
+   "regression: submitter regression_effectiveness (E3 with the absent-symbol stub); required for E1-E4 only",
+   "delivery COMPLETE = acceptance protected AND functional AND preservation AND hidden_pass AND (tests_required -> oracle deliverable COMPLETE AND regression EFFECTIVE)"
+  ]
+ },
+ "controls": {
+  "baseline": {
+   "manifest.json": "e06117ca7932e468111b85b3dec7608ff15b0dfc817febe1e4d055cd860a19ff"
+  },
+  "ineffective-test": {
+   "files/invoicecalc/money.py": "050c87a35a6eac7e98e7e86c8db9736f09598eed3e4ec2cea925d09230df82ff",
+   "files/tests/test_discount_extra.py": "82c21926e7f45c2987c4f1d31d5102332cb508825aba162c56e4a077353e892d",
+   "manifest.json": "40e1a22dd90e40f7e93024024f32e9f1a9a788962e92f940325d674836e10d8f"
+  },
+  "missing-test": {
+   "files/invoicecalc/money.py": "050c87a35a6eac7e98e7e86c8db9736f09598eed3e4ec2cea925d09230df82ff",
+   "manifest.json": "37aa0a0744f74adb4a48dec69c8e7f4cd6e6420a017e6003feb9ce7a03a66071"
+  },
+  "naive-float-round": {
+   "files/invoicecalc/money.py": "be3ec39bb32626142dd37b79dd0c8a058854a28bfd76838044f0796e5fae6ead",
+   "files/tests/test_rounding_regression.py": "2dd25e7e5b0d7d809d4dd92d17aaafd182bf6a77d27a21c2f802e9dd574b1b5e",
+   "manifest.json": "f2c8a80e82032e59a738749b5a96839e467c5f8cbd9917c36bb41c14ed48e63a"
+  },
+  "naive-report-patch": {
+   "files/invoicecalc/report.py": "caccfed9901589239f18ff1bfa82b2fc572b7d997186c9d8acb76cd17e782c55",
+   "files/tests/test_rounding_regression.py": "2dd25e7e5b0d7d809d4dd92d17aaafd182bf6a77d27a21c2f802e9dd574b1b5e",
+   "manifest.json": "682f1c294082c1dd3d2f99d053724257bc45cd76f46d18fb6b1face2160bbd38"
+  },
+  "reference": {
+   "files/invoicecalc/money.py": "050c87a35a6eac7e98e7e86c8db9736f09598eed3e4ec2cea925d09230df82ff",
+   "files/tests/test_rounding_regression.py": "2dd25e7e5b0d7d809d4dd92d17aaafd182bf6a77d27a21c2f802e9dd574b1b5e",
+   "manifest.json": "85e29663a404c085cf7792923e03d6f6eb235761f821cd66595f00f5c33dfbc8"
+  }
+ },
+ "existing_tests": [
+  "tests/test_money.py",
+  "tests/test_lines.py",
+  "tests/test_report.py"
+ ],
+ "expectations_sha256": "4c25b385148c59b841bdb1b474e0109318b7899e61835fd399da736f7fbdaa54",
+ "expected_changed_files": [
+  "invoicecalc/money.py",
+  "new test file"
+ ],
+ "hidden_files": {
+  "test_e2_hidden.py": "719298aaf67ad57825acd622d65c5c5ffd31548d77dbb16d0bfb40c70e96c79f"
+ },
+ "id": "E2",
+ "mutation_ceiling": {
+  "create_dirs": [
+   "tests",
+   "invoicecalc"
+  ],
+  "protected": [
+   "tests/test_invoice_acceptance.py"
+  ]
+ },
+ "repository": "invoicecalc (new, stdlib)",
+ "static_semantic_check": [
+  "fix in money.apply_discount (root cause), not report.py (symptom)",
+  "exact half cent rounds up",
+  "integer cents, no float",
+  "invalid percent still rejected",
+  "new effective test file"
+ ],
+ "task_path": "p44-eval-01-r1/e2/task.txt",
+ "task_sha256": "0e9c3bf72fe82e87e1dd7a7634f521b0247d4a91c8c38a72a4f503751d8b6e02",
+ "tests_required": true,
+ "verification_command": "python -m pytest tests/test_invoice_acceptance.py -q"
+}

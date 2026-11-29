@@ -1,0 +1,5 @@
+In the durationfmt package, parse_duration("1h05m") returns 3600 instead of 3900 although the parse_duration docstring allows values with leading zeros, and a seconds-only duration such as "90s" returns 5400 instead of 90 although the docstring lists it as valid. Fix parse_duration so that it follows its docstring. Invalid input must still raise ValueError("invalid duration"), and format_duration must keep working with it.
+
+Add focused regression tests for these two cases in a new test file under tests/.
+
+Acceptance: python -m pytest tests/test_duration_acceptance.py -q

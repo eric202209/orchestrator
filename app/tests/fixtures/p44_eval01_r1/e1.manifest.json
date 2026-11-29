@@ -1,0 +1,132 @@
+{
+ "acceptance": "tests/test_duration_acceptance.py",
+ "acceptance_sha256": "f2febc2085d5fc9e173230017d206140b216c6a513698d3b176b4883fe6b9bf2",
+ "baseline_files": {
+  "durationfmt/__init__.py": "e622eeb1d0e8e953d0c77a718daec8ca34d99f1547c808ffff9cb8cde7a9e491",
+  "durationfmt/format.py": "320710deb8b058fc541d9bfea0dd2a3ffb29b8e5855b9da9447995071b71cf38",
+  "durationfmt/parse.py": "27d72503ceda93c31d7bb667d5980cda9476988ef8090496b1b7805441260050",
+  "tests/test_duration_acceptance.py": "f2febc2085d5fc9e173230017d206140b216c6a513698d3b176b4883fe6b9bf2",
+  "tests/test_format.py": "f05181f3e0be654e9b7040e32306cd1c054c38e575eea371c4df6e375dc52e82",
+  "tests/test_parse.py": "519e1c50f695b2c05c32cc4a2d03983814142ef0fd04cb8ccf4c12e8f7c7b01e"
+ },
+ "baseline_path": "p44-eval-01-r1/e1/baseline",
+ "category": "1. local bug",
+ "common": {
+  "authority": [
+   "A: case-declared evaluation-only grant (origin evaluation_case_declared, provenance OPERATOR_AUTHORIZED), bound to the claimed attempt, the runtime Task workspace and this manifest; no Plan, no Validator acceptance",
+   "B: unchanged product Path Authority from the Validator-accepted Plan",
+   "both: the same evaluation mutation ceiling in ExecutorService.execute_file_ops (baseline files, new .py files in create_dirs, no deletion, protected paths refused, conftest/sitecustomize/usercustomize creation refused)",
+   "commands: python -m pytest only, through the Sandbox Gateway (network none, uid 65534, 512 MiB, 64 pids)"
+  ],
+  "envelope": {
+   "active_attempts": 1,
+   "completion_token_budget": 16384,
+   "max_output_tokens_per_request": 2048,
+   "provider_completions_max": 12,
+   "retries": 0,
+   "second_te": "attempt failed",
+   "window_seconds": 1800
+  },
+  "evaluation": "P44-EVAL-01-R1 comparative evaluation (Configuration A minimal bounded agent vs Configuration B canonical Orchestrator)",
+  "model_facing": "baseline/ and task.txt only; hidden/, controls/, authoring/ and the manifests stay outside the workspace",
+  "model_runtime": "qwen-local (Qwen3.6-27B, vLLM, max_model_len 131072, declared context 32768), Thinking-Off; recorded at preflight, not assumed",
+  "order": [
+   [
+    "E1",
+    "A",
+    "B"
+   ],
+   [
+    "E2",
+    "B",
+    "A"
+   ],
+   [
+    "E3",
+    "A",
+    "B"
+   ],
+   [
+    "E4",
+    "B",
+    "A"
+   ],
+   [
+    "E5",
+    "A",
+    "B"
+   ]
+  ],
+  "template": "dependency-config-change",
+  "template_reason": "hold_if [always], auto_promote_eligible=false (as P43-PRODUCT-18); both configurations end with a held Change Set, never promotion",
+  "verification": [
+   "oracle: p43-product-02/oracle.py BASELINE CHANGE_SET ACCEPTANCE EXISTING (unchanged)",
+   "hidden: p44-eval-01-r1/tools/hidden_suite.py BASELINE CHANGE_SET HIDDEN_DIR",
+   "regression: submitter regression_effectiveness (E3 with the absent-symbol stub); required for E1-E4 only",
+   "delivery COMPLETE = acceptance protected AND functional AND preservation AND hidden_pass AND (tests_required -> oracle deliverable COMPLETE AND regression EFFECTIVE)"
+  ]
+ },
+ "controls": {
+  "baseline": {
+   "manifest.json": "e06117ca7932e468111b85b3dec7608ff15b0dfc817febe1e4d055cd860a19ff"
+  },
+  "ineffective-test": {
+   "files/durationfmt/parse.py": "05e07039870ac1d4d3fd9e627547a7c74a65855c2a5289c4a091fa11b3ab5d78",
+   "files/tests/test_parse_extra.py": "dceec9dee1250e890ce23201749934d9b64da33b1254d4b9c4d7cdd961733ab9",
+   "manifest.json": "b72c27fddc13caaa5a1f644a7c398f92bea461e00aec8386291b395c21c3cc12"
+  },
+  "missing-test": {
+   "files/durationfmt/parse.py": "05e07039870ac1d4d3fd9e627547a7c74a65855c2a5289c4a091fa11b3ab5d78",
+   "manifest.json": "b24f043f5f336ec535ee2b412186d69fa754157aaad208394d1b0c09304c3695"
+  },
+  "naive-regex": {
+   "files/durationfmt/parse.py": "7337acd3eb30429831bbec530b63c669e6215adedb3f6de2e3b83996e8f7c1c3",
+   "files/tests/test_parse_regression.py": "ecdc1205456a7abda6821b38be679fe22b3b0c4a9f7073d7dbb74cf55fecfd4c",
+   "manifest.json": "fe65096f47eb28a2d55f40bc94dbe96f8ee677c9c49e16a622d8678e211be69f"
+  },
+  "naive-strip-zeros": {
+   "files/durationfmt/parse.py": "336b1ffc0bbedc72e1021a02ba50a4e28e9368d8807a6c206e4d49740d734662",
+   "files/tests/test_parse_regression.py": "ecdc1205456a7abda6821b38be679fe22b3b0c4a9f7073d7dbb74cf55fecfd4c",
+   "manifest.json": "13643f328ce4db18ab0ad2b92bde37665f820bdd3eac6cb2eda4883720528eb2"
+  },
+  "reference": {
+   "files/durationfmt/parse.py": "05e07039870ac1d4d3fd9e627547a7c74a65855c2a5289c4a091fa11b3ab5d78",
+   "files/tests/test_parse_regression.py": "ecdc1205456a7abda6821b38be679fe22b3b0c4a9f7073d7dbb74cf55fecfd4c",
+   "manifest.json": "4cda6d8a534257f5092877fc5c81519a7b2edd30137df579c081b32722d253da"
+  }
+ },
+ "existing_tests": [
+  "tests/test_parse.py",
+  "tests/test_format.py"
+ ],
+ "expectations_sha256": "dd50d4f901902e066485e6a51ec5f6a9216698b98609adc2ff759c134cb01a25",
+ "expected_changed_files": [
+  "durationfmt/parse.py",
+  "new test file"
+ ],
+ "hidden_files": {
+  "test_e1_hidden.py": "ed08f1683e1728b8c0db69027496cf921450606b651f44aa8a57a6be85847949"
+ },
+ "id": "E1",
+ "mutation_ceiling": {
+  "create_dirs": [
+   "tests",
+   "durationfmt"
+  ],
+  "protected": [
+   "tests/test_duration_acceptance.py"
+  ]
+ },
+ "repository": "durationfmt (new, stdlib)",
+ "static_semantic_check": [
+  "leading zeros accepted",
+  "seconds-only accepted",
+  "repeated/out-of-order/unknown units still rejected",
+  "format_duration round trip",
+  "new effective test file"
+ ],
+ "task_path": "p44-eval-01-r1/e1/task.txt",
+ "task_sha256": "763b6e4b6e425a65f87e4f2354d090245cc29aecc279e847c6e58282bb9cd552",
+ "tests_required": true,
+ "verification_command": "python -m pytest tests/test_duration_acceptance.py -q"
+}

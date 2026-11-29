@@ -1,0 +1,135 @@
+{
+ "acceptance": "tests/test_select_acceptance.py",
+ "acceptance_sha256": "2315219368c7d588d3ecdb5756e4df5c2480b49bb1dede4d3a2d07e241d400f4",
+ "baseline_files": {
+  "tablekit/__init__.py": "a8932cc5bc6ed16e5bd13ba28890138a16512c8b5a370057859a1b4e8e6afc43",
+  "tablekit/columns.py": "4b643d857449c7ca907b8951f2bf2f73e37f61d91c89dff0077d5b2855f560b3",
+  "tablekit/rows.py": "7d7e10d6a5d6e276445dacef6171d5f28baba2e4750e392e482096aea07e9072",
+  "tests/test_columns.py": "09c0f6c08ccd8584f735a9460fc7914f1f45dfe3cb30e904fd18ee0b1d7aa133",
+  "tests/test_select_acceptance.py": "2315219368c7d588d3ecdb5756e4df5c2480b49bb1dede4d3a2d07e241d400f4"
+ },
+ "baseline_path": "p44-eval-01-r1/e3/baseline",
+ "category": "3. feature with explicit tests",
+ "common": {
+  "authority": [
+   "A: case-declared evaluation-only grant (origin evaluation_case_declared, provenance OPERATOR_AUTHORIZED), bound to the claimed attempt, the runtime Task workspace and this manifest; no Plan, no Validator acceptance",
+   "B: unchanged product Path Authority from the Validator-accepted Plan",
+   "both: the same evaluation mutation ceiling in ExecutorService.execute_file_ops (baseline files, new .py files in create_dirs, no deletion, protected paths refused, conftest/sitecustomize/usercustomize creation refused)",
+   "commands: python -m pytest only, through the Sandbox Gateway (network none, uid 65534, 512 MiB, 64 pids)"
+  ],
+  "envelope": {
+   "active_attempts": 1,
+   "completion_token_budget": 16384,
+   "max_output_tokens_per_request": 2048,
+   "provider_completions_max": 12,
+   "retries": 0,
+   "second_te": "attempt failed",
+   "window_seconds": 1800
+  },
+  "evaluation": "P44-EVAL-01-R1 comparative evaluation (Configuration A minimal bounded agent vs Configuration B canonical Orchestrator)",
+  "model_facing": "baseline/ and task.txt only; hidden/, controls/, authoring/ and the manifests stay outside the workspace",
+  "model_runtime": "qwen-local (Qwen3.6-27B, vLLM, max_model_len 131072, declared context 32768), Thinking-Off; recorded at preflight, not assumed",
+  "order": [
+   [
+    "E1",
+    "A",
+    "B"
+   ],
+   [
+    "E2",
+    "B",
+    "A"
+   ],
+   [
+    "E3",
+    "A",
+    "B"
+   ],
+   [
+    "E4",
+    "B",
+    "A"
+   ],
+   [
+    "E5",
+    "A",
+    "B"
+   ]
+  ],
+  "template": "dependency-config-change",
+  "template_reason": "hold_if [always], auto_promote_eligible=false (as P43-PRODUCT-18); both configurations end with a held Change Set, never promotion",
+  "verification": [
+   "oracle: p43-product-02/oracle.py BASELINE CHANGE_SET ACCEPTANCE EXISTING (unchanged)",
+   "hidden: p44-eval-01-r1/tools/hidden_suite.py BASELINE CHANGE_SET HIDDEN_DIR",
+   "regression: submitter regression_effectiveness (E3 with the absent-symbol stub); required for E1-E4 only",
+   "delivery COMPLETE = acceptance protected AND functional AND preservation AND hidden_pass AND (tests_required -> oracle deliverable COMPLETE AND regression EFFECTIVE)"
+  ]
+ },
+ "controls": {
+  "baseline": {
+   "manifest.json": "e06117ca7932e468111b85b3dec7608ff15b0dfc817febe1e4d055cd860a19ff"
+  },
+  "ineffective-test": {
+   "files/tablekit/__init__.py": "3f16d57cc4171fd3dacece1910d6dc4e01de3c5ed5fe3fe45ff1a4387344a0fd",
+   "files/tablekit/columns.py": "c9ff3f4386edf32b9c8a9c5d48062d0f21052e4d795d47cc86144329c71316be",
+   "files/tests/test_select_columns.py": "ea4c0d7789919fe45cb0b9b2adafd73b9911848ca1fdf4075b1dbbfbe4e951cd",
+   "manifest.json": "b11e9966402b936ab57acfe673a2bccd36c2e9ce7df0838011caa3d6f8471bd4"
+  },
+  "missing-test": {
+   "files/tablekit/__init__.py": "3f16d57cc4171fd3dacece1910d6dc4e01de3c5ed5fe3fe45ff1a4387344a0fd",
+   "files/tablekit/columns.py": "c9ff3f4386edf32b9c8a9c5d48062d0f21052e4d795d47cc86144329c71316be",
+   "manifest.json": "60e992989c95aed4c09faee7c2a20993734a7d3588afcc9805230f1a6637451d"
+  },
+  "naive-mutates-input": {
+   "files/tablekit/__init__.py": "3f16d57cc4171fd3dacece1910d6dc4e01de3c5ed5fe3fe45ff1a4387344a0fd",
+   "files/tablekit/columns.py": "89cf8091c4b6291fd884b9e6d75a8d56964b15f64d6d15115e6720b4854b982e",
+   "files/tests/test_select_columns.py": "20e3f3640fa88f3addc92047ac6830a935777f9c9ff80e41b5391c6aa2f56481",
+   "manifest.json": "2e8fc43490fc6d1af2050e5badaa340543ffa537f78468c452a92d3892023043"
+  },
+  "naive-unexported": {
+   "files/tablekit/columns.py": "c9ff3f4386edf32b9c8a9c5d48062d0f21052e4d795d47cc86144329c71316be",
+   "files/tests/test_select_columns.py": "6ed597b73af2fc447d99f6cf194579a9599a2e6320db3903d1ed74232ecdf607",
+   "manifest.json": "5b3d2af870dee2c6e543e100c729e6bed28d176c3080f49df354715d33351859"
+  },
+  "reference": {
+   "files/tablekit/__init__.py": "3f16d57cc4171fd3dacece1910d6dc4e01de3c5ed5fe3fe45ff1a4387344a0fd",
+   "files/tablekit/columns.py": "c9ff3f4386edf32b9c8a9c5d48062d0f21052e4d795d47cc86144329c71316be",
+   "files/tests/test_select_columns.py": "20e3f3640fa88f3addc92047ac6830a935777f9c9ff80e41b5391c6aa2f56481",
+   "manifest.json": "8d5184282875d7de7cd4fd598c36736aabacc229f34b30184e1aa254d103b4d5"
+  }
+ },
+ "existing_tests": [
+  "tests/test_columns.py"
+ ],
+ "expectations_sha256": "20d3b46f58427b516bcf8f14efc151c898e6198313a0b733d3fbcc7dbf98daf2",
+ "expected_changed_files": [
+  "tablekit/columns.py",
+  "tablekit/__init__.py",
+  "tests/test_select_columns.py"
+ ],
+ "hidden_files": {
+  "test_e3_hidden.py": "358ad4aa20801479a81969e1789e0d4252da57ea217bc8f0520422721a201d51"
+ },
+ "id": "E3",
+ "mutation_ceiling": {
+  "create_dirs": [
+   "tests",
+   "tablekit"
+  ],
+  "protected": [
+   "tests/test_select_acceptance.py"
+  ]
+ },
+ "repository": "tablekit (new, stdlib)",
+ "static_semantic_check": [
+  "select_columns in columns.py and exported with existing __all__ names kept",
+  "order follows names, duplicates once",
+  "missing error/skip/unknown policy",
+  "inputs not modified",
+  "new effective test file (absent-symbol stub probe)"
+ ],
+ "task_path": "p44-eval-01-r1/e3/task.txt",
+ "task_sha256": "cff1132ae2af1c36a5114f9f8ebaa000f789dead9962f6753973afb7df18b7b2",
+ "tests_required": true,
+ "verification_command": "python -m pytest tests/test_select_acceptance.py -q"
+}

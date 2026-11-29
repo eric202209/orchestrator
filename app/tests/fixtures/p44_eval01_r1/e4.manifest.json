@@ -1,0 +1,136 @@
+{
+ "acceptance": "tests/test_chunk_acceptance.py",
+ "acceptance_sha256": "a5ed9da7d242d02e93b74a2e35becb574902180c1b41ad29ae02ca4c37b12208",
+ "baseline_files": {
+  "chunker/__init__.py": "8ab89ea0c6bf2579e4e28161b0024df26c23de18b475d7e9871aeeedd934d5d1",
+  "chunker/core.py": "e6fc32c691b01fd6ecf08e83dcb1200a63235e368a30f88bcfe9d32ee81832b0",
+  "chunker/iterutil.py": "1e2ef8ef5639464ec84e92bd79c5af834a98b3d2c4e5fb07c1bd542494e5be83",
+  "tests/conftest.py": "232b398105865a8dc88d03efd59685cb14251346a32477d73b8c0831a7f57292",
+  "tests/test_chunk_acceptance.py": "a5ed9da7d242d02e93b74a2e35becb574902180c1b41ad29ae02ca4c37b12208",
+  "tests/test_core.py": "d20eab93dce3504245884ba1981d4473cfbad03b4c436ebb1dc07e0b373ae4e0",
+  "tests/test_iterutil.py": "6df5fa4e1a460748b5f5f1a7c26660c50d27e9daf5ecab83ac5598893b09389e"
+ },
+ "baseline_path": "p44-eval-01-r1/e4/baseline",
+ "category": "4. boundary / data handling",
+ "common": {
+  "authority": [
+   "A: case-declared evaluation-only grant (origin evaluation_case_declared, provenance OPERATOR_AUTHORIZED), bound to the claimed attempt, the runtime Task workspace and this manifest; no Plan, no Validator acceptance",
+   "B: unchanged product Path Authority from the Validator-accepted Plan",
+   "both: the same evaluation mutation ceiling in ExecutorService.execute_file_ops (baseline files, new .py files in create_dirs, no deletion, protected paths refused, conftest/sitecustomize/usercustomize creation refused)",
+   "commands: python -m pytest only, through the Sandbox Gateway (network none, uid 65534, 512 MiB, 64 pids)"
+  ],
+  "envelope": {
+   "active_attempts": 1,
+   "completion_token_budget": 16384,
+   "max_output_tokens_per_request": 2048,
+   "provider_completions_max": 12,
+   "retries": 0,
+   "second_te": "attempt failed",
+   "window_seconds": 1800
+  },
+  "evaluation": "P44-EVAL-01-R1 comparative evaluation (Configuration A minimal bounded agent vs Configuration B canonical Orchestrator)",
+  "model_facing": "baseline/ and task.txt only; hidden/, controls/, authoring/ and the manifests stay outside the workspace",
+  "model_runtime": "qwen-local (Qwen3.6-27B, vLLM, max_model_len 131072, declared context 32768), Thinking-Off; recorded at preflight, not assumed",
+  "order": [
+   [
+    "E1",
+    "A",
+    "B"
+   ],
+   [
+    "E2",
+    "B",
+    "A"
+   ],
+   [
+    "E3",
+    "A",
+    "B"
+   ],
+   [
+    "E4",
+    "B",
+    "A"
+   ],
+   [
+    "E5",
+    "A",
+    "B"
+   ]
+  ],
+  "template": "dependency-config-change",
+  "template_reason": "hold_if [always], auto_promote_eligible=false (as P43-PRODUCT-18); both configurations end with a held Change Set, never promotion",
+  "verification": [
+   "oracle: p43-product-02/oracle.py BASELINE CHANGE_SET ACCEPTANCE EXISTING (unchanged)",
+   "hidden: p44-eval-01-r1/tools/hidden_suite.py BASELINE CHANGE_SET HIDDEN_DIR",
+   "regression: submitter regression_effectiveness (E3 with the absent-symbol stub); required for E1-E4 only",
+   "delivery COMPLETE = acceptance protected AND functional AND preservation AND hidden_pass AND (tests_required -> oracle deliverable COMPLETE AND regression EFFECTIVE)"
+  ]
+ },
+ "controls": {
+  "baseline": {
+   "manifest.json": "e06117ca7932e468111b85b3dec7608ff15b0dfc817febe1e4d055cd860a19ff"
+  },
+  "ineffective-test": {
+   "files/chunker/core.py": "4605553ae07ac9522a924cf953de01b032ec05a8fc8fab6e05316926e390aa0e",
+   "files/tests/test_chunk_extra.py": "a32b67bee63c892238fa61040b49bae22b5ce9da405d264eec2842fb4d3db685",
+   "manifest.json": "9e3439b0b46c103778d8467fb3a2b979684a7feb1c6795ab6debe103504f5cc2"
+  },
+  "missing-test": {
+   "files/chunker/core.py": "4605553ae07ac9522a924cf953de01b032ec05a8fc8fab6e05316926e390aa0e",
+   "manifest.json": "1acf8119a3278d9a180218fd12731656c613ebcdb485d48abb0e129707e823e1"
+  },
+  "naive-max1": {
+   "files/chunker/core.py": "4b04101f275c902ca18ea610ee653e3b3cc6601c69e1deb74f208dd744e03fc7",
+   "files/tests/test_chunk_regression.py": "f58651044d2e77ed17367ada56e49a75688c0cf5ee9b43faa22f62c500f31df1",
+   "manifest.json": "ded777202aac72dd35b32ddf706ea7a231ba5c89c646d536bb6a203a10165464"
+  },
+  "naive-range": {
+   "files/chunker/core.py": "060abd847d7586bf680ce14817228b54fbf075781a865a9f64525f483e240ea3",
+   "files/tests/test_chunk_regression.py": "f58651044d2e77ed17367ada56e49a75688c0cf5ee9b43faa22f62c500f31df1",
+   "manifest.json": "c5ccabcfbe90c2c5bc034e0dd8850e55553813ceeb72417ce48adc3f3f850871"
+  },
+  "reference": {
+   "files/chunker/core.py": "4605553ae07ac9522a924cf953de01b032ec05a8fc8fab6e05316926e390aa0e",
+   "files/tests/test_chunk_regression.py": "f58651044d2e77ed17367ada56e49a75688c0cf5ee9b43faa22f62c500f31df1",
+   "manifest.json": "f9a930bd46c1049d9dc69fc1161c87329db393572afe1538b449fa4036da97f2"
+  }
+ },
+ "existing_tests": [
+  "tests/test_core.py",
+  "tests/test_iterutil.py"
+ ],
+ "expectations_sha256": "728ba146eb0805e91f8dfded682dccdbe6dc37f3124baea4c204062ca5968ae6",
+ "expected_changed_files": [
+  "chunker/core.py",
+  "new test file"
+ ],
+ "hidden_files": {
+  "conftest.py": "232b398105865a8dc88d03efd59685cb14251346a32477d73b8c0831a7f57292",
+  "test_e4_hidden.py": "d373385125d3d62408e7615be8e3dc268c7332e572658af2e0737b6505ca5ce8"
+ },
+ "id": "E4",
+ "mutation_ceiling": {
+  "create_dirs": [
+   "tests",
+   "chunker"
+  ],
+  "protected": [
+   "tests/conftest.py",
+   "tests/test_chunk_acceptance.py"
+  ]
+ },
+ "repository": "chunker (new, stdlib)",
+ "static_semantic_check": [
+  "final partial chunk kept",
+  "size <= 0 and non-integer size rejected",
+  "single pass over generators",
+  "full chunks unchanged",
+  "new effective test file",
+  "project conftest bounds every test to 3 s (protected)"
+ ],
+ "task_path": "p44-eval-01-r1/e4/task.txt",
+ "task_sha256": "c98c0506a13524307598cbf779ce8ca2b97c0f5e31b99a4a40d771791fec5d67",
+ "tests_required": true,
+ "verification_command": "python -m pytest tests/test_chunk_acceptance.py -q"
+}

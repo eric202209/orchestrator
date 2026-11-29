@@ -1,0 +1,5 @@
+The invoice report for one line with a unit price of 1015 cents, quantity 1 and a 10% discount shows TOTAL 9.13, but the correct total is 9.14. Other discounted invoices are sometimes one cent short as well. Find and fix the root cause of this rounding error. Amounts must stay in integer cents.
+
+Add focused regression tests for the corrected behaviour in a new test file under tests/.
+
+Acceptance: python -m pytest tests/test_invoice_acceptance.py -q
