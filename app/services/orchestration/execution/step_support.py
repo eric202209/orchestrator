@@ -427,13 +427,6 @@ def coerce_execution_step_result(
     """Recover a structured step result when the model returned prose instead of JSON."""
     result = dict(raw_result or {})
 
-    if (
-        result.get("status") in {"completed", "success"}
-        and result.get("files_changed")
-        and str(result.get("output") or "").strip().startswith("write_file ")
-    ):
-        return result
-
     output_text = extract_structured_text(result.get("output", ""))
 
     if isinstance(result.get("output"), dict):

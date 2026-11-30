@@ -1416,6 +1416,14 @@ def execute_step_loop(
                                         post_structured_op_checksum,
                                     )
                                 )
+                            # P44-CORE-06: only the runtime's reply may be model
+                            # prose. Local channels and structured ops above own
+                            # their status; output text never re-labels it.
+                            step_result = coerce_execution_step_result(
+                                step_result,
+                                expected_files=expected_files,
+                                extract_structured_text=extract_structured_text,
+                            )
             else:
                 step_result = {
                     "status": "completed",
@@ -1423,11 +1431,6 @@ def execute_step_loop(
                     "verification_output": "",
                     "files_changed": ops_result.get("files_changed", []),
                 }
-        step_result = coerce_execution_step_result(
-            step_result,
-            expected_files=expected_files,
-            extract_structured_text=extract_structured_text,
-        )
         step_result["created_files"] = list(
             dict.fromkeys(
                 [*structured_created_files, *generated_test_paths_for_execution]
