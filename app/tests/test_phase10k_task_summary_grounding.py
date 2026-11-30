@@ -267,7 +267,8 @@ class TestDeterministicFallbackDoesNotOverclaim:
     def test_deterministic_lists_changed_files_only(self):
         result = MagicMock()
         result.files_changed = ["looptools/__init__.py"]
-        result.status = "completed"
+        # StepResult.status is normalized "success" | "failed" (P44-CORE-07).
+        result.status = "success"
         state = MagicMock()
         state.execution_results = [result]
         state.plan = [{"step_number": 1}]
