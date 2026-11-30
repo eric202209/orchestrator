@@ -1,0 +1,2 @@
+[tool.black]
+extend-exclude = 'app/tests/fixtures/p44_eval01_r1/(oracle|p02_oracle_historical)\.py'

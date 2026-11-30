@@ -65,9 +65,7 @@ def test_functions(source: str) -> set[str]:
 
 def copy_tree(src: Path, dst: Path) -> None:
     shutil.copytree(
-        src,
-        dst,
-        ignore=shutil.ignore_patterns(".agent", "__pycache__", ".pytest_cache"),
+        src, dst, ignore=shutil.ignore_patterns(".agent", "__pycache__", ".pytest_cache")
     )
 
 
@@ -75,16 +73,7 @@ def run_pytest(cwd: Path, targets: list[str]) -> dict:
     report = cwd / ".oracle-junit.xml"
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     proc = subprocess.run(
-        [
-            PYTHON,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            f"--junitxml={report}",
-            *targets,
-        ],
+        [PYTHON, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}", *targets],
         cwd=cwd,
         env=env,
         capture_output=True,
@@ -116,9 +105,7 @@ def owning_file(classname: str, delivered: dict[str, list[str]]) -> str | None:
     """The delivered file whose module the JUnit ``classname`` names."""
 
     scope = f"{classname}."
-    owners = [
-        rel for rel in delivered if scope.startswith(rel[:-3].replace("/", ".") + ".")
-    ]
+    owners = [rel for rel in delivered if scope.startswith(rel[:-3].replace("/", ".") + ".")]
     return max(owners, key=len, default=None)
 
 

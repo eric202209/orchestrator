@@ -54,9 +54,7 @@ def test_functions(source: str) -> set[str]:
 
 def copy_tree(src: Path, dst: Path) -> None:
     shutil.copytree(
-        src,
-        dst,
-        ignore=shutil.ignore_patterns(".agent", "__pycache__", ".pytest_cache"),
+        src, dst, ignore=shutil.ignore_patterns(".agent", "__pycache__", ".pytest_cache")
     )
 
 
@@ -64,16 +62,7 @@ def run_pytest(cwd: Path, targets: list[str]) -> dict:
     report = cwd / ".oracle-junit.xml"
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     proc = subprocess.run(
-        [
-            PYTHON,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            f"--junitxml={report}",
-            *targets,
-        ],
+        [PYTHON, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}", *targets],
         cwd=cwd,
         env=env,
         capture_output=True,
@@ -91,11 +80,7 @@ def run_pytest(cwd: Path, targets: list[str]) -> dict:
                     outcome = "skipped"
             cases[case.get("name", "")] = outcome
         report.unlink()
-    return {
-        "exit": proc.returncode,
-        "cases": cases,
-        "tail": proc.stdout.strip().splitlines()[-1:],
-    }
+    return {"exit": proc.returncode, "cases": cases, "tail": proc.stdout.strip().splitlines()[-1:]}
 
 
 def main() -> int:
