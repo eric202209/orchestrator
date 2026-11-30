@@ -91,6 +91,34 @@ _NON_BEHAVIORAL_SCOPE_PATTERNS: tuple[tuple[str, str], ...] = (
     ),
 )
 
+# P44-CORE-05: the negative-scope verbs above ("without changing", "do not
+# change") are also how a task states a *preservation constraint* on a narrow
+# interface ("Do not change the public function name or its import path").
+# Such a clause bounds *how* a repair is made; it does not say the task asks for
+# no behavior change.  Only these two scope patterns carry an object phrase.
+_OBJECT_SCOPED_SUPPRESSIONS = frozenset({"without_changing", "do_not_change"})
+# The object phrase runs from the verb to the next clause boundary.
+_SCOPE_OBJECT_BOUNDARY = r"[^.;:,\n]*"
+# Interface/structure terms a preservation constraint protects.
+_PRESERVATION_OBJECT_PATTERN = (
+    r"\b(?:names?|identifiers?|imports?|paths?|signatures?|apis?|interfaces?"
+    r"|schemas?|structure|parameters?|arguments?|return\s+types?"
+    r"|(?:unaffected|unrelated|other|remaining)\b[\w\s-]{0,40}?"
+    r"\bbehaviou?rs?)\b"
+)
+# Terms that make the object the product's behavior or implementation itself;
+# any of them keeps the clause a genuine non-behavioral scope.
+_IMPLEMENTATION_OBJECT_PATTERN = (
+    r"\b(?:implementations?|sources?|code|logic|body|bodies|production"
+    r"|behaviou?rs?)\b"
+)
+_QUALIFIED_BEHAVIOR_PATTERN = (
+    r"\b(?:unaffected|unrelated|other|remaining)\b[\w\s-]{0,40}?\bbehaviou?rs?\b"
+)
+# Quoted literals (examples, messages, identifiers) are not the task's own
+# statement of repair intent.
+_QUOTED_LITERAL_PATTERN = r"`[^`]*`|\"[^\"]*\""
+
 
 @dataclass(frozen=True)
 class BehavioralRepairContractVerdict:
@@ -101,6 +129,7 @@ class BehavioralRepairContractVerdict:
     failure_code: str | None = None
     intent_signals: list[str] = field(default_factory=list)
     suppression_signals: list[str] = field(default_factory=list)
+    preservation_constraint_signals: list[str] = field(default_factory=list)
     grounded_implementation_paths: list[str] = field(default_factory=list)
     mutating_paths: list[str] = field(default_factory=list)
     behavior_capable_paths: list[str] = field(default_factory=list)
@@ -121,6 +150,9 @@ class BehavioralRepairContractVerdict:
             "failure_code": self.failure_code,
             "intent_signals": list(self.intent_signals),
             "suppression_signals": list(self.suppression_signals),
+            "preservation_constraint_signals": list(
+                self.preservation_constraint_signals
+            ),
             "grounded_implementation_paths": list(self.grounded_implementation_paths),
             "mutating_paths": list(self.mutating_paths),
             "behavior_capable_paths": list(self.behavior_capable_paths),
@@ -143,6 +175,72 @@ def _matched_signals(text: str, patterns: Sequence[tuple[str, str]]) -> list[str
         for name, pattern in patterns
         if re.search(pattern, haystack, flags=re.IGNORECASE)
     ]
+
+
+def _is_preservation_constraint_object(object_text: str) -> bool:
+    """The negative-scope object names only a preserved interface/structure."""
+
+    if not re.search(_PRESERVATION_OBJECT_PATTERN, object_text, flags=re.IGNORECASE):
+        return False
+    remainder = re.sub(
+        _QUALIFIED_BEHAVIOR_PATTERN, " ", object_text, flags=re.IGNORECASE
+    )
+    return not re.search(_IMPLEMENTATION_OBJECT_PATTERN, remainder, flags=re.IGNORECASE)
+
+
+def _suppression_signals(text: str) -> list[str]:
+    """Non-behavioral scope signals, excluding pure preservation constraints.
+
+    A ``without changing`` / ``do not change`` clause suppresses the contract
+    unless *every* occurrence of it protects only a named interface/structure.
+    An object that is unknown or mentions implementation/behavior keeps the
+    previous (suppressing) meaning, so legitimate non-behavioral tasks are
+    unaffected.
+    """
+
+    haystack = str(text or "")
+    scoped = _mask_quoted_literals(haystack)
+    signals: list[str] = []
+    for name, pattern in _NON_BEHAVIORAL_SCOPE_PATTERNS:
+        if name not in _OBJECT_SCOPED_SUPPRESSIONS:
+            if re.search(pattern, haystack, flags=re.IGNORECASE):
+                signals.append(name)
+            continue
+        matches = list(
+            re.finditer(
+                pattern + f"({_SCOPE_OBJECT_BOUNDARY})", scoped, flags=re.IGNORECASE
+            )
+        )
+        if any(not _is_preservation_constraint_object(m.group(1)) for m in matches):
+            signals.append(name)
+    return signals
+
+
+def _preservation_constraint_signals(text: str) -> list[str]:
+    haystack = _mask_quoted_literals(str(text or ""))
+    signals: list[str] = []
+    for name, pattern in _NON_BEHAVIORAL_SCOPE_PATTERNS:
+        if name not in _OBJECT_SCOPED_SUPPRESSIONS:
+            continue
+        for match in re.finditer(
+            pattern + f"({_SCOPE_OBJECT_BOUNDARY})", haystack, flags=re.IGNORECASE
+        ):
+            if _is_preservation_constraint_object(match.group(1)):
+                signals.append(name)
+                break
+    return signals
+
+
+def _mask_quoted_literals(text: str) -> str:
+    """Replace quoted literals with a neutral token (keeps clause boundaries)."""
+
+    return re.sub(_QUOTED_LITERAL_PATTERN, " literal ", text)
+
+
+def _repair_intent_signals(text: str) -> list[str]:
+    return _matched_signals(
+        _mask_quoted_literals(str(text or "")), _BEHAVIORAL_REPAIR_INTENT_PATTERNS
+    )
 
 
 def plan_behavioral_mutation_paths(
@@ -215,8 +313,9 @@ def evaluate_behavioral_repair_contract(
 ) -> BehavioralRepairContractVerdict:
     """Fail closed against test-only Plans for grounded behavioral repairs."""
 
-    suppression_signals = _matched_signals(task_text, _NON_BEHAVIORAL_SCOPE_PATTERNS)
-    intent_signals = _matched_signals(task_text, _BEHAVIORAL_REPAIR_INTENT_PATTERNS)
+    suppression_signals = _suppression_signals(task_text)
+    preservation_signals = _preservation_constraint_signals(task_text)
+    intent_signals = _repair_intent_signals(task_text)
     implementation_paths = grounded_implementation_paths(source_materialization)
     mutating_paths = plan_behavioral_mutation_paths(
         plan, additional_mutation_paths=additional_mutation_paths
@@ -247,6 +346,7 @@ def evaluate_behavioral_repair_contract(
         failure_code=failure_code,
         intent_signals=intent_signals,
         suppression_signals=suppression_signals,
+        preservation_constraint_signals=preservation_signals,
         grounded_implementation_paths=implementation_paths,
         mutating_paths=mutating_paths,
         behavior_capable_paths=behavior_capable,
