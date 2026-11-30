@@ -36,9 +36,10 @@ harness layout remains stable.
 - `reflection_replay.py` - reusable offline reflection-quality diagnostic.
 - `score_orchestrator_eval_case.py` - reusable eval scoring, imported by `app/tests/`.
 - `phase10k_p2_live_pilot_runner.py` - imported by `app/tests/test_phase10k_p2_live_pilot_runner.py`.
-- `phase18f_seed_real_session_evidence.py`, `phase18i_machine_a_limited_validation.py` -
-  Phase 18F/18I evidence-generation harnesses (see
-  `docs/roadmap/done/workflow/` for their reports).
+- `phase18f_seed_real_session_evidence.py` and
+  `phase18i_machine_a_limited_validation.py` were retired by P44-MAINT-02;
+  their Phase 18F/18I results remain under `docs/roadmap/done/` and
+  `docs/roadmap/reports/`, and Git history is the recovery mechanism.
 - `worker_pin_worksheet.py` - Phase 39B offline Worker candidate-pin
   worksheet from the checkout and an explicit launcher context; never
   approves or installs a pin. Imported by `app/tests/`.

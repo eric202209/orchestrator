@@ -46,11 +46,14 @@ See `scripts/maintenance/README.md` for the removal policy. Current contents:
 - `score_orchestrator_eval_case.py` - score a single orchestrator eval case against expected outcomes.
 - `planning_contract_report.py` - summarize recent planning contract violations (also listed under Session And Replay).
 - `phase10k_p2_live_pilot_runner.py` - Phase 10K-P2 live evidence pilot runner (imported by `app/tests/`).
-- `phase18f_seed_real_session_evidence.py` - evidence-generation harness that seeds persisted project/session/task rows and candidate validation events for Phase 18F; no validator/recovery/policy/feature-flag defaults changed.
-- `phase18i_machine_a_limited_validation.py` - evidence-only harness running the Candidate Recovery path with Machine A standard runtime inputs; restores feature-flag settings after each controlled session.
 - `reflection_replay.py` - Phase 17B-V offline reflection replay tool: replays `ReflectionRetryStrategy` against a synthetic failure corpus (no runtime mutation, no database).
 
-Removed obsolete scripts: old `/tmp` log sync/status/cleanup helpers (current
+Retired historical scripts: `phase18f_seed_real_session_evidence.py` and
+`phase18i_machine_a_limited_validation.py` were removed by P44-MAINT-02 after
+their Phase 18 results were retained under `docs/roadmap/done/` and
+`docs/roadmap/reports/`. Git history at the entering maintenance commit is
+the recovery mechanism. Other removed obsolete scripts include old `/tmp`
+log sync/status/cleanup helpers (current
 startup no longer writes logs to `/tmp`), and (2026-07) 45 one-off T1/WorkingMemory
 confirmation and pilot runners superseded by their own findings already captured
 under `docs/roadmap/done/` and `docs/roadmap/reports/` — see
