@@ -184,7 +184,7 @@ class MetadataOnlyDependencyResolutionTests(unittest.TestCase):
 
     def test_source_digest_binding_rejects_modified_authoritative_input(self) -> None:
         changed = copy.deepcopy(CONFIG)
-        changed["source_bindings"][
+        changed["semantic_source_bindings"][
             "scripts/maintenance/phase39_p0b/worker-requirements.in"
         ] = ("0" * 64)
         with self.assertRaisesRegex(

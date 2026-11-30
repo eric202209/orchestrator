@@ -20,6 +20,8 @@ from scripts.maintenance.phase39_p0b.worker_dependency_resolution import (
     evaluate_target_marker,
     map_import_roots_to_distributions,
     parse_requirement_source,
+    semantic_digest_for_requirements,
+    semantic_digest_for_path,
     source_digest,
 )
 
@@ -72,6 +74,33 @@ class WorkerDependencyResolutionTests(unittest.TestCase):
         self.assertIn("app.tasks.maintenance", graph.local_modules)
         self.assertIn("app.tasks.tasks", graph.local_modules)
         self.assertIn("app.tasks.worker_support", graph.local_modules)
+
+    def test_semantic_graph_ignores_location_only_relocation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._fixture(root)
+            before = build_import_graph(root).as_dict()
+            worker = root / "app/tasks/worker.py"
+            worker.write_text(
+                "\n" + worker.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            after = build_import_graph(root).as_dict()
+        self.assertEqual(before, after)
+
+    def test_semantic_requirement_digest_ignores_line_and_formatting_changes(
+        self,
+    ) -> None:
+        before = b"foo>=1\nbar[extra]>=2; python_version >= '3.12'\n"
+        relocated = b"\nbar[extra] >= 2; python_version >= '3.12'\nfoo >= 1\n"
+        changed = b"\nfoo >= 1\nbaz[extra] >= 2; python_version >= '3.12'\n"
+        self.assertEqual(
+            semantic_digest_for_requirements(before),
+            semantic_digest_for_requirements(relocated),
+        )
+        self.assertNotEqual(
+            semantic_digest_for_requirements(before),
+            semantic_digest_for_requirements(changed),
+        )
 
     def test_local_direct_celery_subclass_preserves_literal_roots(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -250,11 +279,13 @@ class WorkerDependencyResolutionTests(unittest.TestCase):
             (PHASE39_ROOT / "worker-resolution-inputs.json").read_bytes()
         )
         by_path = {
-            item["path"]: item["sha256"] for item in inputs["source_declarations"]
+            item["path"]: item["semantic_sha256"]
+            for item in inputs["source_declarations"]
+            if "semantic_sha256" in item
         }
         self.assertEqual(
             by_path["scripts/maintenance/phase39_p0b/worker-requirements.in"],
-            source_digest(source),
+            semantic_digest_for_requirements(source),
         )
 
     def test_evidence_documents_are_canonical_and_digest_bound(self) -> None:
@@ -269,30 +300,42 @@ class WorkerDependencyResolutionTests(unittest.TestCase):
         ledger = json.loads(ledger_bytes)
         self.assertEqual(ledger_bytes, canonical_json_bytes(ledger))
         self.assertEqual(
-            ledger["worker_import_graph"]["sha256"], source_digest(graph_bytes)
+            ledger["worker_import_graph"]["semantic_sha256"],
+            semantic_digest_for_path(
+                REPOSITORY_ROOT,
+                "scripts/maintenance/phase39_p0b/worker-import-graph.json",
+            ),
         )
         inputs_path = PHASE39_ROOT / "worker-resolution-inputs.json"
         inputs_bytes = inputs_path.read_bytes()
         inputs = json.loads(inputs_bytes)
         self.assertEqual(inputs_bytes, canonical_json_bytes(inputs))
         sources = {
-            item["path"]: item["sha256"] for item in inputs["source_declarations"]
+            item["path"]: item["semantic_sha256"]
+            for item in inputs["source_declarations"]
+            if "semantic_sha256" in item
         }
         for relative_path, expected_digest in sources.items():
             self.assertEqual(
                 expected_digest,
-                source_digest((REPOSITORY_ROOT / relative_path).read_bytes()),
+                semantic_digest_for_path(REPOSITORY_ROOT, relative_path),
                 relative_path,
             )
         self.assertEqual(
             sources[
                 "scripts/maintenance/phase39_p0b/worker-dependency-classification.json"
             ],
-            source_digest(ledger_bytes),
+            semantic_digest_for_path(
+                REPOSITORY_ROOT,
+                "scripts/maintenance/phase39_p0b/worker-dependency-classification.json",
+            ),
         )
         self.assertEqual(
             sources["scripts/maintenance/phase39_p0b/worker-import-graph.json"],
-            source_digest(graph_bytes),
+            semantic_digest_for_path(
+                REPOSITORY_ROOT,
+                "scripts/maintenance/phase39_p0b/worker-import-graph.json",
+            ),
         )
 
     def test_target_marker_evaluation_fails_closed_for_unknown_target_fields(

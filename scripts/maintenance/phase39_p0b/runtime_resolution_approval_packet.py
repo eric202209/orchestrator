@@ -13,9 +13,15 @@ import re
 from pathlib import Path
 from typing import Any
 
+from scripts.maintenance.phase39_p0b.worker_dependency_resolution import (
+    semantic_digest_for_json,
+    semantic_digest_for_requirements,
+)
+
 
 SCHEMA = "phase39-p0b-runtime-resolution-approval-packet"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+HISTORICAL_SCHEMA_VERSION = 1
 MISSION = "PHASE39_P0B_WP2B2_RUNTIME_RESOLUTION_REVIEW_AND_APPROVAL_PACKET"
 CANDIDATE_INDEX_URL = "https://pypi.org/simple"
 ARTIFACT_HOSTS = ["files.pythonhosted.org"]
@@ -151,7 +157,9 @@ def packet_identity(packet: dict[str, Any]) -> str:
     return sha256_bytes(canonical_json_bytes(body))
 
 
-def _read_json(root: Path, relative_path: str, code: str) -> tuple[dict[str, Any], bytes]:
+def _read_json(
+    root: Path, relative_path: str, code: str
+) -> tuple[dict[str, Any], bytes]:
     raw = (root / relative_path).read_bytes()
     try:
         value = json.loads(raw)
@@ -163,18 +171,27 @@ def _read_json(root: Path, relative_path: str, code: str) -> tuple[dict[str, Any
 
 
 def _source_inputs(root: Path) -> dict[str, Any]:
-    raw_sources = {key: (root / path).read_bytes() for key, path in SOURCE_PATHS.items()}
+    raw_sources = {
+        key: (root / path).read_bytes() for key, path in SOURCE_PATHS.items()
+    }
     classification, classification_bytes = _read_json(
         root, SOURCE_PATHS["classification"], "classification_json_invalid"
     )
-    graph, graph_bytes = _read_json(root, SOURCE_PATHS["import_graph"], "import_graph_json_invalid")
+    graph, graph_bytes = _read_json(
+        root, SOURCE_PATHS["import_graph"], "import_graph_json_invalid"
+    )
     inputs, inputs_bytes = _read_json(
         root, SOURCE_PATHS["resolution_inputs"], "resolution_inputs_json_invalid"
     )
 
-    actual = {key: sha256_bytes(raw) for key, raw in raw_sources.items()}
+    actual = {
+        "worker_source": semantic_digest_for_requirements(raw_sources["worker_source"]),
+        "classification": semantic_digest_for_json(raw_sources["classification"]),
+        "import_graph": semantic_digest_for_json(raw_sources["import_graph"]),
+        "resolution_inputs": semantic_digest_for_json(raw_sources["resolution_inputs"]),
+    }
     expected_source_digests = {
-        row["path"]: row["sha256"]
+        row["path"]: row.get("semantic_sha256", row.get("sha256"))
         for row in inputs.get("source_declarations", [])
         if isinstance(row, dict) and isinstance(row.get("path"), str)
     }
@@ -185,12 +202,24 @@ def _source_inputs(root: Path) -> dict[str, Any]:
 
     if classification.get("proposed_worker_source") != {
         "path": SOURCE_PATHS["worker_source"],
-        "sha256": actual["worker_source"],
+        "identity": "SEMANTIC_DEPENDENCY",
+        "semantic_sha256": actual["worker_source"],
     }:
         raise ApprovalPacketError("classification_worker_source_digest_mismatch")
-    if classification.get("worker_import_graph", {}).get("path") != SOURCE_PATHS["import_graph"]:
+    if (
+        classification.get("worker_import_graph", {}).get("path")
+        != SOURCE_PATHS["import_graph"]
+    ):
         raise ApprovalPacketError("classification_import_graph_path_mismatch")
-    if classification.get("worker_import_graph", {}).get("sha256") != actual["import_graph"]:
+    if (
+        classification.get("worker_import_graph", {}).get("identity")
+        != "SEMANTIC_DEPENDENCY"
+    ):
+        raise ApprovalPacketError("classification_import_graph_identity_mismatch")
+    if (
+        classification.get("worker_import_graph", {}).get("semantic_sha256")
+        != actual["import_graph"]
+    ):
         raise ApprovalPacketError("classification_import_graph_digest_mismatch")
     if classification.get("worker_import_graph", {}).get("local_module_count") != len(
         graph.get("local_modules", [])
@@ -199,7 +228,6 @@ def _source_inputs(root: Path) -> dict[str, Any]:
 
     try:
         declarations = inputs["direct_requirements"]
-        source_lines = raw_sources["worker_source"].decode("utf-8").splitlines()
         classification_rows = classification["classifications"]
     except (KeyError, TypeError, UnicodeDecodeError) as exc:
         raise ApprovalPacketError("source_evidence_shape_invalid") from exc
@@ -217,22 +245,40 @@ def _source_inputs(root: Path) -> dict[str, Any]:
             raise ApprovalPacketError("classification_package_duplicate:" + name)
         class_by_name[name] = row
 
+    direct_by_name = {
+        str(declaration.get("name")): declaration
+        for declaration in declarations
+        if isinstance(declaration, dict)
+    }
     direct_names: set[str] = set()
-    for declaration in declarations:
+    for raw_line in raw_sources["worker_source"].decode("utf-8").splitlines():
+        value = raw_line.strip()
+        if not value or value.startswith("#"):
+            continue
+        try:
+            from scripts.maintenance.phase39_p0b.worker_dependency_resolution import (
+                parse_requirement_source,
+            )
+
+            parsed = parse_requirement_source((value + "\n").encode("utf-8"))[0]
+        except (IndexError, TypeError, UnicodeDecodeError, ValueError) as exc:
+            raise ApprovalPacketError("source_evidence_shape_invalid") from exc
+        declaration = direct_by_name.get(parsed["name"])
         if not isinstance(declaration, dict):
             raise ApprovalPacketError("direct_requirement_invalid")
         name = declaration.get("name")
-        line_number = declaration.get("line")
         if not isinstance(name, str) or name in direct_names:
             raise ApprovalPacketError("direct_requirement_duplicate_or_invalid")
-        if not isinstance(line_number, int) or not 1 <= line_number <= len(source_lines):
-            raise ApprovalPacketError("direct_requirement_line_invalid:" + name)
-        raw_line = source_lines[line_number - 1].strip()
-        source_declaration = raw_line.split(" #", 1)[0].strip()
-        if source_declaration != declaration.get("original_declaration"):
-            raise ApprovalPacketError("direct_requirement_line_mismatch:" + name)
+        if parsed["constraints"].replace(" ", "") != str(
+            declaration.get("constraints", "")
+        ).replace(" ", ""):
+            raise ApprovalPacketError("direct_requirement_fields_mismatch:" + name)
+        if sorted(parsed["extras"]) != sorted(declaration.get("extras", [])):
+            raise ApprovalPacketError("direct_requirement_fields_mismatch:" + name)
         if name not in class_by_name:
-            raise ApprovalPacketError("direct_requirement_classification_missing:" + name)
+            raise ApprovalPacketError(
+                "direct_requirement_classification_missing:" + name
+            )
         direct_names.add(name)
 
     graph_roots = graph.get("third_party_imports")
@@ -263,20 +309,17 @@ def _graph_evidence(
     import_root = DIRECT_IMPORT_ROOTS.get(name)
     if import_root is None:
         return []
-    allowed_paths = {_clean_evidence_path(path) for path in evidence_paths}
     rows = graph_roots.get(import_root, [])
     if not isinstance(rows, list):
         raise ApprovalPacketError("third_party_import_rows_invalid:" + name)
     return [
         {
             "module": row["module"],
-            "path": row["path"],
-            "line": row["line"],
             "deferred_to_runtime": row["deferred_to_runtime"],
             "optional_guard": row["optional_guard"],
         }
         for row in rows
-        if isinstance(row, dict) and row.get("path") in allowed_paths
+        if isinstance(row, dict)
     ]
 
 
@@ -299,14 +342,15 @@ def _direct_review_rows(evidence: dict[str, Any]) -> list[dict[str, Any]]:
             {
                 "distribution_name": name,
                 "source_declaration": declaration["original_declaration"],
-                "source_line": declaration["line"],
                 "source_constraints": declaration["constraints"],
                 "requested_extras": declaration["extras"],
                 "environment_marker": declaration["marker"],
                 "applies_to_target": next(
                     (
                         result["target_result"]
-                        for result in evidence["inputs"].get("target_marker_results", [])
+                        for result in evidence["inputs"].get(
+                            "target_marker_results", []
+                        )
                         if result.get("name") == name
                     ),
                     None,
@@ -321,9 +365,11 @@ def _direct_review_rows(evidence: dict[str, Any]) -> list[dict[str, Any]]:
                     if name == "email-validator"
                     else "STATIC_WORKER_IMPORT_GRAPH"
                 ),
-                "resolution_disposition": "INCLUDED_UNCONDITIONALLY"
-                if declaration["marker"] is None
-                else "MARKER_EVALUATED_FOR_TARGET",
+                "resolution_disposition": (
+                    "INCLUDED_UNCONDITIONALLY"
+                    if declaration["marker"] is None
+                    else "MARKER_EVALUATED_FOR_TARGET"
+                ),
                 "conditional_runtime_review": condition_note,
                 "version_bound_disposition": (
                     "UNRESOLVED_NO_SAFE_OFFLINE_BOUND_ESTABLISHED"
@@ -344,11 +390,14 @@ def _excluded_rows(evidence: dict[str, Any]) -> list[dict[str, Any]]:
             {
                 "distribution_name": classification["name"],
                 "source_declaration": classification.get("original_declaration"),
-                "source_line": classification.get("line"),
                 "exclusion_rationale": classification["reason"],
-                "worker_import_evidence_paths": classification.get("evidence_source", []),
+                "worker_import_evidence_paths": classification.get(
+                    "evidence_source", []
+                ),
                 "resolution_disposition": "EXCLUDED_FROM_WORKER_SOURCE",
-                "replaced_by": "bcrypt" if classification["name"] == "passlib" else None,
+                "replaced_by": (
+                    "bcrypt" if classification["name"] == "passlib" else None
+                ),
             }
         )
     return sorted(rows, key=lambda row: row["distribution_name"])
@@ -442,7 +491,10 @@ def build_packet(repository_root: str | Path) -> dict[str, Any]:
     target = inputs.get("target")
     if not isinstance(target, dict):
         raise ApprovalPacketError("target_missing")
-    if inputs.get("origin_policy", {}).get("candidate_index_url") != CANDIDATE_INDEX_URL:
+    if (
+        inputs.get("origin_policy", {}).get("candidate_index_url")
+        != CANDIDATE_INDEX_URL
+    ):
         raise ApprovalPacketError("candidate_index_mismatch")
     if inputs.get("acquisition_policy", {}).get("acquisition_authorized") is not False:
         raise ApprovalPacketError("wp2b1_acquisition_state_invalid")
@@ -459,7 +511,11 @@ def build_packet(repository_root: str | Path) -> dict[str, Any]:
             "INSUFFICIENT_EVIDENCE": "Required source identity or evidence is missing, malformed, or cannot be bound to this packet.",
         },
         "source_bindings": {
-            key: {"path": SOURCE_PATHS[key], "sha256": evidence["actual_digests"][key]}
+            key: {
+                "path": SOURCE_PATHS[key],
+                "identity": "SEMANTIC_DEPENDENCY",
+                "sha256": evidence["actual_digests"][key],
+            }
             for key in SOURCE_PATHS
         },
         "target": target,
@@ -512,14 +568,38 @@ def build_packet(repository_root: str | Path) -> dict[str, Any]:
         "native_review_policy": {
             "state": "POLICY_DEFINED_CLOSURE_NOT_ESTABLISHED",
             "likely_or_possible_native_candidates": [
-                {"distribution_name": "bcrypt", "basis": "direct cryptographic extension candidate; inspect selected wheel members"},
-                {"distribution_name": "pynacl", "basis": "native binding/libsodium closure candidate"},
-                {"distribution_name": "cryptography", "basis": "requested python-jose extra; native/OpenSSL compatibility candidate"},
-                {"distribution_name": "pydantic-core", "basis": "Pydantic runtime native extension candidate"},
-                {"distribution_name": "pyyaml", "basis": "selected wheel may include the optional LibYAML C extension"},
-                {"distribution_name": "cffi", "basis": "possible native dependency if present in the resolved cryptography/PyNaCl graph"},
-                {"distribution_name": "greenlet", "basis": "possible SQLAlchemy native accelerator if present in the resolved graph"},
-                {"distribution_name": "all other locked distributions", "basis": "inspect every wheel; the list above is not exhaustive"},
+                {
+                    "distribution_name": "bcrypt",
+                    "basis": "direct cryptographic extension candidate; inspect selected wheel members",
+                },
+                {
+                    "distribution_name": "pynacl",
+                    "basis": "native binding/libsodium closure candidate",
+                },
+                {
+                    "distribution_name": "cryptography",
+                    "basis": "requested python-jose extra; native/OpenSSL compatibility candidate",
+                },
+                {
+                    "distribution_name": "pydantic-core",
+                    "basis": "Pydantic runtime native extension candidate",
+                },
+                {
+                    "distribution_name": "pyyaml",
+                    "basis": "selected wheel may include the optional LibYAML C extension",
+                },
+                {
+                    "distribution_name": "cffi",
+                    "basis": "possible native dependency if present in the resolved cryptography/PyNaCl graph",
+                },
+                {
+                    "distribution_name": "greenlet",
+                    "basis": "possible SQLAlchemy native accelerator if present in the resolved graph",
+                },
+                {
+                    "distribution_name": "all other locked distributions",
+                    "basis": "inspect every wheel; the list above is not exhaustive",
+                },
             ],
             "required_evidence": NATIVE_REVIEW_FIELDS,
             "wheel_compatibility_policy": "Compare the exact wheel filename and expanded tags with the WP2A cp312/aarch64/manylinux/glibc-2.39 policy; reject incompatible architecture, ABI, or platform tags.",
@@ -559,8 +639,12 @@ def _require_fields(value: Any, expected: set[str], code: str) -> dict[str, Any]
 
 def validate_packet(packet: Any, repository_root: str | Path | None = None) -> None:
     top = _require_fields(packet, TOP_FIELDS, "packet_fields_invalid")
-    if top["schema"] != SCHEMA or top["schema_version"] != SCHEMA_VERSION:
+    if top["schema"] != SCHEMA or top["schema_version"] not in {
+        HISTORICAL_SCHEMA_VERSION,
+        SCHEMA_VERSION,
+    }:
         raise ApprovalPacketError("packet_schema_invalid")
+    historical = top["schema_version"] == HISTORICAL_SCHEMA_VERSION
     if top["mission"] != MISSION:
         raise ApprovalPacketError("packet_mission_invalid")
     if top["decision_status"] not in {
@@ -571,7 +655,11 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
         raise ApprovalPacketError("packet_decision_status_invalid")
     definitions = _require_fields(
         top["decision_status_definitions"],
-        {"READY_FOR_OPERATOR_REVIEW", "REVIEW_CORRECTIONS_REQUIRED", "INSUFFICIENT_EVIDENCE"},
+        {
+            "READY_FOR_OPERATOR_REVIEW",
+            "REVIEW_CORRECTIONS_REQUIRED",
+            "INSUFFICIENT_EVIDENCE",
+        },
         "decision_status_definitions_invalid",
     )
     if not all(isinstance(value, str) and value for value in definitions.values()):
@@ -583,13 +671,23 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
     if packet_identity(top) != top["packet_sha256"]:
         raise ApprovalPacketError("packet_digest_mismatch")
 
-    bindings = _require_fields(top["source_bindings"], set(SOURCE_PATHS), "source_bindings_invalid")
+    bindings = _require_fields(
+        top["source_bindings"], set(SOURCE_PATHS), "source_bindings_invalid"
+    )
     for key, path in SOURCE_PATHS.items():
-        binding = _require_fields(bindings[key], {"path", "sha256"}, "source_binding_invalid")
-        if binding["path"] != path or not isinstance(binding["sha256"], str) or not re.fullmatch(
-            r"[0-9a-f]{64}", binding["sha256"]
+        binding = _require_fields(
+            bindings[key],
+            {"path", "sha256"} if historical else {"path", "identity", "sha256"},
+            "source_binding_invalid",
+        )
+        if (
+            binding["path"] != path
+            or not isinstance(binding["sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", binding["sha256"])
         ):
             raise ApprovalPacketError("source_binding_invalid:" + key)
+        if not historical and binding["identity"] != "SEMANTIC_DEPENDENCY":
+            raise ApprovalPacketError("source_binding_identity_invalid:" + key)
 
     target = _require_fields(
         top["target"],
@@ -650,9 +748,10 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
         "soabi": "cpython-312-aarch64-linux-gnu",
     }:
         raise ApprovalPacketError("target_python_invalid")
-    if target.get("python_patch_version") is not None or target.get(
-        "runtime_observation_is_not_target_authority"
-    ) is not True:
+    if (
+        target.get("python_patch_version") is not None
+        or target.get("runtime_observation_is_not_target_authority") is not True
+    ):
         raise ApprovalPacketError("target_observation_policy_invalid")
 
     review = _require_fields(
@@ -669,12 +768,15 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
     )
     direct_rows = review["direct_requirements"]
     exclusions = review["excluded_distributions"]
-    if review["direct_requirement_count"] != 18 or not isinstance(direct_rows, list) or len(direct_rows) != 18:
+    if (
+        review["direct_requirement_count"] != 18
+        or not isinstance(direct_rows, list)
+        or len(direct_rows) != 18
+    ):
         raise ApprovalPacketError("direct_requirement_count_invalid")
     direct_fields = {
         "distribution_name",
         "source_declaration",
-        "source_line",
         "source_constraints",
         "requested_extras",
         "environment_marker",
@@ -689,6 +791,8 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
         "conditional_runtime_review",
         "version_bound_disposition",
     }
+    if historical:
+        direct_fields.add("source_line")
     names: set[str] = set()
     for row in direct_rows:
         row = _require_fields(row, direct_fields, "direct_requirement_fields_invalid")
@@ -697,22 +801,32 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
             raise ApprovalPacketError("direct_requirement_duplicate")
         names.add(name)
         if row["applies_to_target"] is not True:
-            raise ApprovalPacketError("direct_requirement_target_result_invalid:" + name)
-        if row["resolution_disposition"] != "INCLUDED_UNCONDITIONALLY" and row[
-            "resolution_disposition"
-        ] != "MARKER_EVALUATED_FOR_TARGET":
+            raise ApprovalPacketError(
+                "direct_requirement_target_result_invalid:" + name
+            )
+        if (
+            row["resolution_disposition"] != "INCLUDED_UNCONDITIONALLY"
+            and row["resolution_disposition"] != "MARKER_EVALUATED_FOR_TARGET"
+        ):
             raise ApprovalPacketError("direct_requirement_disposition_invalid:" + name)
-        if not isinstance(row["worker_import_evidence_paths"], list) or not row[
-            "worker_import_evidence_paths"
-        ]:
+        if (
+            not isinstance(row["worker_import_evidence_paths"], list)
+            or not row["worker_import_evidence_paths"]
+        ):
             raise ApprovalPacketError("worker_import_evidence_missing:" + name)
         graph_evidence = row["worker_import_graph_evidence"]
-        if not isinstance(graph_evidence, list) or (not graph_evidence and name != "email-validator"):
+        if not isinstance(graph_evidence, list) or (
+            not graph_evidence and name != "email-validator"
+        ):
             raise ApprovalPacketError("worker_import_graph_evidence_missing:" + name)
         for graph_row in graph_evidence:
             _require_fields(
                 graph_row,
-                {"module", "path", "line", "deferred_to_runtime", "optional_guard"},
+                (
+                    {"module", "path", "line", "deferred_to_runtime", "optional_guard"}
+                    if historical
+                    else {"module", "deferred_to_runtime", "optional_guard"}
+                ),
                 "import_graph_evidence_fields_invalid",
             )
     if names != set(DIRECT_IMPORT_ROOTS):
@@ -724,12 +838,13 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
     exclusion_fields = {
         "distribution_name",
         "source_declaration",
-        "source_line",
         "exclusion_rationale",
         "worker_import_evidence_paths",
         "resolution_disposition",
         "replaced_by",
     }
+    if historical:
+        exclusion_fields.add("source_line")
     for row in exclusions:
         row = _require_fields(row, exclusion_fields, "exclusion_fields_invalid")
         name = row["distribution_name"]
@@ -762,7 +877,13 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
         raise ApprovalPacketError("candidate_origin_invalid")
     reviewed = _require_fields(
         origin["reviewed_origin"],
-        {"index_url", "index_host", "artifact_hosts", "review_state", "network_service_checked"},
+        {
+            "index_url",
+            "index_host",
+            "artifact_hosts",
+            "review_state",
+            "network_service_checked",
+        },
         "reviewed_origin_fields_invalid",
     )
     if (
@@ -822,7 +943,9 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
         },
         "wheel_tag_policy_invalid",
     )
-    if wheel_tags["interpreter_abi"] != ["cp312-cp312"] or wheel_tags["pure"] != ["py3-none-any"]:
+    if wheel_tags["interpreter_abi"] != ["cp312-cp312"] or wheel_tags["pure"] != [
+        "py3-none-any"
+    ]:
         raise ApprovalPacketError("wheel_tag_policy_invalid")
 
     package_contract = _require_fields(
@@ -839,7 +962,8 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
     if (
         package_contract["selection_status"] != "NOT_STARTED_NO_RESOLVED_GRAPH"
         or package_contract["selected_distributions"] != []
-        or package_contract["required_fields_for_each_selected_distribution"] != PACKAGE_REVIEW_FIELDS
+        or package_contract["required_fields_for_each_selected_distribution"]
+        != PACKAGE_REVIEW_FIELDS
     ):
         raise ApprovalPacketError("package_review_contract_invalid")
     field_semantics = _require_fields(
@@ -872,7 +996,10 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
         },
         "native_review_policy_fields_invalid",
     )
-    if native["required_evidence"] != NATIVE_REVIEW_FIELDS or native["actual_elf_closure_claim"] is not False:
+    if (
+        native["required_evidence"] != NATIVE_REVIEW_FIELDS
+        or native["actual_elf_closure_claim"] is not False
+    ):
         raise ApprovalPacketError("native_review_requirements_invalid")
     if not isinstance(native["likely_or_possible_native_candidates"], list):
         raise ApprovalPacketError("native_candidate_list_invalid")
@@ -883,7 +1010,10 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
             {"distribution_name", "basis"},
             "native_candidate_fields_invalid",
         )
-        if not isinstance(candidate["distribution_name"], str) or candidate["distribution_name"] in native_names:
+        if (
+            not isinstance(candidate["distribution_name"], str)
+            or candidate["distribution_name"] in native_names
+        ):
             raise ApprovalPacketError("native_candidate_duplicate")
         native_names.add(candidate["distribution_name"])
 
@@ -891,9 +1021,18 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
     if not isinstance(decisions, list):
         raise ApprovalPacketError("unresolved_decisions_invalid")
     decision_ids: set[str] = set()
-    decision_fields = {"id", "status", "question", "evidence", "blocks", "recommended_next_step"}
+    decision_fields = {
+        "id",
+        "status",
+        "question",
+        "evidence",
+        "blocks",
+        "recommended_next_step",
+    }
     for decision in decisions:
-        decision = _require_fields(decision, decision_fields, "unresolved_decision_fields_invalid")
+        decision = _require_fields(
+            decision, decision_fields, "unresolved_decision_fields_invalid"
+        )
         decision_id = decision["id"]
         if not isinstance(decision_id, str) or decision_id in decision_ids:
             raise ApprovalPacketError("unresolved_decision_duplicate")
@@ -919,7 +1058,13 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
 
     authorization = _require_fields(
         top["operator_authorization"],
-        {"status", "approval_id", "signed", "packet_is_authorization", "download_only_acquisition_authorized"},
+        {
+            "status",
+            "approval_id",
+            "signed",
+            "packet_is_authorization",
+            "download_only_acquisition_authorized",
+        },
         "operator_authorization_fields_invalid",
     )
     if authorization != {
@@ -933,12 +1078,20 @@ def validate_packet(packet: Any, repository_root: str | Path | None = None) -> N
 
     if repository_root is not None:
         evidence = _source_inputs(Path(repository_root))
+        if historical:
+            expected = {
+                key: sha256_bytes(evidence["raw_sources"][key]) for key in SOURCE_PATHS
+            }
+        else:
+            expected = evidence["actual_digests"]
         for key in SOURCE_PATHS:
-            if bindings[key]["sha256"] != evidence["actual_digests"][key]:
+            if bindings[key]["sha256"] != expected[key]:
                 raise ApprovalPacketError("packet_source_binding_mismatch:" + key)
 
 
-def write_packet(repository_root: str | Path, output_path: str | Path) -> dict[str, Any]:
+def write_packet(
+    repository_root: str | Path, output_path: str | Path
+) -> dict[str, Any]:
     packet = build_packet(repository_root)
     Path(output_path).write_bytes(canonical_json_bytes(packet))
     return packet

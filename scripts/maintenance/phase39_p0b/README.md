@@ -1,5 +1,35 @@
 # Phase 39 P0B maintenance tooling and release candidates
 
+## Responsibility boundary
+
+The current dependency inputs have a semantic identity. The canonical Worker
+import graph records roots, local edges, imported distribution/module facts,
+dynamic-import classification and external-command facts; source file paths
+and line numbers are diagnostic observations, not dependency identity. Direct
+requirement identity is the canonical package name, extras, constraints and
+marker, not its source line or spelling whitespace.
+
+`worker-import-graph.json`, `worker-dependency-classification.json`,
+`worker-resolution-inputs.json`, and
+`worker-metadata-resolution-config.json` are the active semantic inputs. Their
+semantic bindings still reject an actual dependency, requirement,
+classification, or policy change. The metadata resolver remains metadata-only
+and fail-closed.
+
+`runtime-resolution-approval-packet.json`,
+`worker-runtime-resolution-evidence-ledger.json`, and
+`worker-runtime-metadata-resolution.json` are retained Phase-39 historical
+evidence. Their v1 source identities and packet/ledger digests are preserved;
+ordinary current-source development does not regenerate or rewrite them. The
+v2 packet builder is an explicit future review operation and records semantic
+dependency identity. It is not runtime authorization.
+
+This boundary is intentionally separate from exact protected-release
+identity. Release manifests, signed approvals, APT/dpkg verification,
+receipt/pidfd authority, and Worker identity checks continue to bind the exact
+candidate source/package/runtime and are unaffected by the semantic input
+identity.
+
 This package carries the pidfd-bound worker refresh, protected receipt
 authority, Gate A verifier, and release checks. Source in this shared checkout
 is not a root execution boundary.

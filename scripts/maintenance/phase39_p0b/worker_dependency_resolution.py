@@ -105,10 +105,10 @@ class ImportSite:
     deferred_to_runtime: bool
 
     def as_dict(self) -> dict[str, Any]:
+        """Return semantic import facts, excluding incidental source locations."""
+
         return {
             "module": self.module,
-            "path": self.path,
-            "line": self.line,
             "optional_guard": self.optional_guard,
             "deferred_to_runtime": self.deferred_to_runtime,
         }
@@ -127,11 +127,8 @@ class DynamicImportSite:
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "path": self.path,
-            "line": self.line,
-            "expression": self.expression,
-            "static_targets": list(self.static_targets),
             "classification": self.classification,
+            "static_targets": list(self.static_targets),
         }
 
 
@@ -144,8 +141,6 @@ class ExternalCommandSite:
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "path": self.path,
-            "line": self.line,
             "call": self.call,
             "literal_executable": self.literal_executable,
         }
@@ -180,7 +175,9 @@ class ImportGraph:
                 for key in sorted(self.third_party_imports)
             },
             "standard_library_imports": {
-                key: sorted({site.path for site in self.standard_library_imports[key]})
+                key: sorted(
+                    {site.module for site in self.standard_library_imports[key]}
+                )
                 for key in sorted(self.standard_library_imports)
             },
             "dynamic_imports": [site.as_dict() for site in self.dynamic_imports],
@@ -211,6 +208,79 @@ def source_digest(source: bytes) -> str:
     if not isinstance(source, bytes):
         raise WorkerDependencyInventoryError("source_bytes_required")
     return hashlib.sha256(source).hexdigest()
+
+
+def semantic_digest_for_requirements(source: bytes) -> str:
+    """Hash dependency declarations, not their incidental line formatting."""
+
+    declarations = parse_requirement_source(source)
+    semantic = [
+        {
+            "name": row["name"],
+            "extras": sorted(row["extras"]),
+            "constraints": re.sub(r"\s+", "", row["constraints"]),
+            "marker": row["marker"].strip() if row["marker"] else None,
+        }
+        for row in declarations
+    ]
+    semantic.sort(
+        key=lambda row: (
+            row["name"],
+            tuple(row["extras"]),
+            row["constraints"],
+            row["marker"] or "",
+        )
+    )
+    return source_digest(canonical_json_bytes(semantic))
+
+
+_SEMANTIC_IGNORED_KEYS = {
+    "line",
+    "source_line",
+    "original_declaration",
+    "evidence_source",
+    "sha256",
+    "semantic_sha256",
+    "packet_sha256",
+    "ledger_sha256",
+    "manifest_sha256",
+}
+
+
+def semantic_json_value(value: Any) -> Any:
+    """Remove derived hashes and source-location evidence from JSON identity."""
+
+    if isinstance(value, dict):
+        return {
+            key: semantic_json_value(item)
+            for key, item in value.items()
+            if key not in _SEMANTIC_IGNORED_KEYS
+        }
+    if isinstance(value, list):
+        return [semantic_json_value(item) for item in value]
+    return value
+
+
+def semantic_digest_for_json(source: bytes) -> str:
+    """Hash the canonical semantic content of a JSON evidence document."""
+
+    try:
+        value = json.loads(source)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WorkerDependencyInventoryError("semantic_json_invalid") from exc
+    return source_digest(canonical_json_bytes(semantic_json_value(value)))
+
+
+def semantic_digest_for_path(project_root: Path, relative_path: str) -> str:
+    """Resolve the identity appropriate to a current dependency input."""
+
+    path = Path(project_root) / relative_path
+    raw = path.read_bytes()
+    if path.suffix == ".json":
+        return semantic_digest_for_json(raw)
+    if path.name == "requirements.txt" or path.suffix == ".in":
+        return semantic_digest_for_requirements(raw)
+    return source_digest(raw)
 
 
 def _module_file(project_root: Path, module: str) -> Path | None:
@@ -271,15 +341,23 @@ def discover_worker_roots(project_root: Path) -> WorkerRoots:
         ):
             constructors.add(node.name)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in constructors:
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in constructors
+        ):
             for keyword in node.keywords:
                 if keyword.arg != "include":
                     continue
                 if not isinstance(keyword.value, (ast.List, ast.Tuple)):
                     raise WorkerDependencyInventoryError("celery_include_not_static")
                 for item in keyword.value.elts:
-                    if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
-                        raise WorkerDependencyInventoryError("celery_include_not_static")
+                    if not isinstance(item, ast.Constant) or not isinstance(
+                        item.value, str
+                    ):
+                        raise WorkerDependencyInventoryError(
+                            "celery_include_not_static"
+                        )
                     explicit.append(item.value)
         if (
             isinstance(node, ast.Call)
@@ -287,12 +365,22 @@ def discover_worker_roots(project_root: Path) -> WorkerRoots:
             and node.func.attr == "autodiscover_tasks"
         ):
             if not node.args:
-                raise WorkerDependencyInventoryError("celery_autodiscovery_target_missing")
+                raise WorkerDependencyInventoryError(
+                    "celery_autodiscovery_target_missing"
+                )
             packages = node.args[0]
-            values = packages.elts if isinstance(packages, (ast.List, ast.Tuple)) else [packages]
+            values = (
+                packages.elts
+                if isinstance(packages, (ast.List, ast.Tuple))
+                else [packages]
+            )
             for item in values:
-                if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
-                    raise WorkerDependencyInventoryError("celery_autodiscovery_not_static")
+                if not isinstance(item, ast.Constant) or not isinstance(
+                    item.value, str
+                ):
+                    raise WorkerDependencyInventoryError(
+                        "celery_autodiscovery_not_static"
+                    )
                 candidates.append(f"{item.value}.tasks")
 
     if not explicit:
@@ -326,7 +414,10 @@ def _optional_import(node: ast.AST, parents: Mapping[ast.AST, ast.AST]) -> bool:
                 if handler.type is None:
                     return True
                 names = ast.unparse(handler.type).split(".")
-                if any(name in {"ImportError", "ModuleNotFoundError", "Exception"} for name in names):
+                if any(
+                    name in {"ImportError", "ModuleNotFoundError", "Exception"}
+                    for name in names
+                ):
                     return True
     return False
 
@@ -367,14 +458,18 @@ def _literal_string_constants(tree: ast.AST) -> dict[str, Any]:
     return constants
 
 
-def _dynamic_targets(argument: ast.AST, constants: Mapping[str, Any]) -> tuple[str, ...]:
+def _dynamic_targets(
+    argument: ast.AST, constants: Mapping[str, Any]
+) -> tuple[str, ...]:
     if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
         return (argument.value,)
     if isinstance(argument, ast.Name):
         value = constants.get(argument.id)
         if isinstance(value, str):
             return (value,)
-        if isinstance(value, (tuple, list)) and all(isinstance(item, str) for item in value):
+        if isinstance(value, (tuple, list)) and all(
+            isinstance(item, str) for item in value
+        ):
             return tuple(value)
     return ()
 
@@ -399,7 +494,9 @@ def _function_loop_targets(
 
     positional = [*function.args.posonlyargs, *function.args.args]
     defaults: dict[str, Any] = {}
-    for parameter, default in zip(positional[-len(function.args.defaults):], function.args.defaults):
+    for parameter, default in zip(
+        positional[-len(function.args.defaults) :], function.args.defaults
+    ):
         defaults[parameter.arg] = _dynamic_targets(default, constants)
     for parameter, default in zip(function.args.kwonlyargs, function.args.kw_defaults):
         if default is not None:
@@ -429,7 +526,9 @@ def _import_sites_for_file(
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, SyntaxError, UnicodeError) as exc:
-        raise WorkerDependencyInventoryError(f"worker_source_parse_failed:{path}") from exc
+        raise WorkerDependencyInventoryError(
+            f"worker_source_parse_failed:{path}"
+        ) from exc
     parents = _parents(tree)
     constants = _literal_string_constants(tree)
     subprocess_modules = {"subprocess", "asyncio", "shutil", "os"}
@@ -440,11 +539,16 @@ def _import_sites_for_file(
             for alias in import_node.names:
                 if alias.name in subprocess_modules:
                     module_aliases[alias.asname or alias.name] = alias.name
-        elif isinstance(import_node, ast.ImportFrom) and import_node.module in subprocess_modules:
-            imported_process_functions.update({
-                alias.asname or alias.name: import_node.module
-                for alias in import_node.names
-            })
+        elif (
+            isinstance(import_node, ast.ImportFrom)
+            and import_node.module in subprocess_modules
+        ):
+            imported_process_functions.update(
+                {
+                    alias.asname or alias.name: import_node.module
+                    for alias in import_node.names
+                }
+            )
 
     def record_import(imported: str, line: int, node: ast.AST) -> None:
         if not imported:
@@ -490,9 +594,9 @@ def _import_sites_for_file(
         elif isinstance(node, ast.Call):
             func = node.func
             call_name = (
-                func.attr if isinstance(func, ast.Attribute)
-                else func.id if isinstance(func, ast.Name)
-                else ""
+                func.attr
+                if isinstance(func, ast.Attribute)
+                else func.id if isinstance(func, ast.Name) else ""
             )
             dotted = ast.unparse(func)
             if (
@@ -521,34 +625,50 @@ def _import_sites_for_file(
                     if _module_file(project_root, target):
                         local_edges.add(target)
             process_owner = (
-                ast.unparse(func.value)
-                if isinstance(func, ast.Attribute)
-                else None
+                ast.unparse(func.value) if isinstance(func, ast.Attribute) else None
             )
             owner_module = module_aliases.get(process_owner or "")
             imported_module = imported_process_functions.get(call_name)
             is_external_process_call = (
-                owner_module == "shutil" and call_name == "which"
-                or owner_module == "subprocess" and call_name in {
-                    "Popen", "run", "call", "check_call", "check_output"
-                }
-                or owner_module == "asyncio" and call_name == "create_subprocess_exec"
-                or owner_module == "os" and call_name in {"execv", "execve"}
-                or isinstance(func, ast.Name) and (
-                    imported_module == "shutil" and call_name == "which"
-                    or imported_module == "subprocess" and call_name in {
-                        "Popen", "run", "call", "check_call", "check_output"
-                    }
-                    or imported_module == "asyncio" and call_name == "create_subprocess_exec"
-                    or imported_module == "os" and call_name in {"execv", "execve"}
+                owner_module == "shutil"
+                and call_name == "which"
+                or owner_module == "subprocess"
+                and call_name in {"Popen", "run", "call", "check_call", "check_output"}
+                or owner_module == "asyncio"
+                and call_name == "create_subprocess_exec"
+                or owner_module == "os"
+                and call_name in {"execv", "execve"}
+                or isinstance(func, ast.Name)
+                and (
+                    imported_module == "shutil"
+                    and call_name == "which"
+                    or imported_module == "subprocess"
+                    and call_name
+                    in {"Popen", "run", "call", "check_call", "check_output"}
+                    or imported_module == "asyncio"
+                    and call_name == "create_subprocess_exec"
+                    or imported_module == "os"
+                    and call_name in {"execv", "execve"}
                 )
             )
             if is_external_process_call and node.args:
                 first_arg = node.args[0]
-                literal = first_arg.value if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str) else None
+                literal = (
+                    first_arg.value
+                    if isinstance(first_arg, ast.Constant)
+                    and isinstance(first_arg.value, str)
+                    else None
+                )
                 if call_name == "which" and literal is not None:
                     executable = literal
-                elif call_name in {"Popen", "run", "call", "check_call", "check_output", "create_subprocess_exec"}:
+                elif call_name in {
+                    "Popen",
+                    "run",
+                    "call",
+                    "check_call",
+                    "check_output",
+                    "create_subprocess_exec",
+                }:
                     executable = literal
                 else:
                     executable = None
@@ -582,13 +702,21 @@ def build_import_graph(project_root: Path) -> ImportGraph:
         path = _module_file(project_root, module)
         if path is None:
             if module in roots.explicit_task_modules:
-                raise WorkerDependencyInventoryError(f"celery_included_module_missing:{module}")
+                raise WorkerDependencyInventoryError(
+                    f"celery_included_module_missing:{module}"
+                )
             continue
         seen.add(module)
         found: set[str] = set()
         _import_sites_for_file(
-            project_root, path, module, found, third_party, standard_library,
-            dynamic_imports, commands,
+            project_root,
+            path,
+            module,
+            found,
+            third_party,
+            standard_library,
+            dynamic_imports,
+            commands,
         )
         ordered = tuple(sorted(found))
         edges[module] = ordered
@@ -599,15 +727,22 @@ def build_import_graph(project_root: Path) -> ImportGraph:
         local_modules=tuple(sorted(seen)),
         local_edges=edges,
         third_party_imports={
-            name: tuple(sorted(sites, key=lambda item: (item.path, item.line, item.module)))
+            name: tuple(
+                sorted(sites, key=lambda item: (item.path, item.line, item.module))
+            )
             for name, sites in third_party.items()
         },
         standard_library_imports={
-            name: tuple(sorted(sites, key=lambda item: (item.path, item.line, item.module)))
+            name: tuple(
+                sorted(sites, key=lambda item: (item.path, item.line, item.module))
+            )
             for name, sites in standard_library.items()
         },
         dynamic_imports=tuple(
-            sorted(dynamic_imports, key=lambda item: (item.path, item.line, item.expression))
+            sorted(
+                dynamic_imports,
+                key=lambda item: (item.path, item.line, item.expression),
+            )
         ),
         external_commands=tuple(
             sorted(commands, key=lambda item: (item.path, item.line, item.call))
@@ -663,7 +798,9 @@ def parse_requirement_source(source: bytes) -> tuple[dict[str, Any], ...]:
         seen.add(name)
         constraints = match.group("constraints").strip()
         if "@" in constraints or constraints.startswith(("git+", "http:", "https:")):
-            raise WorkerDependencyInventoryError(f"requirements_url_forbidden:{line_number}")
+            raise WorkerDependencyInventoryError(
+                f"requirements_url_forbidden:{line_number}"
+            )
         extras = tuple(
             sorted(
                 re.sub(r"[-_.]+", "-", extra.strip()).lower()
@@ -712,4 +849,3 @@ def target_document() -> dict[str, Any]:
         "python_patch_version": None,
         "runtime_observation_is_not_target_authority": True,
     }
-

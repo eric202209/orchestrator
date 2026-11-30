@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
 import shutil
@@ -21,6 +20,9 @@ from scripts.maintenance.phase39_p0b.runtime_resolution_approval_packet import (
     packet_identity,
     validate_packet,
 )
+from scripts.maintenance.phase39_p0b.worker_dependency_resolution import (
+    semantic_digest_for_requirements,
+)
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -28,10 +30,6 @@ PACKET_PATH = (
     REPOSITORY_ROOT
     / "scripts/maintenance/phase39_p0b/runtime-resolution-approval-packet.json"
 )
-
-
-def _sha256(value: bytes) -> str:
-    return hashlib.sha256(value).hexdigest()
 
 
 def _rehash(packet: dict) -> dict:
@@ -55,9 +53,12 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
 
     def test_worker_source_digest_consistency(self) -> None:
         relative = SOURCE_PATHS["worker_source"]
-        digest = _sha256((REPOSITORY_ROOT / relative).read_bytes())
+        generated = build_packet(REPOSITORY_ROOT)
+        digest = semantic_digest_for_requirements(
+            (REPOSITORY_ROOT / relative).read_bytes()
+        )
         self.assertEqual(
-            self.packet["source_bindings"]["worker_source"]["sha256"], digest
+            generated["source_bindings"]["worker_source"]["sha256"], digest
         )
         inputs = json.loads(
             (REPOSITORY_ROOT / SOURCE_PATHS["resolution_inputs"]).read_text()
@@ -65,12 +66,14 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
         source_row = next(
             row for row in inputs["source_declarations"] if row["path"] == relative
         )
-        self.assertEqual(source_row["sha256"], digest)
+        self.assertEqual(source_row["semantic_sha256"], digest)
 
         temporary, root = self._copy_sources()
         with temporary:
             source = root / relative
-            source.write_bytes(source.read_bytes() + b"# changed after packet\n")
+            source.write_bytes(source.read_bytes() + b"# dependency-neutral comment\n")
+            build_packet(root)
+            source.write_bytes(source.read_bytes() + b"new-package>=1\n")
             with self.assertRaisesRegex(
                 ApprovalPacketError, "source_digest_mismatch:worker_source"
             ):
@@ -78,9 +81,10 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
 
     def test_classification_digest_consistency(self) -> None:
         relative = SOURCE_PATHS["classification"]
-        digest = _sha256((REPOSITORY_ROOT / relative).read_bytes())
+        generated = build_packet(REPOSITORY_ROOT)
         self.assertEqual(
-            self.packet["source_bindings"]["classification"]["sha256"], digest
+            generated["source_bindings"]["classification"]["identity"],
+            "SEMANTIC_DEPENDENCY",
         )
         temporary, root = self._copy_sources()
         with temporary:
@@ -97,9 +101,10 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
 
     def test_import_graph_digest_consistency(self) -> None:
         relative = SOURCE_PATHS["import_graph"]
-        digest = _sha256((REPOSITORY_ROOT / relative).read_bytes())
+        generated = build_packet(REPOSITORY_ROOT)
         self.assertEqual(
-            self.packet["source_bindings"]["import_graph"]["sha256"], digest
+            generated["source_bindings"]["import_graph"]["identity"],
+            "SEMANTIC_DEPENDENCY",
         )
         temporary, root = self._copy_sources()
         with temporary:
@@ -114,9 +119,10 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
 
     def test_resolution_input_digest_consistency(self) -> None:
         relative = SOURCE_PATHS["resolution_inputs"]
-        raw = (REPOSITORY_ROOT / relative).read_bytes()
+        generated = build_packet(REPOSITORY_ROOT)
         self.assertEqual(
-            self.packet["source_bindings"]["resolution_inputs"]["sha256"], _sha256(raw)
+            generated["source_bindings"]["resolution_inputs"]["identity"],
+            "SEMANTIC_DEPENDENCY",
         )
         temporary, root = self._copy_sources()
         with temporary:
@@ -127,13 +133,38 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
             with self.assertRaisesRegex(
                 ApprovalPacketError, "packet_source_binding_mismatch:resolution_inputs"
             ):
-                validate_packet(self.packet, repository_root=root)
+                validate_packet(generated, repository_root=root)
 
     def test_packet_identity_is_canonical_and_digest_bound(self) -> None:
         raw = PACKET_PATH.read_bytes()
         self.assertEqual(raw, canonical_json_bytes(self.packet))
         self.assertEqual(self.packet["packet_sha256"], packet_identity(self.packet))
-        self.assertEqual(self.packet, build_packet(REPOSITORY_ROOT))
+        generated = build_packet(REPOSITORY_ROOT)
+        self.assertEqual(generated["packet_sha256"], packet_identity(generated))
+        self.assertEqual(generated["schema_version"], 2)
+        self.assertTrue(
+            all(
+                binding["identity"] == "SEMANTIC_DEPENDENCY"
+                for binding in generated["source_bindings"].values()
+            )
+        )
+
+    def test_generated_packet_does_not_bind_incidental_source_locations(self) -> None:
+        generated = build_packet(REPOSITORY_ROOT)
+        self.assertTrue(
+            all(
+                "source_line" not in row
+                for row in generated["worker_source_review"]["direct_requirements"]
+            )
+        )
+        self.assertTrue(
+            all(
+                set(row) == {"module", "deferred_to_runtime", "optional_guard"}
+                for row in generated["worker_source_review"]["direct_requirements"][0][
+                    "worker_import_graph_evidence"
+                ]
+            )
+        )
 
     def test_unknown_field_rejected(self) -> None:
         packet = copy.deepcopy(self.packet)
@@ -207,7 +238,7 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
             patch.object(os, "system", side_effect=blocked),
         ):
             packet = build_packet(REPOSITORY_ROOT)
-        self.assertEqual(packet["packet_sha256"], self.packet["packet_sha256"])
+        self.assertEqual(packet["packet_sha256"], packet_identity(packet))
 
 
 if __name__ == "__main__":

@@ -27,6 +27,10 @@ from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
+from scripts.maintenance.phase39_p0b.worker_dependency_resolution import (
+    semantic_digest_for_path,
+)
+
 
 SCHEMA = "phase39-p0b-worker-runtime-metadata-resolution"
 SCHEMA_VERSION = 1
@@ -55,11 +59,17 @@ class MetadataUnavailable(MetadataResolutionError):
 
 def canonical_json_bytes(value: Any) -> bytes:
     return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
 
 
-def canonical_digest(value: Mapping[str, Any], digest_field: str = "manifest_sha256") -> str:
+def canonical_digest(
+    value: Mapping[str, Any], digest_field: str = "manifest_sha256"
+) -> str:
     body = dict(value)
     body.pop(digest_field, None)
     return hashlib.sha256(canonical_json_bytes(body)).hexdigest()
@@ -70,7 +80,9 @@ def normalized_name(value: str) -> str:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return (
+        datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    )
 
 
 def _strict_json(raw: bytes) -> Any:
@@ -126,10 +138,13 @@ class BoundedPyPIMetadataClient:
             raise MetadataResolutionError("unauthorized_metadata_url")
         if target.startswith("//") or "\\" in target or "?" in target or "#" in target:
             raise MetadataResolutionError("unauthorized_metadata_url")
-        if re.fullmatch(
-            r"/pypi/[a-z0-9]+(?:-[a-z0-9]+)*(?:/[A-Za-z0-9][A-Za-z0-9.!+_-]*)?/json",
-            target,
-        ) is None:
+        if (
+            re.fullmatch(
+                r"/pypi/[a-z0-9]+(?:-[a-z0-9]+)*(?:/[A-Za-z0-9][A-Za-z0-9.!+_-]*)?/json",
+                target,
+            )
+            is None
+        ):
             raise MetadataResolutionError("artifact_or_unapproved_endpoint_rejected")
 
     def fetch_json(
@@ -204,7 +219,12 @@ class BoundedPyPIMetadataClient:
         self.evidence.append(evidence)
         if status is not None and 300 <= status < 400:
             self.redirect_attempts.append(
-                {"url": evidence["url"], "status": status, "location": location, "followed": False}
+                {
+                    "url": evidence["url"],
+                    "status": status,
+                    "location": location,
+                    "followed": False,
+                }
             )
         if error is not None or payload is None:
             raise MetadataUnavailable(error or "metadata_unavailable")
@@ -241,7 +261,13 @@ def target_wheel_tags(filename: str, target: Mapping[str, Any]) -> list[str]:
         if python_tag == "cp312" and abi_tag == "cp312":
             compatible.append(value)
         elif abi_tag == "abi3" and python_tag in {
-            "cp36", "cp37", "cp38", "cp39", "cp310", "cp311", "cp312"
+            "cp36",
+            "cp37",
+            "cp38",
+            "cp39",
+            "cp310",
+            "cp311",
+            "cp312",
         }:
             compatible.append(value)
     return sorted(set(compatible))
@@ -275,7 +301,13 @@ def _wp2a_tag_supported(tag: str) -> bool:
     if python_tag == "cp312" and abi_tag == "cp312":
         return True
     return abi_tag == "abi3" and python_tag in {
-        "cp36", "cp37", "cp38", "cp39", "cp310", "cp311", "cp312"
+        "cp36",
+        "cp37",
+        "cp38",
+        "cp39",
+        "cp310",
+        "cp311",
+        "cp312",
     }
 
 
@@ -310,10 +342,18 @@ def _requires_python_accepts(specifier: str | None, python_full_version: str) ->
 def _marker_vars(marker: str) -> set[str]:
     without_literals = MARKER_STRING_RE.sub(" ", marker)
     known = {
-        "implementation_name", "implementation_version", "os_name",
-        "platform_machine", "platform_python_implementation", "platform_release",
-        "platform_system", "platform_version", "python_full_version",
-        "python_version", "sys_platform", "extra",
+        "implementation_name",
+        "implementation_version",
+        "os_name",
+        "platform_machine",
+        "platform_python_implementation",
+        "platform_release",
+        "platform_system",
+        "platform_version",
+        "python_full_version",
+        "python_version",
+        "sys_platform",
+        "extra",
     }
     return {
         word.lower()
@@ -343,7 +383,9 @@ def evaluate_requirement_marker(
         marker_environment = dict(environment)
         marker_environment["extra"] = extra
         try:
-            matched = parsed.evaluate(environment=marker_environment, context="metadata")
+            matched = parsed.evaluate(
+                environment=marker_environment, context="metadata"
+            )
         except Exception as exc:
             raise MetadataResolutionError("target_marker_evaluation_failed") from exc
         evaluations.append({"extra": extra, "result": bool(matched)})
@@ -449,9 +491,16 @@ class MetadataOnlyResolver:
         metadata_projection = {
             key: metadata_info.get(key)
             for key in (
-                "name", "version", "metadata_version", "requires_python",
-                "requires_dist", "provides_extra", "license", "license_expression",
-                "license_files", "classifiers",
+                "name",
+                "version",
+                "metadata_version",
+                "requires_python",
+                "requires_dist",
+                "provides_extra",
+                "license",
+                "license_expression",
+                "license_files",
+                "classifiers",
             )
         }
         result = {
@@ -491,7 +540,9 @@ class MetadataOnlyResolver:
                 counts["incompatible_wheels"] += 1
                 continue
             try:
-                wheel_name, wheel_version, _build, _tags = parse_wheel_filename(filename)
+                wheel_name, wheel_version, _build, _tags = parse_wheel_filename(
+                    filename
+                )
             except (InvalidVersion, ValueError):
                 counts["incompatible_wheels"] += 1
                 continue
@@ -523,18 +574,24 @@ class MetadataOnlyResolver:
             ):
                 counts["requires_python_rejected_wheels"] += 1
                 continue
-            wheels.append(CandidateWheel(
-                filename=filename,
-                sha256=digest,
-                tags=tuple(compatible),
-                upload_time=item.get("upload_time_iso_8601") or item.get("upload_time"),
-                requires_python=requires_python,
-                yanked=False,
-                yanked_reason=None,
-            ))
-        return sorted(
-            wheels, key=lambda wheel: _wheel_rank(wheel.filename, list(wheel.tags))
-        ), counts
+            wheels.append(
+                CandidateWheel(
+                    filename=filename,
+                    sha256=digest,
+                    tags=tuple(compatible),
+                    upload_time=item.get("upload_time_iso_8601")
+                    or item.get("upload_time"),
+                    requires_python=requires_python,
+                    yanked=False,
+                    yanked_reason=None,
+                )
+            )
+        return (
+            sorted(
+                wheels, key=lambda wheel: _wheel_rank(wheel.filename, list(wheel.tags))
+            ),
+            counts,
+        )
 
     def _candidate_versions(
         self, name: str, specifiers: list[str], override: str | None
@@ -561,19 +618,22 @@ class MetadataOnlyResolver:
         except ValueError as exc:
             raise MetadataResolutionError("candidate_specifier_invalid") from exc
         accepted = [
-            version for version in all_versions
+            version
+            for version in all_versions
             if all(s.contains(version, prereleases=True) for s in specifier_sets)
         ]
         stable = sorted(
             (
-                version for version in accepted
+                version
+                for version in accepted
                 if not version.is_prerelease and not version.is_devrelease
             ),
             reverse=True,
         )
         prereleases = sorted(
             (
-                version for version in accepted
+                version
+                for version in accepted
                 if version.is_prerelease or version.is_devrelease
             ),
             reverse=True,
@@ -612,13 +672,19 @@ class MetadataOnlyResolver:
                             "reason": (
                                 "NO_COMPATIBLE_TARGET_WHEEL"
                                 if wheel_counts["target_tag_compatible_wheels"] == 0
-                                else "REQUIRES_PYTHON_REJECTED"
-                                if wheel_counts["requires_python_rejected_wheels"]
-                                else "MISSING_INDEX_ARTIFACT_HASH"
-                                if wheel_counts["invalid_hash_wheels"]
-                                else "YANKED_CANDIDATE_REJECTED"
-                                if wheel_counts["yanked_files"]
-                                else "CANDIDATE_REJECTED_BY_METADATA_POLICY"
+                                else (
+                                    "REQUIRES_PYTHON_REJECTED"
+                                    if wheel_counts["requires_python_rejected_wheels"]
+                                    else (
+                                        "MISSING_INDEX_ARTIFACT_HASH"
+                                        if wheel_counts["invalid_hash_wheels"]
+                                        else (
+                                            "YANKED_CANDIDATE_REJECTED"
+                                            if wheel_counts["yanked_files"]
+                                            else "CANDIDATE_REJECTED_BY_METADATA_POLICY"
+                                        )
+                                    )
+                                )
                             ),
                             "file_rejection_counts": wheel_counts,
                         }
@@ -665,7 +731,9 @@ class MetadataOnlyResolver:
 
     def _derive(
         self, selected: Mapping[str, Any]
-    ) -> tuple[dict[str, list[tuple[str, str]]], dict[str, set[str]], list[dict[str, Any]]]:
+    ) -> tuple[
+        dict[str, list[tuple[str, str]]], dict[str, set[str]], list[dict[str, Any]]
+    ]:
         requested_extras: dict[str, set[str]] = {}
         for name, direct in self._direct.items():
             requested_extras.setdefault(name, set()).update(direct.extras)
@@ -682,7 +750,9 @@ class MetadataOnlyResolver:
                         raise MetadataUnavailable("requires_dist_invalid") from exc
                     if requirement.url is not None:
                         raise MetadataUnavailable("requires_dist_direct_url_forbidden")
-                    marker_text = str(requirement.marker) if requirement.marker else None
+                    marker_text = (
+                        str(requirement.marker) if requirement.marker else None
+                    )
                     active, _decisions = evaluate_requirement_marker(
                         marker_text, self.marker_environment, extras_for_marker
                     )
@@ -725,7 +795,9 @@ class MetadataOnlyResolver:
                     "requirement": raw,
                     "child": child,
                     "specifier": str(requirement.specifier),
-                    "extras": sorted(normalized_name(item) for item in requirement.extras),
+                    "extras": sorted(
+                        normalized_name(item) for item in requirement.extras
+                    ),
                     "marker": marker_text,
                     "marker_evaluations": decisions,
                     "active": active,
@@ -738,7 +810,9 @@ class MetadataOnlyResolver:
         return constraints, requested_extras, evaluations
 
     def _selected_conflict(
-        self, selected: Mapping[str, Any], constraints: Mapping[str, list[tuple[str, str]]]
+        self,
+        selected: Mapping[str, Any],
+        constraints: Mapping[str, list[tuple[str, str]]],
     ) -> str | None:
         for name in sorted(selected):
             version = selected[name][0]
@@ -794,7 +868,9 @@ class MetadataOnlyResolver:
         matching_wheels = []
         for wheel in wheels:
             version_file = files.get(wheel.filename)
-            digests = version_file.get("digests") if isinstance(version_file, dict) else None
+            digests = (
+                version_file.get("digests") if isinstance(version_file, dict) else None
+            )
             if (
                 version_file is None
                 or not isinstance(digests, dict)
@@ -849,12 +925,14 @@ class MetadataOnlyResolver:
             return None, f"{name}:METADATA_UNAVAILABLE:{exc}"
         if not candidates:
             if self.request_limit_hit:
-                return None, f"{name}:METADATA_UNAVAILABLE:metadata_request_bound_exceeded"
+                return (
+                    None,
+                    f"{name}:METADATA_UNAVAILABLE:metadata_request_bound_exceeded",
+                )
             if counts.get("versions_satisfying_constraints", 0) == 0:
                 return None, f"{name}:RESOLUTION_CONFLICT"
-            if (
-                counts.get("versions_without_compatible_wheel", 0)
-                == counts.get("versions_satisfying_constraints", 0)
+            if counts.get("versions_without_compatible_wheel", 0) == counts.get(
+                "versions_satisfying_constraints", 0
             ):
                 return None, f"{name}:NO_COMPATIBLE_TARGET_WHEEL"
             if counts.get("versions_rejected_by_requires_python", 0):
@@ -863,13 +941,22 @@ class MetadataOnlyResolver:
                 return None, f"{name}:RESOLUTION_CONFLICT:yanked_only"
             return None, f"{name}:METADATA_UNAVAILABLE"
         branches: list[str] = []
-        for _version, version_text, wheels, project_payload, project_provenance in candidates:
+        for (
+            _version,
+            version_text,
+            wheels,
+            project_payload,
+            project_provenance,
+        ) in candidates:
             candidate = self._bind_candidate(
                 name, version_text, wheels, project_payload, project_provenance
             )
             if candidate is None:
                 if self.request_limit_hit:
-                    return None, f"{name}:METADATA_UNAVAILABLE:metadata_request_bound_exceeded"
+                    return (
+                        None,
+                        f"{name}:METADATA_UNAVAILABLE:metadata_request_bound_exceeded",
+                    )
                 continue
             trial = dict(selected)
             trial[name] = candidate
@@ -912,11 +999,15 @@ class MetadataOnlyResolver:
         packages: list[dict[str, Any]] = []
         package_map: dict[str, dict[str, Any]] = {}
         for name in sorted(selected):
-            _version, version_text, chosen_wheel, metadata, project_provenance = selected[name]
+            _version, version_text, chosen_wheel, metadata, project_provenance = (
+                selected[name]
+            )
             info = metadata["info"]
             version_file = next(
-                item for item in metadata["version_files"]
-                if isinstance(item, dict) and item.get("filename") == chosen_wheel.filename
+                item
+                for item in metadata["version_files"]
+                if isinstance(item, dict)
+                and item.get("filename") == chosen_wheel.filename
             )
             artifact_record = {
                 "filename": version_file.get("filename"),
@@ -940,8 +1031,12 @@ class MetadataOnlyResolver:
                 "version": version_text,
                 "requires_python": info.get("requires_python"),
                 "requires_dist": list(metadata["requires_dist"]),
-                "requires_dist_metadata_value": metadata["requires_dist_metadata_value"],
-                "requires_dist_interpretation": metadata["requires_dist_interpretation"],
+                "requires_dist_metadata_value": metadata[
+                    "requires_dist_metadata_value"
+                ],
+                "requires_dist_interpretation": metadata[
+                    "requires_dist_interpretation"
+                ],
                 "provides_extra": sorted(info.get("provides_extra") or []),
                 "requested_extras": sorted(requested_extras.get(name, set())),
                 "license_metadata": {
@@ -949,7 +1044,8 @@ class MetadataOnlyResolver:
                     "license_expression": info.get("license_expression"),
                     "license_files": info.get("license_files"),
                     "classifiers": [
-                        item for item in (info.get("classifiers") or [])
+                        item
+                        for item in (info.get("classifiers") or [])
                         if str(item).startswith("License ::")
                     ],
                     "review_status": "LICENSE_REVIEW_NOT_COMPLETE",
@@ -958,9 +1054,15 @@ class MetadataOnlyResolver:
                     "metadata_version": info.get("metadata_version"),
                     "identity_sha256": metadata["metadata_identity_sha256"],
                     "endpoint": metadata["metadata_provenance"]["url"],
-                    "response_status": metadata["metadata_provenance"]["response_status"],
-                    "retrieved_at_utc": metadata["metadata_provenance"]["retrieved_at_utc"],
-                    "response_sha256": metadata["metadata_provenance"]["response_sha256"],
+                    "response_status": metadata["metadata_provenance"][
+                        "response_status"
+                    ],
+                    "retrieved_at_utc": metadata["metadata_provenance"][
+                        "retrieved_at_utc"
+                    ],
+                    "response_sha256": metadata["metadata_provenance"][
+                        "response_sha256"
+                    ],
                 },
                 "project_listing": {
                     "endpoint": project_provenance["url"],
@@ -978,7 +1080,8 @@ class MetadataOnlyResolver:
                     "filename_tags_accepted_by_wp2a_runtime_lock_contract": all(
                         _wp2a_tag_supported(str(tag)) for tag in filename_tags
                     ),
-                    "upload_time": version_file.get("upload_time_iso_8601") or version_file.get("upload_time"),
+                    "upload_time": version_file.get("upload_time_iso_8601")
+                    or version_file.get("upload_time"),
                     "requires_python": version_file.get("requires_python"),
                     "yanked": bool(version_file.get("yanked", False)),
                     "artifact_url_requested": False,
@@ -990,9 +1093,13 @@ class MetadataOnlyResolver:
                         canonical_json_bytes(artifact_record)
                     ).hexdigest(),
                     "project_listing_endpoint": project_provenance["url"],
-                    "project_listing_response_sha256": project_provenance["response_sha256"],
+                    "project_listing_response_sha256": project_provenance[
+                        "response_sha256"
+                    ],
                     "version_metadata_endpoint": metadata["metadata_provenance"]["url"],
-                    "version_metadata_response_sha256": metadata["metadata_provenance"]["response_sha256"],
+                    "version_metadata_response_sha256": metadata["metadata_provenance"][
+                        "response_sha256"
+                    ],
                     "sha256_agrees_across_index_records": (
                         artifact_record["sha256"] == chosen_wheel.sha256
                     ),
@@ -1000,7 +1107,9 @@ class MetadataOnlyResolver:
                 "effective_constraints": sorted(
                     {item[0] for item in constraints.get(name, []) if item[0]}
                 ),
-                "candidate_role": "DIRECT_AND_TRANSITIVE" if name in self._direct else "TRANSITIVE",
+                "candidate_role": (
+                    "DIRECT_AND_TRANSITIVE" if name in self._direct else "TRANSITIVE"
+                ),
             }
             packages.append(record)
             package_map[name] = record
@@ -1051,41 +1160,49 @@ def load_authoritative_inputs(
     inputs_path = p0b / "worker-resolution-inputs.json"
     requirements_path = p0b / "worker-requirements.in"
     inputs = json.loads(inputs_path.read_text(encoding="utf-8"))
-    source_bindings = config.get("source_bindings")
+    source_bindings = config.get("semantic_source_bindings")
     if not isinstance(source_bindings, dict):
-        raise MetadataResolutionError("source_bindings_missing")
-    declared = {item["path"]: item["sha256"] for item in inputs.get("source_declarations", [])}
+        raise MetadataResolutionError("semantic_source_bindings_missing")
+    declared = {
+        item["path"]: item.get("semantic_sha256")
+        for item in inputs.get("source_declarations", [])
+        if isinstance(item, dict) and item.get("semantic_sha256")
+    }
     expected = dict(declared)
-    expected["scripts/maintenance/phase39_p0b/worker-resolution-inputs.json"] = hashlib.sha256(
-        inputs_path.read_bytes()
-    ).hexdigest()
+    expected["scripts/maintenance/phase39_p0b/worker-resolution-inputs.json"] = (
+        semantic_digest_for_path(
+            root, "scripts/maintenance/phase39_p0b/worker-resolution-inputs.json"
+        )
+    )
     packet_path = p0b / "runtime-resolution-approval-packet.json"
-    expected["scripts/maintenance/phase39_p0b/runtime-resolution-approval-packet.json"] = hashlib.sha256(
-        packet_path.read_bytes()
-    ).hexdigest()
-    additional_bindings = config.get("additional_source_bindings", {})
-    if not isinstance(additional_bindings, dict):
-        raise MetadataResolutionError("additional_source_bindings_invalid")
-    expected.update(additional_bindings)
+    packet = json.loads(packet_path.read_text(encoding="utf-8"))
     if source_bindings != expected:
         raise MetadataResolutionError("source_binding_configuration_mismatch")
     for relative, digest in expected.items():
         path = root / relative
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            raise MetadataResolutionError("source_digest_mismatch:" + relative)
-    packet = json.loads(packet_path.read_text(encoding="utf-8"))
+        if not path.is_file() or semantic_digest_for_path(root, relative) != digest:
+            raise MetadataResolutionError("semantic_source_digest_mismatch:" + relative)
     packet_binding = config.get("approval_packet_binding")
     expected_packet_binding = {
         "packet_sha256": packet.get("packet_sha256"),
-        "operator_authorization_status": packet.get("operator_authorization", {}).get("status"),
-        "packet_is_authorization": packet.get("operator_authorization", {}).get("packet_is_authorization"),
+        "operator_authorization_status": packet.get("operator_authorization", {}).get(
+            "status"
+        ),
+        "packet_is_authorization": packet.get("operator_authorization", {}).get(
+            "packet_is_authorization"
+        ),
     }
     if packet_binding != expected_packet_binding:
         raise MetadataResolutionError("approval_packet_binding_mismatch")
-    if packet.get("operator_authorization", {}).get("packet_is_authorization") is not False:
+    if (
+        packet.get("operator_authorization", {}).get("packet_is_authorization")
+        is not False
+    ):
         raise MetadataResolutionError("approval_packet_misclassified")
-    direct_by_line = {
-        int(row["line"]): row for row in inputs.get("direct_requirements", [])
+    direct_by_name = {
+        normalized_name(row["name"]): row
+        for row in inputs.get("direct_requirements", [])
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
     }
     direct: list[DirectRequirement] = []
     for line_number, raw in enumerate(
@@ -1097,9 +1214,11 @@ def load_authoritative_inputs(
         try:
             parsed = Requirement(value)
         except Exception as exc:
-            raise MetadataResolutionError("authoritative_direct_requirement_invalid") from exc
-        row = direct_by_line.get(line_number)
-        if row is None or row.get("original_declaration") != value:
+            raise MetadataResolutionError(
+                "authoritative_direct_requirement_invalid"
+            ) from exc
+        row = direct_by_name.get(normalized_name(parsed.name))
+        if row is None:
             raise MetadataResolutionError("authoritative_requirement_input_mismatch")
         name = normalized_name(parsed.name)
         try:
@@ -1107,18 +1226,24 @@ def load_authoritative_inputs(
                 row["constraints"]
             )
         except ValueError as exc:
-            raise MetadataResolutionError("authoritative_requirement_fields_mismatch") from exc
+            raise MetadataResolutionError(
+                "authoritative_requirement_fields_mismatch"
+            ) from exc
         if name != normalized_name(row["name"]) or not same_constraints:
             raise MetadataResolutionError("authoritative_requirement_fields_mismatch")
         extras = tuple(sorted(normalized_name(item) for item in parsed.extras))
-        if list(extras) != sorted(normalized_name(item) for item in row.get("extras", [])):
+        if list(extras) != sorted(
+            normalized_name(item) for item in row.get("extras", [])
+        ):
             raise MetadataResolutionError("authoritative_requirement_extras_mismatch")
         if parsed.marker is not None:
             raise MetadataResolutionError("direct_requirement_marker_not_preapproved")
         if parsed.url is not None:
             raise MetadataResolutionError("direct_url_requirement_forbidden")
-        direct.append(DirectRequirement(name, row["constraints"], extras, value, line_number))
-    if len(direct) != 18 or len(direct_by_line) != len(direct):
+        direct.append(
+            DirectRequirement(name, row["constraints"], extras, value, line_number)
+        )
+    if len(direct) != 18 or len(direct_by_name) != len(direct):
         raise MetadataResolutionError("authoritative_direct_requirement_count_mismatch")
     if "tzdata" not in {item.name for item in direct}:
         raise MetadataResolutionError("tzdata_direct_candidate_missing")
@@ -1159,7 +1284,9 @@ def build_document(
             "line": item.line,
             "candidate_override": "==5.0.0" if item.name == "bcrypt" else None,
             "effective_constraints": sorted(
-                filter(None, [item.specifier, "==5.0.0" if item.name == "bcrypt" else ""])
+                filter(
+                    None, [item.specifier, "==5.0.0" if item.name == "bcrypt" else ""]
+                )
             ),
         }
         for item in direct
@@ -1178,7 +1305,9 @@ def build_document(
             "candidate_selection": config["candidate_selection"],
             "candidate_overrides": config["candidate_overrides"],
             "tzdata_disposition": "RETAINED_UNCONDITIONAL_DIRECT_CANDIDATE",
-            "python_full_version_marker_assumption": config["target"]["marker_environment"]["python_full_version"],
+            "python_full_version_marker_assumption": config["target"][
+                "marker_environment"
+            ]["python_full_version"],
         },
         "target_platform": config["target"],
         "authorized_index": {
@@ -1203,14 +1332,22 @@ def build_document(
         "direct_requirements": source_direct,
         "packages": resolution["packages"],
         "wp2a_runtime_lock_tag_policy": {
-            "all_selected_wheels_accepted": all(
-                item["wheel"]["filename_tags_accepted_by_wp2a_runtime_lock_contract"]
-                for item in resolution["packages"]
-            ) if resolution["packages"] else False,
+            "all_selected_wheels_accepted": (
+                all(
+                    item["wheel"][
+                        "filename_tags_accepted_by_wp2a_runtime_lock_contract"
+                    ]
+                    for item in resolution["packages"]
+                )
+                if resolution["packages"]
+                else False
+            ),
             "incompatible_selected_wheel_filenames": [
                 item["wheel"]["filename"]
                 for item in resolution["packages"]
-                if not item["wheel"]["filename_tags_accepted_by_wp2a_runtime_lock_contract"]
+                if not item["wheel"][
+                    "filename_tags_accepted_by_wp2a_runtime_lock_contract"
+                ]
             ],
             "status": "EVIDENCE_ONLY; no runtime lock created or promoted",
         },
@@ -1219,13 +1356,19 @@ def build_document(
         "candidate_rejections": sorted(
             resolver.candidate_rejections,
             key=lambda item: (
-                str(item.get("name", "")), str(item.get("version", "")),
-                str(item.get("reason", "")), str(item.get("detail", "")),
+                str(item.get("name", "")),
+                str(item.get("version", "")),
+                str(item.get("reason", "")),
+                str(item.get("detail", "")),
             ),
         ),
         "resolution_conflicts": sorted(
             resolver.conflicts,
-            key=lambda item: (item["name"], item["candidate_version"], item["conflict"]),
+            key=lambda item: (
+                item["name"],
+                item["candidate_version"],
+                item["conflict"],
+            ),
         ),
         "project_candidate_summaries": dict(sorted(resolver._project_counts.items())),
         "unresolved": resolution["unresolved"],
@@ -1266,9 +1409,12 @@ def merge_attempt_history(
     for index, attempt in enumerate(documents, 1):
         attempt_id = f"M1-R{index}"
         network = attempt.get("network_evidence", {})
-        attempt_requests = [dict(row, attempt_id=attempt_id) for row in network.get("requests", [])]
+        attempt_requests = [
+            dict(row, attempt_id=attempt_id) for row in network.get("requests", [])
+        ]
         attempt_redirects = [
-            dict(row, attempt_id=attempt_id) for row in network.get("redirect_attempts", [])
+            dict(row, attempt_id=attempt_id)
+            for row in network.get("redirect_attempts", [])
         ]
         requests.extend(attempt_requests)
         redirects.extend(attempt_redirects)
@@ -1331,15 +1477,16 @@ def validate_resolution_document(doc: Mapping[str, Any]) -> None:
     decision = doc.get("decision")
     requests_by_url: dict[str, list[Mapping[str, Any]]] = {}
     for request in network.get("requests", []):
-        if request.get("host") != AUTHORIZED_HOST or not str(request.get("url", "")).startswith(
-            AUTHORIZED_ORIGIN + "/pypi/"
-        ):
+        if request.get("host") != AUTHORIZED_HOST or not str(
+            request.get("url", "")
+        ).startswith(AUTHORIZED_ORIGIN + "/pypi/"):
             raise MetadataResolutionError("unauthorized_metadata_provenance")
         if request.get("redirect_followed") is not False:
             raise MetadataResolutionError("redirect_followed")
         response_digest = request.get("response_sha256")
         if response_digest is not None and (
-            not isinstance(response_digest, str) or SHA256_RE.fullmatch(response_digest) is None
+            not isinstance(response_digest, str)
+            or SHA256_RE.fullmatch(response_digest) is None
         ):
             raise MetadataResolutionError("metadata_response_evidence_incomplete")
         if decision == "METADATA_RESOLUTION_COMPLETE" and (
@@ -1410,9 +1557,17 @@ def validate_resolution_document(doc: Mapping[str, Any]) -> None:
         raw_requires_dist = package.get("requires_dist_metadata_value")
         interpretation = package.get("requires_dist_interpretation")
         if raw_requires_dist is None:
-            if package["requires_dist"] != [] or interpretation != "PYPI_JSON_NULL_MEANS_NO_REQUIRES_DIST_FIELDS":
-                raise MetadataResolutionError("requires_dist_null_interpretation_invalid")
-        elif raw_requires_dist != package["requires_dist"] or interpretation != "PYPI_JSON_REQUIRES_DIST_LIST":
+            if (
+                package["requires_dist"] != []
+                or interpretation != "PYPI_JSON_NULL_MEANS_NO_REQUIRES_DIST_FIELDS"
+            ):
+                raise MetadataResolutionError(
+                    "requires_dist_null_interpretation_invalid"
+                )
+        elif (
+            raw_requires_dist != package["requires_dist"]
+            or interpretation != "PYPI_JSON_REQUIRES_DIST_LIST"
+        ):
             raise MetadataResolutionError("requires_dist_value_mismatch")
         if not _requires_python_accepts(
             package.get("requires_python"),
@@ -1426,13 +1581,17 @@ def validate_resolution_document(doc: Mapping[str, Any]) -> None:
             provenance = package.get(provenance_key)
             if not isinstance(provenance, Mapping):
                 raise MetadataResolutionError("metadata_provenance_missing")
-            requests_for_endpoint = requests_by_url.get(str(provenance.get("endpoint")), [])
+            requests_for_endpoint = requests_by_url.get(
+                str(provenance.get("endpoint")), []
+            )
             if not any(
                 request.get("response_sha256") == provenance.get("response_sha256")
                 and request.get("response_status") == provenance.get("response_status")
                 for request in requests_for_endpoint
             ):
-                raise MetadataResolutionError("metadata_provenance_not_bound_to_request")
+                raise MetadataResolutionError(
+                    "metadata_provenance_not_bound_to_request"
+                )
         index_record = package.get("index_artifact_record")
         if not isinstance(index_record, Mapping):
             raise MetadataResolutionError("index_artifact_record_missing")
@@ -1448,13 +1607,18 @@ def validate_resolution_document(doc: Mapping[str, Any]) -> None:
         artifact_projection = {
             key: index_record.get(key)
             for key in (
-                "filename", "packagetype", "sha256", "yanked",
-                "requires_python", "upload_time", "artifact_url_field_present",
+                "filename",
+                "packagetype",
+                "sha256",
+                "yanked",
+                "requires_python",
+                "upload_time",
+                "artifact_url_field_present",
             )
         }
-        if hashlib.sha256(canonical_json_bytes(artifact_projection)).hexdigest() != index_record.get(
-            "identity_sha256"
-        ):
+        if hashlib.sha256(
+            canonical_json_bytes(artifact_projection)
+        ).hexdigest() != index_record.get("identity_sha256"):
             raise MetadataResolutionError("index_artifact_identity_digest_invalid")
         for endpoint_key, digest_key in (
             ("project_listing_endpoint", "project_listing_response_sha256"),
@@ -1466,11 +1630,14 @@ def validate_resolution_document(doc: Mapping[str, Any]) -> None:
                 and row.get("response_sha256") == index_record.get(digest_key)
                 for row in evidence_rows
             ):
-                raise MetadataResolutionError("index_artifact_record_provenance_missing")
-        lock_compatible = all(
-            _wp2a_tag_supported(tag) for tag in filename_tags
-        )
-        if wheel.get("filename_tags_accepted_by_wp2a_runtime_lock_contract") is not lock_compatible:
+                raise MetadataResolutionError(
+                    "index_artifact_record_provenance_missing"
+                )
+        lock_compatible = all(_wp2a_tag_supported(tag) for tag in filename_tags)
+        if (
+            wheel.get("filename_tags_accepted_by_wp2a_runtime_lock_contract")
+            is not lock_compatible
+        ):
             raise MetadataResolutionError("wp2a_tag_policy_evidence_mismatch")
     if decision == "METADATA_RESOLUTION_COMPLETE":
         if doc.get("unresolved") != [] or not packages:
@@ -1481,27 +1648,36 @@ def validate_resolution_document(doc: Mapping[str, Any]) -> None:
         ):
             raise MetadataResolutionError("direct_requirement_closure_incomplete")
         direct_edges = [
-            edge for edge in doc.get("dependency_edges", [])
+            edge
+            for edge in doc.get("dependency_edges", [])
             if edge.get("relationship") == "DIRECT"
         ]
         if len(direct_edges) != len(direct):
             raise MetadataResolutionError("direct_dependency_edges_incomplete")
-        effective_overrides = doc.get("configuration", {}).get("candidate_overrides", [])
-        if effective_overrides != [{
-            "name": "bcrypt",
-            "specifier": "==5.0.0",
-            "authorization": "operator-authorized-candidate-only",
-            "source_requirement_unchanged": True,
-        }]:
+        effective_overrides = doc.get("configuration", {}).get(
+            "candidate_overrides", []
+        )
+        if effective_overrides != [
+            {
+                "name": "bcrypt",
+                "specifier": "==5.0.0",
+                "authorization": "operator-authorized-candidate-only",
+                "source_requirement_unchanged": True,
+            }
+        ]:
             raise MetadataResolutionError("candidate_override_evidence_invalid")
         for requirement_record in direct:
             try:
                 requirement = Requirement(requirement_record["original_declaration"])
             except Exception as exc:
-                raise MetadataResolutionError("direct_requirement_evidence_invalid") from exc
+                raise MetadataResolutionError(
+                    "direct_requirement_evidence_invalid"
+                ) from exc
             name = normalized_name(requirement.name)
             if requirement.url is not None or requirement.marker is not None:
-                raise MetadataResolutionError("direct_requirement_url_or_marker_forbidden")
+                raise MetadataResolutionError(
+                    "direct_requirement_url_or_marker_forbidden"
+                )
             if name != normalized_name(requirement_record["name"]):
                 raise MetadataResolutionError("direct_requirement_name_mismatch")
             if normalized_name(requirement_record["name"]) == "bcrypt":
@@ -1511,12 +1687,18 @@ def validate_resolution_document(doc: Mapping[str, Any]) -> None:
                 raise MetadataResolutionError("unrecorded_candidate_override")
             version = Version(str(by_name[name]["version"]))
             for specifier in requirement_record.get("effective_constraints", []):
-                if specifier and not SpecifierSet(specifier).contains(version, prereleases=True):
-                    raise MetadataResolutionError("direct_requirement_constraint_unsatisfied")
+                if specifier and not SpecifierSet(specifier).contains(
+                    version, prereleases=True
+                ):
+                    raise MetadataResolutionError(
+                        "direct_requirement_constraint_unsatisfied"
+                    )
             matches = [
-                edge for edge in direct_edges
+                edge
+                for edge in direct_edges
                 if edge.get("child") == name
-                and edge.get("requirement") == requirement_record["original_declaration"]
+                and edge.get("requirement")
+                == requirement_record["original_declaration"]
                 and edge.get("child_version") == str(version)
             ]
             if len(matches) != 1:
@@ -1535,9 +1717,7 @@ def validate_resolution_document(doc: Mapping[str, Any]) -> None:
         )
         if actual_rows != expected_rows:
             raise MetadataResolutionError("dependency_metadata_identity_mismatch")
-        expected_extras: dict[str, set[str]] = {
-            name: set() for name in by_name
-        }
+        expected_extras: dict[str, set[str]] = {name: set() for name in by_name}
         for requirement_record in direct:
             expected_extras[normalized_name(requirement_record["name"])].update(
                 normalized_name(extra) for extra in requirement_record.get("extras", [])
@@ -1583,8 +1763,10 @@ def validate_resolution_document(doc: Mapping[str, Any]) -> None:
             if (
                 normalized_name(requirement.name) != row.get("child")
                 or str(requirement.specifier) != row.get("specifier")
-                or (str(requirement.marker) if requirement.marker else None) != row.get("marker")
-                or sorted(normalized_name(extra) for extra in requirement.extras) != row.get("extras")
+                or (str(requirement.marker) if requirement.marker else None)
+                != row.get("marker")
+                or sorted(normalized_name(extra) for extra in requirement.extras)
+                != row.get("extras")
                 or active is not row.get("active")
                 or decisions != row.get("marker_evaluations")
             ):
@@ -1611,10 +1793,16 @@ def validate_resolution_document(doc: Mapping[str, Any]) -> None:
         )
         for evaluation in evaluations:
             if evaluation.get("active"):
-                key = (evaluation.get("parent"), evaluation.get("requirement"), evaluation.get("child"))
+                key = (
+                    evaluation.get("parent"),
+                    evaluation.get("requirement"),
+                    evaluation.get("child"),
+                )
                 expected_edge_keys[key] += 1
         if edge_keys != expected_edge_keys:
-            raise MetadataResolutionError("active_dependency_edge_missing_or_unexpected")
+            raise MetadataResolutionError(
+                "active_dependency_edge_missing_or_unexpected"
+            )
         for edge in edges:
             if normalized_name(str(edge.get("child", ""))) not in by_name:
                 raise MetadataResolutionError("dependency_edge_target_missing")
@@ -1628,17 +1816,19 @@ def validate_resolution_document(doc: Mapping[str, Any]) -> None:
         expected_lock_incompatible = sorted(
             package["wheel"]["filename"]
             for package in packages
-            if not package["wheel"]["filename_tags_accepted_by_wp2a_runtime_lock_contract"]
+            if not package["wheel"][
+                "filename_tags_accepted_by_wp2a_runtime_lock_contract"
+            ]
         )
-        if (
-            lock_policy.get("incompatible_selected_wheel_filenames") != expected_lock_incompatible
-            or lock_policy.get("all_selected_wheels_accepted") is not (not expected_lock_incompatible)
+        if lock_policy.get(
+            "incompatible_selected_wheel_filenames"
+        ) != expected_lock_incompatible or lock_policy.get(
+            "all_selected_wheels_accepted"
+        ) is not (
+            not expected_lock_incompatible
         ):
             raise MetadataResolutionError("wp2a_tag_policy_summary_mismatch")
-        reachable = {
-            normalized_name(str(edge["child"]))
-            for edge in direct_edges
-        }
+        reachable = {normalized_name(str(edge["child"])) for edge in direct_edges}
         while True:
             before = set(reachable)
             reachable.update(
@@ -1667,7 +1857,9 @@ def resolve_from_files(
     ):
         raise MetadataResolutionError("resolution_configuration_invalid")
     direct, inputs, source_bindings = load_authoritative_inputs(root, config)
-    if config.get("target", {}).get("platform") != inputs.get("target", {}).get("platform"):
+    if config.get("target", {}).get("platform") != inputs.get("target", {}).get(
+        "platform"
+    ):
         raise MetadataResolutionError("target_platform_binding_mismatch")
     if config.get("target", {}).get("python") != inputs.get("target", {}).get("python"):
         raise MetadataResolutionError("target_python_binding_mismatch")
