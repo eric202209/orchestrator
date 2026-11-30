@@ -40,7 +40,10 @@ jobs:
 
     - name: Run black check
       run: |
-        black --check app/
+        # These fixtures are byte-frozen against retained evaluation evidence;
+        # formatting them changes their integrity identity.
+        black --check app/ \
+          --extend-exclude 'app/tests/fixtures/p44_eval01_r1/(oracle|p02_oracle_historical)\.py'
 
   lint-frontend:
     runs-on: ubuntu-latest
