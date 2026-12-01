@@ -1683,6 +1683,15 @@ def reject_latest_task_change_set(
             status_code=409,
             detail="Change set belongs to a different task",
         )
+    latest_change_set = task_service.get_latest_task_change_set_for_task(task_id)
+    if (
+        _change_set_has_changes(latest_change_set)
+        and latest_change_set.get("task_execution_id") != task_execution_id
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="task_execution_id does not match the latest pending change set",
+        )
     snapshot_key = (
         str(change_set.get("snapshot_key"))
         if change_set and change_set.get("snapshot_key")
@@ -1741,6 +1750,15 @@ def accept_latest_task_change_set(
         raise HTTPException(
             status_code=409,
             detail="Change set belongs to a different task",
+        )
+    latest_change_set = task_service.get_latest_task_change_set_for_task(task_id)
+    if (
+        _change_set_has_changes(latest_change_set)
+        and latest_change_set.get("task_execution_id") != task_execution_id
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="task_execution_id does not match the latest pending change set",
         )
     disposition = change_set.get("disposition")
     if disposition and disposition != "captured":

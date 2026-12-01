@@ -1120,6 +1120,106 @@ def test_change_set_accept_endpoint_records_operator_acceptance(
     assert "Accepted task execution" in task.promotion_note
 
 
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_change_set_review_rejects_older_pending_execution_before_mutation(
+    authenticated_client, db_session, monkeypatch, tmp_path: Path, action: str
+):
+    root = tmp_path / "stale-change-set-review"
+    root.mkdir()
+    project = Project(name="stale-change-set-review", workspace_path=str(root))
+    db_session.add(project)
+    db_session.flush()
+    task = Task(
+        project_id=project.id,
+        title="Review latest execution",
+        description="Review current candidate",
+        status=TaskStatus.DONE,
+        workspace_status="ready",
+    )
+    session = SessionModel(project_id=project.id, name="review-session")
+    db_session.add_all([task, session])
+    db_session.flush()
+    older = TaskExecution(
+        session_id=session.id, task_id=task.id, attempt_number=1, status=TaskStatus.DONE
+    )
+    db_session.add(older)
+    db_session.flush()
+    service = TaskService(db_session)
+    older_key = workspace_snapshot_key(task.id, older.id)
+    service.create_workspace_snapshot(
+        project, root, snapshot_key=older_key, preserve_project_root_rules=True
+    )
+    (root / "result.txt").write_text("older\n", encoding="utf-8")
+    service.persist_task_execution_change_set(
+        project,
+        task,
+        session_id=session.id,
+        task_execution_id=older.id,
+        snapshot_key=older_key,
+        target_dir=root,
+    )
+    _seed_publication_evidence(
+        db_session,
+        project,
+        task,
+        older,
+        service.get_task_execution_change_set(task_execution_id=older.id),
+    )
+    (root / "result.txt").unlink()
+    newer = TaskExecution(
+        session_id=session.id, task_id=task.id, attempt_number=2, status=TaskStatus.DONE
+    )
+    db_session.add(newer)
+    db_session.flush()
+    newer_key = workspace_snapshot_key(task.id, newer.id)
+    service.create_workspace_snapshot(
+        project, root, snapshot_key=newer_key, preserve_project_root_rules=True
+    )
+    (root / "result.txt").write_text("newer\n", encoding="utf-8")
+    service.persist_task_execution_change_set(
+        project,
+        task,
+        session_id=session.id,
+        task_execution_id=newer.id,
+        snapshot_key=newer_key,
+        target_dir=root,
+    )
+    _seed_publication_evidence(
+        db_session,
+        project,
+        task,
+        newer,
+        service.get_task_execution_change_set(task_execution_id=newer.id),
+    )
+    db_session.commit()
+
+    def unexpected_promotion(*args, **kwargs):
+        raise AssertionError("stale review reached physical promotion")
+
+    monkeypatch.setattr(
+        TaskService, "promote_change_set_into_baseline", unexpected_promotion
+    )
+    monkeypatch.setattr(
+        TaskService, "reject_task_execution_change_set", unexpected_promotion
+    )
+    response = authenticated_client.post(
+        f"/api/v1/tasks/{task.id}/change-set/{action}",
+        json={"task_execution_id": older.id, "note": "stale approval"},
+    )
+    assert response.status_code == 409
+    assert "latest pending change set" in response.json()["detail"]
+    with db_session.bind.connect() as connection:
+        rows = connection.exec_driver_sql(
+            "SELECT task_execution_id, disposition FROM task_execution_change_sets "
+            "WHERE task_id = ? ORDER BY id",
+            (task.id,),
+        ).fetchall()
+    assert rows == [(older.id, "captured"), (newer.id, "captured")]
+    assert (root / "result.txt").read_text(encoding="utf-8") == "newer\n"
+    assert (root / AUTO_SNAPSHOT_ROOT / older_key).exists()
+    assert (root / AUTO_SNAPSHOT_ROOT / newer_key).exists()
+
+
 def test_change_set_accept_failure_preserves_review_state_and_snapshot(
     authenticated_client,
     db_session,
