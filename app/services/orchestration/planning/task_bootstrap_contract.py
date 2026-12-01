@@ -655,6 +655,11 @@ _TEST_WITH_RE = re.compile(
 _NEW_TESTS_MANDATE_RE = re.compile(
     r"\bnew\s+(?:[a-z-]+\s+)?tests?\s+(?:must|should|shall|need\s+to|will)\b"
 )
+_PASSIVE_TEST_WRITING_RE = re.compile(
+    r"\b(?:(?:new|additional|regression|unit|focused)\s+)?tests?\s+"
+    r"(?:must|should|shall|need\s+to)\s+be\s+"
+    r"(?:added|written|created|included)\b"
+)
 # "Extend the existing test suite with cases ..."
 _EXTEND_SUITE_RE = re.compile(
     r"\bextend\s+(?:the\s+)?(?:existing\s+|current\s+)?(?:[a-z-]+\s+)?"
@@ -738,6 +743,7 @@ def _clause_requires_new_tests(clause: str) -> bool:
     return bool(
         _TEST_WITH_RE.search(text)
         or _NEW_TESTS_MANDATE_RE.search(text)
+        or _PASSIVE_TEST_WRITING_RE.search(text)
         or _EXTEND_SUITE_RE.search(text)
     )
 

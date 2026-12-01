@@ -57,6 +57,7 @@ ACCEPTANCE = "tests/test_page_window_acceptance.py"
 PYTEST_ACCEPTANCE = f"python -m pytest {ACCEPTANCE} -q"
 
 REQUIRES_NEW_TESTS = (
+    "Tests should be added for the reported defect.",
     # Retained U3 sentences.
     "Add `page_window(page, radius)` next to the existing navigation helper "
     "`page_numbers`, export it from the `pagekit` package, and add focused tests.",
@@ -185,6 +186,19 @@ def test_u3_task_requirement_sentences():
     )
     # The acceptance prohibition and contract lines are not requirements.
     assert not any(ACCEPTANCE in line for line in lines)
+
+
+def test_passive_test_requirement_reaches_rendered_planning_and_admission(
+    local_mode, pagekit
+):
+    task = "Fix the page window behavior. Tests should be added for the defect."
+    prompts = _render(pagekit, task)
+    assert all("Tests should be added" in prompt for prompt in prompts.values())
+    assert all("Required test work" in prompt for prompt in prompts.values())
+    rejected = _validate(_plan(), pagekit, task, first=False)
+    assert rejected.status != "accepted"
+    accepted = _validate(_plan(NEW_TEST_STEP), pagekit, task, first=False)
+    assert accepted.status == "accepted", _reasons(accepted)
 
 
 # --- Plan admission (production path) -----------------------------------------------
