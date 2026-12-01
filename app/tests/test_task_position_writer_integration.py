@@ -5,17 +5,25 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.config import settings
+from app.dependencies import get_current_active_user, get_current_user
 from app.models import (
     Base,
+    ExecutionTaskAttempt,
+    ExecutionTaskChangeSet,
     Plan,
     PlanningArtifact,
     PlanningSession,
     Project,
+    Session as SessionModel,
+    SessionTask,
     Task,
+    TaskExecution,
+    TaskExecutionChangeSet,
     TaskStatus,
     User,
 )
@@ -294,6 +302,234 @@ def test_planning_session_commit_success_uses_guarded_plan_commit(
     assert response.status_code == 200
     assert len(response.json()["tasks"]) == 2
     assert response.json()["plan"]["project_id"] == project["id"]
+
+
+def test_authenticated_single_task_commit_replay_and_unauthorized_no_write(
+    api_app, db_session_factory, monkeypatch
+):
+    owner = User(
+        id=1,
+        email="owner@example.com",
+        hashed_password="not-used",
+        is_active=True,
+    )
+    unauthorized = User(
+        id=2,
+        email="unauthorized@example.com",
+        hashed_password="not-used",
+        is_active=True,
+    )
+
+    def use_user(user):
+        api_app.dependency_overrides[get_current_user] = lambda: user
+        api_app.dependency_overrides[get_current_active_user] = lambda: user
+
+    use_user(owner)
+    owner_client = TestClient(api_app)
+    unauthorized_client = None
+
+    queue_calls = []
+    import app.services.session.session_runtime_service as session_runtime_service
+
+    monkeypatch.setattr(
+        session_runtime_service,
+        "queue_task_for_session",
+        lambda *args, **kwargs: queue_calls.append((args, kwargs)),
+    )
+
+    def side_effect_counts(db):
+        return {
+            "task_executions": db.query(TaskExecution).count(),
+            "execution_attempts": db.query(ExecutionTaskAttempt).count(),
+            "legacy_changesets": db.query(TaskExecutionChangeSet).count(),
+            "execution_changesets": db.query(ExecutionTaskChangeSet).count(),
+            "sessions": db.query(SessionModel).count(),
+            "session_tasks": db.query(SessionTask).count(),
+        }
+
+    try:
+        project = _create_project(owner_client, "Plan Commit Review Handoff")
+        planning_session = _complete_planning_session(
+            owner_client, project, monkeypatch
+        )
+        session_id = planning_session["id"]
+
+        queue_calls.clear()
+        before_db = db_session_factory()
+        try:
+            before_project = before_db.query(Project).filter_by(id=project["id"]).one()
+            before_artifact = (
+                before_db.query(PlanningArtifact)
+                .filter_by(
+                    planning_session_id=session_id,
+                    artifact_type="planner_markdown",
+                )
+                .one()
+            )
+            before_counts = {
+                "plans": before_db.query(Plan)
+                .filter_by(project_id=project["id"])
+                .count(),
+                "tasks": before_db.query(Task)
+                .filter_by(project_id=project["id"])
+                .count(),
+                **side_effect_counts(before_db),
+            }
+            workspace_path_before = before_project.workspace_path
+            artifact_identity = (before_artifact.id, before_artifact.content)
+        finally:
+            before_db.close()
+
+        selected_task = {
+            "title": "First task",
+            "description": "Keep position one",
+            "execution_profile": "full_lifecycle",
+            "priority": 0,
+            "plan_position": 1,
+            "include": True,
+        }
+        commit_response = owner_client.post(
+            f"/api/v1/planning/sessions/{session_id}/commit",
+            json={"selected_tasks": [selected_task]},
+        )
+        assert commit_response.status_code == 200
+        commit_payload = commit_response.json()
+        assert len(commit_payload["tasks"]) == 1
+        assert len(commit_payload["committed_task_ids"]) == 1
+        assert commit_payload["plan"]["project_id"] == project["id"]
+
+        verify_db = db_session_factory()
+        try:
+            plan = verify_db.query(Plan).filter_by(project_id=project["id"]).one()
+            task = verify_db.query(Task).filter_by(project_id=project["id"]).one()
+            persisted_session = verify_db.get(PlanningSession, session_id)
+            persisted_artifact = verify_db.get(PlanningArtifact, before_artifact.id)
+
+            assert plan.id == commit_payload["plan"]["id"]
+            assert plan.status == "committed"
+            assert task.id == commit_payload["tasks"][0]["id"]
+            assert task.project_id == project["id"]
+            assert task.plan_id == plan.id
+            assert task.title == selected_task["title"]
+            assert task.description == selected_task["description"]
+            assert task.status == TaskStatus.PENDING
+            assert task.plan_position == selected_task["plan_position"]
+            assert persisted_session.finalized_plan_id == plan.id
+            assert json.loads(persisted_session.committed_task_ids) == [task.id]
+            assert (
+                persisted_artifact.id,
+                persisted_artifact.content,
+            ) == artifact_identity
+            assert (
+                verify_db.query(Plan).filter_by(project_id=project["id"]).count() == 1
+            )
+            assert (
+                verify_db.query(Task).filter_by(project_id=project["id"]).count() == 1
+            )
+            assert (
+                verify_db.get(Project, project["id"]).workspace_path
+                == workspace_path_before
+            )
+            after_counts = {
+                "plans": verify_db.query(Plan)
+                .filter_by(project_id=project["id"])
+                .count(),
+                "tasks": verify_db.query(Task)
+                .filter_by(project_id=project["id"])
+                .count(),
+                **side_effect_counts(verify_db),
+            }
+        finally:
+            verify_db.close()
+
+        assert after_counts["plans"] == before_counts["plans"] + 1
+        assert after_counts["tasks"] == before_counts["tasks"] + 1
+        for key in (
+            "task_executions",
+            "execution_attempts",
+            "legacy_changesets",
+            "execution_changesets",
+            "sessions",
+            "session_tasks",
+        ):
+            assert after_counts[key] == before_counts[key] == 0
+        assert queue_calls == []
+
+        replay_response = owner_client.post(
+            f"/api/v1/planning/sessions/{session_id}/commit",
+            json={"selected_tasks": [selected_task]},
+        )
+        assert replay_response.status_code == 200
+        replay_payload = replay_response.json()
+        assert replay_payload["plan"]["id"] == commit_payload["plan"]["id"]
+        assert (
+            replay_payload["committed_task_ids"] == commit_payload["committed_task_ids"]
+        )
+        assert [item["id"] for item in replay_payload["tasks"]] == [task.id]
+
+        replay_db = db_session_factory()
+        try:
+            replay_plan = (
+                replay_db.query(Plan).filter_by(project_id=project["id"]).one()
+            )
+            replay_task = (
+                replay_db.query(Task).filter_by(project_id=project["id"]).one()
+            )
+            assert replay_plan.id == plan.id
+            assert replay_plan.project_id == project["id"]
+            assert replay_plan.status == "committed"
+            assert replay_task.id == task.id
+            assert replay_task.plan_id == replay_plan.id
+            assert replay_task.project_id == project["id"]
+            assert replay_task.title == selected_task["title"]
+            assert replay_task.description == selected_task["description"]
+            assert replay_task.status == TaskStatus.PENDING
+            assert replay_task.plan_position == selected_task["plan_position"]
+            assert (
+                replay_db.query(Plan).filter_by(project_id=project["id"]).count() == 1
+            )
+            assert (
+                replay_db.query(Task).filter_by(project_id=project["id"]).count() == 1
+            )
+            assert side_effect_counts(replay_db) == {
+                **{key: before_counts[key] for key in side_effect_counts(replay_db)},
+            }
+        finally:
+            replay_db.close()
+
+        use_user(unauthorized)
+        unauthorized_client = TestClient(api_app)
+        unauthorized_response = unauthorized_client.post(
+            f"/api/v1/planning/sessions/{session_id}/commit",
+            json={"selected_tasks": [selected_task]},
+        )
+        assert unauthorized_response.status_code == 404
+        assert unauthorized_response.json()["detail"] == "Project not found"
+
+        final_db = db_session_factory()
+        try:
+            final_plan = final_db.query(Plan).filter_by(project_id=project["id"]).one()
+            final_task = final_db.query(Task).filter_by(project_id=project["id"]).one()
+            assert final_plan.id == plan.id
+            assert final_plan.project_id == project["id"]
+            assert final_plan.status == "committed"
+            assert final_task.id == task.id
+            assert final_task.plan_id == final_plan.id
+            assert final_task.project_id == project["id"]
+            assert final_task.title == selected_task["title"]
+            assert final_task.description == selected_task["description"]
+            assert final_task.status == TaskStatus.PENDING
+            assert final_task.plan_position == selected_task["plan_position"]
+            assert side_effect_counts(final_db) == {
+                **{key: before_counts[key] for key in side_effect_counts(final_db)},
+            }
+        finally:
+            final_db.close()
+        assert queue_calls == []
+    finally:
+        owner_client.close()
+        if unauthorized_client is not None:
+            unauthorized_client.close()
 
 
 def test_planning_session_position_conflict_rolls_back_all_commit_state(
