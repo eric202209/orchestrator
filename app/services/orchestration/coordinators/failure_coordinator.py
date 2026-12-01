@@ -366,6 +366,17 @@ class FailureCoordinator:
                 ),
             },
         )
+        # Provider adapters already mark a failed HTTP exchange structurally.
+        # Do not let the generic text retry gate turn one spelling of that
+        # transient transport failure (for example, "connection refused")
+        # into a terminal attempt. ``backend_transport_error`` remains exempt
+        # from a new attempt and automatic recovery; the existing narrow
+        # Celery retry policy still owns the same-TaskExecution retry.
+        if (
+            failure_category_for_retry == "backend_transport_error"
+            and runtime_diagnostics.get("completion_status") == "transport_failed"
+        ):
+            should_retry = True
         # ER4: a typed terminal-attempt handoff carries the exact generation
         # and attempt its worker claimed.  Ordinary failures carry neither, so
         # their existing behaviour is unchanged.

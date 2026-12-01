@@ -12,10 +12,17 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from app.services.agents.agent_runtime import BackendRole
+from app.services.agents.interfaces import AgentRuntimeError
+from app.services.orchestration.coordinators.failure_coordinator import (
+    FailureCoordinator,
+)
 from app.services.orchestration.events.event_types import EventType
 from app.services.orchestration.phases.execution_loop import execute_step_loop
 from app.services.orchestration.state.persistence import read_orchestration_events
+from app.tests.test_phase14b2_failure_coordinator import _RetryCapableSelfTask
 from app.tests.test_phase7f_debug_feedback import (
     _extract_structured_text,
     _FakeDebugRepairRuntime,
@@ -134,3 +141,78 @@ def test_diff_scoped_debug_repair_uses_role_owned_runtime_first(
     assert options.stream is False
     source = holder["project_dir"] / "src" / "demo.py"
     assert source.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_debug_repair_provider_connection_refusal_keeps_transient_retry_contract(
+    db_session, tmp_path, monkeypatch
+):
+    """A provider transport refusal must reach the canonical same-TE retry owner."""
+
+    runtime = _FakeRuntime(
+        [
+            {
+                "status": "failed",
+                "output": "FAILED tests/test_demo.py::test_value",
+                "error": "AssertionError: expected 1",
+                "files_changed": [],
+                "returncode": 1,
+            }
+        ]
+    )
+    transport_error = AgentRuntimeError(
+        "OpenAI-compatible chat request failed: [Errno 111] Connection refused"
+    )
+    transport_error.runtime_diagnostics = {
+        "completion_status": "transport_failed",
+        "timeout_boundary": "runtime_invocation",
+        "failure_phase": "debug_repair",
+    }
+
+    class _TransportDebugRuntime(_FakeDebugRepairRuntime):
+        async def invoke_prompt(self, prompt, **kwargs):
+            self.prompts.append(str(prompt))
+            self.options.append(kwargs.get("invocation_options"))
+            raise transport_error
+
+    debug_runtime = _TransportDebugRuntime([])
+    roles = _install_role_owned_debug_runtime(monkeypatch, runtime, debug_runtime)
+    ctx, execution = _make_run_context(
+        db_session,
+        tmp_path,
+        runtime=runtime,
+        expected_files=[],
+        step_overrides={"commands": ["custom-test-command"], "verification": ""},
+    )
+    ctx.restore_workspace_snapshot_if_needed = lambda *args, **kwargs: {
+        "restored": True
+    }
+
+    with pytest.raises(AgentRuntimeError) as raised:
+        execute_step_loop(
+            ctx=ctx,
+            extract_structured_text=_extract_structured_text,
+            normalize_step=_normalize_step,
+            normalize_plan_with_live_logging=lambda *args, **kwargs: [],
+            workspace_violation_error_cls=RuntimeError,
+            write_project_state_snapshot_fn=lambda *args, **kwargs: None,
+            record_live_log_fn=lambda *args, **kwargs: None,
+        )
+
+    assert raised.value is transport_error
+    assert roles == [BackendRole.DEBUG_REPAIR]
+    assert len(debug_runtime.prompts) == 1
+    retry_task = _RetryCapableSelfTask()
+    with pytest.raises(_RetryCapableSelfTask._RetrySignal):
+        FailureCoordinator().handle_failure(
+            self_task=retry_task,
+            ctx=ctx,
+            exc=transport_error,
+            get_latest_session_task_link_fn=lambda *args, **kwargs: None,
+            write_project_state_snapshot_fn=lambda *args, **kwargs: None,
+            save_orchestration_checkpoint_fn=lambda *args, **kwargs: None,
+            record_live_log_fn=lambda *args, **kwargs: None,
+        )
+
+    db_session.refresh(execution)
+    assert execution.failure_category == "backend_transport_error"
+    assert retry_task.retry_kwargs["kwargs"]["task_execution_id"] == execution.id
