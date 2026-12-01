@@ -7,11 +7,12 @@ import sqlite3
 import socket
 from datetime import datetime, timezone
 
-from sqlalchemy import update
+from sqlalchemy import exists, update
 from sqlalchemy.orm import Session, object_session
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.orm.exc import UnmappedInstanceError
 
+from app.models import Session as SessionModel
 from app.models import SessionTask, Task, TaskExecution, TaskStatus
 from app.services.execution.process_identity import current_process_start_identity
 
@@ -106,27 +107,51 @@ def _conditionally_mark_done(db: Session, row: object) -> bool:
     return result.rowcount == 1
 
 
-def reserve_task_completion(db: Session, task_id: int) -> None:
+def reserve_task_completion(
+    db: Session,
+    task_id: int,
+    *,
+    task_execution_id: int | None = None,
+    expected_session_instance_id: str | None = None,
+) -> None:
     """Acquire a conditional Task write lock before completion publication.
 
     The status is unchanged.  Holding this transaction through finalization
     serializes a concurrent operator cancellation with baseline promotion and
-    terminal completion commit. An ordinary predicate miss changes no row and
-    leaves the caller transaction available. A database failure raises
-    TaskCompletionTransactionAborted; the caller must roll back the full
-    transaction before doing more database work.
+    terminal completion commit. When the canonical Worker supplies its exact
+    TaskExecution and claimed Session generation, the same conditional write
+    also fences a revoked or superseded owner before publication. An ordinary
+    predicate miss changes no row and leaves the caller transaction available.
+    A database failure raises TaskCompletionTransactionAborted; the caller
+    must roll back the full transaction before doing more database work.
     """
 
     try:
         with db.no_autoflush:
+            completion_authority = None
+            if task_execution_id is not None:
+                authority_filters = [
+                    TaskExecution.id == task_execution_id,
+                    TaskExecution.task_id == Task.id,
+                    TaskExecution.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING]),
+                    TaskExecution.session_id == SessionModel.id,
+                ]
+                if expected_session_instance_id is not None:
+                    authority_filters.append(
+                        SessionModel.instance_id == expected_session_instance_id
+                    )
+                completion_authority = exists().where(*authority_filters)
+            task_filters = [
+                Task.id == task_id,
+                Task.status.in_(
+                    [TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.DONE]
+                ),
+            ]
+            if completion_authority is not None:
+                task_filters.append(completion_authority)
             result = db.execute(
                 update(Task)
-                .where(
-                    Task.id == task_id,
-                    Task.status.in_(
-                        [TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.DONE]
-                    ),
-                )
+                .where(*task_filters)
                 .values(status=Task.status, updated_at=Task.updated_at)
                 .execution_options(synchronize_session=False)
             )

@@ -1534,7 +1534,14 @@ class CompletionCoordinator:
                         "status": "failed",
                         "reason": "baseline_publish_validation_failed",
                     }
-                reserve_task_completion(db, task.id)
+                reserve_task_completion(
+                    db,
+                    task.id,
+                    task_execution_id=ctx.task_execution_id,
+                    expected_session_instance_id=getattr(
+                        ctx, "claimed_session_instance_id", None
+                    ),
+                )
                 if publish_captured_change_set:
                     baseline_publish_result = _checkpointed(
                         "baseline_promotion",

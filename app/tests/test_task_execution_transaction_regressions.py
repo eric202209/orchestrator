@@ -76,6 +76,126 @@ def _create_running_attempt(db):
     return task.id, link.id, execution.id
 
 
+def _create_pending_attempt(db):
+    project = Project(name="Revoked Completion Project")
+    db.add(project)
+    db.flush()
+    session = SessionModel(
+        project_id=project.id,
+        name="Revoked Completion Session",
+        status="pending",
+        is_active=False,
+    )
+    task = Task(
+        project_id=project.id,
+        title="Revoked Completion Task",
+        description="Exercise stale completion publication after revocation.",
+        status=TaskStatus.PENDING,
+    )
+    db.add_all([session, task])
+    db.flush()
+    link = SessionTask(
+        session_id=session.id,
+        task_id=task.id,
+        status=TaskStatus.PENDING,
+    )
+    execution = TaskExecution(
+        session_id=session.id,
+        task_id=task.id,
+        attempt_number=1,
+        status=TaskStatus.PENDING,
+    )
+    db.add_all([link, execution])
+    db.commit()
+    return session.id, task.id, link.id, execution.id
+
+
+def test_revoked_worker_cannot_reserve_completion_before_publication(tmp_path):
+    """A revoked admitted Worker must be fenced before baseline publication."""
+
+    from app.services.orchestration.lifecycle.transitions import (
+        revoke_autonomous_continuation,
+    )
+    from app.tasks.worker_support.dispatch import _claim_queued_task_for_worker
+    from app.services.orchestration.run_state.transitions import (
+        TaskCompletionRejected,
+        reserve_task_completion,
+    )
+
+    session_factory, engine = _file_backed_session_factory(
+        tmp_path / "revoked-completion-reservation.sqlite3"
+    )
+    try:
+        setup_db = session_factory()
+        session_id, task_id, link_id, execution_id = _create_pending_attempt(setup_db)
+        setup_db.close()
+
+        stale_db = session_factory()
+        stale_session = stale_db.get(SessionModel, session_id)
+        stale_task = stale_db.get(Task, task_id)
+        stale_link = stale_db.get(SessionTask, link_id)
+        claimed, reason, _claimed_at, _latest_link = _claim_queued_task_for_worker(
+            db=stale_db,
+            session=stale_session,
+            task=stale_task,
+            session_task_link=stale_link,
+            expected_session_instance_id=stale_session.instance_id,
+            task_execution_id=execution_id,
+        )
+        assert claimed is True, reason
+        stale_db.commit()
+        old_instance_id = stale_session.instance_id
+
+        # The admitted owner retains the existing completion reservation while
+        # its generation and attempt remain current.
+        reserve_task_completion(
+            stale_db,
+            task_id,
+            task_execution_id=execution_id,
+            expected_session_instance_id=old_instance_id,
+        )
+        stale_db.commit()
+
+        cancel_db = session_factory()
+        current_session = cancel_db.get(SessionModel, session_id)
+        revoke_autonomous_continuation(
+            cancel_db,
+            current_session,
+            resulting_status="paused",
+            reason="operator requested pause",
+            commit=True,
+        )
+        cancel_db.close()
+
+        publication_calls = []
+        with pytest.raises(TaskCompletionRejected) as rejected:
+            reserve_task_completion(
+                stale_db,
+                task_id,
+                task_execution_id=execution_id,
+                expected_session_instance_id=old_instance_id,
+            )
+            publication_calls.append("promote_change_set_into_baseline")
+
+        assert rejected.value.reason == "task_completion_not_active"
+        assert publication_calls == []
+
+        verify_db = session_factory()
+        persisted_session = verify_db.get(SessionModel, session_id)
+        persisted_task = verify_db.get(Task, task_id)
+        persisted_link = verify_db.get(SessionTask, link_id)
+        persisted_execution = verify_db.get(TaskExecution, execution_id)
+        assert persisted_session.status == "paused"
+        assert persisted_session.instance_id != old_instance_id
+        assert persisted_task.status == TaskStatus.PENDING
+        assert persisted_link.status == TaskStatus.PENDING
+        assert persisted_execution.status == TaskStatus.CANCELLED
+        verify_db.close()
+        stale_db.close()
+    finally:
+        engine.dispose()
+
+
 def test_stale_task_completion_does_not_overwrite_committed_cancellation(tmp_path):
     from app.services.orchestration.run_state.transitions import (
         TaskCompletionRejected,

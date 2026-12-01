@@ -346,7 +346,7 @@ def test_completion_propagates_registered_intent_and_publishes_when_eligible(
     monkeypatch.setattr(
         completion_module,
         "reserve_task_completion",
-        lambda *_args: publication_order.append("guarded"),
+        lambda *_args, **_kwargs: publication_order.append("guarded"),
     )
     ctx.task_service.promote_change_set_into_baseline.side_effect = (
         lambda *_args, **_kwargs: publication_order.append("promoted")
