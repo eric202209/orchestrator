@@ -196,6 +196,98 @@ def test_revoked_worker_cannot_reserve_completion_before_publication(tmp_path):
         engine.dispose()
 
 
+def test_revoked_worker_cannot_persist_same_task_execution_continuation(tmp_path):
+    """A revoked retry owner cannot recreate its durable continuation marker."""
+
+    from app.services.orchestration.lifecycle.transitions import (
+        LifecycleTransitionError,
+        enter_recovering,
+        revoke_autonomous_continuation,
+        schedule_continuation,
+    )
+    from app.tasks.worker_support.dispatch import _claim_queued_task_for_worker
+
+    session_factory, engine = _file_backed_session_factory(
+        tmp_path / "revoked-continuation-authority.sqlite3"
+    )
+    try:
+        setup_db = session_factory()
+        session_id, task_id, link_id, execution_id = _create_pending_attempt(setup_db)
+        setup_db.close()
+
+        stale_db = session_factory()
+        stale_session = stale_db.get(SessionModel, session_id)
+        stale_task = stale_db.get(Task, task_id)
+        stale_link = stale_db.get(SessionTask, link_id)
+        claimed, reason, _claimed_at, _latest_link = _claim_queued_task_for_worker(
+            db=stale_db,
+            session=stale_session,
+            task=stale_task,
+            session_task_link=stale_link,
+            expected_session_instance_id=stale_session.instance_id,
+            task_execution_id=execution_id,
+        )
+        assert claimed is True, reason
+        stale_db.commit()
+        stale_execution = stale_db.get(TaskExecution, execution_id)
+        old_instance_id = stale_session.instance_id
+
+        # This is the real retry-admission transition owned by the admitted
+        # Worker/failure path. It commits a recoverable same-TaskExecution
+        # failure before the later continuation scheduling boundary.
+        enter_recovering(
+            stale_db,
+            stale_session,
+            task_execution=stale_execution,
+            continuation_kind="celery_retry",
+            retry_count=0,
+            failure_reason="backend transport failed",
+            commit=True,
+        )
+
+        revoke_db = session_factory()
+        current_session = revoke_db.get(SessionModel, session_id)
+        revoke_autonomous_continuation(
+            revoke_db,
+            current_session,
+            resulting_status="paused",
+            reason="operator requested pause",
+            commit=True,
+        )
+        revoke_db.close()
+
+        # The previous owner still holds the admitted ORM objects. The
+        # protected continuation write must reject them after real revocation.
+        with pytest.raises(LifecycleTransitionError) as rejected:
+            schedule_continuation(
+                stale_db,
+                stale_session,
+                task_execution=stale_execution,
+                continuation_task_id=task_id,
+                continuation_kind="celery_retry",
+                retry_count=1,
+                commit=True,
+            )
+        assert rejected.value.reason == "stale_session_generation"
+
+        verify_db = session_factory()
+        persisted_session = verify_db.get(SessionModel, session_id)
+        persisted_task = verify_db.get(Task, task_id)
+        persisted_link = verify_db.get(SessionTask, link_id)
+        persisted_execution = verify_db.get(TaskExecution, execution_id)
+        assert persisted_session.status == "paused"
+        assert persisted_session.instance_id != old_instance_id
+        assert persisted_session.continuation_task_id is None
+        assert persisted_session.continuation_task_execution_id is None
+        assert persisted_task.status == TaskStatus.FAILED
+        assert persisted_link.status == TaskStatus.FAILED
+        assert persisted_execution.status == TaskStatus.FAILED
+        verify_db.close()
+        stale_db.close()
+    finally:
+        engine.dispose()
+
+
 def test_stale_task_completion_does_not_overwrite_committed_cancellation(tmp_path):
     from app.services.orchestration.run_state.transitions import (
         TaskCompletionRejected,

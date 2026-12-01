@@ -837,6 +837,22 @@ def schedule_continuation(
         ):
             raise LifecycleTransitionError("capacity_wait_active_execution")
 
+    # A continuation writer is itself an owner-only lifecycle transition.
+    # Reuse the conditional generation/attempt fence before resetting any
+    # attempt or writing the new marker.  Without this boundary, an admitted
+    # Worker retaining a stale ORM Session could resurrect retry_pending
+    # after a separate revocation had rotated the generation.  The narrow
+    # capacity-contention refusal above remains first so its existing policy
+    # and diagnostic reason are unchanged.
+    assert_expected_lifecycle_identity(
+        db,
+        session,
+        expected_instance_id=getattr(session, "instance_id", None),
+        expected_task_execution_id=task_execution.id,
+        task_execution=task_execution,
+        changed_at=changed_at,
+    )
+
     link = _latest_link(db, session_id=session_id, task_id=resolved_task_id)
     if link is None:
         link = SessionTask(
