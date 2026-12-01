@@ -363,9 +363,50 @@ stop_existing() {
 }
 
 # Function to start Redis
+configured_redis_ping() {
+    "${VENV_DIR}/bin/python3" - <<'PY'
+import os
+import redis
+
+redis.Redis.from_url(
+    os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0"),
+    socket_connect_timeout=2,
+    socket_timeout=2,
+).ping()
+PY
+}
+
 start_redis() {
     echo -e "${BLUE}📦 Starting Redis...${NC}"
-    
+
+    # The configured broker may already be owned by the container entrypoint
+    # or an operator. A successful PING proves that endpoint is usable without
+    # transferring its lifecycle ownership to this script.
+    if configured_redis_ping >/dev/null 2>&1; then
+        echo -e "${GREEN}✅ Configured Redis broker is responding${NC}"
+        return 0
+    fi
+
+    # Only the default local broker is project-started. An unavailable custom
+    # endpoint must fail before any unrelated local Redis process is launched.
+    if ! "${VENV_DIR}/bin/python3" - <<'PY'
+import os
+from urllib.parse import urlsplit
+
+url = urlsplit(os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0"))
+if (
+    url.scheme != "redis"
+    or url.hostname not in {"localhost", "127.0.0.1"}
+    or (url.port or 6379) != 6379
+    or url.password
+):
+    raise SystemExit(1)
+PY
+    then
+        echo -e "${RED}❌ Configured Redis broker is unavailable; external or non-default broker startup is operator-owned.${NC}" >&2
+        return 1
+    fi
+
     require_port_available 127.0.0.1 6379
     command -v redis-server >/dev/null 2>&1 || {
         echo -e "${RED}❌ redis-server is unavailable${NC}" >&2
@@ -382,7 +423,7 @@ start_redis() {
             echo -e "${RED}❌ Project Redis failed to start${NC}" >&2
             return 1
         fi
-        if redis-cli -h 127.0.0.1 -p 6379 ping 2>/dev/null | grep -q '^PONG$'; then
+        if configured_redis_ping >/dev/null 2>&1; then
             echo -e "${GREEN}✅ Project Redis started on 127.0.0.1:6379${NC}"
             echo ""
             return 0
@@ -839,7 +880,7 @@ check_health() {
     local success=true
     
     # Check backend
-    if curl -s "http://127.0.0.1:${BACKEND_PORT}/health" > /dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:${BACKEND_PORT}/health" > /dev/null 2>&1; then
         echo -e "${GREEN}✅ Backend is healthy${NC}"
     else
         echo -e "${RED}❌ Backend is not responding${NC}"
@@ -856,7 +897,7 @@ check_health() {
     
     if execution_enabled; then
         # Check Redis
-        if redis-cli ping > /dev/null 2>&1; then
+        if configured_redis_ping > /dev/null 2>&1; then
             echo -e "${GREEN}✅ Redis is responding${NC}"
         else
             echo -e "${RED}❌ Redis is not responding${NC}"

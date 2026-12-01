@@ -58,7 +58,8 @@ def test_execution_disabled_normal_start_skips_execution_services_and_database_i
 def test_execution_disabled_health_check_does_not_require_redis_worker_beat_or_qdrant():
     health = START[START.index("check_health()") : START.index("# Main execution")]
     assert "if execution_enabled; then" in health
-    assert "redis-cli ping" in health
+    assert 'curl -fsS "http://127.0.0.1:${BACKEND_PORT}/health"' in health
+    assert "configured_redis_ping" in health
     assert "wait_for_celery_worker.py" in health
     assert "http://localhost:6333/healthz" in health
 
