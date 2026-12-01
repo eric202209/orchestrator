@@ -655,7 +655,12 @@ def configure_task_execution_dispatch(
     return True
 
 
-def has_active_operator_request_changes_review(task: Task | None) -> bool:
+def has_active_operator_request_changes_review(
+    task: Task | None,
+    *,
+    db: Session | None = None,
+    task_execution: TaskExecution | None = None,
+) -> bool:
     """Return whether the persisted Task carries an active operator review.
 
     C1 enters review with ``workspace_status == "changes_requested"`` and a
@@ -669,7 +674,49 @@ def has_active_operator_request_changes_review(task: Task | None) -> bool:
     if task is None or getattr(task, "workspace_status", None) != "changes_requested":
         return False
     promotion_note = getattr(task, "promotion_note", None)
-    return isinstance(promotion_note, str) and bool(promotion_note.strip())
+    if not isinstance(promotion_note, str) or not promotion_note.strip():
+        return False
+    # Automatic recovery reuses this workspace status and retains old notes.
+    # Only a validated managed parent chain with an ordinary acceptance source
+    # can disprove that the note belongs to the current operator review.
+    if db is not None and task_execution is not None:
+        current = task_execution
+        seen = {current.id}
+        for _ in range(16):
+            if current.dispatch_kind != "RECOVERY":
+                break
+            parent_id = current.dispatch_parent_task_execution_id
+            if not isinstance(parent_id, int) or parent_id in seen:
+                break
+            parent = db.get(TaskExecution, parent_id)
+            if (
+                parent is None
+                or parent.task_id != current.task_id
+                or parent.session_id != current.session_id
+                or parent.attempt_number >= current.attempt_number
+                or parent.status != TaskStatus.FAILED
+            ):
+                break
+            seen.add(parent_id)
+            invocation = parent.dispatch_invocation
+            if not isinstance(invocation, dict) or (
+                invocation.get("session_id") != parent.session_id
+                or invocation.get("task_id") != parent.task_id
+            ):
+                break
+            try:
+                parent_digest = dispatch_value_sha256(invocation)
+            except (TypeError, ValueError):
+                break
+            if parent_digest != parent.dispatch_invocation_sha256:
+                break
+            authority = invocation.get("acceptance_authority")
+            if authority is not None:
+                if not valid_acceptance_authority(authority):
+                    break
+                return authority["acceptance_mode"] != "ordinary"
+            current = parent
+    return True
 
 
 def _dispatch_now() -> datetime:
@@ -815,7 +862,9 @@ def _dispatch_replay_arguments(
         isinstance(continuation, dict)
         and continuation.get("kind") == "automatic_recovery"
     )
-    if recovery_identity and has_active_operator_request_changes_review(task):
+    if recovery_identity and has_active_operator_request_changes_review(
+        task, db=db, task_execution=execution
+    ):
         return None, "request_changes_review_active"
     prompt_source = invocation.get("prompt_source")
     prompt = (

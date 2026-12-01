@@ -899,7 +899,9 @@ def _resolve_worker_acceptance_authority(
     recovery_identity = task_execution.dispatch_kind == "RECOVERY" or (
         continuation_claimed and continuation_kind == "automatic_recovery"
     )
-    if recovery_identity and has_active_operator_request_changes_review(task):
+    if recovery_identity and has_active_operator_request_changes_review(
+        task, db=db, task_execution=task_execution
+    ):
         _refuse("request_changes_review_active")
 
     authority_present = managed and "acceptance_authority" in invocation

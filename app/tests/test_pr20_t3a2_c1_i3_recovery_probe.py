@@ -26,6 +26,8 @@ from app.services.execution.workflow_lifecycle import (
     publish_task_execution_dispatch,
 )
 from app.services.tasks.execution import create_task_execution
+from app.services.tasks.service import TaskService
+from app.tasks.worker import _resolve_worker_acceptance_authority
 from app.tests.test_pr20_t3a2_c1_i1_issuance_witness import (
     NEW_SESSION,
     NOTE,
@@ -448,6 +450,112 @@ def test_recovery_replay_with_historical_witness_and_closed_review_publishes(
             .one_or_none()
             is None
         )
+    finally:
+        observer.close()
+
+
+def test_automatic_recovery_with_historical_review_note_uses_ordinary_parent(
+    authenticated_client, db_session, db_session_factory, tmp_path: Path
+):
+    task, prior_change_set = _review_task(authenticated_client, db_session, tmp_path)
+    parent_session_id = prior_change_set.session_id
+    db = db_session_factory()
+    try:
+        persisted_task = db.get(Task, task.id)
+        session = db.get(SessionModel, parent_session_id)
+        # The earlier operator review has closed; its note remains historical.
+        persisted_task.workspace_status = "ready"
+        parent = create_task_execution(
+            db, session_id=session.id, task_id=persisted_task.id
+        )
+        assert configure_task_execution_dispatch(
+            db,
+            task_execution=parent,
+            session=session,
+            task=persisted_task,
+            dispatch_kind="ROOT",
+            prompt=persisted_task.description.strip(),
+            timeout_seconds=120,
+            acceptance_authority=TaskService.build_request_changes_acceptance_authority(
+                task=persisted_task, acceptance_mode="ordinary", change_set=None
+            ),
+        )
+        parent.status = TaskStatus.FAILED
+        parent_id = parent.id
+        persisted_task.status = TaskStatus.PENDING
+        persisted_task.workspace_status = "changes_requested"
+        session.status = "recovering"
+        db.add(
+            SessionTask(
+                session_id=session.id,
+                task_id=persisted_task.id,
+                status=TaskStatus.PENDING,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    recovery = _create_recovery_dispatch(
+        db_session_factory, task_id=task.id, parent_execution_id=parent_id
+    )
+    db = db_session_factory()
+    try:
+        parent = db.get(TaskExecution, parent_id)
+        parent.dispatch_invocation_sha256 = "invalid-origin-digest"
+        _arguments, reason = _dispatch_replay_arguments(
+            db, db.get(TaskExecution, recovery["id"])
+        )
+        assert reason == "request_changes_review_active"
+        db.rollback()
+    finally:
+        db.close()
+
+    published = []
+    db = db_session_factory()
+    try:
+        outcome = publish_task_execution_dispatch(
+            db, recovery["id"], publisher=lambda **kwargs: published.append(kwargs)
+        )
+        assert outcome["state"] == "published_unclaimed", outcome
+        assert len(published) == 1
+    finally:
+        db.close()
+
+    observer = db_session_factory()
+    try:
+        assert observer.get(Task, task.id).promotion_note == NOTE
+        assert (
+            observer.get(
+                TaskExecution, recovery["id"]
+            ).dispatch_parent_task_execution_id
+            == parent_id
+        )
+        assert (
+            observer.get(TaskExecution, parent_id).dispatch_invocation["continuation"]
+            is None
+        )
+        child = observer.get(TaskExecution, recovery["id"])
+        child.status = TaskStatus.RUNNING
+        child.dispatch_state = "CLAIMED"
+        observer.get(Task, task.id).status = TaskStatus.RUNNING
+        observer.commit()
+        session = observer.get(SessionModel, child.session_id)
+        _source, authority_status, _prompt = _resolve_worker_acceptance_authority(
+            observer,
+            task=observer.get(Task, task.id),
+            session=session,
+            task_execution=child,
+            task_execution_id=child.id,
+            session_id=session.id,
+            task_id=task.id,
+            prompt=OPERATOR_DESCRIPTION,
+            expected_session_instance_id=session.instance_id,
+            celery_task_id=child.dispatch_celery_task_id,
+            continuation_claimed=True,
+            continuation_kind="automatic_recovery",
+        )
+        assert authority_status == "verified_recovery_legacy"
     finally:
         observer.close()
 
