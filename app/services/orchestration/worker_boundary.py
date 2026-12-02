@@ -199,6 +199,18 @@ def provider_free_stored_plan_admission(steps: object) -> dict[str, object] | No
     }
 
 
+def provider_free_stored_plan_context(
+    context: Mapping[str, object] | None, steps: object
+) -> dict[str, object] | None:
+    """Carry the exact stored-Plan marker into a managed replay envelope."""
+
+    enriched = dict(context or {})
+    marker = provider_free_stored_plan_admission(steps)
+    if marker is not None:
+        enriched[PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY] = marker
+    return enriched or None
+
+
 def provider_free_stored_plan_context_matches(context: object, steps: object) -> bool:
     marker = (
         context.get(PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY)
@@ -397,4 +409,5 @@ __all__ = [
     "validate_disposable_task_admission",
     "validate_structured_http_provider_contract",
     "validate_worker_authority_paths",
+    "provider_free_stored_plan_context",
 ]

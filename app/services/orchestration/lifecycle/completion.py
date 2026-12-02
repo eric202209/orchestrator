@@ -35,6 +35,9 @@ from app.services.orchestration.state.session_state import (
     mark_session_running,
 )
 from app.services.orchestration.types import OrchestrationRunContext
+from app.services.orchestration.worker_boundary import (
+    provider_free_stored_plan_context,
+)
 from app.services.workspace.control_state_paths import control_state_of
 
 
@@ -397,6 +400,7 @@ class TaskCompletionFinalizer:
                 dispatch_kind="ROOT",
                 prompt=next_prompt,
                 timeout_seconds=ctx.timeout_seconds,
+                context=provider_free_stored_plan_context(None, next_task.steps),
                 acceptance_authority=(
                     TaskService.build_request_changes_acceptance_authority(
                         task=next_task,

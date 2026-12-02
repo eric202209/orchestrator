@@ -56,6 +56,9 @@ from app.services.workspace.project_isolation_service import (
     resolve_project_workspace_path,
 )
 from app.services.orchestration.prompt_templates import OrchestrationState
+from app.services.orchestration.worker_boundary import (
+    provider_free_stored_plan_context,
+)
 from app.task_intent import normalize_task_intent
 from app.services.tasks.service import TaskService
 from app.services.execution.workflow_lifecycle import (
@@ -643,6 +646,9 @@ def queue_task_for_session(
                 {"planner_contract": planner_contract}
                 if planner_contract is not None
                 else None
+            )
+            planner_context = provider_free_stored_plan_context(
+                planner_context, task.steps
             )
             task_execution = create_task_execution(
                 db,

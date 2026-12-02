@@ -1592,6 +1592,86 @@ def test_auto_advance_preserves_current_timeout_budget(
     assert captured_delay["timeout_seconds"] == 90
 
 
+def test_provider_free_auto_advance_replays_next_task_stored_plan(
+    db_session, tmp_path, monkeypatch
+):
+    ctx, _execution = _seed_finalize_ctx(db_session, tmp_path)
+    ctx.session.execution_mode = "automatic"
+    ctx.session.instance_id = "ops06-auto-advance-session"
+    db_session.commit()
+    next_steps = json.dumps(
+        [
+            {
+                "step_number": 1,
+                "description": "Add the next file",
+                "commands": [],
+                "verification": "",
+                "rollback": "",
+                "expected_files": ["next.txt"],
+                "ops": [
+                    {
+                        "op": "write_file",
+                        "path": "next.txt",
+                        "content": "next\n",
+                    }
+                ],
+            }
+        ],
+        separators=(",", ":"),
+    )
+    next_task = Task(
+        project_id=ctx.project.id,
+        title="Next provider-free task",
+        description="Continue with the next file",
+        status=TaskStatus.PENDING,
+        plan_position=2,
+    )
+    db_session.add(next_task)
+    db_session.commit()
+
+    def get_next_task_with_stored_plan(db, project_id):
+        next_task.steps = next_steps
+        return next_task
+
+    monkeypatch.setattr(
+        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        lambda **kwargs: ValidationVerdict(
+            stage="task_completion",
+            status="accepted",
+            profile="implementation",
+            reasons=[],
+            details={"expected_core_files": ["calc_smoke.py"]},
+        ),
+    )
+    monkeypatch.setattr(
+        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
+        lambda project_dir: (None, None),
+    )
+
+    captured_delay = {}
+
+    result = _complete_task(
+        ctx=ctx,
+        write_project_state_snapshot_fn=lambda *args, **kwargs: None,
+        save_orchestration_checkpoint_fn=lambda *args, **kwargs: None,
+        get_next_pending_project_task_fn=get_next_task_with_stored_plan,
+        get_latest_session_task_link_fn=lambda db, session_id, task_id: None,
+        execute_orchestration_task_delay_fn=lambda **kwargs: captured_delay.update(
+            kwargs
+        ),
+    )
+
+    from app.services.orchestration.worker_boundary import (
+        PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY,
+        provider_free_stored_plan_admission,
+    )
+
+    assert result["status"] == "completed"
+    assert captured_delay["context"][PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY] == (
+        provider_free_stored_plan_admission(next_steps)
+    )
+
+
 def test_auto_completion_stamps_change_set_metadata_on_trivial_publish(
     db_session, tmp_path, monkeypatch
 ):

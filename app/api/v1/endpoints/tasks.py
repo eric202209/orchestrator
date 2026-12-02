@@ -94,6 +94,7 @@ from app.services.orchestration.controlled_worker_identity import (
 from app.services.orchestration.worker_boundary import (
     PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY,
     provider_free_stored_plan_admission,
+    provider_free_stored_plan_context,
 )
 
 logger = logging.getLogger(__name__)
@@ -339,7 +340,9 @@ def _resume_automatic_chain_after_promotion(
         status=TaskStatus.PENDING,
     )
     auto_advance_prompt = next_task.description or next_task.title
-    auto_advance_context = _attach_controlled_worker_identity(None)
+    auto_advance_context = provider_free_stored_plan_context(
+        _attach_controlled_worker_identity(None), next_task.steps
+    )
     dispatch_managed = configure_task_execution_dispatch(
         db,
         task_execution=next_execution,
@@ -2275,9 +2278,18 @@ def request_task_workspace_changes(
             detail="A promoted Task workspace cannot enter request-changes review",
         )
     if not task.task_subfolder:
-        raise HTTPException(
-            status_code=409, detail="Task has no workspace folder to review"
-        )
+        # Canonical-root independent-acceptance runs intentionally have no
+        # disposable task subfolder. Their persisted Change Set and pre-run
+        # snapshot are the review workspace boundary instead.
+        latest_change_set = TaskService(db).get_latest_task_change_set_for_task(task.id)
+        latest_payload = (latest_change_set or {}).get("change_set") or {}
+        if not (
+            _change_set_has_changes(latest_change_set)
+            and latest_payload.get("snapshot_exists") is True
+        ):
+            raise HTTPException(
+                status_code=409, detail="Task has no workspace folder to review"
+            )
 
     note = (payload.note or "").strip()
     if not note:
