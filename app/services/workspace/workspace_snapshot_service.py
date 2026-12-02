@@ -19,6 +19,7 @@ from app.services.workspace.workspace_paths import (
     AUTO_SNAPSHOT_ROOT,
     HYDRATION_EXCLUDED_NAMES,
     LEGACY_BASELINE_DIR_NAME,
+    TASK_REPORT_RE,
     resolve_project_root,
 )
 
@@ -234,6 +235,75 @@ class WorkspaceSnapshotService:
             "snapshot_root": str(snapshot_anchor),
             "target_path": str(target_dir),
             "files_restored": files_restored,
+        }
+
+    def discard_empty_snapshot_change_set_additions_unlocked(
+        self,
+        project: Project,
+        target_dir: Path,
+        change_set: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Remove only added candidate files when an empty snapshot is safe.
+
+        A project containing only protected runtime scaffolding has an empty
+        review snapshot. In that case a full restore intentionally preserves
+        the workspace. The canonical mutation owner may still roll back a
+        captured candidate, but only when the Change Set is additions-only;
+        modifications and deletions have no pre-run bytes to restore and fail
+        closed.
+        """
+
+        if change_set.get("modified_files") or change_set.get("deleted_files"):
+            raise ValueError(
+                "empty snapshot cannot safely restore modified or deleted files"
+            )
+
+        target_dir = target_dir.resolve()
+        project_root = self.get_project_root(project).resolve()
+        try:
+            target_dir.relative_to(project_root)
+        except ValueError as exc:
+            raise ValueError(
+                "empty snapshot rollback target escapes project root"
+            ) from exc
+
+        removed_files: list[str] = []
+        for raw_relative in sorted(set(change_set.get("added_files") or [])):
+            if not isinstance(raw_relative, str) or not raw_relative:
+                raise ValueError("empty snapshot rollback path is malformed")
+            relative = Path(raw_relative)
+            if (
+                relative.is_absolute()
+                or "\\" in raw_relative
+                or ".." in relative.parts
+                or is_rollback_excluded_path(relative)
+                or TASK_REPORT_RE.match(relative.name)
+            ):
+                raise ValueError(
+                    f"empty snapshot rollback path is outside the candidate boundary: {raw_relative}"
+                )
+
+            candidate = target_dir
+            for part in relative.parts:
+                candidate = candidate / part
+                if candidate.is_symlink():
+                    raise ValueError(
+                        f"empty snapshot rollback path traverses a symlink: {raw_relative}"
+                    )
+            if candidate.exists():
+                if not candidate.is_file():
+                    raise ValueError(
+                        f"empty snapshot rollback target is not a file: {raw_relative}"
+                    )
+                candidate.unlink()
+                removed_files.append(raw_relative)
+
+        return {
+            "restored": True,
+            "reason": "empty_snapshot_candidate_files_removed",
+            "target_path": str(target_dir),
+            "removed_files": removed_files,
+            "files_restored": 0,
         }
 
     def retain_workspace_snapshot(

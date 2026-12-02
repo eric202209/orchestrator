@@ -115,14 +115,20 @@ class TaskCompletionFinalizer:
             project
             and task
             and ctx.runs_in_canonical_baseline
-            and ctx.runtime_workspace_used
+            and (
+                ctx.runtime_workspace_used
+                or (
+                    baseline_publish_result
+                    and baseline_publish_result.get("held_for_review")
+                )
+            )
             and not (
                 baseline_publish_result
                 and not baseline_publish_result.get("auto_publish_skipped")
             )
         ):
-            # A held runtime change set remains ready for operator review. An
-            # auto-promoted runtime change set has already crossed the physical
+            # A held change set remains ready for operator review. An
+            # auto-promoted change set has already crossed the physical
             # publication boundary and falls through to the canonical-root
             # promoted state below.
             task.workspace_status = "ready"

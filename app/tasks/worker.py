@@ -4149,20 +4149,39 @@ def execute_orchestration_task(
                         commit=True,
                     )
                 else:
-                    task_service_for_change_set.persist_task_execution_change_set(
-                        project,
-                        task,
-                        session_id=session_id,
-                        task_execution_id=task_execution_id,
-                        snapshot_key=_change_set_snapshot_key,
-                        target_dir=Path(orchestration_state.project_dir),
-                        preserve_project_root_rules=runs_in_canonical_baseline,
-                        status=getattr(getattr(task, "status", None), "value", None),
-                        commit=False,
-                        # Terminal re-capture keeps the coordinator's final
-                        # Review projection for the same candidate (FPS).
-                        preserve_review_decision=True,
+                    existing_change_set = (
+                        task_service_for_change_set.get_task_execution_change_set(
+                            task_execution_id=task_execution_id
+                        )
                     )
+                    existing_change_set_payload = existing_change_set or {}
+                    if existing_change_set_payload.get("changed_count", 0) > 0:
+                        # Completion may have restored a direct canonical-root
+                        # candidate after persisting its artifact for
+                        # independent acceptance. Never overwrite that durable
+                        # non-empty Change Set by diffing the restored baseline.
+                        logger.info(
+                            "[ORCHESTRATION] Preserving non-empty Change Set for "
+                            "task_execution_id=%s during terminal sync",
+                            task_execution_id,
+                        )
+                    else:
+                        task_service_for_change_set.persist_task_execution_change_set(
+                            project,
+                            task,
+                            session_id=session_id,
+                            task_execution_id=task_execution_id,
+                            snapshot_key=_change_set_snapshot_key,
+                            target_dir=Path(orchestration_state.project_dir),
+                            preserve_project_root_rules=runs_in_canonical_baseline,
+                            status=getattr(
+                                getattr(task, "status", None), "value", None
+                            ),
+                            commit=False,
+                            # Terminal re-capture keeps the coordinator's final
+                            # Review projection for the same candidate (FPS).
+                            preserve_review_decision=True,
+                        )
             if not completion_rejected:
                 _sync_task_execution_from_task_state(
                     db,

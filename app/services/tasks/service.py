@@ -402,6 +402,31 @@ class TaskService:
             snapshot_root=snapshot_root,
         )
 
+    def discard_empty_snapshot_change_set_additions(
+        self,
+        project: Project,
+        target_dir: Path,
+        change_set: dict[str, Any],
+        *,
+        lock_already_held: bool = False,
+    ) -> dict[str, Any]:
+        """Rollback additions-only candidates when the pre-run snapshot is empty."""
+
+        project_root = self.get_project_root(project).resolve()
+        if lock_already_held:
+            return self.snapshots.discard_empty_snapshot_change_set_additions_unlocked(
+                project, target_dir, change_set
+            )
+        return self.canonical_mutations.run_locked(
+            project,
+            project_root=project_root,
+            operation="discard_empty_snapshot_change_set_additions",
+            owner=f"task-execution:{change_set.get('task_execution_id')}",
+            fn=lambda: self.snapshots.discard_empty_snapshot_change_set_additions_unlocked(
+                project, target_dir, change_set
+            ),
+        )
+
     def retain_workspace_snapshot(
         self, project: Project, *, source_root: Path, snapshot_key: str
     ) -> dict:

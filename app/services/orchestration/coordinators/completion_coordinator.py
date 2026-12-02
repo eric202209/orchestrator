@@ -1221,6 +1221,67 @@ class CompletionCoordinator:
             "verification_insufficient": verification_insufficient,
         }
 
+        # A provider-free isolated runtime may execute directly in the
+        # canonical project root when no disposable Runtime Workspace is
+        # enabled.  Once a non-empty Change Set exists, that path must still
+        # cross the existing independent acceptance boundary.  Persist the
+        # candidate artifact first, then restore the pre-run snapshot so the
+        # project baseline remains unchanged until POST /change-set/accept.
+        canonical_change_set_requires_review = bool(
+            task_change_set
+            and project
+            and runs_in_canonical_baseline
+            and not ctx.runtime_workspace_used
+        )
+        canonical_workspace_restore = None
+        if canonical_change_set_requires_review:
+            should_hold_for_review = True
+            review_decision = {
+                **review_decision,
+                "outcome": "hold_for_review",
+                "held_for_review": True,
+                "review_required": True,
+                "reason": "canonical_change_set_requires_independent_acceptance",
+                "publication_eligible": False,
+            }
+            restore_workspace_snapshot = getattr(
+                ctx, "restore_workspace_snapshot_if_needed", None
+            )
+            if not callable(restore_workspace_snapshot):
+                raise RuntimeError(
+                    "canonical Change Set requires a workspace restore boundary"
+                )
+            canonical_workspace_restore = restore_workspace_snapshot(
+                "canonical change set requires independent acceptance",
+                force_restore=True,
+            )
+            if (
+                isinstance(canonical_workspace_restore, dict)
+                and canonical_workspace_restore.get("reason")
+                == "empty_snapshot_preserved_existing_workspace"
+            ):
+                discard_empty_snapshot = getattr(
+                    task_service,
+                    "discard_empty_snapshot_change_set_additions",
+                    None,
+                )
+                if not callable(discard_empty_snapshot):
+                    raise RuntimeError(
+                        "canonical Change Set requires an empty-snapshot rollback owner"
+                    )
+                canonical_workspace_restore = discard_empty_snapshot(
+                    project,
+                    Path(orchestration_state.project_dir),
+                    task_change_set,
+                    lock_already_held=True,
+                )
+            if not isinstance(canonical_workspace_restore, dict) or not (
+                canonical_workspace_restore.get("restored")
+            ):
+                raise RuntimeError(
+                    "canonical Change Set baseline restore did not complete"
+                )
+
         def _persist_review_projection(decision: dict[str, Any]) -> None:
             """Keep the stored API projection aligned with authoritative Review."""
 
@@ -1344,6 +1405,18 @@ class CompletionCoordinator:
             )
         baseline_publish_result = None
         baseline_publish_validation = None
+        if canonical_change_set_requires_review:
+            baseline_publish_result = {
+                "auto_publish_skipped": True,
+                "reason": review_decision["reason"],
+                "held_for_review": True,
+                "review_decision": review_decision,
+                "files_copied": 0,
+                "accepted_change_set": task_change_set,
+                "workspace_review_policy": workspace_review_policy,
+                "publication_eligible": False,
+                "workspace_restore": canonical_workspace_restore,
+            }
         publish_captured_change_set = bool(
             project
             and task_change_set

@@ -557,6 +557,73 @@ def test_completion_does_not_publish_when_registered_publication_is_not_required
     ctx.task_service.auto_publish_task_into_baseline.assert_not_called()
 
 
+def test_canonical_change_set_is_restored_and_held_for_independent_acceptance(
+    tmp_path, monkeypatch
+):
+    """Direct canonical writes cannot bypass the Change Set accept boundary."""
+    ctx = _make_ctx(tmp_path)
+    ctx.task_execution_id = 256
+    ctx.runs_in_canonical_baseline = True
+    ctx.runtime_workspace_used = False
+    ctx.task_service.persist_task_execution_change_set.return_value = {
+        "task_execution_id": 256,
+        "added_files": ["candidate.py"],
+        "modified_files": [],
+        "deleted_files": [],
+        "changed_count": 1,
+        "warning_flags": [],
+    }
+    ctx.task_service.change_set_review_decision.return_value = {
+        "held_for_review": False,
+        "outcome": "auto_promote",
+        "reason": "no_significant_changes",
+        "publication_allowed": True,
+    }
+    ctx.restore_workspace_snapshot_if_needed = MagicMock(
+        return_value={"restored": True, "files_restored": 1}
+    )
+    finalizer_args = {}
+
+    class _CaptureFinalizer:
+        def __init__(self, db, task_service):
+            del db, task_service
+
+        def finalize_success(self, **kwargs):
+            finalizer_args.update(kwargs)
+            return {"promoted_workspace_archive_result": None}
+
+    _patch_coordinator_delegates(
+        monkeypatch, validation_verdict=_make_validation_verdict()
+    )
+    monkeypatch.setattr(
+        "app.services.orchestration.coordinators.completion_coordinator.TaskCompletionFinalizer",
+        _CaptureFinalizer,
+    )
+
+    with patch(
+        "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",
+        _NOOP_FN,
+    ):
+        result = CompletionCoordinator().complete_task(
+            ctx=ctx,
+            write_project_state_snapshot_fn=_NOOP_FN,
+            save_orchestration_checkpoint_fn=_NOOP_FN,
+        )
+
+    assert result["status"] == "completed"
+    assert finalizer_args["baseline_publish_result"]["held_for_review"] is True
+    assert (
+        finalizer_args["baseline_publish_result"]["review_decision"]["review_required"]
+        is True
+    )
+    ctx.restore_workspace_snapshot_if_needed.assert_called_once_with(
+        "canonical change set requires independent acceptance",
+        force_restore=True,
+    )
+    ctx.task_service.promote_change_set_into_baseline.assert_not_called()
+    ctx.task_service.auto_publish_task_into_baseline.assert_not_called()
+
+
 def test_complete_task_verification_success(tmp_path, monkeypatch):
     """Coordinator passes through when verification command succeeds."""
     ctx = _make_ctx(tmp_path)
