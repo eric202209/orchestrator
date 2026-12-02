@@ -52,6 +52,31 @@ def _disposable_worker_task_allowlist() -> str:
     return os.environ.get("WORKER_TASK_ALLOWLIST", "")
 
 
+PROVIDER_FREE_TASK_ALLOWLIST = frozenset(
+    {
+        "app.tasks.maintenance.cleanup_old_logs",
+        "app.tasks.maintenance.sweep_orphaned_running_sessions",
+        "app.tasks.maintenance.sweep_stranded_continuation_deliveries",
+    }
+)
+
+
+def _provider_free_mode() -> bool:
+    return os.environ.get("ORCHESTRATOR_PROVIDER_FREE_MODE", "").strip() == "1"
+
+
+def _validate_provider_free_task(task_name: str | None) -> None:
+    """Keep an isolated startup probe away from provider/generated-code tasks."""
+
+    if not _provider_free_mode():
+        return
+    normalized = str(task_name or "").strip()
+    if normalized not in PROVIDER_FREE_TASK_ALLOWLIST:
+        raise WorkerBoundaryViolation(
+            f"provider-free isolated runtime does not admit task: {normalized}"
+        )
+
+
 def _validate_disposable_publication(
     *, task_name: str | None, queue_name: str | None, use_configured_queue: bool = True
 ) -> None:
@@ -153,6 +178,7 @@ def _require_execution_enabled(*, disposable_publication: bool = False) -> None:
 
 class DevelopmentGatedTask(Task):
     def apply_async(self, *args, **kwargs):
+        _validate_provider_free_task(self.name)
         _require_execution_enabled(disposable_publication=True)
         _validate_disposable_publication(
             task_name=self.name,
@@ -163,6 +189,7 @@ class DevelopmentGatedTask(Task):
         return super().apply_async(*args, **kwargs)
 
     def apply(self, *args, **kwargs):
+        _validate_provider_free_task(self.name)
         _require_execution_enabled()
         return super().apply(*args, **kwargs)
 
@@ -171,6 +198,7 @@ class DevelopmentGatedCelery(Celery):
     def send_task(self, *args, **kwargs):
         # A before_task_publish signal cannot enforce this: Celery signals
         # can swallow receiver exceptions. Refuse before reaching transport.
+        _validate_provider_free_task(args[0] if args else None)
         _require_execution_enabled(disposable_publication=True)
         _validate_disposable_publication(
             task_name=args[0] if args else None,
@@ -298,6 +326,7 @@ def _verify_disposable_task_before_publish(
 ) -> None:
     """Keep direct Celery publications inside the disposable task contract."""
 
+    _validate_provider_free_task(sender)
     _validate_disposable_publication(
         task_name=sender,
         queue_name=routing_key
@@ -311,9 +340,11 @@ def _admit_disposable_task_before_run(task=None, **_kwargs) -> None:
     """Reject a misrouted or stale task before entering TaskExecution code."""
 
     if not _disposable_worker_enabled():
+        _validate_provider_free_task(getattr(task, "name", None))
         return
     request = getattr(task, "request", None)
     delivery_info = getattr(request, "delivery_info", None) or {}
+    _validate_provider_free_task(getattr(task, "name", None))
     _validate_disposable_publication(
         task_name=getattr(task, "name", None),
         queue_name=delivery_info.get("routing_key") or delivery_info.get("queue"),

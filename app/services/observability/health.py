@@ -14,6 +14,9 @@ from app.services.agents.agent_backends import (
 )
 
 
+TEST_RUNTIME_BACKENDS = frozenset({"stub_success", "stub_capacity"})
+
+
 def api_root_payload() -> dict:
     return {
         "name": settings.PROJECT_NAME,
@@ -73,21 +76,39 @@ def health_payload() -> tuple[dict, int]:
         details["redis_error"] = str(exc)
         overall_status = "degraded"
 
-    try:
-        backend = get_backend_descriptor(settings.AGENT_BACKEND)
-        checks["backend"] = "ok" if backend.health.ready else "degraded"
+    if (
+        settings.ENABLE_TEST_RUNTIME_BACKENDS
+        and settings.AGENT_BACKEND in TEST_RUNTIME_BACKENDS
+    ):
+        # Test-only backends are intentionally not registered as provider
+        # descriptors.  They are nevertheless an admitted isolated runtime
+        # mode and must not make the startup health endpoint misleading.
+        checks["backend"] = "ok"
         details["backend"] = {
-            "name": backend.name,
-            "display_name": backend.display_name,
-            "status": backend.health.status,
-            "available": backend.health.available,
-            "ready": backend.health.ready,
-            "errors": backend.health.errors,
-            "warnings": backend.health.warnings,
+            "name": settings.AGENT_BACKEND,
+            "display_name": "Test runtime backend",
+            "status": "ready",
+            "available": True,
+            "ready": True,
+            "errors": [],
+            "warnings": ["test-only runtime backend"],
         }
-    except UnsupportedAgentBackendError as exc:
-        checks["backend"] = "degraded"
-        details["backend_error"] = str(exc)
+    else:
+        try:
+            backend = get_backend_descriptor(settings.AGENT_BACKEND)
+            checks["backend"] = "ok" if backend.health.ready else "degraded"
+            details["backend"] = {
+                "name": backend.name,
+                "display_name": backend.display_name,
+                "status": backend.health.status,
+                "available": backend.health.available,
+                "ready": backend.health.ready,
+                "errors": backend.health.errors,
+                "warnings": backend.health.warnings,
+            }
+        except UnsupportedAgentBackendError as exc:
+            checks["backend"] = "degraded"
+            details["backend_error"] = str(exc)
 
     payload = {
         "status": overall_status,

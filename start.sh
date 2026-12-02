@@ -16,15 +16,23 @@ FRONTEND_DIR="${PROJECT_ROOT}/frontend"
 VENV_DIR="${PROJECT_ROOT}/venv"
 LOG_DIR="${PROJECT_ROOT}/logs"
 PID_DIR="${PROJECT_ROOT}/run"
+PROCESS_STATE_ROOT="${PID_DIR}"
+CHECKPOINT_DIR="${PROJECT_ROOT}/checkpoints"
+DATABASE_DIR="${PROJECT_ROOT}"
 PROCESS_HELPER="${PROJECT_ROOT}/scripts/maintenance/project_process.py"
 QDRANT_HOME="${PROJECT_ROOT}/qdrant"
 QDRANT_BIN_DIR="${QDRANT_HOME}/bin"
 QDRANT_DATA_DIR="${QDRANT_HOME}/data"
 QDRANT_SNAPSHOTS_DIR="${QDRANT_HOME}/snapshots"
+QDRANT_PORT=${QDRANT_PORT:-6333}
 CANONICAL_WORKSPACE_ROOT="/root/.openclaw/workspace/vault/projects"
 CANONICAL_DATABASE_PATH="${PROJECT_ROOT}/orchestrator.db"
 CANONICAL_DATABASE_URL="sqlite:///${CANONICAL_DATABASE_PATH}"
 CANONICAL_RUNTIME_ROOT="${PROJECT_ROOT}/runtime"
+FRONTEND_PORT=${FRONTEND_PORT:-3000}
+STARTUP_PROFILE="${ORCHESTRATOR_STARTUP_PROFILE:-canonical}"
+ENV_LOADED=false
+STARTED_SERVICES=()
 
 # Colors for output
 GREEN='\033[0;32m'
@@ -39,6 +47,9 @@ BACKEND_HOST=${BACKEND_HOST:-0.0.0.0}
 BACKEND_PORT=${BACKEND_PORT:-8080}
 
 load_env() {
+    if [ "${ENV_LOADED}" = true ]; then
+        return 0
+    fi
     local env_file="${PROJECT_ROOT}/.env"
     if [ -f "${env_file}" ]; then
         while IFS= read -r line || [ -n "$line" ]; do
@@ -75,6 +86,192 @@ load_env() {
     : "${WORKSPACE_ROOT:=${CANONICAL_WORKSPACE_ROOT}}"
     : "${RUNTIME_ROOT:=${CANONICAL_RUNTIME_ROOT}}"
     export DATABASE_URL WORKSPACE_ROOT RUNTIME_ROOT EXECUTION_ENABLED
+    ENV_LOADED=true
+}
+
+path_is_disjoint() {
+    local left="$(realpath -m -- "$1")"
+    local right="$(realpath -m -- "$2")"
+    case "${right}/" in
+        "${left}/"*) return 1 ;;
+    esac
+    case "${left}/" in
+        "${right}/"*) return 1 ;;
+    esac
+    return 0
+}
+
+apply_startup_profile() {
+    STARTUP_PROFILE="${ORCHESTRATOR_STARTUP_PROFILE:-canonical}"
+    : "${FRONTEND_PORT:=3000}"
+    : "${CELERY_WORKER_NODE_IDENTITY:=celery@$(hostname)}"
+    export FRONTEND_PORT CELERY_WORKER_NODE_IDENTITY
+
+    case "${STARTUP_PROFILE}" in
+        canonical)
+            PROCESS_STATE_ROOT="${PROJECT_ROOT}/run"
+            PID_DIR="${PROCESS_STATE_ROOT}"
+            CHECKPOINT_DIR="${PROJECT_ROOT}/checkpoints"
+            DATABASE_DIR="${PROJECT_ROOT}"
+            export ORCHESTRATOR_PROVIDER_FREE_MODE=""
+            ;;
+        isolated)
+            local isolated_root isolated_id marker child
+            isolated_root="${ORCHESTRATOR_ISOLATED_ROOT:-}"
+            if [ -z "${isolated_root}" ] || [[ "${isolated_root}" != /* ]]; then
+                echo -e "${RED}❌ ORCHESTRATOR_ISOLATED_ROOT must be an absolute path.${NC}" >&2
+                return 78
+            fi
+            isolated_root="$(realpath -m -- "${isolated_root}")"
+            if [ "${isolated_root}" = "/" ] \
+                || ! path_is_disjoint "${isolated_root}" "${PROJECT_ROOT}" \
+                || ! path_is_disjoint "${isolated_root}" "${CANONICAL_WORKSPACE_ROOT}"; then
+                echo -e "${RED}❌ Isolated root overlaps a protected project/workspace root.${NC}" >&2
+                return 78
+            fi
+            if [ -e "${isolated_root}" ] && [ ! -d "${isolated_root}" ]; then
+                echo -e "${RED}❌ Isolated root is not a directory.${NC}" >&2
+                return 78
+            fi
+            mkdir -p "${isolated_root}"
+            chmod a+rwx "${isolated_root}"
+            marker="${isolated_root}/.orchestrator-isolated-runtime"
+            if [ -e "${marker}" ]; then
+                grep -Fxq "source_root=${PROJECT_ROOT}" "${marker}" \
+                    || { echo -e "${RED}❌ Isolated root belongs to another source root.${NC}" >&2; return 78; }
+                grep -Fxq "profile=isolated" "${marker}" \
+                    || { echo -e "${RED}❌ Isolated root marker is invalid.${NC}" >&2; return 78; }
+            else
+                for child in "${isolated_root}"/* "${isolated_root}"/.[!.]* "${isolated_root}"/..?*; do
+                    [[ -e "${child}" || -L "${child}" ]] || continue
+                    echo -e "${RED}❌ Existing unmarked isolated root is not admitted.${NC}" >&2
+                    return 78
+                done
+                printf 'source_root=%s\nprofile=isolated\n' "${PROJECT_ROOT}" > "${marker}"
+                chmod a+rw "${marker}"
+            fi
+            isolated_id="$(printf '%s' "${isolated_root}" | sha256sum | cut -c1-10)"
+            ORCHESTRATOR_ISOLATED_ROOT="${isolated_root}"
+            PROCESS_STATE_ROOT="${isolated_root}/run"
+            PID_DIR="${PROCESS_STATE_ROOT}"
+            LOG_DIR="${isolated_root}/logs"
+            CHECKPOINT_DIR="${isolated_root}/checkpoints"
+            DATABASE_DIR="${isolated_root}/database"
+            WORKER_IDENTITY_ROOT="${isolated_root}/identity"
+            QDRANT_HOME="${isolated_root}/qdrant"
+            QDRANT_BIN_DIR="${QDRANT_HOME}/bin"
+            QDRANT_DATA_DIR="${QDRANT_HOME}/data"
+            QDRANT_SNAPSHOTS_DIR="${QDRANT_HOME}/snapshots"
+            QDRANT_PORT="${ORCHESTRATOR_ISOLATED_QDRANT_PORT:-16333}"
+            DATABASE_URL="sqlite:///${DATABASE_DIR}/orchestrator.db"
+            WORKSPACE_ROOT="${isolated_root}/workspace"
+            RUNTIME_ROOT="${isolated_root}/runtime"
+            ORCHESTRATOR_ISOLATED_REDIS_PORT="${ORCHESTRATOR_ISOLATED_REDIS_PORT:-16379}"
+            CELERY_BROKER_URL="redis://127.0.0.1:${ORCHESTRATOR_ISOLATED_REDIS_PORT}/2"
+            CELERY_RESULT_BACKEND="redis://127.0.0.1:${ORCHESTRATOR_ISOLATED_REDIS_PORT}/3"
+            CELERY_QUEUE_NAME="orchestrator-isolated-${isolated_id}"
+            CELERY_WORKER_NODE_IDENTITY="orchestrator-isolated-${isolated_id}@$(hostname)"
+            BACKEND_PORT="${ORCHESTRATOR_ISOLATED_BACKEND_PORT:-18080}"
+            FRONTEND_PORT="${ORCHESTRATOR_ISOLATED_FRONTEND_PORT:-13000}"
+            EXECUTION_ENABLED=true
+            ENABLE_TEST_RUNTIME_BACKENDS=true
+            AGENT_BACKEND=stub_success
+            PLANNING_BACKEND=stub_success
+            EXECUTION_BACKEND=stub_success
+            DEBUG_REPAIR_BACKEND=stub_success
+            REPAIR_BACKEND=stub_success
+            COMPLETION_REPAIR_BACKEND=stub_success
+            PLANNING_PROVIDER=disabled
+            PLANNING_REPAIR_ENABLED=false
+            RUNTIME_WORKSPACE_ENABLED=false
+            MODEL_WORKSPACE_ROOT=""
+            ORCHESTRATOR_PROVIDER_FREE_MODE=1
+            unset WORKER_ISOLATION_MODE WORKER_BRIDGE_MODE C2_DISPOSABLE_EXECUTION_ADMISSION
+            unset CELERY_BROKER_PASSWORD
+            OPENCLAW_CLI_PATH=""
+            OPENCLAW_CLI_ARGS=""
+            OPENCLAW_API_KEY=""
+            OPENAI_API_KEY=""
+            OPENAI_CHAT_COMPLETIONS_API_KEY=""
+            PLANNING_DIRECT_API_KEY=""
+            PLANNING_REPAIR_API_KEY=""
+            QDRANT_URL="http://127.0.0.1:${QDRANT_PORT}"
+            export ORCHESTRATOR_ISOLATED_ROOT ORCHESTRATOR_ISOLATED_REDIS_PORT
+            export PROCESS_STATE_ROOT PID_DIR LOG_DIR CHECKPOINT_DIR DATABASE_DIR
+            export QDRANT_HOME QDRANT_BIN_DIR QDRANT_DATA_DIR QDRANT_SNAPSHOTS_DIR
+            export QDRANT_PORT QDRANT_URL
+            export DATABASE_URL WORKSPACE_ROOT RUNTIME_ROOT CELERY_BROKER_URL
+            export CELERY_RESULT_BACKEND CELERY_QUEUE_NAME CELERY_WORKER_NODE_IDENTITY
+            export BACKEND_PORT FRONTEND_PORT EXECUTION_ENABLED
+            export ENABLE_TEST_RUNTIME_BACKENDS AGENT_BACKEND PLANNING_BACKEND
+            export EXECUTION_BACKEND DEBUG_REPAIR_BACKEND REPAIR_BACKEND
+            export COMPLETION_REPAIR_BACKEND PLANNING_PROVIDER PLANNING_REPAIR_ENABLED
+            export RUNTIME_WORKSPACE_ENABLED MODEL_WORKSPACE_ROOT
+            export ORCHESTRATOR_PROVIDER_FREE_MODE OPENCLAW_CLI_PATH OPENCLAW_CLI_ARGS
+            export OPENCLAW_API_KEY OPENAI_API_KEY OPENAI_CHAT_COMPLETIONS_API_KEY
+            export PLANNING_DIRECT_API_KEY PLANNING_REPAIR_API_KEY
+            WORKER_DATABASE_DIR="${DATABASE_DIR}"
+            WORKER_RUNTIME_ROOT="${RUNTIME_ROOT}"
+            WORKER_CHECKPOINT_DIR="${CHECKPOINT_DIR}"
+            WORKER_SOURCE_ROOT="${PROJECT_ROOT}"
+            export WORKER_DATABASE_DIR WORKER_RUNTIME_ROOT WORKER_CHECKPOINT_DIR
+            export WORKER_IDENTITY_ROOT WORKER_SOURCE_ROOT
+            ;;
+        *)
+            echo -e "${RED}❌ Unknown startup profile: ${STARTUP_PROFILE}.${NC}" >&2
+            return 78
+            ;;
+    esac
+}
+
+validate_isolated_runtime_config() {
+    local expected_database_url="sqlite:///${DATABASE_DIR}/orchestrator.db"
+    local expected_broker="redis://127.0.0.1:${ORCHESTRATOR_ISOLATED_REDIS_PORT}/2"
+    local expected_result="redis://127.0.0.1:${ORCHESTRATOR_ISOLATED_REDIS_PORT}/3"
+    [ "${DATABASE_URL}" = "${expected_database_url}" ] \
+        || { echo -e "${RED}❌ Isolated DATABASE_URL is not probe-owned.${NC}" >&2; return 78; }
+    [ "${CELERY_BROKER_URL}" = "${expected_broker}" ] \
+        || { echo -e "${RED}❌ Isolated broker URL is not probe-owned.${NC}" >&2; return 78; }
+    [ "${CELERY_RESULT_BACKEND}" = "${expected_result}" ] \
+        || { echo -e "${RED}❌ Isolated result backend is not probe-owned.${NC}" >&2; return 78; }
+    [ "${EXECUTION_ENABLED}" = true ] \
+        || { echo -e "${RED}❌ Isolated normal-product startup requires execution-enabled admission.${NC}" >&2; return 78; }
+    [ "${ORCHESTRATOR_PROVIDER_FREE_MODE}" = 1 ] \
+        || { echo -e "${RED}❌ Isolated provider-free mode is not enabled.${NC}" >&2; return 78; }
+    for backend in AGENT_BACKEND PLANNING_BACKEND EXECUTION_BACKEND DEBUG_REPAIR_BACKEND REPAIR_BACKEND COMPLETION_REPAIR_BACKEND; do
+        [ "${!backend}" = stub_success ] \
+            || { echo -e "${RED}❌ Isolated ${backend} must use stub_success.${NC}" >&2; return 78; }
+    done
+    [ "${ENABLE_TEST_RUNTIME_BACKENDS}" = true ] \
+        || { echo -e "${RED}❌ Isolated test runtime backend admission is missing.${NC}" >&2; return 78; }
+    [ "${BACKEND_PORT}" != 8080 ] && [ "${FRONTEND_PORT}" != 3000 ] \
+        || { echo -e "${RED}❌ Isolated HTTP ports overlap canonical ports.${NC}" >&2; return 78; }
+    [ "${BACKEND_PORT}" != "${FRONTEND_PORT}" ] \
+        || { echo -e "${RED}❌ Isolated API and frontend ports collide.${NC}" >&2; return 78; }
+    for protected_root in "${PROJECT_ROOT}" "${CANONICAL_WORKSPACE_ROOT}"; do
+        path_is_disjoint "${ORCHESTRATOR_ISOLATED_ROOT}" "${protected_root}" \
+            || { echo -e "${RED}❌ Isolated root overlaps a protected root.${NC}" >&2; return 78; }
+    done
+    [ "${WORKER_DATABASE_DIR}" = "${DATABASE_DIR}" ] \
+        || { echo -e "${RED}❌ Worker database authority is not isolated.${NC}" >&2; return 78; }
+    [ "${WORKER_RUNTIME_ROOT}" = "${RUNTIME_ROOT}" ] \
+        || { echo -e "${RED}❌ Worker runtime authority is not isolated.${NC}" >&2; return 78; }
+    [ "${WORKER_CHECKPOINT_DIR}" = "${CHECKPOINT_DIR}" ] \
+        || { echo -e "${RED}❌ Worker checkpoint authority is not isolated.${NC}" >&2; return 78; }
+    [ "${WORKER_SOURCE_ROOT}" = "${PROJECT_ROOT}" ] \
+        || { echo -e "${RED}❌ Worker source root is not the reviewed checkout.${NC}" >&2; return 78; }
+    for authority_root in "${DATABASE_DIR}" "${RUNTIME_ROOT}" "${CHECKPOINT_DIR}" "${WORKSPACE_ROOT}" "${PROCESS_STATE_ROOT}" "${WORKER_IDENTITY_ROOT}"; do
+        path_is_disjoint "${PROJECT_ROOT}" "${authority_root}" \
+            || { echo -e "${RED}❌ Isolated authority path overlaps application source.${NC}" >&2; return 78; }
+    done
+}
+
+validate_startup_config() {
+    if [ "${STARTUP_PROFILE}" = isolated ]; then
+        validate_isolated_runtime_config
+    else
+        validate_canonical_deployment_config
+    fi
 }
 
 validate_canonical_deployment_config() {
@@ -114,7 +311,13 @@ validate_canonical_deployment_config() {
 prepare_logs() {
     mkdir -p "${LOG_DIR}"
     mkdir -p "${PID_DIR}"
-    mkdir -p "${PROJECT_ROOT}/checkpoints"
+    mkdir -p "${DATABASE_DIR}"
+    mkdir -p "${CHECKPOINT_DIR}"
+    if [ "${STARTUP_PROFILE}" = isolated ]; then
+        mkdir -p "${WORKER_IDENTITY_ROOT}"
+        chmod a+rwx "${WORKER_IDENTITY_ROOT}"
+    fi
+    mkdir -p "${WORKSPACE_ROOT}"
     mkdir -p "${RUNTIME_ROOT}"
     mkdir -p "${QDRANT_BIN_DIR}"
     mkdir -p "${QDRANT_DATA_DIR}"
@@ -136,21 +339,45 @@ normalize_runtime_ownership() {
     [ -n "${owner_uid}" ] && [ -n "${owner_gid}" ] || return 0
 
     chown -R "${owner_uid}:${owner_gid}" \
-        "${PROJECT_ROOT}/checkpoints" \
+        "${CHECKPOINT_DIR}" \
         "${PID_DIR}" \
         "${LOG_DIR}" \
         2>/dev/null || true
 }
 
 process_helper() {
-    /usr/bin/python3 "${PROCESS_HELPER}" "$@"
+    local state_root="${PROCESS_STATE_ROOT}"
+    if [ "${STARTUP_PROFILE}" = canonical ]; then
+        state_root="${PROJECT_ROOT}/run"
+    fi
+    if [ "${1-}" = port-check ]; then
+        /usr/bin/python3 "${PROCESS_HELPER}" "$@"
+    else
+        /usr/bin/python3 "${PROCESS_HELPER}" "$@" --state-root "${state_root}"
+    fi
 }
 
 record_service_process() {
     local service="$1"
     local pid="$2"
-    process_helper record --root "${PROJECT_ROOT}" --service "${service}" --pid "${pid}"
+    if ! process_helper record --root "${PROJECT_ROOT}" --service "${service}" --pid "${pid}"; then
+        echo -e "${RED}❌ Could not record ${service} process identity; stopping PID ${pid}.${NC}" >&2
+        kill -TERM "${pid}" 2>/dev/null || true
+        return 1
+    fi
     printf '%s\n' "${pid}" > "${PID_DIR}/${service}.pid"
+    STARTED_SERVICES+=("${service}")
+}
+
+startup_failure_cleanup() {
+    local service index
+    echo -e "${YELLOW}⚠️  Startup failed; stopping only processes started by this attempt.${NC}" >&2
+    for ((index=${#STARTED_SERVICES[@]}-1; index>=0; index--)); do
+        service="${STARTED_SERVICES[index]}"
+        process_helper stop --root "${PROJECT_ROOT}" --service "${service}" \
+            --timeout 10 > /dev/null 2>&1 || true
+    done
+    STARTED_SERVICES=()
 }
 
 require_port_available() {
@@ -347,12 +574,50 @@ ensure_database() {
         return 0
     fi
     cd "${PROJECT_ROOT}"
-    if [ ! -f "${PROJECT_ROOT}/orchestrator.db" ]; then
+    local database_path="${DATABASE_URL#sqlite:///}"
+    database_path="${database_path%%\?*}"
+    if [ ! -f "${database_path}" ]; then
         "${VENV_DIR}/bin/python" -c "from app.database import init_db; init_db(); print('✅ Database initialized')"
     else
-        echo -e "${GREEN}✅ Database exists${NC}"
+        echo -e "${GREEN}✅ Database exists at ${database_path}${NC}"
     fi
     echo ""
+}
+
+verify_isolated_database_boundary() {
+    [ "${STARTUP_PROFILE}" = isolated ] || return 0
+    [ "${DATABASE_URL}" = "sqlite:///${DATABASE_DIR}/orchestrator.db" ] \
+        || { echo -e "${RED}❌ Isolated database boundary changed after validation.${NC}" >&2; return 78; }
+    DATABASE_URL="${DATABASE_URL}" "${VENV_DIR}/bin/python3" - <<'PY'
+import os
+import sqlite3
+from pathlib import Path
+
+url = os.environ["DATABASE_URL"]
+path = Path(url.removeprefix("sqlite:///"))
+if not path.is_absolute():
+    raise SystemExit("isolated database path is not absolute")
+if not path.exists():
+    raise SystemExit("isolated database was not initialized")
+connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+try:
+    counts = {}
+    for table in ("tasks", "sessions", "task_executions"):
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        counts[table] = (
+            int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            if exists
+            else 0
+        )
+finally:
+    connection.close()
+print(
+    "ISOLATED_DATABASE_GATE=PASS "
+    + " ".join(f"{key}={value}" for key, value in counts.items())
+)
+PY
 }
 
 # Function to stop existing processes
@@ -378,6 +643,65 @@ PY
 
 start_redis() {
     echo -e "${BLUE}📦 Starting Redis...${NC}"
+
+    if [ "${STARTUP_PROFILE}" = isolated ]; then
+        local redis_status
+        # An isolated broker may be reused only when this startup's own
+        # identity record proves that the endpoint belongs to this topology.
+        if configured_redis_ping >/dev/null 2>&1; then
+            if process_helper status --root "${PROJECT_ROOT}" --service redis >/dev/null 2>&1; then
+                echo -e "${GREEN}✅ Existing isolated Redis broker is responding${NC}"
+                return 0
+            else
+                redis_status=$?
+            fi
+            if [ "${redis_status}" -ne 1 ]; then
+                return "${redis_status}"
+            fi
+            echo -e "${RED}❌ Isolated Redis responds without a probe-owned identity.${NC}" >&2
+            return 78
+        fi
+        if process_helper status --root "${PROJECT_ROOT}" --service redis >/dev/null 2>&1; then
+            echo -e "${RED}❌ Probe-owned Redis identity is live but broker PING failed.${NC}" >&2
+            return 1
+        else
+            redis_status=$?
+        fi
+        if [ "${redis_status}" -ne 1 ]; then
+            return "${redis_status}"
+        fi
+        if ! require_port_available 127.0.0.1 "${ORCHESTRATOR_ISOLATED_REDIS_PORT}"; then
+            return 1
+        fi
+        command -v redis-server >/dev/null 2>&1 || {
+            echo -e "${RED}❌ redis-server is unavailable${NC}" >&2
+            return 1
+        }
+        mkdir -p "${ORCHESTRATOR_ISOLATED_ROOT}/redis"
+        chmod a+rwx "${ORCHESTRATOR_ISOLATED_ROOT}/redis"
+        cd "${PROJECT_ROOT}"
+        setsid nohup redis-server \
+            --bind 127.0.0.1 --port "${ORCHESTRATOR_ISOLATED_REDIS_PORT}" \
+            --daemonize no --dir "${ORCHESTRATOR_ISOLATED_ROOT}/redis" \
+            --save "" --appendonly no \
+            >> "${LOG_DIR}/redis.log" 2>&1 &
+        local isolated_redis_pid=$!
+        record_service_process redis "${isolated_redis_pid}"
+        for _ in {1..10}; do
+            if ! kill -0 "${isolated_redis_pid}" 2>/dev/null; then
+                echo -e "${RED}❌ Isolated Redis failed to start${NC}" >&2
+                return 1
+            fi
+            if configured_redis_ping >/dev/null 2>&1; then
+                echo -e "${GREEN}✅ Isolated Redis started on 127.0.0.1:${ORCHESTRATOR_ISOLATED_REDIS_PORT}${NC}"
+                echo ""
+                return 0
+            fi
+            sleep 1
+        done
+        echo -e "${RED}❌ Isolated Redis did not become ready${NC}" >&2
+        return 1
+    fi
 
     # The configured broker may already be owned by the container entrypoint
     # or an operator. A successful PING proves that endpoint is usable without
@@ -407,7 +731,9 @@ PY
         return 1
     fi
 
-    require_port_available 127.0.0.1 6379
+    if ! require_port_available 127.0.0.1 6379; then
+        return 1
+    fi
     command -v redis-server >/dev/null 2>&1 || {
         echo -e "${RED}❌ redis-server is unavailable${NC}" >&2
         return 1
@@ -438,7 +764,9 @@ PY
 start_qdrant() {
     echo -e "${BLUE}🔍 Starting Qdrant...${NC}"
 
-    require_port_available 127.0.0.1 6333
+    if ! require_port_available 127.0.0.1 "${QDRANT_PORT}"; then
+        return 1
+    fi
 
     local QDRANT_BIN="${QDRANT_BIN_DIR}/qdrant"
     local QDRANT_STORAGE="${QDRANT_DATA_DIR}/qdrant"
@@ -451,6 +779,7 @@ start_qdrant() {
     fi
 
     cd "${QDRANT_HOME}"
+    QDRANT__SERVICE__HTTP_PORT="${QDRANT_PORT}" \
     QDRANT__STORAGE__STORAGE_PATH="${QDRANT_STORAGE}" \
     QDRANT__STORAGE__SNAPSHOTS_PATH="${QDRANT_SNAPSHOTS_DIR}" \
         setsid nohup "${QDRANT_BIN}" \
@@ -461,7 +790,7 @@ start_qdrant() {
 
     local qdrant_ok=false
     for _ in {1..15}; do
-        if curl -fsS http://localhost:6333/healthz > /dev/null 2>&1; then
+        if curl -fsS "http://127.0.0.1:${QDRANT_PORT}/healthz" > /dev/null 2>&1; then
             qdrant_ok=true
             break
         fi
@@ -469,7 +798,7 @@ start_qdrant() {
     done
 
     if [ "${qdrant_ok}" = true ]; then
-        echo -e "${GREEN}✅ Qdrant started on port 6333${NC}"
+        echo -e "${GREEN}✅ Qdrant started on port ${QDRANT_PORT}${NC}"
         echo -e "${GREEN}📝 Qdrant logs: tail -f logs/qdrant.log${NC}"
     else
         echo -e "${RED}❌ Qdrant failed to start — knowledge layer unavailable${NC}"
@@ -491,7 +820,9 @@ start_backend() {
     load_env
     echo -e "${GREEN}✅ Environment loaded from .env${NC}"
     
-    require_port_available "${BACKEND_HOST}" "${BACKEND_PORT}"
+    if ! require_port_available "${BACKEND_HOST}" "${BACKEND_PORT}"; then
+        return 1
+    fi
     
     # Start backend in background with comprehensive timeout configuration
     # LOGS DIRECTIVE: Write directly to root logs/ for history preservation.
@@ -568,6 +899,8 @@ start_workers() {
     # host/DB can handle it.
     setsid nohup "${VENV_DIR}/bin/celery" \
         -A app.celery_app worker \
+        --queues="${CELERY_QUEUE_NAME}" \
+        --hostname="${CELERY_WORKER_NODE_IDENTITY}" \
         --concurrency="${CELERY_WORKER_CONCURRENCY:-4}" \
         --loglevel=info \
         >> "${LOG_DIR}/worker.log" 2>&1 &
@@ -829,7 +1162,9 @@ start_frontend() {
     
     cd "${FRONTEND_DIR}"
     
-    require_port_available 0.0.0.0 3000
+    if ! require_port_available 0.0.0.0 "${FRONTEND_PORT}"; then
+        return 1
+    fi
 
     local vite_bin="${FRONTEND_DIR}/node_modules/.bin/vite"
     if [ ! -x "${vite_bin}" ]; then
@@ -841,7 +1176,9 @@ start_frontend() {
     # LOGS DIRECTIVE: Write directly to root logs/ for history preservation.
     # Launch Vite directly so the recorded project process is the server
     # itself; a pnpm wrapper can exit while orphaning its Vite child.
-    setsid nohup "${vite_bin}" >> "${LOG_DIR}/frontend.log" 2>&1 &
+    ORCHESTRATOR_DEV_API_TARGET="http://127.0.0.1:${BACKEND_PORT}" \
+        setsid nohup "${vite_bin}" --port "${FRONTEND_PORT}" \
+        >> "${LOG_DIR}/frontend.log" 2>&1 &
     local frontend_pid=$!
     record_service_process frontend "${frontend_pid}"
     normalize_runtime_ownership
@@ -852,14 +1189,14 @@ start_frontend() {
             break
         fi
         sleep 1
-        if curl -fsS "http://127.0.0.1:3000" > /dev/null 2>&1; then
+        if curl -fsS "http://127.0.0.1:${FRONTEND_PORT}" > /dev/null 2>&1; then
             frontend_ok=true
             break
         fi
     done
 
     if [ "${frontend_ok}" = true ]; then
-        echo -e "${GREEN}✅ Frontend started on port 3000${NC}"
+        echo -e "${GREEN}✅ Frontend started on port ${FRONTEND_PORT}${NC}"
         echo -e "${GREEN}🆔 Frontend PID: ${frontend_pid}${NC}"
         echo -e "${GREEN}📝 Frontend logs: tail -f logs/frontend.log${NC}"
     else
@@ -888,7 +1225,7 @@ check_health() {
     fi
     
     # Check frontend
-    if curl -s http://localhost:3000 > /dev/null 2>&1; then
+    if curl -s "http://127.0.0.1:${FRONTEND_PORT}" > /dev/null 2>&1; then
         echo -e "${GREEN}✅ Frontend is healthy${NC}"
     else
         echo -e "${RED}❌ Frontend is not responding${NC}"
@@ -913,7 +1250,7 @@ check_health() {
         if process_helper status --root "${PROJECT_ROOT}" --service worker; then
             worker_pid="$(cat "${PID_DIR}/worker.pid")"
         fi
-        local expected_worker_node="celery@$(hostname)"
+        local expected_worker_node="${CELERY_WORKER_NODE_IDENTITY}"
         if [ -n "${worker_pid}" ] && "${VENV_DIR}/bin/python3" \
             "${PROJECT_ROOT}/scripts/maintenance/wait_for_celery_worker.py" \
             --celery "${VENV_DIR}/bin/celery" \
@@ -940,7 +1277,7 @@ check_health() {
         fi
 
         # Check Qdrant
-        if curl -fsS http://localhost:6333/healthz > /dev/null 2>&1; then
+        if curl -fsS "http://127.0.0.1:${QDRANT_PORT}/healthz" > /dev/null 2>&1; then
             echo -e "${GREEN}✅ Qdrant is responding${NC}"
         else
             echo -e "${YELLOW}⚠️  Qdrant is not responding (knowledge layer degraded)${NC}"
@@ -970,7 +1307,8 @@ main() {
     echo ""
     
     load_env
-    validate_canonical_deployment_config
+    apply_startup_profile
+    validate_startup_config
     prepare_logs
 
     # A start is either from a stopped topology or an explicit interactive
@@ -999,40 +1337,71 @@ main() {
     fi
     
     # Bootstrap local runtime automatically
-    ensure_venv
-    ensure_frontend_deps
+    if ! ensure_venv; then
+        startup_failure_cleanup
+        return 1
+    fi
+    if ! ensure_frontend_deps; then
+        startup_failure_cleanup
+        return 1
+    fi
 
     # Execution services are intentionally absent from the normal control-plane
     # topology when execution is disabled. This preserves an existing Redis and
     # prevents Worker/Beat/recovery from touching historical pending work.
     # Start all services in order
     if execution_enabled; then
-        ensure_database
-        start_redis
-        start_qdrant
+        if ! ensure_database; then
+            startup_failure_cleanup
+            return 1
+        fi
+        if ! verify_isolated_database_boundary; then
+            startup_failure_cleanup
+            return 1
+        fi
+        if ! start_redis; then
+            startup_failure_cleanup
+            return 1
+        fi
+        if ! start_qdrant; then
+            startup_failure_cleanup
+            return 1
+        fi
     else
         echo -e "${YELLOW}Execution disabled; starting control plane without database initialization, Redis, Qdrant, Worker, or Beat.${NC}"
     fi
 
-    start_backend
-    if execution_enabled; then
-        start_workers
+    if ! start_backend; then
+        startup_failure_cleanup
+        return 1
     fi
-    start_frontend
+    if execution_enabled; then
+        if ! start_workers; then
+            startup_failure_cleanup
+            return 1
+        fi
+    fi
+    if ! start_frontend; then
+        startup_failure_cleanup
+        return 1
+    fi
     
     # Check health
-    check_health
+    if ! check_health; then
+        startup_failure_cleanup
+        return 1
+    fi
     
     # Display URLs
     echo "========================================"
     echo "  🎉 All services started successfully!"
     echo "========================================"
     echo ""
-    echo "📱 Frontend Dashboard: http://localhost:3000"
+    echo "📱 Frontend Dashboard: http://localhost:${FRONTEND_PORT}"
     echo "🔧 Backend API: http://${LOCALHOST}:${BACKEND_PORT}"
     echo "📚 API Docs: http://${LOCALHOST}:${BACKEND_PORT}/docs"
     if execution_enabled; then
-        echo "🐘 Redis: localhost:6379"
+        echo "🐘 Redis: ${CELERY_BROKER_URL}"
     else
         echo "⏸️  Execution services: disabled (Redis/Worker/Beat/Qdrant)"
     fi

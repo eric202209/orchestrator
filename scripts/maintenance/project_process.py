@@ -80,17 +80,41 @@ def canonical_root(root: Path) -> Path:
     return resolved
 
 
-def identity_path(root: Path, service: str) -> Path:
+def _process_state_root(root: Path, state_root: Path | None = None) -> Path:
+    """Resolve process identity storage without weakening source-root checks."""
+
+    root = canonical_root(root)
+    default = (root / "run").resolve()
+    if state_root is None:
+        return default
+    candidate = Path(state_root).expanduser()
+    if not candidate.is_absolute():
+        raise ProcessIdentityError("process state root must be absolute")
+    candidate = candidate.resolve(strict=False)
+    if candidate != default and (
+        candidate == root or candidate in root.parents or root in candidate.parents
+    ):
+        raise ProcessIdentityError(
+            "process state root must be separate from the project root"
+        )
+    return candidate
+
+
+def identity_path(root: Path, service: str, *, state_root: Path | None = None) -> Path:
     if service not in SERVICES:
         raise ProcessIdentityError(f"unknown managed service: {service}")
-    return root / "run" / f"{service}.process.json"
+    return _process_state_root(root, state_root) / f"{service}.process.json"
 
 
-def expected_cwd(root: Path, service: str) -> Path:
+def expected_cwd(root: Path, service: str, argv: tuple[str, ...] | None = None) -> Path:
     if service == "frontend":
         return root / "frontend"
     if service == "qdrant":
         return root / "qdrant"
+    if service == "redis" and argv is not None:
+        for index, argument in enumerate(argv[:-1]):
+            if argument == "--dir":
+                return Path(argv[index + 1])
     return root
 
 
@@ -121,7 +145,9 @@ def read_process(pid: int, proc_root: Path = Path("/proc")) -> ProcSnapshot:
     except (FileNotFoundError, ProcessLookupError) as exc:
         raise ProcessIdentityError(f"process {pid} is not running") from exc
     except OSError as exc:
-        raise ProcessIdentityError(f"process {pid} identity cannot be read: {exc}") from exc
+        raise ProcessIdentityError(
+            f"process {pid} identity cannot be read: {exc}"
+        ) from exc
     if not argv:
         raise ProcessIdentityError(f"process {pid} has no observable argv")
     return ProcSnapshot(
@@ -148,35 +174,57 @@ def _service_argv_matches(service: str, snapshot: ProcSnapshot, root: Path) -> b
         return "app.celery_app" in args and "beat" in args and "-A" in args
     if service == "frontend":
         vite_script = str(root / "frontend" / "node_modules" / ".bin" / "vite")
-        return (
-            vite_script in args
-            or ("dev" in args and any("pnpm" in arg or "vite" in arg for arg in args))
+        return vite_script in args or (
+            "dev" in args and any("pnpm" in arg or "vite" in arg for arg in args)
         )
     if service == "qdrant":
         qdrant_bin = (root / "qdrant" / "bin" / "qdrant").resolve()
         return snapshot.executable == str(qdrant_bin) or str(qdrant_bin) in args
     if service == "redis":
-        return Path(snapshot.executable).name.startswith("redis-server") or any(
-            Path(arg).name == "redis-server" for arg in args
-        )
+        executable_name = Path(snapshot.executable).name
+        return (
+            executable_name in {"redis-server", "redis-check-rdb"}
+            and bool(args)
+            and args[0].startswith("redis-server")
+        ) or any(Path(arg).name == "redis-server" for arg in args)
     return False
 
 
 def _identity_from_snapshot(
-    *, service: str, root: Path, snapshot: ProcSnapshot
+    *,
+    service: str,
+    root: Path,
+    snapshot: ProcSnapshot,
+    state_root: Path | None = None,
 ) -> ProcessIdentity:
-    target_cwd = expected_cwd(root, service).resolve(strict=True)
+    target_cwd = expected_cwd(root, service, snapshot.argv).resolve(strict=True)
     actual_cwd = Path(snapshot.cwd).resolve(strict=True)
-    try:
-        actual_cwd.relative_to(root)
-    except ValueError as exc:
-        raise ProcessIdentityError(
-            f"process {snapshot.pid} CWD is outside project root {root}"
-        ) from exc
+    if service == "redis":
+        # Redis rewrites its visible argv to ``redis-server host:port`` and
+        # drops the original --dir argument.  Its recorded identity remains
+        # safe because the record lives in the selected state root and every
+        # later check compares the exact saved cwd, argv, and start time.
+        default_state = (root / "run").resolve()
+        if state_root is not None and Path(state_root).resolve() != default_state:
+            allowed_cwds = {(Path(state_root).resolve().parent / "redis").resolve()}
+        else:
+            allowed_cwds = {root, Path("/tmp").resolve()}
+        if actual_cwd not in allowed_cwds:
+            raise ProcessIdentityError(
+                f"process {snapshot.pid} Redis CWD is not an approved runtime directory"
+            )
+    else:
+        try:
+            actual_cwd.relative_to(root)
+        except ValueError as exc:
+            raise ProcessIdentityError(
+                f"process {snapshot.pid} CWD is outside project root {root}"
+            ) from exc
     if actual_cwd != target_cwd:
-        raise ProcessIdentityError(
-            f"process {snapshot.pid} CWD does not match {service} project directory"
-        )
+        if not (service == "redis" and not snapshot.argv.count("--dir")):
+            raise ProcessIdentityError(
+                f"process {snapshot.pid} CWD does not match {service} project directory"
+            )
     if not _service_argv_matches(service, snapshot, root):
         raise ProcessIdentityError(
             f"process {snapshot.pid} executable/argv does not match service {service}"
@@ -195,7 +243,9 @@ def _identity_from_snapshot(
 
 def _record_from_json(path: Path) -> ProcessIdentity:
     if path.is_symlink() or not path.is_file():
-        raise ProcessIdentityError(f"process identity record is missing or unsafe: {path}")
+        raise ProcessIdentityError(
+            f"process identity record is missing or unsafe: {path}"
+        )
     try:
         data = json.loads(path.read_text())
         identity = ProcessIdentity(
@@ -209,9 +259,13 @@ def _record_from_json(path: Path) -> ProcessIdentity:
             source_root=data["source_root"],
         )
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise ProcessIdentityError(f"process identity record is invalid: {path}") from exc
+        raise ProcessIdentityError(
+            f"process identity record is invalid: {path}"
+        ) from exc
     if identity.schema_version != SCHEMA_VERSION or identity.service not in SERVICES:
-        raise ProcessIdentityError(f"process identity record has unsupported schema: {path}")
+        raise ProcessIdentityError(
+            f"process identity record has unsupported schema: {path}"
+        )
     if (
         not isinstance(identity.pid, int)
         or isinstance(identity.pid, bool)
@@ -231,10 +285,14 @@ def _record_from_json(path: Path) -> ProcessIdentity:
 
 
 def _read_verified_identity(
-    root: Path, service: str, proc_root: Path = Path("/proc")
+    root: Path,
+    service: str,
+    proc_root: Path = Path("/proc"),
+    *,
+    state_root: Path | None = None,
 ) -> tuple[Path, ProcessIdentity, ProcSnapshot]:
     root = canonical_root(root)
-    path = identity_path(root, service)
+    path = identity_path(root, service, state_root=state_root)
     identity = _record_from_json(path)
     if identity.service != service:
         raise ProcessIdentityError("process identity record belongs to another service")
@@ -251,7 +309,9 @@ def _read_verified_identity(
         raise ProcessIdentityError(f"process {identity.pid} argv changed")
     if snapshot.cwd != identity.cwd:
         raise ProcessIdentityError(f"process {identity.pid} CWD changed")
-    _identity_from_snapshot(service=service, root=root, snapshot=snapshot)
+    _identity_from_snapshot(
+        service=service, root=root, snapshot=snapshot, state_root=state_root
+    )
     return path, identity, snapshot
 
 
@@ -262,9 +322,10 @@ def record_process(
     *,
     proc_root: Path = Path("/proc"),
     timeout: float = 3.0,
+    state_root: Path | None = None,
 ) -> ProcessIdentity:
     root = canonical_root(root)
-    path = identity_path(root, service)
+    path = identity_path(root, service, state_root=state_root)
     if path.exists() or path.is_symlink():
         raise ProcessIdentityError(f"identity record already exists: {path}")
     deadline = time.monotonic() + timeout
@@ -273,7 +334,10 @@ def record_process(
         try:
             snapshot = read_process(pid, proc_root)
             identity = _identity_from_snapshot(
-                service=service, root=root, snapshot=snapshot
+                service=service,
+                root=root,
+                snapshot=snapshot,
+                state_root=state_root,
             )
             break
         except ProcessIdentityError as exc:
@@ -294,7 +358,9 @@ def record_process(
     try:
         os.fchmod(fd, 0o666)
         with os.fdopen(fd, "w") as stream:
-            json.dump(asdict(identity) | {"argv": list(identity.argv)}, stream, indent=2)
+            json.dump(
+                asdict(identity) | {"argv": list(identity.argv)}, stream, indent=2
+            )
             stream.write("\n")
         os.link(temp, path, follow_symlinks=False)
         temp.unlink()
@@ -307,16 +373,24 @@ def record_process(
     return identity
 
 
-def process_status(root: Path, service: str, *, proc_root: Path = Path("/proc")) -> bool:
-    path = identity_path(canonical_root(root), service)
+def process_status(
+    root: Path,
+    service: str,
+    *,
+    proc_root: Path = Path("/proc"),
+    state_root: Path | None = None,
+) -> bool:
+    root = canonical_root(root)
+    state_dir = _process_state_root(root, state_root)
+    path = identity_path(root, service, state_root=state_dir)
     if not path.exists() and not path.is_symlink():
         legacy = LEGACY_PID_FILES.get(service)
-        if legacy and (path.parent / legacy).exists():
+        if legacy and (state_dir / legacy).exists():
             raise ProcessIdentityError(
-                f"legacy PID file has no identity record; no process adopted: {path.parent / legacy}"
+                f"legacy PID file has no identity record; no process adopted: {state_dir / legacy}"
             )
         return False
-    _read_verified_identity(root, service, proc_root)
+    _read_verified_identity(root, service, proc_root, state_root=state_dir)
     return True
 
 
@@ -357,16 +431,20 @@ def stop_process(
     pidfd_open=None,
     signal_sender=None,
     waiter=None,
+    state_root: Path | None = None,
 ) -> bool:
     root = canonical_root(root)
-    path = identity_path(root, service)
+    state_dir = _process_state_root(root, state_root)
+    path = identity_path(root, service, state_root=state_dir)
     if not path.exists() and not path.is_symlink():
         legacy = LEGACY_PID_FILES.get(service)
-        if legacy and (root / "run" / legacy).exists():
+        if legacy and (state_dir / legacy).exists():
             raise ProcessIdentityError(
-                f"legacy PID file has no identity record; no signal sent: {root / 'run' / legacy}"
+                f"legacy PID file has no identity record; no signal sent: {state_dir / legacy}"
             )
-        raise ProcessIdentityError(f"process identity is missing for {service}; no signal sent")
+        raise ProcessIdentityError(
+            f"process identity is missing for {service}; no signal sent"
+        )
 
     identity = _record_from_json(path)
     if identity.service != service:
@@ -374,7 +452,7 @@ def stop_process(
     if identity.source_root != str(root):
         raise ProcessIdentityError("process identity root mismatch; no signal sent")
     try:
-        _read_verified_identity(root, service, proc_root)
+        _read_verified_identity(root, service, proc_root, state_root=state_dir)
     except ProcessIdentityError as exc:
         if str(exc).endswith("is not running"):
             _remove_identity(path, identity)
@@ -399,12 +477,14 @@ def stop_process(
         if exc.errno == errno.ESRCH:
             _remove_identity(path, identity)
             return False
-        raise ProcessIdentityError(f"cannot open pidfd for {identity.pid}: {exc}") from exc
+        raise ProcessIdentityError(
+            f"cannot open pidfd for {identity.pid}: {exc}"
+        ) from exc
 
     try:
         # Re-read after opening the pidfd. A reused numeric PID fails the
         # start-time comparison and the pidfd still pins the process we opened.
-        _read_verified_identity(root, service, proc_root)
+        _read_verified_identity(root, service, proc_root, state_root=state_dir)
         signal_sender(pidfd)
         if not waiter(pidfd, timeout):
             raise ProcessIdentityError(
@@ -416,29 +496,38 @@ def stop_process(
     return True
 
 
-def stop_all(root: Path, services: Iterable[str] = SERVICES, timeout: float = 30.0) -> list[str]:
+def stop_all(
+    root: Path,
+    services: Iterable[str] = SERVICES,
+    timeout: float = 30.0,
+    *,
+    state_root: Path | None = None,
+) -> list[str]:
     root = canonical_root(root)
+    state_dir = _process_state_root(root, state_root)
     stopped: list[str] = []
     for service in services:
         if service not in SERVICES:
             raise ProcessIdentityError(f"unknown managed service: {service}")
-        record = identity_path(root, service)
+        record = identity_path(root, service, state_root=state_dir)
         legacy = LEGACY_PID_FILES.get(service)
-        legacy_path = root / "run" / legacy if legacy else None
+        legacy_path = state_dir / legacy if legacy else None
         if not record.exists() and not record.is_symlink():
             if legacy_path is not None and legacy_path.exists():
                 raise ProcessIdentityError(
                     f"legacy PID file has no identity record; no signal sent: {legacy_path}"
                 )
             continue
-        if stop_process(root, service, timeout=timeout):
+        if stop_process(root, service, timeout=timeout, state_root=state_dir):
             stopped.append(service)
     return stopped
 
 
 def require_port_available(host: str, port: int) -> None:
     try:
-        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+        addresses = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )
     except OSError as exc:
         raise PortConflict(f"cannot resolve bind address {host}:{port}: {exc}") from exc
     last_error: OSError | None = None
@@ -470,6 +559,7 @@ def _cli() -> int:
     for command in ("record", "status", "stop"):
         child = sub.add_parser(command)
         child.add_argument("--root", type=Path, required=True)
+        child.add_argument("--state-root", type=Path)
         child.add_argument("--service", choices=SERVICES, required=True)
         if command == "record":
             child.add_argument("--pid", type=int, required=True)
@@ -477,6 +567,7 @@ def _cli() -> int:
             child.add_argument("--timeout", type=float, default=30.0)
     stop_parser = sub.add_parser("stop-all")
     stop_parser.add_argument("--root", type=Path, required=True)
+    stop_parser.add_argument("--state-root", type=Path)
     stop_parser.add_argument("--timeout", type=float, default=30.0)
     port_parser = sub.add_parser("port-check")
     port_parser.add_argument("--host", required=True)
@@ -484,18 +575,32 @@ def _cli() -> int:
     args = parser.parse_args()
     try:
         if args.command == "record":
-            identity = record_process(args.root, args.service, args.pid)
-            print(f"recorded {identity.service} PID {identity.pid} for {identity.source_root}")
+            identity = record_process(
+                args.root, args.service, args.pid, state_root=args.state_root
+            )
+            print(
+                f"recorded {identity.service} PID {identity.pid} for {identity.source_root}"
+            )
         elif args.command == "status":
-            if not process_status(args.root, args.service):
+            if not process_status(args.root, args.service, state_root=args.state_root):
                 return 1
             print(f"verified {args.service} process identity")
         elif args.command == "stop":
-            stop_process(args.root, args.service, timeout=args.timeout)
+            stop_process(
+                args.root,
+                args.service,
+                timeout=args.timeout,
+                state_root=args.state_root,
+            )
             print(f"stopped verified {args.service} process")
         elif args.command == "stop-all":
-            stopped = stop_all(args.root, timeout=args.timeout)
-            print("stopped verified project processes" + (f": {', '.join(stopped)}" if stopped else ": none"))
+            stopped = stop_all(
+                args.root, timeout=args.timeout, state_root=args.state_root
+            )
+            print(
+                "stopped verified project processes"
+                + (f": {', '.join(stopped)}" if stopped else ": none")
+            )
         elif args.command == "port-check":
             require_port_available(args.host, args.port)
     except (ProcessIdentityError, PortConflict, OSError) as exc:
