@@ -562,6 +562,11 @@ def test_canonical_change_set_is_restored_and_held_for_independent_acceptance(
 ):
     """Direct canonical writes cannot bypass the Change Set accept boundary."""
     ctx = _make_ctx(tmp_path)
+    ctx.prompt = (
+        "Build a calculator.\n\n"
+        "Independent Acceptance Contract (Required):\n"
+        "Verify the captured candidate before baseline promotion."
+    )
     ctx.task_execution_id = 256
     ctx.runs_in_canonical_baseline = True
     ctx.runtime_workspace_used = False

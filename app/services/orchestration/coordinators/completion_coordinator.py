@@ -1223,15 +1223,17 @@ class CompletionCoordinator:
 
         # A provider-free isolated runtime may execute directly in the
         # canonical project root when no disposable Runtime Workspace is
-        # enabled.  Once a non-empty Change Set exists, that path must still
-        # cross the existing independent acceptance boundary.  Persist the
-        # candidate artifact first, then restore the pre-run snapshot so the
-        # project baseline remains unchanged until POST /change-set/accept.
+        # enabled.  When the persisted Task explicitly declares the existing
+        # independent-acceptance contract, a non-empty Change Set must cross
+        # that boundary.  Persist the candidate artifact first, then restore
+        # the pre-run snapshot so the project baseline remains unchanged until
+        # POST /change-set/accept.
         canonical_change_set_requires_review = bool(
             task_change_set
             and project
             and runs_in_canonical_baseline
             and not ctx.runtime_workspace_used
+            and independent_acceptance_required
         )
         canonical_workspace_restore = None
         if canonical_change_set_requires_review:

@@ -4155,7 +4155,15 @@ def execute_orchestration_task(
                         )
                     )
                     existing_change_set_payload = existing_change_set or {}
-                    if existing_change_set_payload.get("changed_count", 0) > 0:
+                    existing_review_decision = (
+                        existing_change_set_payload.get("review_decision") or {}
+                    )
+                    preserve_canonical_acceptance_candidate = (
+                        existing_change_set_payload.get("changed_count", 0) > 0
+                        and existing_review_decision.get("reason")
+                        == "canonical_change_set_requires_independent_acceptance"
+                    )
+                    if preserve_canonical_acceptance_candidate:
                         # Completion may have restored a direct canonical-root
                         # candidate after persisting its artifact for
                         # independent acceptance. Never overwrite that durable
