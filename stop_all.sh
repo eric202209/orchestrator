@@ -2,6 +2,34 @@
 
 set -euo pipefail
 
+usage() {
+    printf '%s\n' \
+        "Usage: ./stop_all.sh [--help]" \
+        "" \
+        "Stop only verified processes owned by this Orchestrator checkout." \
+        "With no arguments, the project process identity records are stopped." \
+        "-h, --help, help  Display this usage without stopping any process."
+}
+
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        -h|--help|help)
+            if [ "$#" -ne 1 ]; then
+                echo "unsupported argument combination: $*" >&2
+                usage >&2
+                exit 2
+            fi
+            usage
+            exit 0
+            ;;
+        *)
+            echo "unsupported argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+fi
+
 SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 PROCESS_HELPER="${SCRIPT_DIR}/scripts/maintenance/project_process.py"
 

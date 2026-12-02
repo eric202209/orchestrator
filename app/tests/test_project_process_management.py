@@ -336,6 +336,41 @@ def test_launch_and_stop_scripts_have_no_global_termination():
     assert "project_process.py" in stop
 
 
+def test_stop_all_help_and_unknown_arguments_are_side_effect_free(tmp_path):
+    repo = Path(__file__).resolve().parents[2]
+    isolated_root = tmp_path / "isolated-runtime"
+    env = {
+        **os.environ,
+        "ORCHESTRATOR_STARTUP_PROFILE": "isolated",
+        "ORCHESTRATOR_ISOLATED_ROOT": str(isolated_root),
+    }
+
+    help_result = subprocess.run(
+        ["bash", str(repo / "stop_all.sh"), "--help"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_result.returncode == 0
+    assert "Usage:" in help_result.stdout
+    assert "Stopping verified processes" not in help_result.stdout
+    assert not (isolated_root / "run").exists()
+
+    invalid_result = subprocess.run(
+        ["bash", str(repo / "stop_all.sh"), "--unsupported"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert invalid_result.returncode != 0
+    assert "unsupported argument" in invalid_result.stderr
+    assert "Stopping verified processes" not in invalid_result.stdout
+
+
 def test_startup_retires_dead_identity_before_refusing_mixed_topology(tmp_path):
     repo = Path(__file__).resolve().parents[2]
     root = tmp_path / "checkout"

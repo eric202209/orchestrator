@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     LogEntry,
+    Project,
     Session as SessionModel,
     SessionTask,
     Task,
@@ -39,6 +40,8 @@ from app.services.session.orphan_ownership import (
     OwnershipEvaluation,
     evaluate_execution_ownership,
 )
+from app.services.orchestration.execution.runtime import workspace_snapshot_key
+from app.services.workspace.workspace_snapshot_service import WorkspaceSnapshotService
 
 logger = logging.getLogger(__name__)
 
@@ -280,6 +283,47 @@ def _release_backend_capacity(graph: RecoveryGraph) -> str:
             f"backend slot release failed for session {graph.session.id}"
         )
     return "released"
+
+
+def _restore_interrupted_workspace(db: Session, graph: RecoveryGraph) -> dict[str, Any]:
+    """Restore the exact pre-run snapshot after stale authority is fenced.
+
+    The recovery transaction is committed before this filesystem operation so
+    database authority is not held across blocking I/O.  A stale Worker can no
+    longer publish completion after that commit; the filesystem lock protects
+    the restoration itself.
+    """
+
+    project = db.query(Project).filter(Project.id == graph.task.project_id).first()
+    if project is None:
+        return {
+            "restored": False,
+            "reason": "project_missing",
+            "snapshot_key": workspace_snapshot_key(graph.task.id, graph.execution.id),
+        }
+
+    snapshot_key = workspace_snapshot_key(graph.task.id, graph.execution.id)
+    snapshots = WorkspaceSnapshotService(db)
+    project_root = snapshots.get_project_root(project).resolve()
+    snapshot_path = project_root / ".agent" / "auto-snapshots" / snapshot_key
+    if not snapshot_path.is_dir():
+        return {
+            "restored": False,
+            "reason": "snapshot_missing",
+            "snapshot_key": snapshot_key,
+            "snapshot_path": str(snapshot_path),
+            "target_path": str(project_root),
+        }
+
+    result = snapshots.restore_workspace_snapshot(
+        project,
+        project_root,
+        snapshot_key=snapshot_key,
+        preserve_project_root_rules=True,
+        snapshot_root=project_root,
+    )
+    result["snapshot_key"] = snapshot_key
+    return result
 
 
 def _event(
@@ -876,6 +920,44 @@ def recover_stale_execution(
         except SQLAlchemyError:
             db.rollback()
         return result
+
+    try:
+        workspace_restoration = _restore_interrupted_workspace(db, graph)
+    except Exception as exc:
+        logger.exception(
+            "Stale execution workspace restoration failed: execution_id=%s",
+            graph.execution.id,
+        )
+        workspace_restoration = {
+            "restored": False,
+            "reason": "restore_exception",
+            "error_category": exc.__class__.__name__,
+        }
+    result["workspace_restoration"] = workspace_restoration
+    if not workspace_restoration.get("restored"):
+        # Preserve the established database-recovery result contract for
+        # executions that predate a snapshot, while exposing that physical
+        # workspace restoration was not established.
+        result["workspace_restoration_status"] = "not_restored"
+        result["selected_action"] = (
+            "cancel_execution_reset_task_stop_session_workspace_restore_failed"
+        )
+        _event(
+            db,
+            event_type=RECOVERY_BLOCKED,
+            source=source,
+            graph=graph,
+            metadata=result,
+        )
+    else:
+        _event(
+            db,
+            event_type=RECOVERY_COMPLETED,
+            source=source,
+            graph=graph,
+            metadata=result,
+        )
+    db.commit()
 
     refreshed = _load_graph(db, graph.execution.id, lock=False)
     result["post_mutation_graph"] = _graph_state(refreshed)

@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import subprocess
-import time
 import uuid
 from copy import deepcopy
 from datetime import datetime, timezone

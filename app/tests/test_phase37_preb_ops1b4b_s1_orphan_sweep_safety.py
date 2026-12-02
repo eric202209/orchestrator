@@ -17,6 +17,8 @@ from app.services.session.orphan_ownership import ProcessObservation
 from app.services.session.session_lifecycle_service import (
     recover_stale_running_sessions,
 )
+from app.services.orchestration.execution.runtime import workspace_snapshot_key
+from app.services.workspace.workspace_snapshot_service import WorkspaceSnapshotService
 
 
 STALE_AT = datetime(2026, 1, 1, tzinfo=UTC)
@@ -217,6 +219,101 @@ def test_abandoned_execution_recovery_is_consistent_and_idempotent(
     assert task.status == TaskStatus.PENDING
     assert link.status == TaskStatus.PENDING
     assert execution.status == TaskStatus.CANCELLED
+
+
+def test_worker_loss_recovery_restores_pre_run_snapshot_after_partial_mutation(
+    db_session, tmp_path, monkeypatch
+):
+    """Stale Worker recovery must remove an uncommitted canonical mutation."""
+
+    project_root = tmp_path / "worker-loss-project"
+    project_root.mkdir()
+    project = Project(
+        name="Worker-loss snapshot recovery",
+        workspace_path=str(project_root),
+    )
+    session = SessionModel(
+        project=project,
+        name="worker-loss session",
+        description="worker loss snapshot recovery",
+        status="running",
+        is_active=True,
+        execution_mode="manual",
+        started_at=STALE_AT,
+        updated_at=STALE_AT,
+    )
+    task = Task(
+        project=project,
+        title="worker-loss task",
+        description="partial canonical mutation",
+        status=TaskStatus.RUNNING,
+        started_at=STALE_AT,
+    )
+    db_session.add_all([project, session, task])
+    db_session.commit()
+    db_session.refresh(project)
+    db_session.refresh(session)
+    db_session.refresh(task)
+
+    link = SessionTask(
+        session_id=session.id,
+        task_id=task.id,
+        status=TaskStatus.RUNNING,
+        started_at=STALE_AT,
+    )
+    execution = TaskExecution(
+        session_id=session.id,
+        task_id=task.id,
+        attempt_number=1,
+        status=TaskStatus.RUNNING,
+        worker_hostname=socket.gethostname(),
+        worker_pid=4242,
+        worker_process_start_identity="boot-worker-loss:4242",
+        heartbeat_at=STALE_AT,
+        started_at=STALE_AT,
+    )
+    db_session.add_all([link, execution])
+    db_session.commit()
+
+    (project_root / "baseline.txt").write_text("baseline\n")
+    snapshot_key = workspace_snapshot_key(task.id, execution.id)
+    snapshot = WorkspaceSnapshotService(db_session).create_workspace_snapshot(
+        project,
+        project_root,
+        snapshot_key=snapshot_key,
+        preserve_project_root_rules=True,
+        snapshot_root=project_root,
+    )
+    assert snapshot["files_copied"] == 1
+    (project_root / "partial.txt").write_text("unauthorized partial output\n")
+
+    monkeypatch.setattr(
+        "app.services.session.orphan_ownership.probe_process_identity",
+        lambda *_args: ProcessObservation(
+            state="not_found", exists=False, process_start_identity=None
+        ),
+    )
+    monkeypatch.setattr(
+        "app.services.session.session_lifecycle_service._record_failure_knowledge_for_recovery",
+        lambda *_args, **_kwargs: False,
+    )
+
+    decisions = []
+    recovered = recover_stale_running_sessions(
+        db_session, stale_after_seconds=0, decision_records=decisions
+    )
+
+    db_session.refresh(execution)
+    db_session.refresh(session)
+    db_session.refresh(task)
+    assert len(recovered) == 1
+    assert execution.status == TaskStatus.CANCELLED
+    assert session.status == "stopped"
+    assert task.status == TaskStatus.PENDING
+    assert (project_root / "baseline.txt").read_text() == "baseline\n"
+    assert not (project_root / "partial.txt").exists()
+    assert (project_root / ".agent" / "auto-snapshots" / snapshot_key).is_dir()
+    assert decisions[0]["workspace_restoration"]["restored"] is True
 
 
 def test_capacity_retry_pending_session_is_outside_orphan_sweep(db_session):
