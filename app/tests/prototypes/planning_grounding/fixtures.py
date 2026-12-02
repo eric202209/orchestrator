@@ -49,9 +49,9 @@ CASE_A = GroundingFixture(
         "command."
     ),
     expected_path="app/api/v1/endpoints/tasks.py",
-    expected_regions=((36922, 39106), (41492, 44064)),
+    expected_regions=((44166, 46350), (49828, 52400)),
     known_expected_symbols=("get_all_tasks", "get_project_tasks"),
-    notes="Phase35-A1 operator text. Current architecture: head_fallback_no_target, 0 overlap.",
+    notes="Phase35-A1 operator text. Regions refreshed after task-list endpoint refactors.",
 )
 
 CASE_B = GroundingFixture(
