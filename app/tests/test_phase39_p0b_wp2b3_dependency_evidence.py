@@ -109,7 +109,12 @@ print(json.dumps({
             timeout=30,
         )
         evidence = json.loads(result.stdout)
-        self.assertEqual(evidence["version"], "5.0.0")
+        # The source declaration is intentionally unbounded and this test runs
+        # against the environment's installed distribution.  The probe below
+        # verifies the API contract; pinning this evidence test to one mutable
+        # observation makes clean CI installs fail when the resolver selects a
+        # newer bcrypt release.
+        self.assertRegex(evidence["version"], r"^\d+\.\d+\.\d+$")
         self.assertEqual(evidence["salt_type"], "bytes")
         self.assertEqual(evidence["hash_type"], "bytes")
         self.assertEqual(evidence["hash_prefix"], "$2b$")
