@@ -205,6 +205,8 @@ def _role_provider_configuration_errors(
     base_url = getattr(settings, "PLANNING_REPAIR_BASE_URL", "")
     if role is BackendRole.COMPLETION_REPAIR:
         model = getattr(settings, "COMPLETION_REPAIR_MODEL", "")
+        if not str(getattr(settings, "COMPLETION_REPAIR_BACKEND", "") or "").strip():
+            model = model or getattr(settings, "PLANNING_REPAIR_MODEL", "")
     else:
         model = getattr(settings, "PLANNING_REPAIR_MODEL", "")
     if role is BackendRole.DEBUG_REPAIR:
@@ -833,6 +835,11 @@ def resolve_backend_name_for_role(db: Session, role: BackendRole) -> str:
     role = _coerce_backend_role(role)
     if low_resource_single_model_enabled() and role in _LOW_RESOURCE_GENERATION_ROLES:
         return _low_resource_core_backend(db)
+    completion_repair_backend = (
+        getattr(settings, "COMPLETION_REPAIR_BACKEND", None)
+        or getattr(settings, "REPAIR_BACKEND", None)
+        or getattr(settings, "EXECUTION_BACKEND", None)
+    )
     role_setting = {
         BackendRole.PLANNING: getattr(settings, "PLANNING_BACKEND", None),
         BackendRole.EXECUTION: getattr(settings, "EXECUTION_BACKEND", None),
@@ -840,11 +847,10 @@ def resolve_backend_name_for_role(db: Session, role: BackendRole) -> str:
         or getattr(settings, "REPAIR_BACKEND", None),
         BackendRole.REPAIR: getattr(settings, "REPAIR_BACKEND", None),
         # Completion repair historically inherits the active execution lane
-        # when no fast-route backend is configured.
-        BackendRole.COMPLETION_REPAIR: getattr(
-            settings, "COMPLETION_REPAIR_BACKEND", None
-        )
-        or getattr(settings, "EXECUTION_BACKEND", None),
+        # when no fast-route backend is configured.  The structured repair
+        # lane is preferred before the execution lane so an unset completion
+        # route cannot silently select native-tool execution.
+        BackendRole.COMPLETION_REPAIR: completion_repair_backend,
     }.get(role)
     if role_setting:
         return str(role_setting).strip()
@@ -879,7 +885,16 @@ def _role_model_family(db: Session, role: BackendRole, backend_name: str) -> str
         BackendRole.REPAIR: getattr(settings, "PLANNING_REPAIR_MODEL", ""),
         BackendRole.DEBUG_REPAIR: getattr(settings, "DEBUG_REPAIR_MODEL", "")
         or getattr(settings, "PLANNING_REPAIR_MODEL", ""),
-        BackendRole.COMPLETION_REPAIR: getattr(settings, "COMPLETION_REPAIR_MODEL", ""),
+        BackendRole.COMPLETION_REPAIR: (
+            getattr(settings, "COMPLETION_REPAIR_MODEL", "")
+            or (
+                getattr(settings, "PLANNING_REPAIR_MODEL", "")
+                if not str(
+                    getattr(settings, "COMPLETION_REPAIR_BACKEND", "") or ""
+                ).strip()
+                else ""
+            )
+        ),
     }
     model_family = str(role_models[role] or "").strip()
     if role is BackendRole.COMPLETION_REPAIR and not model_family:

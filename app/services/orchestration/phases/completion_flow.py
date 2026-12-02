@@ -665,10 +665,22 @@ def _attempt_completion_repair(
     _cr_fast_fallback = False
     _cr_single_model = bool(getattr(settings, "LOW_RESOURCE_SINGLE_MODEL", False))
 
-    _cr_configured_backend = getattr(settings, "COMPLETION_REPAIR_BACKEND", None)
+    _cr_configured_backend = (
+        str(getattr(settings, "COMPLETION_REPAIR_BACKEND", "") or "").strip() or None
+    )
     if str(runtime_metadata.get("backend") or "").strip().lower() == "fake":
         _cr_configured_backend = None
-    if _cr_configured_backend or _cr_single_model:
+    _parent_descriptor = getattr(ctx.runtime_service, "backend_descriptor", None)
+    _parent_capabilities = getattr(_parent_descriptor, "capabilities", None)
+    _parent_owns_native_tools = bool(
+        getattr(_parent_capabilities, "supports_tool_execution", False)
+    )
+    _use_structured_default = (
+        not _cr_configured_backend
+        and not _cr_single_model
+        and _parent_owns_native_tools
+    )
+    if _cr_configured_backend or _cr_single_model or _use_structured_default:
         try:
             _cr_fast_runtime = _create_completion_repair_runtime(
                 ctx.db, ctx.session_id, ctx.task_id
@@ -707,7 +719,9 @@ def _attempt_completion_repair(
                 _cr_fast_runtime,
                 BackendRole.COMPLETION_REPAIR,
             )
-            _cr_fast_profile = _cr_configured_backend or "single_model"
+            _cr_fast_profile = _cr_configured_backend or (
+                "single_model" if _cr_single_model else "structured_repair_default"
+            )
         except Exception as _cr_fast_err:
             if _cr_single_model:
                 raise
