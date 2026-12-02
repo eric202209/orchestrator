@@ -40,7 +40,8 @@ def test_start_uses_bounded_expected_node_celery_control_readiness():
     assert "--expected-node" in START
     assert "CELERY_CONTROL_READINESS_TIMEOUT_SECONDS:-30" in START
     assert "CELERY_CONTROL_READINESS_INTERVAL_SECONDS:-1" in START
-    assert 'local expected_worker_node="celery@$(hostname)"' in START
+    assert ': "${CELERY_WORKER_NODE_IDENTITY:=celery@$(hostname)}"' in START
+    assert 'local expected_worker_node="${CELERY_WORKER_NODE_IDENTITY}"' in START
 
 
 def test_execution_disabled_normal_start_skips_execution_services_and_database_init():
@@ -61,7 +62,7 @@ def test_execution_disabled_health_check_does_not_require_redis_worker_beat_or_q
     assert 'curl -fsS "http://127.0.0.1:${BACKEND_PORT}/health"' in health
     assert "configured_redis_ping" in health
     assert "wait_for_celery_worker.py" in health
-    assert "http://localhost:6333/healthz" in health
+    assert 'curl -fsS "http://127.0.0.1:${QDRANT_PORT}/healthz"' in health
 
 
 def test_execution_disabled_start_does_not_initialize_checkout_database():
