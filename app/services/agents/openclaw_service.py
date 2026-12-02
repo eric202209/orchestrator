@@ -1112,6 +1112,39 @@ class OpenClawSessionService:
 
         return self._runtime_executor_context
 
+    def _require_protected_provider_execution(self) -> None:
+        """Fail closed before a provider-native execution child is spawned."""
+
+        from app.services.orchestration.execution.sandbox_gateway import (
+            SandboxLocalExecutionRefused,
+            require_protected_provider_execution,
+        )
+
+        try:
+            descriptor = getattr(self, "backend_descriptor", None)
+            require_protected_provider_execution(
+                backend_name=getattr(descriptor, "name", ""),
+                backend_role=getattr(self, "backend_role", None),
+                supports_tool_execution=bool(
+                    getattr(
+                        getattr(descriptor, "capabilities", None),
+                        "supports_tool_execution",
+                        False,
+                    )
+                ),
+            )
+        except SandboxLocalExecutionRefused as exc:
+            error = OpenClawSessionError(str(exc))
+            descriptor = getattr(self, "backend_descriptor", None)
+            error.runtime_diagnostics = {
+                "failure_category": "containment_unavailable",
+                "execution_kind": "not_started",
+                "local_fallback_prevented": True,
+                "backend": getattr(descriptor, "name", None),
+                "backend_role": getattr(self, "backend_role", None),
+            }
+            raise error from exc
+
     def _validate_runtime_invocation_boundary(self, cwd: Optional[str]) -> None:
         """Prove a sandboxed invocation cannot silently fall back to canonical."""
 
@@ -1940,6 +1973,7 @@ class OpenClawSessionService:
         no_output_timeout_seconds: Optional[int] = None,
         strict_provider_result: bool = False,
     ) -> tuple[subprocess.CompletedProcess[str], Dict[str, Any]]:
+        self._require_protected_provider_execution()
         if strict_provider_result and cwd is None:
             raise OpenClawAgentSelectionError(
                 "Strict Protocol v2 planning cannot launch without an explicitly "
@@ -3247,6 +3281,7 @@ class OpenClawSessionService:
         diagnostic_metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Execute task via OpenClaw CLI with real-time log streaming (optimized)"""
+        self._require_protected_provider_execution()
         capture_evaluator_response = diagnostic_label == "EVALUATOR_RESPONSE_EVIDENCE"
 
         # Reuse the stable per-task session ID set in create_openclaw_session so

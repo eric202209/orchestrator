@@ -1,8 +1,10 @@
 """P43-PRODUCT-22-C2-C2B: minimum authorized Sandbox execution Gateway.
 
-Gated to disposable C2 mode (``WORKER_ISOLATION_MODE=disposable`` and
-``WORKER_BRIDGE_MODE=c2b-sandbox``). Outside that mode nothing here runs and
-existing behavior is unchanged. Inside it, two operations are routed:
+Gateway execution is gated to disposable C2 mode
+(``WORKER_ISOLATION_MODE=disposable`` and ``WORKER_BRIDGE_MODE=c2b-sandbox``).
+Outside that mode the existing structured execution behavior is unchanged,
+but provider-native execution is refused unless a protected adapter owns it.
+Inside C2 mode, two operations are routed:
 a self-contained ``python -c 'import sys; sys.exit(<int>)'`` verification
 command (C2-C2B), and (P43-PRODUCT-23A) an admitted pytest command or the
 candidate-validation compile check, run over a bounded, digest-bound snapshot
@@ -75,7 +77,39 @@ def sandbox_c2_mode_enabled() -> bool:
 
 
 class SandboxLocalExecutionRefused(RuntimeError):
-    """A model-influenced local execution route is disabled in C2 mode."""
+    """A model-influenced local execution route is not authorized."""
+
+
+_PROVIDER_NATIVE_EXECUTION_ROLES = frozenset(
+    {"execution", "debug_repair", "repair", "completion_repair"}
+)
+
+
+def require_protected_provider_execution(
+    *,
+    backend_name: str,
+    backend_role: str | None,
+    supports_tool_execution: bool,
+) -> None:
+    """Refuse provider-native tools until a protected adapter owns the call.
+
+    Runtime Workspace binding, git shims, structured command admission, and
+    Change Set review are application controls; none is an OS containment
+    boundary for model-generated code. The checked-in C2 Gateway currently
+    owns only its bounded Python/pytest operations, so provider-native tools
+    must not silently fall back to the ordinary Worker subprocess path.
+    Planning and structured-provider execution do not use this native-tool
+    route and remain admitted by their own contracts.
+    """
+
+    role = str(backend_role or "").strip()
+    if not supports_tool_execution or role not in _PROVIDER_NATIVE_EXECUTION_ROLES:
+        return
+    backend = str(backend_name or "").strip() or "unknown"
+    raise SandboxLocalExecutionRefused(
+        "generated_code_containment_required:provider_native_tool_execution:"
+        f"backend={backend}:role={role}"
+    )
 
 
 def refuse_local_execution(route: str) -> None:
@@ -745,6 +779,7 @@ __all__ = [
     "SandboxExecutionGateway",
     "SandboxGatewayOutcome",
     "SandboxLocalExecutionRefused",
+    "require_protected_provider_execution",
     "refuse_local_execution",
     "resolve_attempt_authority",
     "sandbox_c2_mode_enabled",
