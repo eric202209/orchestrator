@@ -301,10 +301,30 @@ class TestDriftDetector:
         assert report.drifted_fields == ()
         assert report.unverifiable_fields == ()
 
-    def test_unconfigured_optional_completion_role_is_readable(
+    def test_inherited_optional_completion_role_is_readable(
         self, db_session, monkeypatch
     ):
+        monkeypatch.setattr(settings, "REPAIR_BACKEND", "openai_chat_completions")
+        monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "qwen-local")
         monkeypatch.setattr(settings, "COMPLETION_REPAIR_BACKEND", None)
+        monkeypatch.setattr(settings, "COMPLETION_REPAIR_MODEL", "")
+
+        manifest = capture_treatment_manifest(repo_root=REPO_ROOT, db=db_session)
+        role = manifest["provider_role_resolution"]["completion_repair"]
+
+        assert role["role"] == "completion_repair"
+        assert role["backend_name"] == "openai_chat_completions"
+        assert role["model_family"] == "qwen-local"
+        report = compare_to_manifest(manifest, copy.deepcopy(manifest))
+        assert report.verdict == MATCH
+        assert report.unverifiable_fields == ()
+
+    def test_explicitly_unavailable_optional_completion_role_is_readable(
+        self, db_session, monkeypatch
+    ):
+        monkeypatch.setattr(
+            settings, "COMPLETION_REPAIR_BACKEND", "openai_chat_completions"
+        )
         monkeypatch.setattr(settings, "COMPLETION_REPAIR_MODEL", "")
 
         manifest = capture_treatment_manifest(repo_root=REPO_ROOT, db=db_session)
