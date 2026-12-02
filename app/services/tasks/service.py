@@ -1096,6 +1096,29 @@ class TaskService:
             preserve_project_root_rules=True,
             status=getattr(getattr(task, "status", None), "value", None),
         )
+        if change_set.get("disposition") == "rejected":
+            # Repeated rejection is an idempotent observation. Do not rewrite
+            # the first operator witness or attempt to restore a snapshot that
+            # the original rejection already consumed.
+            metadata = change_set.get("disposition_metadata") or {}
+            return {
+                "rejected": True,
+                "reason": change_set.get("disposition_reason") or reason,
+                "archive_path": metadata.get("archive_path"),
+                "manifest_path": metadata.get("manifest_path"),
+                "copied_files": metadata.get("copied_files", 0),
+                "restore_result": {
+                    "restored": False,
+                    "reason": "already_rejected",
+                },
+                "snapshot_cleanup": {
+                    "deleted": False,
+                    "reason": "already_rejected",
+                },
+                "workspace_status": getattr(task, "workspace_status", None),
+                "change_set": change_set,
+                "change_set_disposition": change_set,
+            }
         archived_at = datetime.now(timezone.utc)
         archive_dir = (
             project_root

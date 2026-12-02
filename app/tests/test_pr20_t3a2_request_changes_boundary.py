@@ -30,6 +30,7 @@ from app.services.orchestration.validation.candidate_checks import (
     task_acceptance_pytest_commands,
 )
 from app.services.execution.workflow_lifecycle import dispatch_value_sha256
+from app.services.tasks.service import TaskService
 
 BOUNDARY = "Operator request-changes feedback (not acceptance criteria):"
 OPERATOR_DESCRIPTION = (
@@ -151,6 +152,86 @@ def _queue_active_request_changes_retry(
     execution_id = response.json()["task_execution_id"]
     assert published["published_task_id"]
     return published, execution_id
+
+
+def test_request_changes_retry_preserves_provider_free_stored_plan(
+    authenticated_client, db_session, tmp_path: Path, monkeypatch
+):
+    task = _create_task(db_session, tmp_path, OPERATOR_DESCRIPTION)
+    stored_steps = json.dumps(
+        [
+            {
+                "step_number": 1,
+                "description": "Write the bounded review candidate",
+                "commands": [],
+                "verification": None,
+                "rollback": None,
+                "expected_files": ["candidate.py"],
+                "ops": [
+                    {
+                        "op": "write_file",
+                        "path": "candidate.py",
+                        "content": "VALUE = 1\n",
+                    }
+                ],
+            }
+        ],
+        separators=(",", ":"),
+    )
+    task.steps = stored_steps
+    _add_prior_change_set(db_session, task)
+    db_session.commit()
+    changed = authenticated_client.post(
+        f"/api/v1/tasks/{task.id}/request-changes", json={"note": "Revise it."}
+    )
+    assert changed.status_code == 200, changed.text
+
+    monkeypatch.setenv("ORCHESTRATOR_PROVIDER_FREE_MODE", "1")
+    _published, _execution_id = _queue_active_request_changes_retry(
+        authenticated_client, task, monkeypatch
+    )
+    db_session.refresh(task)
+    assert task.steps == stored_steps
+
+
+def test_repeated_rejection_is_idempotent_and_preserves_first_witness(
+    db_session, tmp_path: Path, monkeypatch
+):
+    task = _create_task(db_session, tmp_path, OPERATOR_DESCRIPTION)
+    project = db_session.get(Project, task.project_id)
+    assert project is not None
+    service = TaskService(db_session)
+    rejected_change_set = {
+        "task_id": task.id,
+        "task_execution_id": 41,
+        "change_set_id": 41,
+        "disposition": "rejected",
+        "disposition_reason": "first operator note",
+        "disposition_metadata": {
+            "archive_path": str(tmp_path / "archive"),
+            "manifest_path": str(tmp_path / "archive" / "manifest.json"),
+            "copied_files": 1,
+        },
+    }
+    monkeypatch.setattr(
+        service,
+        "get_task_execution_change_set",
+        lambda *, task_execution_id: rejected_change_set,
+    )
+
+    result = service._reject_task_execution_change_set_unlocked(
+        project,
+        task,
+        task_execution_id=41,
+        snapshot_key="task-1-execution-41-pre-run",
+        reason="second operator note",
+        operator="eval@local.dev",
+        project_root=Path(project.workspace_path),
+    )
+
+    assert result["reason"] == "first operator note"
+    assert result["archive_path"] == str(tmp_path / "archive")
+    assert result["copied_files"] == 1
 
 
 def _run_real_acceptance_consumer(

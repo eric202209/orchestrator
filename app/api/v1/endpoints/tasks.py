@@ -979,7 +979,14 @@ def _queue_task_retry(
             status_code=409,
             detail=f"Task acceptance authority cannot be persisted: {exc}",
         ) from exc
-    _prepare_task_for_fresh_execution(task, clear_saved_plan=should_clear_saved_plan)
+    # A request-changes retry is still bound to the server-created stored Plan.
+    # Clearing it here leaves the dispatch marker bound to bytes that no longer
+    # exist by the time the Worker validates the retry. Ordinary terminal
+    # retries keep the historical reset behavior.
+    clear_saved_plan = should_clear_saved_plan and not (
+        retry_intent == "request_changes" and provider_free_plan_marker is not None
+    )
+    _prepare_task_for_fresh_execution(task, clear_saved_plan=clear_saved_plan)
     mark_session_running(
         selected_session,
         started_at=selected_session.started_at or datetime.now(timezone.utc),
@@ -1093,7 +1100,7 @@ def _queue_task_retry(
                     ),
                     "isolated_session": explicit_new_session,
                     "legacy_isolated_session": explicit_new_session,
-                    "cleared_saved_plan": should_clear_saved_plan,
+                    "cleared_saved_plan": clear_saved_plan,
                     "repair_archive_result": repair_archive_result,
                     "request_changes_repair_context": bool(latest_change_set)
                     or bool(getattr(task, "promotion_note", None)),
