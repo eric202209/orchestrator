@@ -7,7 +7,10 @@ from offline contract tests. It does not create a new Task lifecycle.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
+from pathlib import PurePosixPath
 from typing import Iterable, Mapping
 
 
@@ -71,6 +74,139 @@ class WorkerBoundaryViolation(ValueError):
 
 class WorkerTaskAdmissionError(WorkerBoundaryViolation):
     """A task or delivery queue is not admitted by the disposable Worker."""
+
+
+PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY = "provider_free_stored_plan"
+PROVIDER_FREE_STORED_PLAN_VERSION = 1
+PROVIDER_FREE_READ_ONLY_DESCRIPTION = "Inspect the isolated task workspace"
+_PROVIDER_FREE_STORED_PLAN_ALLOWED_STEP_KEYS = frozenset(
+    {
+        "step_number",
+        "description",
+        "commands",
+        "verification",
+        "rollback",
+        "expected_files",
+        "ops",
+    }
+)
+
+
+def _provider_free_relative_path(value: object) -> bool:
+    if not isinstance(value, str) or not value or "\\" in value:
+        return False
+    path = PurePosixPath(value)
+    return not path.is_absolute() and all(
+        part not in {"", ".", ".."} for part in path.parts
+    )
+
+
+def _provider_free_verification(value: object, expected_files: list[object]) -> bool:
+    if not isinstance(value, str) or len(expected_files) != 1:
+        return False
+    path = expected_files[0]
+    if not _provider_free_relative_path(path) or any(
+        character.isspace() or character in "';&|$`()<>" for character in path
+    ):
+        return False
+    return value == (
+        'python3 -c "import pathlib; ' f"print(pathlib.Path('{path}').exists())" '"'
+    )
+
+
+def provider_free_stored_plan_admission(steps: object) -> dict[str, object] | None:
+    """Return a server-created marker for a restricted deterministic Plan.
+
+    This is deliberately narrower than the normal Plan contract. It admits
+    only relative ``write_file`` operations with no shell commands, and the
+    fixed read-only file-existence assertion form. It never admits rollback
+    commands or provider-authored content.
+    The marker is bound to the exact persisted ``Task.steps`` bytes and is
+    therefore not a public execution switch.
+    """
+
+    if not isinstance(steps, str) or not steps or len(steps.encode("utf-8")) > 131072:
+        return None
+    try:
+        payload = json.loads(steps)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, list) or not payload:
+        return None
+
+    if len(payload) == 1:
+        step = payload[0]
+        if (
+            isinstance(step, dict)
+            and set(step).issubset(_PROVIDER_FREE_STORED_PLAN_ALLOWED_STEP_KEYS)
+            and step.get("step_number") == 1
+            and step.get("description") == PROVIDER_FREE_READ_ONLY_DESCRIPTION
+            and step.get("commands") == ["pwd"]
+            and step.get("verification") in (None, "")
+            and step.get("rollback") in (None, "")
+            and step.get("expected_files") == []
+            and step.get("ops") == []
+        ):
+            return {
+                "version": PROVIDER_FREE_STORED_PLAN_VERSION,
+                "mode": "read_only",
+                "steps_sha256": hashlib.sha256(steps.encode("utf-8")).hexdigest(),
+            }
+
+    for step in payload:
+        if not isinstance(step, dict) or set(step).difference(
+            _PROVIDER_FREE_STORED_PLAN_ALLOWED_STEP_KEYS
+        ):
+            return None
+        if not isinstance(step.get("step_number"), int):
+            return None
+        if (
+            not isinstance(step.get("description"), str)
+            or not step["description"].strip()
+        ):
+            return None
+        if step.get("commands") != []:
+            return None
+        if step.get("rollback") not in (None, ""):
+            return None
+        expected_files = step.get("expected_files")
+        ops = step.get("ops")
+        if not isinstance(expected_files, list) or not isinstance(ops, list) or not ops:
+            return None
+        if not all(_provider_free_relative_path(path) for path in expected_files):
+            return None
+        verification = step.get("verification")
+        if verification not in (None, "") and not _provider_free_verification(
+            verification, expected_files
+        ):
+            return None
+        expected = set(expected_files)
+        for operation in ops:
+            if (
+                not isinstance(operation, dict)
+                or set(operation) != {"op", "path", "content"}
+                or operation.get("op") != "write_file"
+                or not _provider_free_relative_path(operation.get("path"))
+                or not isinstance(operation.get("content"), str)
+                or operation["path"] not in expected
+            ):
+                return None
+
+    return {
+        "version": PROVIDER_FREE_STORED_PLAN_VERSION,
+        "mode": "ops_only",
+        "steps_sha256": hashlib.sha256(steps.encode("utf-8")).hexdigest(),
+    }
+
+
+def provider_free_stored_plan_context_matches(context: object, steps: object) -> bool:
+    marker = (
+        context.get(PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY)
+        if isinstance(context, dict)
+        else None
+    )
+    expected = provider_free_stored_plan_admission(steps)
+    return isinstance(marker, dict) and expected is not None and marker == expected
 
 
 def _tokens(value: str | Iterable[str] | None) -> frozenset[str]:

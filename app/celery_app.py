@@ -29,6 +29,7 @@ from celery.signals import (
 )
 from .config import DEFAULT_DATABASE_URL, settings
 from app.services.orchestration.worker_boundary import (
+    PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY,
     WorkerBoundaryViolation,
     disposable_c2_publication_admitted,
     validate_disposable_task_admission,
@@ -65,16 +66,84 @@ def _provider_free_mode() -> bool:
     return os.environ.get("ORCHESTRATOR_PROVIDER_FREE_MODE", "").strip() == "1"
 
 
-def _validate_provider_free_task(task_name: str | None) -> None:
-    """Keep an isolated startup probe away from provider/generated-code tasks."""
+def _validate_provider_free_task(
+    task_name: str | None, *, task_kwargs: dict | None = None
+) -> None:
+    """Keep provider-free delivery on maintenance or a bound stored Plan."""
 
     if not _provider_free_mode():
         return
     normalized = str(task_name or "").strip()
-    if normalized not in PROVIDER_FREE_TASK_ALLOWLIST:
-        raise WorkerBoundaryViolation(
-            f"provider-free isolated runtime does not admit task: {normalized}"
+    if normalized in PROVIDER_FREE_TASK_ALLOWLIST:
+        return
+    if normalized == CONTROLLED_EXECUTION_TASK_NAME:
+        role_backends = (
+            "AGENT_BACKEND",
+            "PLANNING_BACKEND",
+            "EXECUTION_BACKEND",
+            "DEBUG_REPAIR_BACKEND",
+            "REPAIR_BACKEND",
+            "COMPLETION_REPAIR_BACKEND",
         )
+        if (
+            settings.ENABLE_TEST_RUNTIME_BACKENDS
+            and all(
+                getattr(settings, name, "") == "stub_success" for name in role_backends
+            )
+            and not settings.RUNTIME_WORKSPACE_ENABLED
+            and not os.environ.get("MODEL_WORKSPACE_ROOT", "").strip()
+            and isinstance(task_kwargs, dict)
+            and isinstance(task_kwargs.get("context"), dict)
+            and isinstance(
+                task_kwargs["context"].get(PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY),
+                dict,
+            )
+            and task_kwargs["context"][PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY].get(
+                "version"
+            )
+            == 1
+            and task_kwargs["context"][PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY].get(
+                "mode"
+            )
+            in {"ops_only", "read_only"}
+            and isinstance(
+                task_kwargs["context"][PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY].get(
+                    "steps_sha256"
+                ),
+                str,
+            )
+            and len(
+                task_kwargs["context"][PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY][
+                    "steps_sha256"
+                ]
+            )
+            == 64
+        ):
+            return
+    raise WorkerBoundaryViolation(
+        f"provider-free isolated runtime does not admit task: {normalized}"
+    )
+
+
+def _task_kwargs_from_publish_body(body: object) -> dict | None:
+    if isinstance(body, (tuple, list)) and len(body) > 1:
+        return body[1] if isinstance(body[1], dict) else None
+    if isinstance(body, dict):
+        candidate = body.get("kwargs") or body.get("task_kwargs")
+        if isinstance(candidate, dict):
+            return candidate
+        if "context" in body:
+            return body
+    return None
+
+
+def _task_kwargs_from_send_task_call(
+    args: tuple[object, ...], kwargs: dict[str, object]
+) -> dict | None:
+    if len(args) > 2 and isinstance(args[2], dict):
+        return args[2]
+    candidate = kwargs.get("kwargs")
+    return candidate if isinstance(candidate, dict) else None
 
 
 def _validate_disposable_publication(
@@ -178,7 +247,7 @@ def _require_execution_enabled(*, disposable_publication: bool = False) -> None:
 
 class DevelopmentGatedTask(Task):
     def apply_async(self, *args, **kwargs):
-        _validate_provider_free_task(self.name)
+        _validate_provider_free_task(self.name, task_kwargs=kwargs.get("kwargs"))
         _require_execution_enabled(disposable_publication=True)
         _validate_disposable_publication(
             task_name=self.name,
@@ -189,7 +258,7 @@ class DevelopmentGatedTask(Task):
         return super().apply_async(*args, **kwargs)
 
     def apply(self, *args, **kwargs):
-        _validate_provider_free_task(self.name)
+        _validate_provider_free_task(self.name, task_kwargs=kwargs.get("kwargs"))
         _require_execution_enabled()
         return super().apply(*args, **kwargs)
 
@@ -198,7 +267,8 @@ class DevelopmentGatedCelery(Celery):
     def send_task(self, *args, **kwargs):
         # A before_task_publish signal cannot enforce this: Celery signals
         # can swallow receiver exceptions. Refuse before reaching transport.
-        _validate_provider_free_task(args[0] if args else None)
+        task_kwargs = _task_kwargs_from_send_task_call(args, kwargs)
+        _validate_provider_free_task(args[0] if args else None, task_kwargs=task_kwargs)
         _require_execution_enabled(disposable_publication=True)
         _validate_disposable_publication(
             task_name=args[0] if args else None,
@@ -322,11 +392,12 @@ def _verify_controlled_worker_identity_before_publish(
 
 @before_task_publish.connect
 def _verify_disposable_task_before_publish(
-    sender=None, routing_key=None, headers=None, **_kwargs
+    sender=None, body=None, routing_key=None, headers=None, **_kwargs
 ) -> None:
     """Keep direct Celery publications inside the disposable task contract."""
 
-    _validate_provider_free_task(sender)
+    task_kwargs = _task_kwargs_from_publish_body(body)
+    _validate_provider_free_task(sender, task_kwargs=task_kwargs)
     _validate_disposable_publication(
         task_name=sender,
         queue_name=routing_key
@@ -340,11 +411,18 @@ def _admit_disposable_task_before_run(task=None, **_kwargs) -> None:
     """Reject a misrouted or stale task before entering TaskExecution code."""
 
     if not _disposable_worker_enabled():
-        _validate_provider_free_task(getattr(task, "name", None))
+        request = getattr(task, "request", None)
+        _validate_provider_free_task(
+            getattr(task, "name", None),
+            task_kwargs=getattr(request, "kwargs", None),
+        )
         return
     request = getattr(task, "request", None)
     delivery_info = getattr(request, "delivery_info", None) or {}
-    _validate_provider_free_task(getattr(task, "name", None))
+    _validate_provider_free_task(
+        getattr(task, "name", None),
+        task_kwargs=getattr(request, "kwargs", None),
+    )
     _validate_disposable_publication(
         task_name=getattr(task, "name", None),
         queue_name=delivery_info.get("routing_key") or delivery_info.get("queue"),

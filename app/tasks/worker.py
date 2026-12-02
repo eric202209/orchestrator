@@ -39,6 +39,10 @@ from app.services.orchestration.controlled_worker_identity import (
     CONTROLLED_WORKER_IDENTITY_CONTEXT_KEY,
     verify_controlled_worker_identity,
 )
+from app.services.orchestration.worker_boundary import (
+    WorkerBoundaryViolation,
+    provider_free_stored_plan_context_matches,
+)
 from app.services.execution.process_identity import current_worker_identity
 from app.services.execution.workflow_lifecycle import (
     attach_workflow_identity,
@@ -1125,6 +1129,12 @@ def execute_orchestration_task(
 
         if not session or not task:
             raise ValueError("Session or task not found")
+
+        if os.environ.get("ORCHESTRATOR_PROVIDER_FREE_MODE", "").strip() == "1":
+            if not provider_free_stored_plan_context_matches(context, task.steps):
+                raise WorkerBoundaryViolation(
+                    "provider-free canonical execution requires a bound stored Plan"
+                )
 
         # E3 is opt-in at the dispatch boundary. Legacy dispatches remain
         # compatible, while any delivery carrying continuation metadata must

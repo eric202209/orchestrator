@@ -2,6 +2,7 @@
 
 import logging
 import json
+import os
 import time
 import uuid
 from datetime import datetime, timezone
@@ -89,6 +90,10 @@ from app.services.orchestration.controlled_worker_identity import (
     CONTROLLED_WORKER_IDENTITY_CONTEXT_KEY,
     ControlledWorkerIdentityError,
     current_controlled_worker_identity_binding,
+)
+from app.services.orchestration.worker_boundary import (
+    PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY,
+    provider_free_stored_plan_admission,
 )
 
 logger = logging.getLogger(__name__)
@@ -771,6 +776,18 @@ def _queue_task_retry(
             status_code=400, detail="Task is missing a description or title to execute"
         )
 
+    provider_free_plan_marker = None
+    if os.environ.get("ORCHESTRATOR_PROVIDER_FREE_MODE", "").strip() == "1":
+        provider_free_plan_marker = provider_free_stored_plan_admission(task.steps)
+        if provider_free_plan_marker is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "provider-free canonical execution requires a server-bound "
+                    "stored Plan containing only relative write_file operations"
+                ),
+            )
+
     repair_archive_result = None
     if explicit_new_session and active_request_changes:
         # Prepare before issuance: no TaskExecution exists until the archive is
@@ -788,6 +805,11 @@ def _queue_task_retry(
         else None
     )
     planner_context = _attach_controlled_worker_identity(planner_context)
+    if provider_free_plan_marker is not None:
+        planner_context = dict(planner_context or {})
+        planner_context[PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY] = (
+            provider_free_plan_marker
+        )
 
     if explicit_new_session:
         selected_session = SessionModel(
