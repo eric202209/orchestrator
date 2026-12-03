@@ -32,7 +32,11 @@ git_safe() {
 
 if [[ $# -eq 3 && $1 == stage ]]; then
     host_stage=0
-    repo=$(git_safe -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
+    # Resolve the checkout from the script location before invoking Git. The
+    # previous subdirectory-scoped rev-parse supplied that subdirectory as
+    # safe.directory, while Git validates the repository root instead.
+    repo=$(cd "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+    [[ -d "$repo/.git" || -L "$repo/.git" ]] || refuse "repository root is unavailable"
 elif [[ $# -eq 5 && $1 == stage-host ]]; then
     host_stage=1
     [[ $EUID -eq 0 ]] || refuse "Host source staging requires root"

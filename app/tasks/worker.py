@@ -4455,7 +4455,12 @@ def answer_human_intervention_query(
         db.close()
 
 
-@celery_app.task(bind=True, acks_late=True, reject_on_worker_lost=True, queue="celery")
+@celery_app.task(
+    bind=True,
+    acks_late=True,
+    reject_on_worker_lost=True,
+    queue=settings.CELERY_QUEUE_NAME,
+)
 def receive_execution_task_dispatch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
     """Receive one Phase 29C-4 dispatch and acquire runtime ownership.
 

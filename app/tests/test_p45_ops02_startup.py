@@ -3,6 +3,7 @@
 import os
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,28 +19,39 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
+def _test_env(**values):
+    """Run startup probes without inheriting deployment-specific variables."""
+
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    env.update(values)
+    return env
+
+
 def test_start_admits_explicit_isolated_configuration(tmp_path):
     isolated_root = tmp_path / "isolated-runtime"
-    env = {
-        **os.environ,
-        "ORCHESTRATOR_STARTUP_PROFILE": "isolated",
-        "ORCHESTRATOR_ISOLATED_ROOT": str(isolated_root),
-        "ORCHESTRATOR_ISOLATED_REDIS_PORT": str(_free_port()),
-        "ORCHESTRATOR_ISOLATED_BACKEND_PORT": str(_free_port()),
-        "ORCHESTRATOR_ISOLATED_FRONTEND_PORT": str(_free_port()),
-    }
     result = subprocess.run(
         [
             "bash",
             "-c",
-            'source "$1"; load_env; apply_startup_profile; '
+            'source "$1"; load_env; '
+            'ORCHESTRATOR_STARTUP_PROFILE="$2"; '
+            'ORCHESTRATOR_ISOLATED_ROOT="$3"; '
+            'ORCHESTRATOR_ISOLATED_REDIS_PORT="$4"; '
+            'ORCHESTRATOR_ISOLATED_BACKEND_PORT="$5"; '
+            'ORCHESTRATOR_ISOLATED_FRONTEND_PORT="$6"; '
+            "apply_startup_profile; "
             'validate_startup_config; printf "PROFILE=%s\\nQUEUE=%s\\nDB=%s\\nPID=%s\\n" '
             '"$STARTUP_PROFILE" "$CELERY_QUEUE_NAME" "$DATABASE_URL" "$PID_DIR"',
             "_",
             str(START),
+            "isolated",
+            str(isolated_root),
+            str(_free_port()),
+            str(_free_port()),
+            str(_free_port()),
         ],
         cwd=ROOT,
-        env=env,
+        env=_test_env(),
         capture_output=True,
         text=True,
         check=False,
@@ -57,6 +69,112 @@ def test_normal_worker_is_pinned_to_configured_queue_and_identity():
     assert '--queues="${CELERY_QUEUE_NAME}"' in source
     assert '--hostname="${CELERY_WORKER_NODE_IDENTITY}"' in source
     assert 'local expected_worker_node="${CELERY_WORKER_NODE_IDENTITY}"' in source
+
+
+def _run_canonical_validation(installation_root, workspace_root, queue_name):
+    database_path = installation_root / "orchestrator.db"
+    runtime_root = installation_root / "runtime"
+    return subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; load_env; '
+            'ORCHESTRATOR_STARTUP_PROFILE="canonical"; '
+            "apply_startup_profile; "
+            'EXECUTION_ENABLED="true"; '
+            'DATABASE_URL="sqlite:///$2"; WORKSPACE_ROOT="$3"; '
+            'RUNTIME_ROOT="$4"; CELERY_QUEUE_NAME="$5"; '
+            'CANONICAL_DATABASE_PATH="$2"; CANONICAL_WORKSPACE_ROOT="$3"; '
+            'CANONICAL_RUNTIME_ROOT="$4"; validate_startup_config',
+            "_",
+            str(START),
+            str(database_path),
+            str(workspace_root),
+            str(runtime_root),
+            queue_name,
+        ],
+        cwd=ROOT,
+        env=_test_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_canonical_execution_accepts_valid_configured_queues(tmp_path):
+    configurations = (
+        (tmp_path / "installation-a", tmp_path / "projects-a", "celery"),
+        (tmp_path / "installation-b", tmp_path / "projects-b", "test-queue-b"),
+    )
+
+    for installation_root, workspace_root, queue_name in configurations:
+        result = _run_canonical_validation(
+            installation_root, workspace_root, queue_name
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_canonical_execution_rejects_invalid_queue_names(tmp_path):
+    result = _run_canonical_validation(
+        tmp_path / "installation-invalid",
+        tmp_path / "projects-invalid",
+        "test queue",
+    )
+
+    assert result.returncode == 78
+    assert "CELERY_QUEUE_NAME contains unsupported characters" in result.stderr
+
+
+def test_legacy_dispatch_task_and_publisher_follow_configured_queue(monkeypatch):
+    queue_name = "test-queue-routing"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from app.config import settings; "
+                "from app.tasks.worker import receive_execution_task_dispatch; "
+                f"assert settings.CELERY_QUEUE_NAME == '{queue_name}'; "
+                "assert receive_execution_task_dispatch.queue == settings.CELERY_QUEUE_NAME"
+            ),
+        ],
+        cwd=ROOT,
+        env=_test_env(CELERY_QUEUE_NAME=queue_name, PYTHONPATH=str(ROOT)),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    from app import celery_app as celery_module
+    from app.config import settings
+    from app.services.execution.execution_task_dispatch_service import (
+        ExecutionTaskDispatchService,
+    )
+
+    calls = []
+    monkeypatch.setattr(settings, "CELERY_QUEUE_NAME", queue_name)
+    monkeypatch.setattr(
+        celery_module.celery_app,
+        "send_task",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    ExecutionTaskDispatchService._publish_to_celery(
+        "broker-id",
+        {"payload": True},
+        "app.tasks.worker.receive_execution_task_dispatch",
+    )
+
+    assert calls == [
+        (
+            ("app.tasks.worker.receive_execution_task_dispatch",),
+            {
+                "args": [{"payload": True}],
+                "task_id": "broker-id",
+                "queue": queue_name,
+            },
+        )
+    ]
 
 
 def test_database_initialization_uses_configured_database_path():

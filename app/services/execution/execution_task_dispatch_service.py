@@ -17,6 +17,7 @@ from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models import (
     ExecutionPlan,
     ExecutionTask,
@@ -1251,7 +1252,7 @@ class ExecutionTaskDispatchService:
             task_name,
             args=[dict(payload)],
             task_id=broker_task_id,
-            queue="celery",
+            queue=settings.CELERY_QUEUE_NAME,
         )
 
     def _next_attempt_number(self, execution_task_id: int) -> int:

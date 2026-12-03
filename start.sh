@@ -104,8 +104,9 @@ path_is_disjoint() {
 apply_startup_profile() {
     STARTUP_PROFILE="${ORCHESTRATOR_STARTUP_PROFILE:-canonical}"
     : "${FRONTEND_PORT:=3000}"
+    : "${CELERY_QUEUE_NAME:=celery}"
     : "${CELERY_WORKER_NODE_IDENTITY:=celery@$(hostname)}"
-    export FRONTEND_PORT CELERY_WORKER_NODE_IDENTITY
+    export FRONTEND_PORT CELERY_QUEUE_NAME CELERY_WORKER_NODE_IDENTITY
 
     case "${STARTUP_PROFILE}" in
         canonical)
@@ -305,6 +306,21 @@ validate_canonical_deployment_config() {
     if [ "${runtime_root}" != "${CANONICAL_RUNTIME_ROOT}" ]; then
         echo -e "${RED}❌ RUNTIME_ROOT must resolve to ${CANONICAL_RUNTIME_ROOT}.${NC}" >&2
         return 78
+    fi
+
+    # Queue admission is a configuration and routing contract. The default
+    # Celery queue is valid when the configured publishers and consumers agree;
+    # deployment-specific queue selection and historical broker reconciliation
+    # remain operational concerns outside this universal startup check.
+    if execution_enabled; then
+        if [ -z "${CELERY_QUEUE_NAME:-}" ]; then
+            echo -e "${RED}❌ Canonical execution requires a configured CELERY_QUEUE_NAME.${NC}" >&2
+            return 78
+        fi
+        if [[ ! "${CELERY_QUEUE_NAME}" =~ ^[A-Za-z0-9_.-]{1,128}$ ]]; then
+            echo -e "${RED}❌ CELERY_QUEUE_NAME contains unsupported characters.${NC}" >&2
+            return 78
+        fi
     fi
 }
 
