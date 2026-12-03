@@ -294,7 +294,7 @@ def test_missing_usage_and_failures_keep_the_reservation_charged(
     harness.arm()
     upstream.mode = mode
     harness.chat(max_tokens=512)
-    # The relay records ``completion`` after replying (it notes delivery).
+    # The relay records the terminal ``completion`` before replying.
     deadline = time.monotonic() + 5
     while not harness.events("completion") and time.monotonic() < deadline:
         time.sleep(0.02)
@@ -447,6 +447,39 @@ def test_unresolved_exchange_is_reported_until_it_ends(make, upstream):
     worker.join(10)
     assert relay_module.summarize(harness.state)["unresolved"] == []
     assert relay_module.main({}, ["--summarize", str(harness.state)]) == 0
+
+
+def test_terminal_exchange_is_durable_before_client_observes_response(
+    make, upstream, monkeypatch
+):
+    harness = make(**EVAL_POLICY)
+    harness.arm()
+    upstream.mode = "hold"
+    response_sent = threading.Event()
+    release_handler = threading.Event()
+    original_send = relay_module.Handler._send
+
+    def send_then_hold(self, status, data):
+        delivered = original_send(self, status, data)
+        response_sent.set()
+        release_handler.wait(5)
+        return delivered
+
+    monkeypatch.setattr(relay_module.Handler, "_send", send_then_hold)
+    worker = threading.Thread(target=harness.chat, kwargs={"max_tokens": 5})
+    worker.start()
+    deadline = time.monotonic() + 5
+    while not harness.events("forward_started") and time.monotonic() < deadline:
+        time.sleep(0.02)
+    upstream.release.set()
+    try:
+        assert response_sent.wait(5)
+        worker.join(5)
+        assert not worker.is_alive()
+        assert relay_module.summarize(harness.state)["unresolved"] == []
+    finally:
+        release_handler.set()
+        worker.join(10)
 
 
 def test_main_reads_the_evaluation_policy_from_the_environment(

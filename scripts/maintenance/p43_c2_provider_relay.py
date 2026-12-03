@@ -713,8 +713,12 @@ class Handler(BaseHTTPRequestHandler):
             relay.reconcile(sequence, outcome, usage)
             record["duration_seconds"] = round(relay.clock() - started, 3)
             record["http_status"] = status_out
-            record["client_delivered"] = self._send(status_out, reply)
+            # Commit the terminal exchange outcome before sending the response.
+            # A client can receive the response and return while this handler
+            # is still running; recording afterward makes a finished exchange
+            # appear unresolved to a concurrent evidence reader.
             self._record(record)
+            self._send(status_out, reply)
         finally:
             # Charged exactly once, whatever ended the exchange.
             relay.reconcile(sequence, outcome, usage)
