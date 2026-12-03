@@ -773,6 +773,64 @@ def map_import_roots_to_distributions(
     return result
 
 
+def validate_reviewed_dependency_contract(
+    graph: ImportGraph,
+    classification: Mapping[str, Any],
+    requirement_source: bytes,
+) -> None:
+    """Check a generated graph against the independently reviewed policy.
+
+    The committed graph remains the independently reviewable observation of
+    local edges, dynamic imports, and external-command sites. This contract
+    lets verification generate the current graph directly and use the
+    classification document only for the reviewed dependency decisions, so a
+    source-observation change does not mechanically rewrite every policy
+    consumer.
+    """
+
+    rows = classification.get("classifications")
+    if not isinstance(rows, list):
+        raise WorkerDependencyInventoryError("dependency_classification_invalid")
+    by_name: dict[str, Mapping[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("name"), str):
+            raise WorkerDependencyInventoryError(
+                "dependency_classification_row_invalid"
+            )
+        name = str(row["name"])
+        if name in by_name:
+            raise WorkerDependencyInventoryError(
+                "dependency_classification_duplicate:" + name
+            )
+        by_name[name] = row
+
+    imports = map_import_roots_to_distributions(graph.third_party_imports)
+    for _import_root, distribution in imports.items():
+        row = by_name.get(distribution)
+        if row is None:
+            raise WorkerDependencyInventoryError(
+                "dependency_classification_missing:" + distribution
+            )
+        if row.get("classification") == "NOT_REQUIRED_FOR_WORKER":
+            raise WorkerDependencyInventoryError(
+                "reachable_dependency_excluded:" + distribution
+            )
+
+    declarations = {row["name"] for row in parse_requirement_source(requirement_source)}
+    for name, row in by_name.items():
+        if row.get("classification") in {"REQUIRED_WORKER", "CONDITIONALLY_REQUIRED"}:
+            if name not in declarations:
+                raise WorkerDependencyInventoryError(
+                    "required_dependency_not_declared:" + name
+                )
+
+    for site in graph.dynamic_imports:
+        if site.classification != "STATIC_TARGETS":
+            raise WorkerDependencyInventoryError("dynamic_import_unresolved")
+        if any(target not in graph.local_modules for target in site.static_targets):
+            raise WorkerDependencyInventoryError("dynamic_import_target_missing")
+
+
 def parse_requirement_source(source: bytes) -> tuple[dict[str, Any], ...]:
     """Parse the simple direct declarations used here; reject ambiguous syntax."""
 

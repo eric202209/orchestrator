@@ -95,9 +95,9 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
             ] += "; tampered"
             path.write_bytes(canonical_json_bytes(value))
             with self.assertRaisesRegex(
-                ApprovalPacketError, "source_digest_mismatch:classification"
+                ApprovalPacketError, "packet_source_binding_mismatch:classification"
             ):
-                build_packet(root)
+                validate_packet(generated, repository_root=root)
 
     def test_import_graph_digest_consistency(self) -> None:
         relative = SOURCE_PATHS["import_graph"]
@@ -113,9 +113,9 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
             value["autodiscovery_candidates"].append("app.tasks.unapproved")
             path.write_bytes(canonical_json_bytes(value))
             with self.assertRaisesRegex(
-                ApprovalPacketError, "source_digest_mismatch:import_graph"
+                ApprovalPacketError, "packet_source_binding_mismatch:import_graph"
             ):
-                build_packet(root)
+                validate_packet(generated, repository_root=root)
 
     def test_resolution_input_digest_consistency(self) -> None:
         relative = SOURCE_PATHS["resolution_inputs"]

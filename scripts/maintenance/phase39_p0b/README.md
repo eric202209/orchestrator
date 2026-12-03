@@ -16,6 +16,15 @@ semantic bindings still reject an actual dependency, requirement,
 classification, or policy change. The metadata resolver remains metadata-only
 and fail-closed.
 
+Verification generates a fresh import graph with
+`validate_reviewed_dependency_contract()` and evaluates it against the
+independently reviewed classification and proposed Worker requirements. The
+committed import graph remains the exact-byte review record for local edges,
+dynamic-import observations, and external-command observations, but its
+digest is not repeated in the classification or metadata-resolution input
+chain. The metadata resolver binds only its actual resolution inputs and the
+resolution-input document itself.
+
 `runtime-resolution-approval-packet.json`,
 `worker-runtime-resolution-evidence-ledger.json`, and
 `worker-runtime-metadata-resolution.json` are retained Phase-39 historical

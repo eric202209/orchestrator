@@ -23,6 +23,7 @@ from scripts.maintenance.phase39_p0b.worker_dependency_resolution import (
     semantic_digest_for_requirements,
     semantic_digest_for_path,
     source_digest,
+    validate_reviewed_dependency_contract,
 )
 
 
@@ -189,6 +190,20 @@ class WorkerDependencyResolutionTests(unittest.TestCase):
         self.assertEqual(len(graph.dynamic_imports), 1)
         self.assertEqual(graph.dynamic_imports[0].classification, "UNRESOLVED")
 
+    def test_external_command_sites_are_observed_for_independent_review(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._fixture(root)
+            (root / "app/tasks/worker.py").write_text(
+                "import subprocess\n"
+                "subprocess.run(['git', 'status'], check=False)\n",
+                encoding="utf-8",
+            )
+            graph = build_import_graph(root)
+        self.assertTrue(
+            any(site.call == "subprocess.run" for site in graph.external_commands)
+        )
+
     def test_known_third_party_import_roots_map_to_declarations(self) -> None:
         graph = build_import_graph(REPOSITORY_ROOT)
         mapped = map_import_roots_to_distributions(graph.third_party_imports)
@@ -196,6 +211,70 @@ class WorkerDependencyResolutionTests(unittest.TestCase):
         self.assertEqual(mapped["sqlalchemy"], "sqlalchemy")
         self.assertEqual(mapped["bcrypt"], "bcrypt")
         self.assertEqual(mapped["tzdata"], "tzdata")
+
+    def test_generated_graph_is_checked_against_reviewed_dependency_policy(
+        self,
+    ) -> None:
+        graph = build_import_graph(REPOSITORY_ROOT)
+        classification = json.loads(
+            (PHASE39_ROOT / "worker-dependency-classification.json").read_bytes()
+        )
+        validate_reviewed_dependency_contract(
+            graph,
+            classification,
+            (PHASE39_ROOT / "worker-requirements.in").read_bytes(),
+        )
+
+    def test_new_reachable_dependency_without_reviewed_classification_fails_closed(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._fixture(root)
+            (root / "app/tasks/worker.py").write_text(
+                "from app.tasks.worker_support import run_task\n"
+                "from bcrypt import hashpw\n",
+                encoding="utf-8",
+            )
+            graph = build_import_graph(root)
+            classification = json.loads(
+                (PHASE39_ROOT / "worker-dependency-classification.json").read_bytes()
+            )
+            classification["classifications"] = [
+                row
+                for row in classification["classifications"]
+                if row["name"] != "bcrypt"
+            ]
+            with self.assertRaisesRegex(
+                WorkerDependencyInventoryError,
+                "dependency_classification_missing:bcrypt",
+            ):
+                validate_reviewed_dependency_contract(
+                    graph,
+                    classification,
+                    (PHASE39_ROOT / "worker-requirements.in").read_bytes(),
+                )
+
+    def test_permitted_local_edge_change_does_not_require_policy_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._fixture(root)
+            worker = root / "app/tasks/worker.py"
+            worker.write_text(
+                worker.read_text(encoding="utf-8")
+                + "from app.tasks.extra import value\n",
+                encoding="utf-8",
+            )
+            (root / "app/tasks/extra.py").write_text("value = 1\n", encoding="utf-8")
+            graph = build_import_graph(root)
+            classification = json.loads(
+                (PHASE39_ROOT / "worker-dependency-classification.json").read_bytes()
+            )
+            validate_reviewed_dependency_contract(
+                graph,
+                classification,
+                (PHASE39_ROOT / "worker-requirements.in").read_bytes(),
+            )
 
     def test_required_declarations_are_present_in_worker_source(self) -> None:
         ledger = json.loads(
@@ -299,13 +378,6 @@ class WorkerDependencyResolutionTests(unittest.TestCase):
         ledger_bytes = ledger_path.read_bytes()
         ledger = json.loads(ledger_bytes)
         self.assertEqual(ledger_bytes, canonical_json_bytes(ledger))
-        self.assertEqual(
-            ledger["worker_import_graph"]["semantic_sha256"],
-            semantic_digest_for_path(
-                REPOSITORY_ROOT,
-                "scripts/maintenance/phase39_p0b/worker-import-graph.json",
-            ),
-        )
         inputs_path = PHASE39_ROOT / "worker-resolution-inputs.json"
         inputs_bytes = inputs_path.read_bytes()
         inputs = json.loads(inputs_bytes)
@@ -322,20 +394,11 @@ class WorkerDependencyResolutionTests(unittest.TestCase):
                 relative_path,
             )
         self.assertEqual(
-            sources[
-                "scripts/maintenance/phase39_p0b/worker-dependency-classification.json"
-            ],
-            semantic_digest_for_path(
-                REPOSITORY_ROOT,
-                "scripts/maintenance/phase39_p0b/worker-dependency-classification.json",
-            ),
-        )
-        self.assertEqual(
-            sources["scripts/maintenance/phase39_p0b/worker-import-graph.json"],
-            semantic_digest_for_path(
-                REPOSITORY_ROOT,
-                "scripts/maintenance/phase39_p0b/worker-import-graph.json",
-            ),
+            set(sources),
+            {
+                "requirements.txt",
+                "scripts/maintenance/phase39_p0b/worker-requirements.in",
+            },
         )
 
     def test_target_marker_evaluation_fails_closed_for_unknown_target_fields(

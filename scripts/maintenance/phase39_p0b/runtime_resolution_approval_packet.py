@@ -195,7 +195,7 @@ def _source_inputs(root: Path) -> dict[str, Any]:
         for row in inputs.get("source_declarations", [])
         if isinstance(row, dict) and isinstance(row.get("path"), str)
     }
-    for key in ("worker_source", "classification", "import_graph"):
+    for key in ("worker_source",):
         path = SOURCE_PATHS[key]
         if expected_source_digests.get(path) != actual[key]:
             raise ApprovalPacketError("source_digest_mismatch:" + key)
@@ -206,26 +206,6 @@ def _source_inputs(root: Path) -> dict[str, Any]:
         "semantic_sha256": actual["worker_source"],
     }:
         raise ApprovalPacketError("classification_worker_source_digest_mismatch")
-    if (
-        classification.get("worker_import_graph", {}).get("path")
-        != SOURCE_PATHS["import_graph"]
-    ):
-        raise ApprovalPacketError("classification_import_graph_path_mismatch")
-    if (
-        classification.get("worker_import_graph", {}).get("identity")
-        != "SEMANTIC_DEPENDENCY"
-    ):
-        raise ApprovalPacketError("classification_import_graph_identity_mismatch")
-    if (
-        classification.get("worker_import_graph", {}).get("semantic_sha256")
-        != actual["import_graph"]
-    ):
-        raise ApprovalPacketError("classification_import_graph_digest_mismatch")
-    if classification.get("worker_import_graph", {}).get("local_module_count") != len(
-        graph.get("local_modules", [])
-    ):
-        raise ApprovalPacketError("classification_import_graph_count_mismatch")
-
     try:
         declarations = inputs["direct_requirements"]
         classification_rows = classification["classifications"]
