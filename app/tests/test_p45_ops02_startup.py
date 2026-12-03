@@ -27,6 +27,192 @@ def _test_env(**values):
     return env
 
 
+@pytest.mark.parametrize("value", ["maybe", "enabled", "disabled", "", " true "])
+def test_start_rejects_invalid_execution_enabled_before_side_effects(tmp_path, value):
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; PROJECT_ROOT="$2"; EXECUTION_ENABLED="$3"; load_env',
+            "_",
+            str(START),
+            str(tmp_path),
+            value,
+        ],
+        cwd=ROOT,
+        env=_test_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 78
+    assert "EXECUTION_ENABLED" in result.stderr
+    assert not (tmp_path / "logs").exists()
+
+
+@pytest.mark.parametrize(
+    ("value", "normalized"),
+    [
+        ("TRUE", "true"),
+        ("1", "true"),
+        ("Y", "true"),
+        ("false", "false"),
+        ("0", "false"),
+        ("n", "false"),
+    ],
+)
+def test_start_uses_application_boolean_tokens(value, normalized, tmp_path):
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; PROJECT_ROOT="$2"; EXECUTION_ENABLED="$3"; load_env; printf "%s" "$EXECUTION_ENABLED"',
+            "_",
+            str(START),
+            str(tmp_path),
+            value,
+        ],
+        cwd=ROOT,
+        env=_test_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == normalized
+
+
+def test_start_refusal_preserves_existing_logs(tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    sentinel = "historical-startup-evidence\n"
+    (log_dir / "backend.log").write_text(sentinel, encoding="utf-8")
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            "\n".join(
+                [
+                    'source "$1"',
+                    "set +e",
+                    'PROJECT_ROOT="$2"',
+                    'FRONTEND_DIR="$2/frontend"',
+                    'VENV_DIR="$2/venv"',
+                    'LOG_DIR="$2/logs"',
+                    'PID_DIR="$2/run"',
+                    'CHECKPOINT_DIR="$2/checkpoints"',
+                    'DATABASE_DIR="$2"',
+                    'WORKSPACE_ROOT="$2/workspace"',
+                    'RUNTIME_ROOT="$2/runtime"',
+                    "validate_startup_config() { return 0; }",
+                    "owned_processes_running() { return 0; }",
+                    "main",
+                    "status=$?",
+                    "printf 'STATUS=%s\\n' \"$status\"",
+                    'printf \'LOG=%s\' "$(cat "$LOG_DIR/backend.log")"',
+                    "exit 0",
+                ]
+            ),
+            "_",
+            str(START),
+            str(tmp_path),
+        ],
+        cwd=ROOT,
+        env=_test_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "STATUS=1" in result.stdout
+    assert "LOG=historical-startup-evidence" in result.stdout
+
+
+def test_frontend_health_rejects_http_error_response(tmp_path):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        "  *'/health'*) exit 0 ;;\n"
+        "  *'-f'*) exit 22 ;;\n"
+        "  *) exit 0 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_curl.chmod(0o755)
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; set +e; sleep() { :; }; EXECUTION_ENABLED=false; BACKEND_PORT=18080; FRONTEND_PORT=13000; check_health; printf "STATUS=%s" "$?"',
+            "_",
+            str(START),
+        ],
+        cwd=ROOT,
+        env=_test_env(PATH=f"{fake_bin}:{os.environ.get('PATH', '')}"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.endswith("STATUS=1")
+
+
+def test_isolated_runtime_identity_paths_are_not_world_writable(tmp_path):
+    isolated_root = tmp_path / "isolated-runtime"
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; PROJECT_ROOT="$2"; ORCHESTRATOR_STARTUP_PROFILE=isolated; ORCHESTRATOR_ISOLATED_ROOT="$3"; load_env; apply_startup_profile; printf "ROOT=%s MARKER=%s" "$(stat -c %a "$ORCHESTRATOR_ISOLATED_ROOT")" "$(stat -c %a "$ORCHESTRATOR_ISOLATED_ROOT/.orchestrator-isolated-runtime")"',
+            "_",
+            str(START),
+            str(tmp_path / "checkout"),
+            str(isolated_root),
+        ],
+        cwd=ROOT,
+        env=_test_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == "ROOT=700 MARKER=600"
+
+
+def test_process_identity_record_failure_stops_before_service_readiness(tmp_path):
+    marker = tmp_path / "readiness-called"
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; set +e; PROJECT_ROOT="$2"; READINESS_MARKER="$3"; PID_DIR="$2/run"; mkdir -p "$PID_DIR"; process_helper() { return 42; }; normalize_runtime_ownership() { :; }; require_port_available() { :; }; curl() { : > "$READINESS_MARKER"; return 0; }; record_service_process() { return 42; }; FRONTEND_DIR="$2/frontend"; mkdir -p "$FRONTEND_DIR/node_modules/.bin"; printf "#!/bin/sh\\nexit 0\\n" > "$FRONTEND_DIR/node_modules/.bin/vite"; chmod +x "$FRONTEND_DIR/node_modules/.bin/vite"; LOG_DIR="$2/logs"; mkdir -p "$LOG_DIR"; sleep() { :; }; start_frontend; status=$?; printf "STATUS=%s" "$status"; test -e "$READINESS_MARKER" && printf " READINESS"; exit 0',
+            "_",
+            str(START),
+            str(tmp_path),
+            str(marker),
+        ],
+        cwd=ROOT,
+        env=_test_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.endswith("STATUS=1")
+    assert "READINESS" not in result.stdout
+
+
 def test_start_admits_explicit_isolated_configuration(tmp_path):
     isolated_root = tmp_path / "isolated-runtime"
     result = subprocess.run(
@@ -84,8 +270,7 @@ def _run_canonical_validation(installation_root, workspace_root, queue_name):
             'EXECUTION_ENABLED="true"; '
             'DATABASE_URL="sqlite:///$2"; WORKSPACE_ROOT="$3"; '
             'RUNTIME_ROOT="$4"; CELERY_QUEUE_NAME="$5"; '
-            'CANONICAL_DATABASE_PATH="$2"; CANONICAL_WORKSPACE_ROOT="$3"; '
-            'CANONICAL_RUNTIME_ROOT="$4"; validate_startup_config',
+            "validate_startup_config",
             "_",
             str(START),
             str(database_path),

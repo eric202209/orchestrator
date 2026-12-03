@@ -25,14 +25,37 @@ QDRANT_BIN_DIR="${QDRANT_HOME}/bin"
 QDRANT_DATA_DIR="${QDRANT_HOME}/data"
 QDRANT_SNAPSHOTS_DIR="${QDRANT_HOME}/snapshots"
 QDRANT_PORT=${QDRANT_PORT:-6333}
-CANONICAL_WORKSPACE_ROOT="/root/.openclaw/workspace/vault/projects"
-CANONICAL_DATABASE_PATH="${PROJECT_ROOT}/orchestrator.db"
+DEFAULT_CANONICAL_WORKSPACE_ROOT="/root/.openclaw/workspace/vault/projects"
+CANONICAL_WORKSPACE_ROOT="${ORCHESTRATOR_CANONICAL_WORKSPACE_ROOT:-${DEFAULT_CANONICAL_WORKSPACE_ROOT}}"
+CANONICAL_DATABASE_PATH="${ORCHESTRATOR_CANONICAL_DATABASE_PATH:-${PROJECT_ROOT}/orchestrator.db}"
 CANONICAL_DATABASE_URL="sqlite:///${CANONICAL_DATABASE_PATH}"
-CANONICAL_RUNTIME_ROOT="${PROJECT_ROOT}/runtime"
+CANONICAL_RUNTIME_ROOT="${ORCHESTRATOR_CANONICAL_RUNTIME_ROOT:-${PROJECT_ROOT}/runtime}"
 FRONTEND_PORT=${FRONTEND_PORT:-3000}
 STARTUP_PROFILE="${ORCHESTRATOR_STARTUP_PROFILE:-canonical}"
 ENV_LOADED=false
 STARTED_SERVICES=()
+
+normalize_execution_enabled() {
+    if [[ ! -v EXECUTION_ENABLED ]]; then
+        EXECUTION_ENABLED=false
+    fi
+
+    local execution_value="${EXECUTION_ENABLED}"
+    execution_value="${execution_value,,}"
+    case "${execution_value}" in
+        true|1|yes|on|y|t)
+            EXECUTION_ENABLED=true
+            ;;
+        false|0|no|off|n|f)
+            EXECUTION_ENABLED=false
+            ;;
+        *)
+            echo -e "${RED}❌ EXECUTION_ENABLED must be a valid boolean (true/false, 1/0, yes/no, on/off, y/n, or t/f).${NC}" >&2
+            return 78
+            ;;
+    esac
+    export EXECUTION_ENABLED
+}
 
 # Colors for output
 GREEN='\033[0;32m'
@@ -81,11 +104,16 @@ load_env() {
     # execution is explicitly opted in through the environment or .env. This
     # preserves an existing host Redis and prevents accidental Worker/Beat
     # startup when the local .env omits the capability gate.
-    : "${EXECUTION_ENABLED:=false}"
+    if ! normalize_execution_enabled; then
+        return 78
+    fi
     : "${DATABASE_URL:=${CANONICAL_DATABASE_URL}}"
-    : "${WORKSPACE_ROOT:=${CANONICAL_WORKSPACE_ROOT}}"
+    : "${WORKSPACE_ROOT:=${HOST_WORKSPACE_ROOT:-${OPENCLAW_WORKSPACE:-${CANONICAL_WORKSPACE_ROOT}}}}"
     : "${RUNTIME_ROOT:=${CANONICAL_RUNTIME_ROOT}}"
-    export DATABASE_URL WORKSPACE_ROOT RUNTIME_ROOT EXECUTION_ENABLED
+    export DATABASE_URL WORKSPACE_ROOT RUNTIME_ROOT
+    CANONICAL_WORKSPACE_ROOT="$(realpath -m -- "${WORKSPACE_ROOT/#\~/${HOME:-/root}}")"
+    CANONICAL_RUNTIME_ROOT="$(realpath -m -- "${RUNTIME_ROOT/#\~/${HOME:-/root}}")"
+    export CANONICAL_WORKSPACE_ROOT CANONICAL_RUNTIME_ROOT
     ENV_LOADED=true
 }
 
@@ -134,10 +162,29 @@ apply_startup_profile() {
                 echo -e "${RED}❌ Isolated root is not a directory.${NC}" >&2
                 return 78
             fi
-            mkdir -p "${isolated_root}"
-            chmod a+rwx "${isolated_root}"
+            if ! mkdir -p "${isolated_root}" || ! chmod 0700 "${isolated_root}"; then
+                echo -e "${RED}❌ Isolated root could not be created securely.${NC}" >&2
+                return 1
+            fi
             marker="${isolated_root}/.orchestrator-isolated-runtime"
             if [ -e "${marker}" ]; then
+                if [ -L "${marker}" ] || [ ! -f "${marker}" ]; then
+                    echo -e "${RED}❌ Isolated root marker must be a regular file.${NC}" >&2
+                    return 78
+                fi
+                local isolated_owner marker_owner marker_mode
+                isolated_owner="$(stat -c '%u' -- "${isolated_root}" 2>/dev/null)" \
+                    || { echo -e "${RED}❌ Isolated root ownership cannot be verified.${NC}" >&2; return 78; }
+                marker_owner="$(stat -c '%u' -- "${marker}" 2>/dev/null)" \
+                    || { echo -e "${RED}❌ Isolated root marker ownership cannot be verified.${NC}" >&2; return 78; }
+                marker_mode="$(stat -c '%a' -- "${marker}" 2>/dev/null)" \
+                    || { echo -e "${RED}❌ Isolated root marker permissions cannot be verified.${NC}" >&2; return 78; }
+                [ "${marker_owner}" = "${isolated_owner}" ] \
+                    || { echo -e "${RED}❌ Isolated root marker ownership does not match its root.${NC}" >&2; return 78; }
+                [[ "${marker_mode}" =~ ^[0-7]{3,4}$ ]] \
+                    || { echo -e "${RED}❌ Isolated root marker permissions are invalid.${NC}" >&2; return 78; }
+                (( (8#${marker_mode} & 022) == 0 )) \
+                    || { echo -e "${RED}❌ Isolated root marker is writable by another principal.${NC}" >&2; return 78; }
                 grep -Fxq "source_root=${PROJECT_ROOT}" "${marker}" \
                     || { echo -e "${RED}❌ Isolated root belongs to another source root.${NC}" >&2; return 78; }
                 grep -Fxq "profile=isolated" "${marker}" \
@@ -148,8 +195,12 @@ apply_startup_profile() {
                     echo -e "${RED}❌ Existing unmarked isolated root is not admitted.${NC}" >&2
                     return 78
                 done
-                printf 'source_root=%s\nprofile=isolated\n' "${PROJECT_ROOT}" > "${marker}"
-                chmod a+rw "${marker}"
+                (umask 077 && printf 'source_root=%s\nprofile=isolated\n' "${PROJECT_ROOT}" > "${marker}") \
+                    || { echo -e "${RED}❌ Isolated root marker could not be created safely.${NC}" >&2; return 78; }
+                if ! chmod 0600 "${marker}"; then
+                    echo -e "${RED}❌ Isolated root marker permissions could not be secured.${NC}" >&2
+                    return 1
+                fi
             fi
             isolated_id="$(printf '%s' "${isolated_root}" | sha256sum | cut -c1-10)"
             ORCHESTRATOR_ISOLATED_ROOT="${isolated_root}"
@@ -268,6 +319,7 @@ validate_isolated_runtime_config() {
 }
 
 validate_startup_config() {
+    normalize_execution_enabled || return $?
     if [ "${STARTUP_PROFILE}" = isolated ]; then
         validate_isolated_runtime_config
     else
@@ -281,6 +333,8 @@ validate_canonical_deployment_config() {
     local workspace_root
     local runtime_root
 
+    normalize_execution_enabled || return $?
+
     case "${database_url}" in
         sqlite:///*)
             database_path="${database_url#sqlite:///}"
@@ -291,22 +345,45 @@ validate_canonical_deployment_config() {
             return 78
             ;;
     esac
-    if [ "${database_path}" != "${CANONICAL_DATABASE_PATH}" ]; then
-        echo -e "${RED}❌ DATABASE_URL must resolve to ${CANONICAL_DATABASE_PATH}.${NC}" >&2
+    if [ -z "${database_path}" ] || [ "${database_path}" = ":memory:" ]; then
+        echo -e "${RED}❌ DATABASE_URL must name a persistent SQLite file.${NC}" >&2
+        return 78
+    fi
+    if [[ "${database_path}" != /* ]]; then
+        database_path="${PROJECT_ROOT}/${database_path}"
+    fi
+    database_path="$(realpath -m -- "${database_path}")"
+    if [ "${database_path}" = "/" ]; then
+        echo -e "${RED}❌ DATABASE_URL must name a file, not the filesystem root.${NC}" >&2
         return 78
     fi
 
-    workspace_root="$(realpath -m -- "${WORKSPACE_ROOT}")"
-    if [ "${workspace_root}" != "${CANONICAL_WORKSPACE_ROOT}" ]; then
-        echo -e "${RED}❌ WORKSPACE_ROOT must resolve to ${CANONICAL_WORKSPACE_ROOT}.${NC}" >&2
+    workspace_root="$(realpath -m -- "${WORKSPACE_ROOT/#\~/${HOME:-/root}}")"
+    if [ "${workspace_root}" = "/" ] || [ "${workspace_root}" = "${PROJECT_ROOT}" ]; then
+        echo -e "${RED}❌ WORKSPACE_ROOT must be a distinct deployment workspace path.${NC}" >&2
         return 78
     fi
 
-    runtime_root="$(realpath -m -- "${RUNTIME_ROOT}")"
-    if [ "${runtime_root}" != "${CANONICAL_RUNTIME_ROOT}" ]; then
-        echo -e "${RED}❌ RUNTIME_ROOT must resolve to ${CANONICAL_RUNTIME_ROOT}.${NC}" >&2
+    runtime_root="$(realpath -m -- "${RUNTIME_ROOT/#\~/${HOME:-/root}}")"
+    if [ "${runtime_root}" = "/" ] || [ "${runtime_root}" = "${PROJECT_ROOT}" ]; then
+        echo -e "${RED}❌ RUNTIME_ROOT must be a distinct deployment runtime path.${NC}" >&2
         return 78
     fi
+    if ! path_is_disjoint "${workspace_root}" "${runtime_root}"; then
+        echo -e "${RED}❌ WORKSPACE_ROOT and RUNTIME_ROOT must not overlap.${NC}" >&2
+        return 78
+    fi
+    if ! path_is_disjoint "${database_path}" "${workspace_root}" \
+        || ! path_is_disjoint "${database_path}" "${runtime_root}"; then
+        echo -e "${RED}❌ DATABASE_URL must not be inside a workspace or runtime authority path.${NC}" >&2
+        return 78
+    fi
+
+    DATABASE_DIR="$(dirname -- "${database_path}")"
+    WORKSPACE_ROOT="${workspace_root}"
+    RUNTIME_ROOT="${runtime_root}"
+    DATABASE_URL="sqlite:///${database_path}"
+    export DATABASE_DIR WORKSPACE_ROOT RUNTIME_ROOT DATABASE_URL
 
     # Queue admission is a configuration and routing contract. The default
     # Celery queue is valid when the configured publishers and consumers agree;
@@ -325,25 +402,29 @@ validate_canonical_deployment_config() {
 }
 
 prepare_logs() {
-    mkdir -p "${LOG_DIR}"
-    mkdir -p "${PID_DIR}"
-    mkdir -p "${DATABASE_DIR}"
-    mkdir -p "${CHECKPOINT_DIR}"
-    if [ "${STARTUP_PROFILE}" = isolated ]; then
-        mkdir -p "${WORKER_IDENTITY_ROOT}"
-        chmod a+rwx "${WORKER_IDENTITY_ROOT}"
+    if ! mkdir -p "${LOG_DIR}" "${PID_DIR}" "${DATABASE_DIR}" "${CHECKPOINT_DIR}"; then
+        return 1
     fi
-    mkdir -p "${WORKSPACE_ROOT}"
-    mkdir -p "${RUNTIME_ROOT}"
-    mkdir -p "${QDRANT_BIN_DIR}"
-    mkdir -p "${QDRANT_DATA_DIR}"
-    mkdir -p "${QDRANT_SNAPSHOTS_DIR}"
-    : > "${LOG_DIR}/backend.log"
-    : > "${LOG_DIR}/worker.log"
-    : > "${LOG_DIR}/beat.log"
-    : > "${LOG_DIR}/frontend.log"
-    : > "${LOG_DIR}/qdrant.log"
-    : > "${LOG_DIR}/redis.log"
+    if [ "${STARTUP_PROFILE}" = isolated ]; then
+        if ! mkdir -p "${WORKER_IDENTITY_ROOT}" || ! chmod 0700 "${WORKER_IDENTITY_ROOT}"; then
+            return 1
+        fi
+    fi
+    if ! mkdir -p "${WORKSPACE_ROOT}" "${RUNTIME_ROOT}" "${QDRANT_BIN_DIR}" \
+        "${QDRANT_DATA_DIR}" "${QDRANT_SNAPSHOTS_DIR}"; then
+        return 1
+    fi
+    local log_file
+    for log_file in backend worker beat frontend qdrant redis; do
+        if [ -L "${LOG_DIR}/${log_file}.log" ] || \
+            { [ -e "${LOG_DIR}/${log_file}.log" ] && [ ! -f "${LOG_DIR}/${log_file}.log" ]; }; then
+            echo -e "${RED}❌ Refusing unsafe log path: ${LOG_DIR}/${log_file}.log${NC}" >&2
+            return 78
+        fi
+        if ! touch -- "${LOG_DIR}/${log_file}.log"; then
+            return 1
+        fi
+    done
 }
 
 normalize_runtime_ownership() {
@@ -359,6 +440,16 @@ normalize_runtime_ownership() {
         "${PID_DIR}" \
         "${LOG_DIR}" \
         2>/dev/null || true
+
+    if [ "${STARTUP_PROFILE}" = isolated ]; then
+        chmod 0700 "${ORCHESTRATOR_ISOLATED_ROOT}" "${WORKER_IDENTITY_ROOT}" 2>/dev/null || true
+        if [ -d "${ORCHESTRATOR_ISOLATED_ROOT}/redis" ]; then
+            chmod 0700 "${ORCHESTRATOR_ISOLATED_ROOT}/redis" 2>/dev/null || true
+        fi
+        if [ -f "${ORCHESTRATOR_ISOLATED_ROOT}/.orchestrator-isolated-runtime" ]; then
+            chmod 0600 "${ORCHESTRATOR_ISOLATED_ROOT}/.orchestrator-isolated-runtime" 2>/dev/null || true
+        fi
+    fi
 }
 
 process_helper() {
@@ -376,12 +467,22 @@ process_helper() {
 record_service_process() {
     local service="$1"
     local pid="$2"
-    if ! process_helper record --root "${PROJECT_ROOT}" --service "${service}" --pid "${pid}"; then
+    local record_status
+    if process_helper record --root "${PROJECT_ROOT}" --service "${service}" --pid "${pid}"; then
+        :
+    else
+        record_status=$?
         echo -e "${RED}❌ Could not record ${service} process identity; stopping PID ${pid}.${NC}" >&2
         kill -TERM "${pid}" 2>/dev/null || true
+        return "${record_status}"
+    fi
+    if ! printf '%s\n' "${pid}" > "${PID_DIR}/${service}.pid"; then
+        echo -e "${RED}❌ Could not persist ${service} PID identity; stopping PID ${pid}.${NC}" >&2
+        kill -TERM "${pid}" 2>/dev/null || true
+        process_helper stop --root "${PROJECT_ROOT}" --service "${service}" \
+            --timeout 1 > /dev/null 2>&1 || true
         return 1
     fi
-    printf '%s\n' "${pid}" > "${PID_DIR}/${service}.pid"
     STARTED_SERVICES+=("${service}")
 }
 
@@ -403,16 +504,8 @@ require_port_available() {
 }
 
 execution_enabled() {
-    local execution_value="${EXECUTION_ENABLED:-false}"
-    execution_value="${execution_value,,}"
-    case "${execution_value}" in
-        false|0|no|off|disabled)
-            return 1
-            ;;
-        *)
-            return 0
-            ;;
-    esac
+    normalize_execution_enabled || return $?
+    [ "${EXECUTION_ENABLED}" = true ]
 }
 
 owned_processes_running() {
@@ -454,13 +547,22 @@ require_no_owned_service() {
 
 ensure_venv() {
     echo -e "${BLUE}🔧 Checking virtual environment...${NC}"
-    cd "${PROJECT_ROOT}"
+    cd "${PROJECT_ROOT}" || return 1
     if [ ! -x "${VENV_DIR}/bin/python3" ]; then
-        python3 -m venv "${VENV_DIR}"
-        "${VENV_DIR}/bin/python" -m pip install -r requirements.txt
+        if ! python3 -m venv "${VENV_DIR}"; then
+            echo -e "${RED}❌ Virtual environment creation failed${NC}" >&2
+            return 1
+        fi
+        if ! "${VENV_DIR}/bin/python" -m pip install -r requirements.txt; then
+            echo -e "${RED}❌ Python dependency installation failed${NC}" >&2
+            return 1
+        fi
         echo -e "${GREEN}✅ Virtual environment created${NC}"
     else
-        repair_relocated_venv
+        if ! repair_relocated_venv; then
+            echo -e "${RED}❌ Relocated virtual environment repair failed${NC}" >&2
+            return 1
+        fi
         echo -e "${GREEN}✅ Virtual environment exists${NC}"
     fi
     echo ""
@@ -572,14 +674,28 @@ PY
 
 ensure_frontend_deps() {
     echo -e "${BLUE}📦 Checking frontend dependencies...${NC}"
-    cd "${FRONTEND_DIR}"
+    cd "${FRONTEND_DIR}" || return 1
     if [ ! -d "node_modules" ]; then
-        pnpm install
+        if ! pnpm install; then
+            echo -e "${RED}❌ Frontend dependency installation failed${NC}" >&2
+            return 1
+        fi
         echo -e "${GREEN}✅ Frontend dependencies installed${NC}"
     else
         echo -e "${GREEN}✅ Frontend dependencies exist${NC}"
     fi
     echo ""
+}
+
+require_runtime_dependencies() {
+    if [ ! -x "${VENV_DIR}/bin/python3" ]; then
+        echo -e "${RED}❌ Python runtime is not installed; run the existing deployment installer before startup.${NC}" >&2
+        return 1
+    fi
+    if [ ! -x "${FRONTEND_DIR}/node_modules/.bin/vite" ]; then
+        echo -e "${RED}❌ Frontend runtime is not installed; run the existing deployment installer before startup.${NC}" >&2
+        return 1
+    fi
 }
 
 ensure_database() {
@@ -589,11 +705,14 @@ ensure_database() {
         echo ""
         return 0
     fi
-    cd "${PROJECT_ROOT}"
+    cd "${PROJECT_ROOT}" || return 1
     local database_path="${DATABASE_URL#sqlite:///}"
     database_path="${database_path%%\?*}"
     if [ ! -f "${database_path}" ]; then
-        "${VENV_DIR}/bin/python" -c "from app.database import init_db; init_db(); print('✅ Database initialized')"
+        if ! "${VENV_DIR}/bin/python" -c "from app.database import init_db; init_db(); print('✅ Database initialized')"; then
+            echo -e "${RED}❌ Database initialization failed${NC}" >&2
+            return 1
+        fi
     else
         echo -e "${GREEN}✅ Database exists at ${database_path}${NC}"
     fi
@@ -639,7 +758,10 @@ PY
 # Function to stop existing processes
 stop_existing() {
     echo -e "${YELLOW}⚠️  Stopping verified project-owned processes...${NC}"
-    process_helper stop-all --root "${PROJECT_ROOT}" --timeout 30
+    if ! process_helper stop-all --root "${PROJECT_ROOT}" --timeout 30; then
+        echo -e "${RED}❌ Could not stop the verified project topology.${NC}" >&2
+        return 1
+    fi
     echo ""
 }
 
@@ -693,16 +815,21 @@ start_redis() {
             echo -e "${RED}❌ redis-server is unavailable${NC}" >&2
             return 1
         }
-        mkdir -p "${ORCHESTRATOR_ISOLATED_ROOT}/redis"
-        chmod a+rwx "${ORCHESTRATOR_ISOLATED_ROOT}/redis"
-        cd "${PROJECT_ROOT}"
+        if ! mkdir -p "${ORCHESTRATOR_ISOLATED_ROOT}/redis" \
+            || ! chmod 0700 "${ORCHESTRATOR_ISOLATED_ROOT}/redis" \
+            || ! cd "${PROJECT_ROOT}"; then
+            echo -e "${RED}❌ Isolated Redis state path is unavailable.${NC}" >&2
+            return 1
+        fi
         setsid nohup redis-server \
             --bind 127.0.0.1 --port "${ORCHESTRATOR_ISOLATED_REDIS_PORT}" \
             --daemonize no --dir "${ORCHESTRATOR_ISOLATED_ROOT}/redis" \
             --save "" --appendonly no \
             >> "${LOG_DIR}/redis.log" 2>&1 &
         local isolated_redis_pid=$!
-        record_service_process redis "${isolated_redis_pid}"
+        if ! record_service_process redis "${isolated_redis_pid}"; then
+            return 1
+        fi
         for _ in {1..10}; do
             if ! kill -0 "${isolated_redis_pid}" 2>/dev/null; then
                 echo -e "${RED}❌ Isolated Redis failed to start${NC}" >&2
@@ -754,12 +881,16 @@ PY
         echo -e "${RED}❌ redis-server is unavailable${NC}" >&2
         return 1
     }
-    cd "${PROJECT_ROOT}"
+    if ! cd "${PROJECT_ROOT}"; then
+        return 1
+    fi
     setsid nohup redis-server \
         --bind 127.0.0.1 --port 6379 --daemonize no --dir /tmp \
         >> "${LOG_DIR}/redis.log" 2>&1 &
     local redis_pid=$!
-    record_service_process redis "${redis_pid}"
+    if ! record_service_process redis "${redis_pid}"; then
+        return 1
+    fi
     for _ in {1..10}; do
         if ! kill -0 "${redis_pid}" 2>/dev/null; then
             echo -e "${RED}❌ Project Redis failed to start${NC}" >&2
@@ -786,7 +917,10 @@ start_qdrant() {
 
     local QDRANT_BIN="${QDRANT_BIN_DIR}/qdrant"
     local QDRANT_STORAGE="${QDRANT_DATA_DIR}/qdrant"
-    mkdir -p "${QDRANT_STORAGE}"
+    if ! mkdir -p "${QDRANT_STORAGE}"; then
+        echo -e "${RED}❌ Qdrant storage path is unavailable.${NC}" >&2
+        return 1
+    fi
 
     if [ ! -x "${QDRANT_BIN}" ]; then
         echo -e "${RED}❌ Qdrant binary not found at ${QDRANT_BIN} — knowledge layer unavailable${NC}"
@@ -794,14 +928,18 @@ start_qdrant() {
         return 0
     fi
 
-    cd "${QDRANT_HOME}"
+    if ! cd "${QDRANT_HOME}"; then
+        return 1
+    fi
     QDRANT__SERVICE__HTTP_PORT="${QDRANT_PORT}" \
     QDRANT__STORAGE__STORAGE_PATH="${QDRANT_STORAGE}" \
     QDRANT__STORAGE__SNAPSHOTS_PATH="${QDRANT_SNAPSHOTS_DIR}" \
         setsid nohup "${QDRANT_BIN}" \
         >> "${LOG_DIR}/qdrant.log" 2>&1 &
     local qdrant_pid=$!
-    record_service_process qdrant "${qdrant_pid}"
+    if ! record_service_process qdrant "${qdrant_pid}"; then
+        return 1
+    fi
     normalize_runtime_ownership
 
     local qdrant_ok=false
@@ -827,19 +965,25 @@ start_qdrant() {
 start_backend() {
     echo -e "${BLUE}🔧 Starting Backend (uvicorn)...${NC}"
     
-    cd "${PROJECT_ROOT}"
+    if ! cd "${PROJECT_ROOT}"; then
+        return 1
+    fi
 
     # Create log directory if it doesn't exist
-    mkdir -p "${LOG_DIR}"
+    if ! mkdir -p "${LOG_DIR}"; then
+        return 1
+    fi
 
     # Load environment variables from .env file
-    load_env
+    if ! load_env; then
+        return 1
+    fi
     echo -e "${GREEN}✅ Environment loaded from .env${NC}"
     
     if ! require_port_available "${BACKEND_HOST}" "${BACKEND_PORT}"; then
         return 1
     fi
-    
+
     # Start backend in background with comprehensive timeout configuration
     # LOGS DIRECTIVE: Write directly to root logs/ for history preservation.
     setsid nohup "${VENV_DIR}/bin/uvicorn" app.main:app \
@@ -851,7 +995,9 @@ start_backend() {
         --access-log \
         >> "${LOG_DIR}/backend.log" 2>&1 &
     local backend_pid=$!
-    record_service_process backend "${backend_pid}"
+    if ! record_service_process backend "${backend_pid}"; then
+        return 1
+    fi
     normalize_runtime_ownership
     
     local backend_ok=false
@@ -883,10 +1029,14 @@ start_backend() {
 start_workers() {
     echo -e "${BLUE}👷 Starting Celery Workers...${NC}"
     
-    cd "${PROJECT_ROOT}"
+    if ! cd "${PROJECT_ROOT}"; then
+        return 1
+    fi
     
     # Load environment variables from .env file
-    load_env
+    if ! load_env; then
+        return 1
+    fi
     echo -e "${GREEN}✅ Environment loaded for workers${NC}"
     normalize_runtime_ownership
     
@@ -921,7 +1071,9 @@ start_workers() {
         --loglevel=info \
         >> "${LOG_DIR}/worker.log" 2>&1 &
     local worker_pid=$!
-    record_service_process worker "${worker_pid}"
+    if ! record_service_process worker "${worker_pid}"; then
+        return 1
+    fi
     normalize_runtime_ownership
 
     local worker_ok=false
@@ -947,15 +1099,19 @@ start_workers() {
         return 1
     fi
 
-    require_no_owned_service beat \
-        "Refusing to preserve a potentially mixed-version scheduler."
+    if ! require_no_owned_service beat \
+        "Refusing to preserve a potentially mixed-version scheduler."; then
+        return 1
+    fi
     setsid nohup "${VENV_DIR}/bin/celery" \
         -A app.celery_app beat \
         --loglevel=info \
         --schedule="${PID_DIR}/celerybeat-schedule" \
         >> "${LOG_DIR}/beat.log" 2>&1 &
     local beat_pid=$!
-    record_service_process beat "${beat_pid}"
+    if ! record_service_process beat "${beat_pid}"; then
+        return 1
+    fi
     normalize_runtime_ownership
 
     sleep 1
@@ -1176,7 +1332,9 @@ start_worker_only() {
 start_frontend() {
     echo -e "${BLUE}🎨 Starting Frontend (Vite)...${NC}"
     
-    cd "${FRONTEND_DIR}"
+    if ! cd "${FRONTEND_DIR}"; then
+        return 1
+    fi
     
     if ! require_port_available 0.0.0.0 "${FRONTEND_PORT}"; then
         return 1
@@ -1196,7 +1354,9 @@ start_frontend() {
         setsid nohup "${vite_bin}" --port "${FRONTEND_PORT}" \
         >> "${LOG_DIR}/frontend.log" 2>&1 &
     local frontend_pid=$!
-    record_service_process frontend "${frontend_pid}"
+    if ! record_service_process frontend "${frontend_pid}"; then
+        return 1
+    fi
     normalize_runtime_ownership
     
     local frontend_ok=false
@@ -1241,7 +1401,7 @@ check_health() {
     fi
     
     # Check frontend
-    if curl -s "http://127.0.0.1:${FRONTEND_PORT}" > /dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:${FRONTEND_PORT}" > /dev/null 2>&1; then
         echo -e "${GREEN}✅ Frontend is healthy${NC}"
     else
         echo -e "${RED}❌ Frontend is not responding${NC}"
@@ -1315,6 +1475,7 @@ check_health() {
 
 # Main execution
 main() {
+    local startup_status
     echo "🚀 Starting Orchestrator Network..."
     echo ""
     echo "========================================"
@@ -1322,10 +1483,24 @@ main() {
     echo "========================================"
     echo ""
     
-    load_env
-    apply_startup_profile
-    validate_startup_config
-    prepare_logs
+    if load_env; then
+        :
+    else
+        startup_status=$?
+        return "${startup_status}"
+    fi
+    if apply_startup_profile; then
+        :
+    else
+        startup_status=$?
+        return "${startup_status}"
+    fi
+    if validate_startup_config; then
+        :
+    else
+        startup_status=$?
+        return "${startup_status}"
+    fi
 
     # A start is either from a stopped topology or an explicit interactive
     # restart. Preserving any existing component risks a mixed-version stack.
@@ -1351,13 +1526,17 @@ main() {
             return "${owned_status}"
         fi
     fi
-    
-    # Bootstrap local runtime automatically
-    if ! ensure_venv; then
-        startup_failure_cleanup
+
+    # Do not create or modify operational evidence until topology admission
+    # and any interactive restart decision have succeeded.
+    if ! prepare_logs; then
         return 1
     fi
-    if ! ensure_frontend_deps; then
+
+    # Installation and virtual-environment repair belong to the existing
+    # deployment installer; routine startup only admits an already prepared
+    # runtime and never mutates dependency state.
+    if ! require_runtime_dependencies; then
         startup_failure_cleanup
         return 1
     fi

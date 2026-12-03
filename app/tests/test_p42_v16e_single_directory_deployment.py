@@ -30,12 +30,16 @@ def test_development_runtime_root_stays_inside_checkout(tmp_path: Path) -> None:
     dev_runtime._require_runtime_root(config)
 
 
-def test_startup_validates_the_canonical_deployment_contract() -> None:
+def test_startup_validates_the_configured_deployment_contract(tmp_path: Path) -> None:
     result = subprocess.run(
         [
             "bash",
             "-c",
-            "source ./start.sh; load_env; validate_canonical_deployment_config",
+            "source ./start.sh; load_env; "
+            f"DATABASE_URL=sqlite:///{tmp_path / 'orchestrator.db'}; "
+            f"WORKSPACE_ROOT={tmp_path / 'projects'}; "
+            f"RUNTIME_ROOT={tmp_path / 'runtime'}; "
+            "validate_canonical_deployment_config",
         ],
         cwd=BASE_DIR,
         capture_output=True,
@@ -49,7 +53,10 @@ def test_startup_validates_the_canonical_deployment_contract() -> None:
         [
             "bash",
             "-c",
-            "source ./start.sh; load_env; RUNTIME_ROOT=/tmp/unintended-runtime; validate_canonical_deployment_config",
+            "source ./start.sh; load_env; "
+            f"WORKSPACE_ROOT={tmp_path / 'projects'}; "
+            f"RUNTIME_ROOT={tmp_path / 'projects' / 'runtime'}; "
+            "validate_canonical_deployment_config",
         ],
         cwd=BASE_DIR,
         capture_output=True,
@@ -58,7 +65,7 @@ def test_startup_validates_the_canonical_deployment_contract() -> None:
     )
 
     assert rejected.returncode == 78
-    assert "RUNTIME_ROOT must resolve" in rejected.stderr
+    assert "must not overlap" in rejected.stderr
 
 
 def test_startup_load_env_supplies_defaults_without_env_file(tmp_path: Path) -> None:

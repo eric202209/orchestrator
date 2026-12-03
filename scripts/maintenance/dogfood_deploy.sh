@@ -4,8 +4,8 @@
 # This environment runs the orchestrator natively (uvicorn/celery/vite via
 # start.sh), not via Docker — verified 2026-07-08: no `docker` binary, no
 # running containers, only native venv processes. So "rebuild" here means
-# what start.sh's own bootstrap already does (ensure_venv/ensure_frontend_deps
-# reinstall changed deps) plus a clean, deterministic, NON-INTERACTIVE
+# this installer synchronizes Python/frontend dependencies before the routine
+# start.sh admission path, plus a clean, deterministic, NON-INTERACTIVE
 # stop -> start -> smoke-check cycle, replacing the standing "remember to
 # restart" reminder in system-state.md with a single command.
 #
