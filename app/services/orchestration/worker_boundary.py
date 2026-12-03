@@ -27,6 +27,13 @@ STRUCTURED_HTTP_BACKENDS = frozenset({"direct_ollama", "openai_chat_completions"
 DISPOSABLE_WORKER_ENVIRONMENT = "c2-c1-test"
 C2_BRIDGE_MODE = "c2b-sandbox"
 C2_DISPOSABLE_EXECUTION_ADMISSION = "c2-c3-single-sandbox-slice"
+# Topology C uses the same authenticated C2 Gateway and Host Launcher as the
+# disposable evaluator, but it is a real product Worker: it shares the
+# configured product database/queue and must never inherit the disposable
+# publication exception or its private authority paths.
+PROTECTED_PRODUCT_WORKER_ENVIRONMENT = "protected-product"
+PROTECTED_PRODUCT_WORKER_ISOLATION_MODE = "protected-product"
+C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION = "topology-c-v1"
 
 # These values are authority inputs, not model/provider configuration. A
 # future Sandbox adapter must build a provider environment without them.
@@ -43,6 +50,7 @@ WORKER_AUTHORITY_ENV_NAMES = frozenset(
         "WORKER_ISOLATION_MODE",
         "WORKER_BRIDGE_MODE",
         "C2_DISPOSABLE_EXECUTION_ADMISSION",
+        "C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION",
         "WORKER_ENV_FILE",
         "WORKER_IDENTITY_SOURCE",
         "WORKER_INSTANCE_ID",
@@ -275,6 +283,23 @@ def disposable_c2_execution_mode(environment: Mapping[str, str]) -> bool:
     )
 
 
+def protected_product_execution_mode(environment: Mapping[str, str]) -> bool:
+    """True only for the reviewed Topology C product Worker contract."""
+
+    def value(name: str) -> str:
+        return str(environment.get(name, "") or "").strip()
+
+    return bool(
+        value("WORKER_ISOLATION_MODE") == PROTECTED_PRODUCT_WORKER_ISOLATION_MODE
+        and value("WORKER_ENVIRONMENT") == PROTECTED_PRODUCT_WORKER_ENVIRONMENT
+        and value("WORKER_BRIDGE_MODE") == C2_BRIDGE_MODE
+        and value("C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION")
+        == C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION
+        and value("EXECUTION_ENABLED").lower() == "true"
+        and value("CONTROLLED_WORKER_IDENTITY_REQUIRED").lower() == "true"
+    )
+
+
 def disposable_c2_publication_admitted(
     environment: Mapping[str, str],
     *,
@@ -396,6 +421,9 @@ def model_environment_authority_violations(
 
 __all__ = [
     "C2_DISPOSABLE_EXECUTION_ADMISSION",
+    "C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION",
+    "PROTECTED_PRODUCT_WORKER_ENVIRONMENT",
+    "PROTECTED_PRODUCT_WORKER_ISOLATION_MODE",
     "disposable_c2_execution_mode",
     "disposable_c2_publication_admitted",
     "DISPOSABLE_WORKER_ISOLATION_MODE",
@@ -406,6 +434,7 @@ __all__ = [
     "WorkerBoundaryViolation",
     "WorkerTaskAdmissionError",
     "model_environment_authority_violations",
+    "protected_product_execution_mode",
     "validate_disposable_task_admission",
     "validate_structured_http_provider_contract",
     "validate_worker_authority_paths",

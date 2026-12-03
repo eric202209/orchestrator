@@ -1,9 +1,11 @@
 #!/bin/sh
 set -eu
 
-# This image is deliberately test-only until the C2 gateway and Host
-# capability protocol are implemented. The default path is a validation-only
-# path; starting Celery requires an explicit disposable-start opt-in.
+# The image has two explicit C2 contracts: the historical disposable evaluator
+# and the protected-product Topology C Worker. Both use the authenticated Host
+# Launcher; only the product contract shares the configured product authority.
+# The default path is validation-only; starting Celery always requires the
+# matching explicit opt-in.
 
 fail() {
     echo "orchestrator-worker: configuration error: $*" >&2
@@ -74,6 +76,21 @@ assert_redis_database_is_not_default() {
     esac
 }
 
+assert_redis_url_has_database() {
+    redis_name="$1"
+    redis_url=$(value_of "$redis_name")
+    case "$redis_url" in
+        redis://*/*|rediss://*/*)
+            redis_db=${redis_url##*/}
+            redis_db=${redis_db%%\?*}
+            case "$redis_db" in
+                ''|*[!0-9]*) fail "$redis_name must use a numeric Redis database" ;;
+            esac
+            ;;
+        *) fail "$redis_name must be a redis:// or rediss:// URL with an explicit database" ;;
+    esac
+}
+
 assert_backend_is_structured_http() {
     backend_name="$1"
     backend_value=$(value_of "$backend_name")
@@ -86,38 +103,76 @@ assert_backend_is_structured_http() {
     esac
 }
 
-require_exact WORKER_ENVIRONMENT c2-c1-test
-require_exact WORKER_ISOLATION_MODE disposable
-require_exact WORKER_BROKER_NAMESPACE p43-c2-c1-disposable
-# WORKER_BRIDGE_MODE: 'disabled' by default. 'c2b-sandbox' is admitted only
-# for the single disposable C2 live slice (C2-C3A) with its exact opt-in and
-# the isolated strict C2 Launcher socket/key; see the bridge block below.
+worker_environment=$(value_of WORKER_ENVIRONMENT)
+worker_isolation_mode=$(value_of WORKER_ISOLATION_MODE)
+case "$worker_environment:$worker_isolation_mode" in
+    c2-c1-test:disposable)
+        require_exact WORKER_BROKER_NAMESPACE p43-c2-c1-disposable
+        require_exact EXECUTION_ENABLED false
+        require_exact CONTROLLED_WORKER_NODE_IDENTITY orchestrator-worker-c2-c1
+        ;;
+    protected-product:protected-product)
+        require_value WORKER_BROKER_NAMESPACE
+        case "$(value_of WORKER_BROKER_NAMESPACE)" in
+            *[!A-Za-z0-9_.-]*) fail "WORKER_BROKER_NAMESPACE contains unsafe characters" ;;
+        esac
+        require_exact EXECUTION_ENABLED true
+        require_exact C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION topology-c-v1
+        require_value CONTROLLED_WORKER_NODE_IDENTITY
+        case "$(value_of CONTROLLED_WORKER_NODE_IDENTITY)" in
+            orchestrator-worker-g1-*) ;;
+            *) fail "CONTROLLED_WORKER_NODE_IDENTITY must use the protected product prefix" ;;
+        esac
+        ;;
+    *) fail "WORKER_ISOLATION_MODE must be 'disposable' or 'protected-product' for the selected Worker environment" ;;
+esac
+
+# WORKER_BRIDGE_MODE: 'disabled' remains valid for the disposable foundation
+# check. 'c2b-sandbox' is admitted only for one of the two explicit C2
+# contracts below and always uses the isolated strict C2 Launcher socket/key.
 case "$(value_of WORKER_BRIDGE_MODE)" in
     disabled|c2b-sandbox) ;;
     *) fail "WORKER_BRIDGE_MODE must be 'disabled' or 'c2b-sandbox'" ;;
 esac
-require_exact EXECUTION_ENABLED false
+[ "$worker_environment" = protected-product ] \
+    && require_exact WORKER_BRIDGE_MODE c2b-sandbox
 require_exact CONTROLLED_WORKER_IDENTITY_REQUIRED true
-require_exact CONTROLLED_WORKER_NODE_IDENTITY orchestrator-worker-c2-c1
 require_exact WORKER_IDENTITY_SOURCE container-start
 require_exact PLANNING_PROVIDER direct_openai_compatible
 require_exact WORKER_TASK_ALLOWLIST "app.tasks.worker.answer_human_intervention_query,app.tasks.worker.execute_orchestration_task,app.tasks.worker.receive_execution_task_dispatch"
 
 require_value WORKER_INSTANCE_ID
 case "$(value_of WORKER_INSTANCE_ID)" in
-    c2-c1-*) ;;
-    *) fail "WORKER_INSTANCE_ID must be a fresh c2-c1-* runtime identity" ;;
+    c2-c1-*)
+        [ "$worker_environment" = c2-c1-test ] || fail "c2-c1 Worker identity used by protected product"
+        ;;
+    g1-product-*)
+        [ "$worker_environment" = protected-product ] || fail "protected product Worker identity used by disposable C2"
+        ;;
+    *) fail "WORKER_INSTANCE_ID must use a reviewed runtime identity prefix" ;;
 esac
 [ "$(value_of WORKER_INSTANCE_ID)" != "$(value_of HOSTNAME)" ] \
     || fail "WORKER_INSTANCE_ID must not reuse the container hostname"
 
 require_value WORKER_QUEUE_NAME
-require_exact WORKER_QUEUE_NAME orchestrator-c2-c1-test
-require_exact CELERY_QUEUE_NAME orchestrator-c2-c1-test
+if [ "$worker_environment" = c2-c1-test ]; then
+    require_exact WORKER_QUEUE_NAME orchestrator-c2-c1-test
+    require_exact CELERY_QUEUE_NAME orchestrator-c2-c1-test
+else
+    require_exact WORKER_QUEUE_NAME "$(value_of CELERY_QUEUE_NAME)"
+    case "$(value_of WORKER_QUEUE_NAME)" in
+        ''|*[!A-Za-z0-9_.-]*) fail "WORKER_QUEUE_NAME contains unsafe characters" ;;
+    esac
+fi
 require_value CELERY_BROKER_URL
 require_value CELERY_RESULT_BACKEND
-assert_redis_database_is_not_default CELERY_BROKER_URL
-assert_redis_database_is_not_default CELERY_RESULT_BACKEND
+if [ "$worker_environment" = c2-c1-test ]; then
+    assert_redis_database_is_not_default CELERY_BROKER_URL
+    assert_redis_database_is_not_default CELERY_RESULT_BACKEND
+else
+    assert_redis_url_has_database CELERY_BROKER_URL
+    assert_redis_url_has_database CELERY_RESULT_BACKEND
+fi
 
 require_value DATABASE_URL
 require_value WORKSPACE_ROOT
@@ -150,7 +205,7 @@ workspace_root=$(value_of WORKSPACE_ROOT)
 [ "$(value_of WORKER_SOURCE_ROOT)" = "$app_root" ] \
     || fail "WORKER_SOURCE_ROOT must equal the immutable application root"
 [ "$(value_of DATABASE_URL)" = "sqlite:///$database_dir/orchestrator.db" ] \
-    || fail "DATABASE_URL must point to the Worker-owned SQLite database"
+    || fail "DATABASE_URL must point to the configured authoritative SQLite database"
 [ "$(value_of RUNTIME_ROOT)" = "$runtime_root" ] \
     || fail "RUNTIME_ROOT must equal WORKER_RUNTIME_ROOT"
 [ "$(value_of CHECKPOINT_DIR)" = "$checkpoint_dir" ] \
@@ -252,7 +307,8 @@ if [ "$(value_of WORKER_BRIDGE_MODE)" = "disabled" ]; then
     for bridge_name in \
         SANDBOX_BRIDGE_SOCKET \
         SANDBOX_BRIDGE_KEY_FILE \
-        C2_DISPOSABLE_EXECUTION_ADMISSION
+        C2_DISPOSABLE_EXECUTION_ADMISSION \
+        C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION
     do
         [ -z "$(value_of "$bridge_name")" ] \
             || fail "$bridge_name is not part of the Worker credential allowlist"
@@ -260,7 +316,15 @@ if [ "$(value_of WORKER_BRIDGE_MODE)" = "disabled" ]; then
     [ ! -e "$c2_socket" ] && [ ! -e "$c2_key" ] \
         || fail "C2 Launcher material is visible while the bridge is disabled"
 else
-    require_exact C2_DISPOSABLE_EXECUTION_ADMISSION c2-c3-single-sandbox-slice
+    if [ "$worker_environment" = c2-c1-test ]; then
+        require_exact C2_DISPOSABLE_EXECUTION_ADMISSION c2-c3-single-sandbox-slice
+        [ -z "$(value_of C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION)" ] \
+            || fail "C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION is not part of the disposable Worker contract"
+    else
+        require_exact C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION topology-c-v1
+        [ -z "$(value_of C2_DISPOSABLE_EXECUTION_ADMISSION)" ] \
+            || fail "C2_DISPOSABLE_EXECUTION_ADMISSION is not part of the protected product contract"
+    fi
     require_exact SANDBOX_BRIDGE_SOCKET "$c2_socket"
     require_exact SANDBOX_BRIDGE_KEY_FILE "$c2_key"
     require_exact WORKER_CONCURRENCY 1
@@ -298,8 +362,13 @@ if [ "$(value_of WORKER_ENTRYPOINT_CHECK_ONLY)" = "1" ]; then
     exit 0
 fi
 
-[ "$(value_of WORKER_ALLOW_DISPOSABLE_START)" = "1" ] \
-    || fail "Celery start is disabled; set WORKER_ALLOW_DISPOSABLE_START=1 only for a disposable test"
+if [ "$worker_environment" = c2-c1-test ]; then
+    [ "$(value_of WORKER_ALLOW_DISPOSABLE_START)" = "1" ] \
+        || fail "Celery start is disabled; set WORKER_ALLOW_DISPOSABLE_START=1 only for a disposable test"
+else
+    [ "$(value_of WORKER_ALLOW_PROTECTED_START)" = "1" ] \
+        || fail "Celery start is disabled; set WORKER_ALLOW_PROTECTED_START=1 only for the protected product deployment"
+fi
 
 worker_concurrency=$(value_of WORKER_CONCURRENCY)
 worker_concurrency=${worker_concurrency:-1}

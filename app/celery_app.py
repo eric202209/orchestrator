@@ -32,6 +32,7 @@ from app.services.orchestration.worker_boundary import (
     PROVIDER_FREE_STORED_PLAN_CONTEXT_KEY,
     WorkerBoundaryViolation,
     disposable_c2_publication_admitted,
+    protected_product_execution_mode,
     validate_disposable_task_admission,
     validate_structured_http_provider_contract,
     validate_worker_authority_paths,
@@ -40,6 +41,13 @@ from app.services.orchestration.worker_boundary import (
 
 def _disposable_worker_enabled() -> bool:
     return os.environ.get("WORKER_ISOLATION_MODE", "").strip() == "disposable"
+
+
+def _controlled_worker_enabled() -> bool:
+    # Preserve the historical disposable test/runtime gate. Topology C is
+    # stricter: its explicit admission, execution flag, and identity flag are
+    # all required before lifecycle checks run.
+    return _disposable_worker_enabled() or protected_product_execution_mode(os.environ)
 
 
 def _disposable_worker_queue() -> str:
@@ -164,7 +172,7 @@ def _validate_disposable_publication(
 def _validate_disposable_runtime_contract() -> None:
     """Recheck mount/provider inputs after the Worker has booted."""
 
-    if not _disposable_worker_enabled():
+    if not _controlled_worker_enabled():
         return
     validate_structured_http_provider_contract(
         provider_name=os.environ.get("PLANNING_PROVIDER"),
@@ -201,7 +209,7 @@ def _validate_disposable_runtime_contract() -> None:
 def _require_fresh_disposable_worker_identity() -> None:
     """Reject a task before its body when the boot identity is stale/missing."""
 
-    if not _disposable_worker_enabled():
+    if not _controlled_worker_enabled():
         return
     if not settings.CONTROLLED_WORKER_IDENTITY_REQUIRED:
         raise WorkerBoundaryViolation(
@@ -410,7 +418,7 @@ def _verify_disposable_task_before_publish(
 def _admit_disposable_task_before_run(task=None, **_kwargs) -> None:
     """Reject a misrouted or stale task before entering TaskExecution code."""
 
-    if not _disposable_worker_enabled():
+    if not _controlled_worker_enabled():
         request = getattr(task, "request", None)
         _validate_provider_free_task(
             getattr(task, "name", None),
@@ -423,11 +431,12 @@ def _admit_disposable_task_before_run(task=None, **_kwargs) -> None:
         getattr(task, "name", None),
         task_kwargs=getattr(request, "kwargs", None),
     )
-    _validate_disposable_publication(
-        task_name=getattr(task, "name", None),
-        queue_name=delivery_info.get("routing_key") or delivery_info.get("queue"),
-        use_configured_queue=False,
-    )
+    if _disposable_worker_enabled():
+        _validate_disposable_publication(
+            task_name=getattr(task, "name", None),
+            queue_name=delivery_info.get("routing_key") or delivery_info.get("queue"),
+            use_configured_queue=False,
+        )
     _validate_disposable_runtime_contract()
     _require_fresh_disposable_worker_identity()
 

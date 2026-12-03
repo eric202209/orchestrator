@@ -1,7 +1,8 @@
 """P43-PRODUCT-22-C2-C2B: minimum authorized Sandbox execution Gateway.
 
-Gateway execution is gated to disposable C2 mode
-(``WORKER_ISOLATION_MODE=disposable`` and ``WORKER_BRIDGE_MODE=c2b-sandbox``).
+Gateway execution is gated to a reviewed C2 mode
+(``WORKER_BRIDGE_MODE=c2b-sandbox`` plus either the disposable evaluator
+contract or the protected-product Topology C contract).
 Outside that mode the existing structured execution behavior is unchanged,
 but provider-native execution is refused unless a protected adapter owns it.
 Inside C2 mode, two operations are routed:
@@ -56,6 +57,7 @@ from app.services.sandbox_bridge.contract import (
     encode_tool_invocation,
     validate_snapshot_path,
 )
+from app.services.orchestration.worker_boundary import protected_product_execution_mode
 
 logger = logging.getLogger(__name__)
 
@@ -70,10 +72,14 @@ C2_SANDBOX_TIMEOUT_CAP_SECONDS = 10
 
 
 def sandbox_c2_mode_enabled() -> bool:
-    return (
-        os.environ.get("WORKER_ISOLATION_MODE", "").strip() == "disposable"
-        and os.environ.get("WORKER_BRIDGE_MODE", "").strip() == C2_BRIDGE_MODE
-    )
+    mode = os.environ.get("WORKER_ISOLATION_MODE", "").strip()
+    if mode == "disposable":
+        # Preserve the existing evaluator fixture/runtime gate. Its complete
+        # admission is enforced by the Worker/Celery boundary before work.
+        return os.environ.get("WORKER_BRIDGE_MODE", "").strip() == C2_BRIDGE_MODE
+    if mode == "protected-product":
+        return protected_product_execution_mode(os.environ)
+    return False
 
 
 class SandboxLocalExecutionRefused(RuntimeError):

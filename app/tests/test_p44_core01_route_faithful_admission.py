@@ -22,6 +22,7 @@ from app.services.agents.agent_backends import (
 )
 from app.services.orchestration.execution.sandbox_gateway import (
     SandboxLocalExecutionRefused,
+    sandbox_c2_mode_enabled,
 )
 from app.services.orchestration.phases.execution_local_steps import (
     _execute_local_shell_commands_step,
@@ -69,6 +70,16 @@ def c2_mode(monkeypatch):
 def local_mode(monkeypatch):
     monkeypatch.delenv("WORKER_ISOLATION_MODE", raising=False)
     monkeypatch.delenv("WORKER_BRIDGE_MODE", raising=False)
+
+
+def test_protected_product_uses_the_existing_c2_gateway(monkeypatch):
+    monkeypatch.setenv("WORKER_ISOLATION_MODE", "protected-product")
+    monkeypatch.setenv("WORKER_BRIDGE_MODE", "c2b-sandbox")
+    monkeypatch.setenv("WORKER_ENVIRONMENT", "protected-product")
+    monkeypatch.setenv("C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION", "topology-c-v1")
+    monkeypatch.setenv("EXECUTION_ENABLED", "true")
+    monkeypatch.setenv("CONTROLLED_WORKER_IDENTITY_REQUIRED", "true")
+    assert sandbox_c2_mode_enabled()
 
 
 @pytest.fixture

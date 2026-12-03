@@ -1675,6 +1675,353 @@ model_window_finish() {
     return "$WINDOW_RC"
 }
 
+# ---------------------------------------------------------------- G1 Topology C protected product
+# These commands extend this existing release/Launcher owner. They do not use
+# the trusted disposable submitter, private evaluator database, or frozen E1-E5
+# controls. API, Beat, and Worker use the same configured SQLite authority and
+# Redis queue; only the Worker receives the C2 socket/key.
+PRODUCT_ROOT=${P43_G1_PRODUCT_ROOT:-}
+PRODUCT_RELEASE=${P43_G1_PRODUCT_RELEASE:-}
+PRODUCT_DB_DIR=${P43_G1_PRODUCT_DB_DIR:-}
+PRODUCT_WORKSPACE_ROOT=${P43_G1_PRODUCT_WORKSPACE_ROOT:-}
+PRODUCT_RUNTIME_ROOT=${P43_G1_PRODUCT_RUNTIME_ROOT:-}
+PRODUCT_CHECKPOINT_DIR=${P43_G1_PRODUCT_CHECKPOINT_DIR:-}
+PRODUCT_IDENTITY_ROOT=${P43_G1_PRODUCT_IDENTITY_ROOT:-}
+PRODUCT_PIN_PATH=${P43_G1_PRODUCT_PIN_PATH:-}
+PRODUCT_PIN_PROTECTED_ROOT=${P43_G1_PRODUCT_PIN_PROTECTED_ROOT:-}
+PRODUCT_API_ENV_FILE=${P43_G1_PRODUCT_API_ENV_FILE:-}
+PRODUCT_WORKER_ENV_FILE=${P43_G1_PRODUCT_WORKER_ENV_FILE:-}
+PRODUCT_CANDIDATE=${P43_G1_PRODUCT_CANDIDATE:-}
+PRODUCT_TREE=${P43_G1_PRODUCT_TREE:-}
+PRODUCT_OPERATOR=${P43_G1_PRODUCT_OPERATOR:-}
+PRODUCT_QUEUE=${P43_G1_PRODUCT_QUEUE:-}
+PRODUCT_BROKER_URL=${P43_G1_PRODUCT_BROKER_URL:-}
+PRODUCT_RESULT_BACKEND=${P43_G1_PRODUCT_RESULT_BACKEND:-}
+PRODUCT_NETWORK=${P43_G1_PRODUCT_NETWORK:-orchestrator-g1-product-net}
+PRODUCT_PROVIDER_NETWORK=${P43_G1_PRODUCT_PROVIDER_NETWORK:-}
+PRODUCT_REDIS_IMAGE=${P43_G1_PRODUCT_REDIS_IMAGE:-}
+PRODUCT_HOST_PORT=${P43_G1_PRODUCT_HOST_PORT:-8080}
+PRODUCT_INSTANCE_ID=${P43_G1_PRODUCT_INSTANCE_ID:-g1-product-$(date -u +%Y%m%d%H%M%S)-$$}
+PRODUCT_REDIS=orchestrator-g1-product-redis
+PRODUCT_API=orchestrator-g1-product-api
+PRODUCT_BEAT=orchestrator-g1-product-beat
+PRODUCT_WORKER=orchestrator-g1-product-worker
+PRODUCT_IMAGE=orchestrator-worker:g1-product
+PRODUCT_NODE=orchestrator-worker-g1-product@$PRODUCT_INSTANCE_ID
+
+product_required() {
+    local name value
+    for name in \
+        P43_G1_PRODUCT_ROOT P43_G1_PRODUCT_RELEASE P43_G1_PRODUCT_DB_DIR \
+        P43_G1_PRODUCT_WORKSPACE_ROOT P43_G1_PRODUCT_RUNTIME_ROOT \
+        P43_G1_PRODUCT_CHECKPOINT_DIR P43_G1_PRODUCT_IDENTITY_ROOT \
+        P43_G1_PRODUCT_PIN_PATH P43_G1_PRODUCT_PIN_PROTECTED_ROOT \
+        P43_G1_PRODUCT_API_ENV_FILE P43_G1_PRODUCT_WORKER_ENV_FILE \
+        P43_G1_PRODUCT_CANDIDATE P43_G1_PRODUCT_TREE P43_G1_PRODUCT_OPERATOR \
+        P43_G1_PRODUCT_QUEUE P43_G1_PRODUCT_BROKER_URL \
+        P43_G1_PRODUCT_RESULT_BACKEND P43_G1_PRODUCT_PROVIDER_NETWORK \
+        P43_G1_PRODUCT_REDIS_IMAGE; do
+        value=${!name:-}
+        [[ -n $value ]] || refuse "$name is required for Topology C"
+    done
+}
+
+product_path_inputs() {
+    local name value
+    for name in PRODUCT_ROOT PRODUCT_RELEASE PRODUCT_DB_DIR PRODUCT_WORKSPACE_ROOT \
+        PRODUCT_RUNTIME_ROOT PRODUCT_CHECKPOINT_DIR PRODUCT_IDENTITY_ROOT \
+        PRODUCT_PIN_PATH PRODUCT_PIN_PROTECTED_ROOT; do
+        value=${!name}
+        [[ $value == /* && $value != / ]] || refuse "$name must be an absolute non-root path"
+        [[ $value != *$'\n'* && $value != *$'\r'* ]] || refuse "$name contains a newline"
+    done
+}
+
+product_redis_url_check() {
+    local name value db host
+    for name in PRODUCT_BROKER_URL PRODUCT_RESULT_BACKEND; do
+        value=${!name}
+        [[ $value =~ ^redis(s)?://[^/]+/[0-9]+([?].*)?$ ]] ||
+            refuse "$name must be a Redis URL with an explicit database"
+        host=${value#*://}; host=${host%%/*}; host=${host%%:*}
+        [[ $host == "$PRODUCT_REDIS" ]] ||
+            refuse "$name must target the configured product Redis service $PRODUCT_REDIS"
+    done
+}
+
+product_validate_authority() {
+    product_required
+    product_path_inputs
+    [[ $PRODUCT_QUEUE =~ ^[A-Za-z0-9_.-]+$ ]] || refuse "P43_G1_PRODUCT_QUEUE contains unsafe characters"
+    [[ $PRODUCT_CANDIDATE =~ ^[0-9a-f]{40}$ ]] || refuse "P43_G1_PRODUCT_CANDIDATE must be a commit SHA"
+    [[ $PRODUCT_TREE =~ ^[0-9a-f]{40}$ ]] || refuse "P43_G1_PRODUCT_TREE must be a tree SHA"
+    [[ $PRODUCT_REDIS_IMAGE =~ @sha256:[0-9a-f]{64}$ ]] || refuse "P43_G1_PRODUCT_REDIS_IMAGE must be digest-pinned"
+    [[ $PRODUCT_HOST_PORT =~ ^[1-9][0-9]{2,4}$ ]] || refuse "P43_G1_PRODUCT_HOST_PORT is invalid"
+    [[ $PRODUCT_NETWORK =~ ^[A-Za-z0-9_.-]+$ && $PRODUCT_PROVIDER_NETWORK =~ ^[A-Za-z0-9_.-]+$ ]] ||
+        refuse "product Docker network names contain unsafe characters"
+    [[ -d $PRODUCT_RELEASE && ! -L $PRODUCT_RELEASE ]] || refuse "protected release is unavailable or a symlink"
+    [[ -f $PRODUCT_RELEASE/.orchestrator-release-identity.json && -f $PRODUCT_RELEASE/release-manifest.json ]] ||
+        refuse "protected release identity metadata is missing"
+    [[ ! -e $PRODUCT_RELEASE/.env ]] || refuse "protected release contains a project .env"
+    [[ -f $PRODUCT_API_ENV_FILE && ! -L $PRODUCT_API_ENV_FILE ]] || refuse "API env file is unavailable or a symlink"
+    [[ -f $PRODUCT_WORKER_ENV_FILE && ! -L $PRODUCT_WORKER_ENV_FILE ]] || refuse "Worker env file is unavailable or a symlink"
+    [[ $(stat -c '%u:%a' "$PRODUCT_API_ENV_FILE") == 0:600 ]] || refuse "API env file must be root-owned mode 600"
+    [[ $(stat -c '%u:%a' "$PRODUCT_WORKER_ENV_FILE") == 0:600 ]] || refuse "Worker env file must be root-owned mode 600"
+    product_redis_url_check
+    /usr/bin/python3 -I - "$PRODUCT_ROOT" "$PRODUCT_RELEASE" "$PRODUCT_DB_DIR" "$PRODUCT_WORKSPACE_ROOT" \
+        "$PRODUCT_RUNTIME_ROOT" "$PRODUCT_CHECKPOINT_DIR" "$PRODUCT_IDENTITY_ROOT" \
+        "$PRODUCT_PIN_PATH" "$PRODUCT_PIN_PROTECTED_ROOT" <<'PY'
+from pathlib import Path
+import sys
+
+values = [Path(item).expanduser().resolve(strict=False) for item in sys.argv[1:]]
+product_root, release, *authority = values
+pin_protected_root = authority.pop()
+db_dir, workspace, runtime, checkpoints, identity, pin = authority
+authority_paths = [db_dir, workspace, runtime, checkpoints, identity, pin]
+if release == Path('/') or any(item == Path('/') for item in authority_paths):
+    raise SystemExit('root authority path is not permitted')
+if product_root == Path('/') or product_root in release.parents or release in product_root.parents:
+    raise SystemExit('product state and release paths overlap')
+for item in authority[:4]:
+    if product_root == item or product_root in item.parents or item in product_root.parents:
+        raise SystemExit('product state overlaps an authoritative runtime path')
+if product_root not in identity.parents or product_root not in pin.parents:
+    raise SystemExit('identity and pin state must be below the protected product state root')
+if pin_protected_root != identity:
+    raise SystemExit('candidate pin protection root must equal the identity root')
+if release in authority_paths or any(release in item.parents or item in release.parents for item in authority_paths):
+    raise SystemExit('release and authority paths overlap')
+for index, left in enumerate(authority_paths):
+    if any(left == right or left in right.parents or right in left.parents for right in authority_paths[index + 1:]):
+        raise SystemExit('authority paths overlap')
+if pin in identity.parents or pin == identity:
+    raise SystemExit('candidate pin must be outside the protected identity root')
+PY
+    while IFS= read -r item; do
+        [[ -z $item ]] && continue
+        [[ ! -L $item ]] || refuse "protected release contains a symlink: $item"
+        [[ $(stat -c '%u:%a' "$item") == 0:* ]] || refuse "protected release entry is not root-owned: $item"
+        [[ $(( 0$(stat -c '%a' "$item") & 022 )) -eq 0 ]] || refuse "protected release entry is writable: $item"
+    done < <(find "$PRODUCT_RELEASE" -xdev -mindepth 1 -print)
+}
+
+product_state_report() {
+    /usr/bin/python3 -I - "$PRODUCT_DB_DIR/orchestrator.db" "$PRODUCT_QUEUE" <<'PY'
+import sqlite3, sys
+db, queue = sys.argv[1:]
+try:
+    conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+except sqlite3.Error as exc:
+    print(f'PRODUCT_STATE=UNREADABLE reason={type(exc).__name__}')
+    raise SystemExit(0)
+tables = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
+counts = {}
+for table in ('projects', 'tasks', 'task_executions', 'sessions'):
+    if table in tables:
+        try:
+            counts[table] = conn.execute(f'select count(*) from "{table}"').fetchone()[0]
+        except sqlite3.Error:
+            counts[table] = 'unavailable'
+print('PRODUCT_STATE=READ_ONLY queue=' + queue + ' counts=' + repr(counts))
+print('PRODUCT_STATE=NO_BROKER_PURGE_NO_REPLAY=1')
+conn.close()
+PY
+}
+
+cmd_product_check() {
+    local existing name
+    product_validate_authority
+    existing=$(docker ps -a --format '{{.Names}}') || refuse "product container inspection failed"
+    while IFS= read -r name; do
+        case "$name" in
+            "$PRODUCT_REDIS"|"$PRODUCT_API"|"$PRODUCT_BEAT"|"$PRODUCT_WORKER")
+                refuse "a protected product container already exists: $name" ;;
+        esac
+    done <<<"$existing"
+    docker network inspect "$PRODUCT_NETWORK" >/dev/null 2>&1 &&
+        refuse "protected product network already exists; inspect or rollback it first"
+    docker network inspect "$PRODUCT_PROVIDER_NETWORK" >/dev/null 2>&1 ||
+        refuse "configured provider network is unavailable"
+    docker image inspect "$PRODUCT_REDIS_IMAGE" >/dev/null 2>&1 ||
+        refuse "configured product Redis image is not present locally"
+    systemctl is-active --quiet "$C2_SERVICE" && refuse "$C2_SERVICE is already active; product prepare owns its lifecycle"
+    "$HOST_SCRIPT" c2-preflight
+    product_state_report
+    printf 'G1_PRODUCT_CHECK=READY queue=%s release=%s\n' "$PRODUCT_QUEUE" "$PRODUCT_RELEASE"
+}
+
+product_build_pin() {
+    local interp node
+    install -d -o root -g root -m 0700 "$PRODUCT_ROOT"
+    docker build -q -f "$PRODUCT_RELEASE/Dockerfile.worker" \
+        --build-arg "PYTHON_BASE_IMAGE=$BASE_IMAGE" \
+        --build-arg "ORCHESTRATOR_GIT_SHA=$PRODUCT_CANDIDATE" \
+        -t "$PRODUCT_IMAGE" "$PRODUCT_RELEASE" >"$PRODUCT_ROOT/image.id"
+    interp=$(docker run --rm --pull=never --entrypoint /bin/sh "$PRODUCT_IMAGE" -c 'head -n1 /usr/local/bin/celery' | sed 's/^#!//')
+    node="orchestrator-worker-g1-product@$PRODUCT_INSTANCE_ID"
+    /usr/bin/python3 - "$interp" "$node" "$PRODUCT_RELEASE" "$PRODUCT_QUEUE" >"$PRODUCT_ROOT/launcher-context.json" <<'PY'
+import json, sys
+interp, node, root, queue = sys.argv[1:]
+print(json.dumps({
+    'context_schema_version': 1, 'launcher': 'celery-worker',
+    'interpreter': interp, 'script': '/usr/local/bin/celery',
+    'args': ['-A', 'app.celery_app', 'worker', '--queues=' + queue,
+             '--pool=solo', '--concurrency=1', '--loglevel=INFO', '--hostname=' + node],
+    'cwd': root, 'worker_node_identity': node,
+}))
+PY
+    chmod 0444 "$PRODUCT_ROOT/launcher-context.json"
+    docker run --rm --pull=never --network none --user "$WORKER_UID:$WORKER_UID" \
+        --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --tmpfs /tmp:rw,nosuid,nodev,size=16m -w "$PRODUCT_RELEASE" \
+        --env-file "$PRODUCT_WORKER_ENV_FILE" \
+        -e "WORKER_INSTANCE_ID=$PRODUCT_INSTANCE_ID" \
+        -e "CONTROLLED_WORKER_NODE_IDENTITY=$node" \
+        -e "WORKER_QUEUE_NAME=$PRODUCT_QUEUE" -e "CELERY_QUEUE_NAME=$PRODUCT_QUEUE" \
+        -e "CELERY_BROKER_URL=$PRODUCT_BROKER_URL" -e "CELERY_RESULT_BACKEND=$PRODUCT_RESULT_BACKEND" \
+        -e "DATABASE_URL=sqlite:///$PRODUCT_DB_DIR/orchestrator.db" \
+        -e "WORKER_APP_ROOT=$PRODUCT_RELEASE" -e "WORKER_SOURCE_ROOT=$PRODUCT_RELEASE" \
+        -e "WORKER_DATABASE_DIR=$PRODUCT_DB_DIR" -e "WORKER_RUNTIME_ROOT=$PRODUCT_RUNTIME_ROOT" \
+        -e "WORKER_CHECKPOINT_DIR=$PRODUCT_CHECKPOINT_DIR" -e "WORKER_IDENTITY_ROOT=$PRODUCT_IDENTITY_ROOT" \
+        -e "WORKSPACE_ROOT=$PRODUCT_WORKSPACE_ROOT" -e "RUNTIME_ROOT=$PRODUCT_RUNTIME_ROOT" \
+        -e "CHECKPOINT_DIR=$PRODUCT_CHECKPOINT_DIR" \
+        -e "WORKER_CANDIDATE_PIN_PATH=$PRODUCT_PIN_PATH" \
+        -e "WORKER_CANDIDATE_PIN_PROTECTED_ROOT=$PRODUCT_PIN_PROTECTED_ROOT" \
+        -v "$PRODUCT_RELEASE:$PRODUCT_RELEASE:ro" \
+        -v "$PRODUCT_ROOT/launcher-context.json:/launcher-context.json:ro" \
+        --entrypoint python3 "$PRODUCT_IMAGE" -m scripts.maintenance.worker_pin_worksheet \
+        --source-root "$PRODUCT_RELEASE" --expected-head "$PRODUCT_CANDIDATE" \
+        --expected-tree "$PRODUCT_TREE" --launcher-context /launcher-context.json \
+        >"$PRODUCT_ROOT/worksheet.json"
+    /usr/bin/python3 - "$PRODUCT_OPERATOR" "$PRODUCT_ROOT/worksheet.json" >"$PRODUCT_PIN_PATH" <<'PY'
+import datetime as dt, json, sys
+sheet = json.load(open(sys.argv[2], encoding='utf-8'))
+if sheet.get('validation', {}).get('result') != 'VALID':
+    raise SystemExit('candidate pin worksheet is not valid')
+now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+stamp = lambda value: value.isoformat().replace('+00:00', 'Z')
+pin = dict(sheet['proposed_pin_body'])
+pin['approval'] = {
+    'operator_identity': sys.argv[1],
+    'approval_id': 'g1-topology-c-' + now.strftime('%Y%m%dT%H%M%SZ'),
+    'approved_at': stamp(now),
+    'expires_at': stamp(now + dt.timedelta(hours=4)),
+}
+print(json.dumps(pin, sort_keys=True))
+PY
+    chown root:root "$PRODUCT_PIN_PATH"
+    chmod 0444 "$PRODUCT_PIN_PATH"
+}
+
+product_api_env_args() {
+    printf '%s\n' \
+        --env-file "$PRODUCT_API_ENV_FILE" \
+        -e "WORKER_ENVIRONMENT=protected-product" \
+        -e "WORKER_ISOLATION_MODE=protected-product" \
+        -e "WORKER_BRIDGE_MODE=c2b-sandbox" \
+        -e "C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION=topology-c-v1" \
+        -e "EXECUTION_ENABLED=true" \
+        -e "CONTROLLED_WORKER_IDENTITY_REQUIRED=true" \
+        -e "CONTROLLED_WORKER_NODE_IDENTITY=$PRODUCT_NODE" \
+        -e "CELERY_QUEUE_NAME=$PRODUCT_QUEUE" \
+        -e "CELERY_BROKER_URL=$PRODUCT_BROKER_URL" \
+        -e "CELERY_RESULT_BACKEND=$PRODUCT_RESULT_BACKEND" \
+        -e "DATABASE_URL=sqlite:///$PRODUCT_DB_DIR/orchestrator.db" \
+        -e "WORKER_SOURCE_ROOT=$PRODUCT_RELEASE" \
+        -e "RUNTIME_ROOT=$PRODUCT_RUNTIME_ROOT" \
+        -e "CHECKPOINT_DIR=$PRODUCT_CHECKPOINT_DIR" \
+        -e "WORKSPACE_ROOT=$PRODUCT_WORKSPACE_ROOT" \
+        -e "WORKER_CANDIDATE_PIN_PATH=$PRODUCT_PIN_PATH" \
+        -e "WORKER_CANDIDATE_PIN_PROTECTED_ROOT=$PRODUCT_PIN_PROTECTED_ROOT"
+}
+
+product_common_mounts() {
+    printf '%s\n' \
+        -v "$PRODUCT_RELEASE:$PRODUCT_RELEASE:ro" \
+        -v "$PRODUCT_DB_DIR:$PRODUCT_DB_DIR:rw" \
+        -v "$PRODUCT_RUNTIME_ROOT:$PRODUCT_RUNTIME_ROOT:rw" \
+        -v "$PRODUCT_CHECKPOINT_DIR:$PRODUCT_CHECKPOINT_DIR:rw" \
+        -v "$PRODUCT_WORKSPACE_ROOT:$PRODUCT_WORKSPACE_ROOT:rw" \
+        -v "$PRODUCT_IDENTITY_ROOT:$PRODUCT_IDENTITY_ROOT:rw" \
+        -v "$PRODUCT_PIN_PATH:$PRODUCT_PIN_PATH:ro"
+}
+
+cmd_product_prepare() {
+    need_approval "${1:-}"
+    product_validate_authority
+    cmd_product_check
+    install -d -o root -g root -m 0700 "$PRODUCT_ROOT" "$PRODUCT_ROOT/redis" "$(dirname "$PRODUCT_PIN_PATH")"
+    install -d -o "$WORKER_UID" -g "$WORKER_UID" -m 0700 "$PRODUCT_IDENTITY_ROOT"
+    touch "$PRODUCT_PIN_PATH"
+    chown root:root "$PRODUCT_PIN_PATH"
+    chmod 0444 "$PRODUCT_PIN_PATH"
+    product_build_pin
+    "$HOST_SCRIPT" c2-install --operator-approved
+    systemctl start "$C2_SERVICE"
+    for _ in $(seq 1 50); do [[ -S "$C2_RUN/launcher.sock" ]] && break; sleep 0.2; done
+    [[ -S "$C2_RUN/launcher.sock" ]] || refuse "protected C2 Launcher socket did not appear"
+    local c2gid
+    c2gid=$(getent group p43-sandbox-c2 | cut -d: -f3)
+    docker network create --internal "$PRODUCT_NETWORK" >/dev/null
+    docker run -d --pull=never --name "$PRODUCT_REDIS" --network "$PRODUCT_NETWORK" \
+        --user "$REDIS_UID:$REDIS_UID" --read-only --cap-drop=ALL \
+        --security-opt=no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,size=16m \
+        -v "$PRODUCT_ROOT/redis:/data:rw" "$PRODUCT_REDIS_IMAGE" \
+        redis-server --appendonly yes --dir /data --save 60 1 >/dev/null
+    local -a common mounts api_env
+    mapfile -t common < <(product_common_mounts)
+    mapfile -t api_env < <(product_api_env_args)
+    docker run -d --name "$PRODUCT_API" --network "$PRODUCT_NETWORK" \
+        --user "$WORKER_UID:$WORKER_UID" --read-only --cap-drop=ALL \
+        --security-opt=no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+        -p "$PRODUCT_HOST_PORT:8080" -w "$PRODUCT_RELEASE" \
+        "${api_env[@]}" "${common[@]}" --entrypoint python3 "$PRODUCT_IMAGE" \
+        -m uvicorn app.main:app --host 0.0.0.0 --port 8080 >/dev/null
+    docker run -d --name "$PRODUCT_BEAT" --network "$PRODUCT_NETWORK" \
+        --user "$WORKER_UID:$WORKER_UID" --read-only --cap-drop=ALL \
+        --security-opt=no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+        -w "$PRODUCT_RELEASE" "${api_env[@]}" "${common[@]}" \
+        --entrypoint python3 "$PRODUCT_IMAGE" -m celery -A app.celery_app beat --loglevel=INFO >/dev/null
+    docker run -d --name "$PRODUCT_WORKER" --network "$PRODUCT_NETWORK" \
+        --user "$WORKER_UID:$WORKER_UID" --group-add "$c2gid" \
+        --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --tmpfs /tmp:rw,nosuid,nodev,size=64m --pids-limit=256 --memory=1g --cpus=1 \
+        --env-file "$PRODUCT_WORKER_ENV_FILE" -e WORKER_ALLOW_PROTECTED_START=1 \
+        -e WORKER_ENV_FILE=/etc/orchestrator-worker/worker.env \
+        -e WORKER_INSTANCE_ID="$PRODUCT_INSTANCE_ID" \
+        -e WORKER_QUEUE_NAME="$PRODUCT_QUEUE" -e CELERY_QUEUE_NAME="$PRODUCT_QUEUE" \
+        -e CELERY_BROKER_URL="$PRODUCT_BROKER_URL" -e CELERY_RESULT_BACKEND="$PRODUCT_RESULT_BACKEND" \
+        -e DATABASE_URL="sqlite:///$PRODUCT_DB_DIR/orchestrator.db" \
+        -e WORKER_SOURCE_ROOT="$PRODUCT_RELEASE" -e WORKER_APP_ROOT="$PRODUCT_RELEASE" \
+        -e WORKER_DATABASE_DIR="$PRODUCT_DB_DIR" -e WORKER_RUNTIME_ROOT="$PRODUCT_RUNTIME_ROOT" \
+        -e WORKER_CHECKPOINT_DIR="$PRODUCT_CHECKPOINT_DIR" -e WORKER_IDENTITY_ROOT="$PRODUCT_IDENTITY_ROOT" \
+        -e WORKSPACE_ROOT="$PRODUCT_WORKSPACE_ROOT" -e RUNTIME_ROOT="$PRODUCT_RUNTIME_ROOT" \
+        -e CHECKPOINT_DIR="$PRODUCT_CHECKPOINT_DIR" -e WORKER_CANDIDATE_PIN_PATH="$PRODUCT_PIN_PATH" \
+        -e WORKER_CANDIDATE_PIN_PROTECTED_ROOT="$PRODUCT_PIN_PROTECTED_ROOT" \
+        -e CONTROLLED_WORKER_NODE_IDENTITY=orchestrator-worker-g1-product \
+        -v "$PRODUCT_WORKER_ENV_FILE:/etc/orchestrator-worker/worker.env:ro" \
+        "${common[@]}" -v "$C2_RUN:$C2_RUN:ro" \
+        -v "$C2_WORKER_KEY:/run/secrets/p43-sandbox-bridge-c2.key:ro" \
+        -w "$PRODUCT_RELEASE" "$PRODUCT_IMAGE" >/dev/null
+    docker network connect "$PRODUCT_PROVIDER_NETWORK" "$PRODUCT_WORKER"
+    printf 'G1_PRODUCT_PREPARED=1 api=%s beat=%s worker=%s queue=%s db=%s\n' \
+        "$PRODUCT_API" "$PRODUCT_BEAT" "$PRODUCT_WORKER" "$PRODUCT_QUEUE" "$PRODUCT_DB_DIR/orchestrator.db"
+    info "Dashboard/API is the normal product endpoint on http://127.0.0.1:$PRODUCT_HOST_PORT; no broker purge or historical replay was performed"
+}
+
+cmd_product_rollback() {
+    need_approval "${1:-}"
+    product_required
+    for name in "$PRODUCT_WORKER" "$PRODUCT_BEAT" "$PRODUCT_API" "$PRODUCT_REDIS"; do
+        docker rm -f "$name" >/dev/null 2>&1 || true
+    done
+    docker network rm "$PRODUCT_NETWORK" >/dev/null 2>&1 || true
+    systemctl stop "$C2_SERVICE" >/dev/null 2>&1 || true
+    "$HOST_SCRIPT" c2-rollback --operator-approved
+    printf 'G1_PRODUCT_ROLLBACK=STOPPED state_preserved=%s\n' "$PRODUCT_ROOT"
+}
+
 # Before any submission no completion can be admitted (window unarmed); keep
 # the diagnostics that cleanup would otherwise remove.
 model_window_presubmission_capture() {
@@ -1701,5 +2048,8 @@ case "${1:-}" in
     evidence) cmd_evidence ;;
     cleanup) cmd_cleanup "${2:-}" ;;
     run-model-window) cmd_run_model_window "${2:-}" ;;
-    *) echo "usage: $0 {check|setup --operator-approved|boundary|submit --operator-approved [exit-check|reference|probe|model]|evaluate reference|naive|model|evidence|cleanup --operator-approved|run-model-window --operator-approved}" >&2; exit 64 ;;
+    product-check) cmd_product_check ;;
+    product-prepare) cmd_product_prepare "${2:-}" ;;
+    product-rollback) cmd_product_rollback "${2:-}" ;;
+    *) echo "usage: $0 {check|setup --operator-approved|boundary|submit --operator-approved [exit-check|reference|probe|model]|evaluate reference|naive|model|evidence|cleanup --operator-approved|run-model-window --operator-approved|product-check|product-prepare --operator-approved|product-rollback --operator-approved}" >&2; exit 64 ;;
 esac

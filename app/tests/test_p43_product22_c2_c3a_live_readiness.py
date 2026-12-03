@@ -47,6 +47,7 @@ from app.services.orchestration.worker_boundary import (
     WorkerTaskAdmissionError,
     disposable_c2_publication_admitted,
     model_environment_authority_violations,
+    protected_product_execution_mode,
 )
 from app.services.sandbox_bridge import host_service
 from app.services.sandbox_bridge.contract import RequestRejected
@@ -647,6 +648,96 @@ def test_disabled_bridge_mode_still_accepts_c2c1_contract(tmp_path):
     _skip_if_host_exposes_privileged_socket()
     out = _run_entrypoint(_make_contract_fixture(tmp_path), user=pwd.getpwnam("nobody"))
     assert out.returncode == 0, out.stderr
+
+
+def _product_entrypoint_env(tmp_path: Path) -> dict[str, str]:
+    env = _make_contract_fixture(tmp_path)
+    env.update(
+        {
+            "WORKER_ENVIRONMENT": "protected-product",
+            "WORKER_ISOLATION_MODE": "protected-product",
+            "WORKER_BROKER_NAMESPACE": "orchestrator-g1-product",
+            "WORKER_INSTANCE_ID": "g1-product-test-instance",
+            "WORKER_QUEUE_NAME": "celery",
+            "CELERY_QUEUE_NAME": "celery",
+            "CELERY_BROKER_URL": "redis://product-redis:6379/0",
+            "CELERY_RESULT_BACKEND": "redis://product-redis:6379/1",
+            "EXECUTION_ENABLED": "true",
+            "WORKER_BRIDGE_MODE": "c2b-sandbox",
+            "C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION": "topology-c-v1",
+            "SANDBOX_BRIDGE_SOCKET": "/run/p43-sandbox-bridge-c2/launcher.sock",
+            "SANDBOX_BRIDGE_KEY_FILE": "/run/secrets/p43-sandbox-bridge-c2.key",
+            "WORKER_CONCURRENCY": "1",
+            "CONTROLLED_WORKER_NODE_IDENTITY": "orchestrator-worker-g1-product",
+        }
+    )
+    env.pop("C2_DISPOSABLE_EXECUTION_ADMISSION", None)
+    return env
+
+
+def test_protected_product_accepts_configured_default_queue_before_launcher_mount(
+    tmp_path: Path,
+) -> None:
+    """Default queue is valid; deployment isolation is an explicit config choice."""
+
+    env = _product_entrypoint_env(tmp_path)
+    result = _run_entrypoint(env, user=pwd.getpwnam("nobody"))
+    assert result.returncode == 78
+    assert "C2 Launcher socket is not mounted" in result.stderr
+
+
+def test_protected_product_fails_closed_when_execution_is_disabled(
+    tmp_path: Path,
+) -> None:
+    env = _product_entrypoint_env(tmp_path)
+    env["EXECUTION_ENABLED"] = "false"
+    result = _run_entrypoint(env, user=pwd.getpwnam("nobody"))
+    assert result.returncode == 78
+    assert "EXECUTION_ENABLED must be 'true'" in result.stderr
+
+
+def test_protected_product_rejects_disposable_admission_marker(tmp_path: Path) -> None:
+    env = _product_entrypoint_env(tmp_path)
+    env["C2_DISPOSABLE_EXECUTION_ADMISSION"] = "c2-c3-single-sandbox-slice"
+    result = _run_entrypoint(env, user=pwd.getpwnam("nobody"))
+    assert result.returncode == 78
+    assert "not part of the protected product contract" in result.stderr
+
+
+def test_protected_product_boundary_requires_explicit_execution_and_identity():
+    env = {
+        "WORKER_ENVIRONMENT": "protected-product",
+        "WORKER_ISOLATION_MODE": "protected-product",
+        "WORKER_BRIDGE_MODE": "c2b-sandbox",
+        "C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION": "topology-c-v1",
+        "EXECUTION_ENABLED": "true",
+        "CONTROLLED_WORKER_IDENTITY_REQUIRED": "true",
+    }
+    assert protected_product_execution_mode(env)
+    env["EXECUTION_ENABLED"] = "false"
+    assert not protected_product_execution_mode(env)
+
+
+def test_g1_product_owner_uses_normal_stack_and_preserves_disposable_owner():
+    script = (REPO / "scripts/maintenance/p43_c2_live_run.sh").read_text()
+    product = script.split(
+        "# ---------------------------------------------------------------- G1 Topology C protected product",
+        1,
+    )[1]
+    for command in ("product-check", "product-prepare", "product-rollback"):
+        assert command in product
+    for resource in (
+        "PRODUCT_DB_DIR/orchestrator.db",
+        "PRODUCT_QUEUE",
+        "PRODUCT_WORKSPACE_ROOT",
+        "PRODUCT_RUNTIME_ROOT",
+        "PRODUCT_WORKER",
+        "C2_WORKER_KEY",
+        "c2-install --operator-approved",
+    ):
+        assert resource in product
+    assert "p43_c2_trusted_submitter.py" not in product
+    assert "NO_BROKER_PURGE_NO_REPLAY" in product
 
 
 # --- 6. SQLite writer lock through the real execution loop -----------------
