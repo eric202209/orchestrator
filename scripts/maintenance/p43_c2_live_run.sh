@@ -1687,6 +1687,13 @@ PRODUCT_DB_DIR=${P43_G1_PRODUCT_DB_DIR:-}
 PRODUCT_WORKSPACE_ROOT=${P43_G1_PRODUCT_WORKSPACE_ROOT:-}
 PRODUCT_RUNTIME_ROOT=${P43_G1_PRODUCT_RUNTIME_ROOT:-}
 PRODUCT_CHECKPOINT_DIR=${P43_G1_PRODUCT_CHECKPOINT_DIR:-}
+# Normal-control-plane mode may bind a Host source path into a different
+# absolute path inside the existing normal container. Keep Host authority
+# paths separate from the container-visible paths used by API/Beat/Worker.
+PRODUCT_DB_CONTAINER_DIR=${P43_G1_PRODUCT_DB_CONTAINER_DIR:-$PRODUCT_DB_DIR}
+PRODUCT_WORKSPACE_CONTAINER_ROOT=${P43_G1_PRODUCT_WORKSPACE_CONTAINER_ROOT:-$PRODUCT_WORKSPACE_ROOT}
+PRODUCT_RUNTIME_CONTAINER_ROOT=${P43_G1_PRODUCT_RUNTIME_CONTAINER_ROOT:-$PRODUCT_RUNTIME_ROOT}
+PRODUCT_CHECKPOINT_CONTAINER_DIR=${P43_G1_PRODUCT_CHECKPOINT_CONTAINER_DIR:-$PRODUCT_CHECKPOINT_DIR}
 PRODUCT_IDENTITY_ROOT=${P43_G1_PRODUCT_IDENTITY_ROOT:-}
 PRODUCT_PIN_PATH=${P43_G1_PRODUCT_PIN_PATH:-}
 PRODUCT_PIN_PROTECTED_ROOT=${P43_G1_PRODUCT_PIN_PROTECTED_ROOT:-}
@@ -1754,6 +1761,12 @@ product_path_inputs() {
     for name in PRODUCT_ROOT PRODUCT_RELEASE PRODUCT_DB_DIR PRODUCT_WORKSPACE_ROOT \
         PRODUCT_RUNTIME_ROOT PRODUCT_CHECKPOINT_DIR PRODUCT_IDENTITY_ROOT \
         PRODUCT_PIN_PATH PRODUCT_PIN_PROTECTED_ROOT; do
+        value=${!name}
+        [[ $value == /* && $value != / ]] || refuse "$name must be an absolute non-root path"
+        [[ $value != *$'\n'* && $value != *$'\r'* ]] || refuse "$name contains a newline"
+    done
+    for name in PRODUCT_DB_CONTAINER_DIR PRODUCT_WORKSPACE_CONTAINER_ROOT \
+        PRODUCT_RUNTIME_CONTAINER_ROOT PRODUCT_CHECKPOINT_CONTAINER_DIR; do
         value=${!name}
         [[ $value == /* && $value != / ]] || refuse "$name must be an absolute non-root path"
         [[ $value != *$'\n'* && $value != *$'\r'* ]] || refuse "$name contains a newline"
@@ -1968,7 +1981,7 @@ product_validate_normal_control_plane() {
 
     product_shared_redis_url_check
     product_normal_redis_auth_check
-    local expected_database="sqlite:///$PRODUCT_DB_DIR/orchestrator.db"
+    local expected_database="sqlite:///$PRODUCT_DB_CONTAINER_DIR/orchestrator.db"
     local expected_redis_bind
     expected_redis_bind=$(/usr/bin/python3 -I - "$PRODUCT_BROKER_URL" <<'PY'
 from urllib.parse import urlsplit
@@ -1979,9 +1992,9 @@ PY
     for service in backend beat; do
         [[ $(product_normal_env_value DATABASE_URL "$service") == "$expected_database" ]] ||
             refuse "normal $service database does not match the protected Worker database"
-        [[ $(product_normal_env_value WORKSPACE_ROOT "$service") == "$PRODUCT_WORKSPACE_ROOT" ]] ||
+        [[ $(product_normal_env_value WORKSPACE_ROOT "$service") == "$PRODUCT_WORKSPACE_CONTAINER_ROOT" ]] ||
             refuse "normal $service workspace does not match the protected Worker workspace"
-        [[ $(product_normal_env_value RUNTIME_ROOT "$service") == "$PRODUCT_RUNTIME_ROOT" ]] ||
+        [[ $(product_normal_env_value RUNTIME_ROOT "$service") == "$PRODUCT_RUNTIME_CONTAINER_ROOT" ]] ||
             refuse "normal $service runtime does not match the protected Worker runtime"
         [[ $(product_normal_env_value CELERY_QUEUE_NAME "$service") == "$PRODUCT_QUEUE" ]] ||
             refuse "normal $service queue does not match the protected Worker queue"
@@ -2151,12 +2164,12 @@ PY
         -e "CONTROLLED_WORKER_NODE_IDENTITY=$node" \
         -e "WORKER_QUEUE_NAME=$PRODUCT_QUEUE" -e "CELERY_QUEUE_NAME=$PRODUCT_QUEUE" \
         -e "CELERY_BROKER_URL=$PRODUCT_BROKER_URL" -e "CELERY_RESULT_BACKEND=$PRODUCT_RESULT_BACKEND" \
-        -e "DATABASE_URL=sqlite:///$PRODUCT_DB_DIR/orchestrator.db" \
+        -e "DATABASE_URL=sqlite:///$PRODUCT_DB_CONTAINER_DIR/orchestrator.db" \
         -e "WORKER_APP_ROOT=$PRODUCT_RELEASE" -e "WORKER_SOURCE_ROOT=$PRODUCT_RELEASE" \
-        -e "WORKER_DATABASE_DIR=$PRODUCT_DB_DIR" -e "WORKER_RUNTIME_ROOT=$PRODUCT_RUNTIME_ROOT" \
-        -e "WORKER_CHECKPOINT_DIR=$PRODUCT_CHECKPOINT_DIR" -e "WORKER_IDENTITY_ROOT=$PRODUCT_IDENTITY_ROOT" \
-        -e "WORKSPACE_ROOT=$PRODUCT_WORKSPACE_ROOT" -e "RUNTIME_ROOT=$PRODUCT_RUNTIME_ROOT" \
-        -e "CHECKPOINT_DIR=$PRODUCT_CHECKPOINT_DIR" \
+        -e "WORKER_DATABASE_DIR=$PRODUCT_DB_CONTAINER_DIR" -e "WORKER_RUNTIME_ROOT=$PRODUCT_RUNTIME_CONTAINER_ROOT" \
+        -e "WORKER_CHECKPOINT_DIR=$PRODUCT_CHECKPOINT_CONTAINER_DIR" -e "WORKER_IDENTITY_ROOT=$PRODUCT_IDENTITY_ROOT" \
+        -e "WORKSPACE_ROOT=$PRODUCT_WORKSPACE_CONTAINER_ROOT" -e "RUNTIME_ROOT=$PRODUCT_RUNTIME_CONTAINER_ROOT" \
+        -e "CHECKPOINT_DIR=$PRODUCT_CHECKPOINT_CONTAINER_DIR" \
         -e "WORKER_CANDIDATE_PIN_PATH=$PRODUCT_PIN_PATH" \
         -e "WORKER_CANDIDATE_PIN_PROTECTED_ROOT=$PRODUCT_PIN_PROTECTED_ROOT" \
         -v "$PRODUCT_RELEASE:$PRODUCT_RELEASE:ro" \
@@ -2236,12 +2249,12 @@ product_launch_worker() {
         -e WORKER_INSTANCE_ID="$PRODUCT_INSTANCE_ID" \
         -e WORKER_QUEUE_NAME="$PRODUCT_QUEUE" -e CELERY_QUEUE_NAME="$PRODUCT_QUEUE" \
         -e CELERY_BROKER_URL="$PRODUCT_BROKER_URL" -e CELERY_RESULT_BACKEND="$PRODUCT_RESULT_BACKEND" \
-        -e DATABASE_URL="sqlite:///$PRODUCT_DB_DIR/orchestrator.db" \
+        -e DATABASE_URL="sqlite:///$PRODUCT_DB_CONTAINER_DIR/orchestrator.db" \
         -e WORKER_SOURCE_ROOT="$PRODUCT_RELEASE" -e WORKER_APP_ROOT="$PRODUCT_RELEASE" \
-        -e WORKER_DATABASE_DIR="$PRODUCT_DB_DIR" -e WORKER_RUNTIME_ROOT="$PRODUCT_RUNTIME_ROOT" \
-        -e WORKER_CHECKPOINT_DIR="$PRODUCT_CHECKPOINT_DIR" -e WORKER_IDENTITY_ROOT="$PRODUCT_IDENTITY_ROOT" \
-        -e WORKSPACE_ROOT="$PRODUCT_WORKSPACE_ROOT" -e RUNTIME_ROOT="$PRODUCT_RUNTIME_ROOT" \
-        -e CHECKPOINT_DIR="$PRODUCT_CHECKPOINT_DIR" -e WORKER_CANDIDATE_PIN_PATH="$PRODUCT_PIN_PATH" \
+        -e WORKER_DATABASE_DIR="$PRODUCT_DB_CONTAINER_DIR" -e WORKER_RUNTIME_ROOT="$PRODUCT_RUNTIME_CONTAINER_ROOT" \
+        -e WORKER_CHECKPOINT_DIR="$PRODUCT_CHECKPOINT_CONTAINER_DIR" -e WORKER_IDENTITY_ROOT="$PRODUCT_IDENTITY_ROOT" \
+        -e WORKSPACE_ROOT="$PRODUCT_WORKSPACE_CONTAINER_ROOT" -e RUNTIME_ROOT="$PRODUCT_RUNTIME_CONTAINER_ROOT" \
+        -e CHECKPOINT_DIR="$PRODUCT_CHECKPOINT_CONTAINER_DIR" -e WORKER_CANDIDATE_PIN_PATH="$PRODUCT_PIN_PATH" \
         -e WORKER_CANDIDATE_PIN_PROTECTED_ROOT="$PRODUCT_PIN_PROTECTED_ROOT" \
         -e CONTROLLED_WORKER_NODE_IDENTITY=orchestrator-worker-g1-product \
         -v "$PRODUCT_WORKER_ENV_FILE:/etc/orchestrator-worker/worker.env:ro" \
@@ -2264,11 +2277,11 @@ product_api_env_args() {
         -e "CELERY_QUEUE_NAME=$PRODUCT_QUEUE" \
         -e "CELERY_BROKER_URL=$PRODUCT_BROKER_URL" \
         -e "CELERY_RESULT_BACKEND=$PRODUCT_RESULT_BACKEND" \
-        -e "DATABASE_URL=sqlite:///$PRODUCT_DB_DIR/orchestrator.db" \
+        -e "DATABASE_URL=sqlite:///$PRODUCT_DB_CONTAINER_DIR/orchestrator.db" \
         -e "WORKER_SOURCE_ROOT=$PRODUCT_RELEASE" \
-        -e "RUNTIME_ROOT=$PRODUCT_RUNTIME_ROOT" \
-        -e "CHECKPOINT_DIR=$PRODUCT_CHECKPOINT_DIR" \
-        -e "WORKSPACE_ROOT=$PRODUCT_WORKSPACE_ROOT" \
+        -e "RUNTIME_ROOT=$PRODUCT_RUNTIME_CONTAINER_ROOT" \
+        -e "CHECKPOINT_DIR=$PRODUCT_CHECKPOINT_CONTAINER_DIR" \
+        -e "WORKSPACE_ROOT=$PRODUCT_WORKSPACE_CONTAINER_ROOT" \
         -e "WORKER_CANDIDATE_PIN_PATH=$PRODUCT_PIN_PATH" \
         -e "WORKER_CANDIDATE_PIN_PROTECTED_ROOT=$PRODUCT_PIN_PROTECTED_ROOT"
 }
@@ -2276,10 +2289,10 @@ product_api_env_args() {
 product_common_mounts() {
     printf '%s\n' \
         -v "$PRODUCT_RELEASE:$PRODUCT_RELEASE:ro" \
-        -v "$PRODUCT_DB_DIR:$PRODUCT_DB_DIR:rw" \
-        -v "$PRODUCT_RUNTIME_ROOT:$PRODUCT_RUNTIME_ROOT:rw" \
-        -v "$PRODUCT_CHECKPOINT_DIR:$PRODUCT_CHECKPOINT_DIR:rw" \
-        -v "$PRODUCT_WORKSPACE_ROOT:$PRODUCT_WORKSPACE_ROOT:rw" \
+        -v "$PRODUCT_DB_DIR:$PRODUCT_DB_CONTAINER_DIR:rw" \
+        -v "$PRODUCT_RUNTIME_ROOT:$PRODUCT_RUNTIME_CONTAINER_ROOT:rw" \
+        -v "$PRODUCT_CHECKPOINT_DIR:$PRODUCT_CHECKPOINT_CONTAINER_DIR:rw" \
+        -v "$PRODUCT_WORKSPACE_ROOT:$PRODUCT_WORKSPACE_CONTAINER_ROOT:rw" \
         -v "$PRODUCT_IDENTITY_ROOT:$PRODUCT_IDENTITY_ROOT:rw" \
         -v "$PRODUCT_PIN_PATH:$PRODUCT_PIN_PATH:ro"
 }

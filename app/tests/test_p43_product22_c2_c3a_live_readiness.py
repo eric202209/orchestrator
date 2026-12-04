@@ -776,6 +776,29 @@ def test_g1_product_owner_can_attach_only_the_protected_worker_to_normal_control
     assert "c2-rollback --operator-approved" in rollback
 
 
+def test_g1_normal_mode_separates_host_sources_from_container_authority_paths():
+    script = (REPO / "scripts/maintenance/p43_c2_live_run.sh").read_text()
+    product = script.split(
+        "# ---------------------------------------------------------------- G1 Topology C protected product",
+        1,
+    )[1]
+    for name in (
+        "PRODUCT_DB_CONTAINER_DIR",
+        "PRODUCT_WORKSPACE_CONTAINER_ROOT",
+        "PRODUCT_RUNTIME_CONTAINER_ROOT",
+        "PRODUCT_CHECKPOINT_CONTAINER_DIR",
+    ):
+        assert name in product
+    assert (
+        'expected_database="sqlite:///$PRODUCT_DB_CONTAINER_DIR/orchestrator.db"'
+        in product
+    )
+    assert '"$PRODUCT_DB_DIR:$PRODUCT_DB_CONTAINER_DIR:rw"' in product
+    assert '"$PRODUCT_WORKSPACE_ROOT:$PRODUCT_WORKSPACE_CONTAINER_ROOT:rw"' in product
+    assert '"$PRODUCT_RUNTIME_ROOT:$PRODUCT_RUNTIME_CONTAINER_ROOT:rw"' in product
+    assert '"$PRODUCT_CHECKPOINT_DIR:$PRODUCT_CHECKPOINT_CONTAINER_DIR:rw"' in product
+
+
 def test_g1_protected_worker_template_keeps_all_execution_repair_roles_structured():
     lines = (
         (REPO / "config/worker-protected-product.env.example").read_text().splitlines()
