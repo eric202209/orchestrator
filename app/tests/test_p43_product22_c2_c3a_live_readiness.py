@@ -945,6 +945,17 @@ def test_g1_state_is_persisted_without_interactive_exports(tmp_path):
             "G1_PRODUCT_ROOT=$PRODUCT_ROOT",
             "G1_STATE_DIR=$PRODUCT_ROOT/deployment",
             "G1_STATE_FILE=$G1_STATE_DIR/state.env",
+            # This fixture runs as the CI user; production Host execution is
+            # still root-only. Exercise persistence/mode semantics without
+            # requiring the runner to chown a temporary directory to root.
+            "install() {",
+            "    local -a args=()",
+            "    while (($#)); do",
+            '        case "$1" in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac',
+            "    done",
+            '    command install "${args[@]}"',
+            "}",
+            "chown() { :; }",
             *functions,
             "g1_state_start release-staged oldhead oldtree instance-1",
             "g1_state_update candidate_head newhead",
