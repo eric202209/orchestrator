@@ -740,6 +740,50 @@ def test_g1_product_owner_uses_normal_stack_and_preserves_disposable_owner():
     assert "NO_BROKER_PURGE_NO_REPLAY" in product
 
 
+def test_g1_product_owner_can_attach_only_the_protected_worker_to_normal_control_plane():
+    script = (REPO / "scripts/maintenance/p43_c2_live_run.sh").read_text()
+    product = script.split(
+        "# ---------------------------------------------------------------- G1 Topology C protected product",
+        1,
+    )[1]
+    for contract in (
+        "PRODUCT_CONTROL_PLANE",
+        "product_existing_control_plane",
+        "PRODUCT_NORMAL_CONTAINER",
+        "PRODUCT_NORMAL_REPO_ROOT",
+        "product_validate_normal_control_plane",
+        "product_broker_readiness",
+        "product_launch_worker",
+    ):
+        assert contract in product
+    prepare = product.split("cmd_product_prepare()", 1)[1].split(
+        "cmd_product_rollback()", 1
+    )[0]
+    assert "product_existing_control_plane" in prepare
+    assert "product_launch_worker" in prepare
+    assert 'docker network create --internal "$PRODUCT_NETWORK"' in prepare
+    assert "normal API, Dashboard, Redis and Beat remain operator-owned" in prepare
+
+
+def test_g1_protected_worker_template_keeps_all_execution_repair_roles_structured():
+    lines = (
+        (REPO / "config/worker-protected-product.env.example").read_text().splitlines()
+    )
+    env = dict(
+        line.split("=", 1) for line in lines if line and not line.startswith("#")
+    )
+    assert env["PLANNING_PROVIDER"] == "direct_openai_compatible"
+    for name in (
+        "AGENT_BACKEND",
+        "PLANNING_BACKEND",
+        "EXECUTION_BACKEND",
+        "DEBUG_REPAIR_BACKEND",
+        "REPAIR_BACKEND",
+        "COMPLETION_REPAIR_BACKEND",
+    ):
+        assert env[name] == "openai_chat_completions"
+
+
 # --- 6. SQLite writer lock through the real execution loop -----------------
 
 

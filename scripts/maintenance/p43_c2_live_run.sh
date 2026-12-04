@@ -1681,6 +1681,7 @@ model_window_finish() {
 # controls. API, Beat, and Worker use the same configured SQLite authority and
 # Redis queue; only the Worker receives the C2 socket/key.
 PRODUCT_ROOT=${P43_G1_PRODUCT_ROOT:-}
+PRODUCT_CONTROL_PLANE=${P43_G1_PRODUCT_CONTROL_PLANE:-topology-c}
 PRODUCT_RELEASE=${P43_G1_PRODUCT_RELEASE:-}
 PRODUCT_DB_DIR=${P43_G1_PRODUCT_DB_DIR:-}
 PRODUCT_WORKSPACE_ROOT=${P43_G1_PRODUCT_WORKSPACE_ROOT:-}
@@ -1699,6 +1700,8 @@ PRODUCT_BROKER_URL=${P43_G1_PRODUCT_BROKER_URL:-}
 PRODUCT_RESULT_BACKEND=${P43_G1_PRODUCT_RESULT_BACKEND:-}
 PRODUCT_NETWORK=${P43_G1_PRODUCT_NETWORK:-orchestrator-g1-product-net}
 PRODUCT_PROVIDER_NETWORK=${P43_G1_PRODUCT_PROVIDER_NETWORK:-}
+PRODUCT_NORMAL_CONTAINER=${P43_G1_PRODUCT_NORMAL_CONTAINER:-}
+PRODUCT_NORMAL_REPO_ROOT=${P43_G1_PRODUCT_NORMAL_REPO_ROOT:-}
 PRODUCT_REDIS_IMAGE=${P43_G1_PRODUCT_REDIS_IMAGE:-}
 PRODUCT_HOST_PORT=${P43_G1_PRODUCT_HOST_PORT:-8080}
 PRODUCT_INSTANCE_ID=${P43_G1_PRODUCT_INSTANCE_ID:-g1-product-$(date -u +%Y%m%d%H%M%S)-$$}
@@ -1709,18 +1712,28 @@ PRODUCT_WORKER=orchestrator-g1-product-worker
 PRODUCT_IMAGE=orchestrator-worker:g1-product
 PRODUCT_NODE=orchestrator-worker-g1-product@$PRODUCT_INSTANCE_ID
 
+product_existing_control_plane() {
+    [[ $PRODUCT_CONTROL_PLANE == normal ]]
+}
+
 product_required() {
     local name value
-    for name in \
+    local -a required_names=(
         P43_G1_PRODUCT_ROOT P43_G1_PRODUCT_RELEASE P43_G1_PRODUCT_DB_DIR \
         P43_G1_PRODUCT_WORKSPACE_ROOT P43_G1_PRODUCT_RUNTIME_ROOT \
         P43_G1_PRODUCT_CHECKPOINT_DIR P43_G1_PRODUCT_IDENTITY_ROOT \
         P43_G1_PRODUCT_PIN_PATH P43_G1_PRODUCT_PIN_PROTECTED_ROOT \
-        P43_G1_PRODUCT_API_ENV_FILE P43_G1_PRODUCT_WORKER_ENV_FILE \
+        P43_G1_PRODUCT_WORKER_ENV_FILE \
         P43_G1_PRODUCT_CANDIDATE P43_G1_PRODUCT_TREE P43_G1_PRODUCT_OPERATOR \
         P43_G1_PRODUCT_QUEUE P43_G1_PRODUCT_BROKER_URL \
-        P43_G1_PRODUCT_RESULT_BACKEND P43_G1_PRODUCT_PROVIDER_NETWORK \
-        P43_G1_PRODUCT_REDIS_IMAGE; do
+        P43_G1_PRODUCT_RESULT_BACKEND P43_G1_PRODUCT_PROVIDER_NETWORK
+    )
+    if product_existing_control_plane; then
+        required_names+=(P43_G1_PRODUCT_NORMAL_CONTAINER P43_G1_PRODUCT_NORMAL_REPO_ROOT)
+    else
+        required_names+=(P43_G1_PRODUCT_API_ENV_FILE P43_G1_PRODUCT_REDIS_IMAGE)
+    fi
+    for name in "${required_names[@]}"; do
         value=${!name:-}
         [[ -n $value ]] || refuse "$name is required for Topology C"
     done
@@ -1735,6 +1748,12 @@ product_path_inputs() {
         [[ $value == /* && $value != / ]] || refuse "$name must be an absolute non-root path"
         [[ $value != *$'\n'* && $value != *$'\r'* ]] || refuse "$name contains a newline"
     done
+    if product_existing_control_plane; then
+        [[ $PRODUCT_NORMAL_CONTAINER =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] ||
+            refuse "P43_G1_PRODUCT_NORMAL_CONTAINER contains unsafe characters"
+        [[ $PRODUCT_NORMAL_REPO_ROOT == /* && $PRODUCT_NORMAL_REPO_ROOT != / ]] ||
+            refuse "P43_G1_PRODUCT_NORMAL_REPO_ROOT must be an absolute non-root path"
+    fi
 }
 
 product_redis_url_check() {
@@ -1747,6 +1766,130 @@ product_redis_url_check() {
         [[ $host == "$PRODUCT_REDIS" ]] ||
             refuse "$name must target the configured product Redis service $PRODUCT_REDIS"
     done
+}
+
+product_shared_redis_url_check() {
+    /usr/bin/python3 -I - "$PRODUCT_BROKER_URL" "$PRODUCT_RESULT_BACKEND" <<'PY'
+from urllib.parse import urlsplit
+import sys
+
+broker, result = (urlsplit(value) for value in sys.argv[1:])
+for label, parsed in (("broker", broker), ("result backend", result)):
+    if parsed.scheme not in {"redis", "rediss"} or not parsed.hostname:
+        raise SystemExit(f"{label} must be a redis:// or rediss:// URL")
+    if parsed.port is None or parsed.port < 1 or parsed.port > 65535:
+        raise SystemExit(f"{label} must include a valid TCP port")
+    if parsed.path not in {"/0", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9"}:
+        raise SystemExit(f"{label} must use one explicit Redis database 0-9")
+    if parsed.hostname.lower() in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+        raise SystemExit(f"{label} cannot use a loopback or wildcard host for a separate Worker")
+if broker.hostname.lower() != result.hostname.lower() or broker.port != result.port:
+    raise SystemExit("broker and result backend must target the same reachable Redis service")
+PY
+}
+
+product_validate_structured_worker_env() {
+    /usr/bin/python3 -I - "$PRODUCT_WORKER_ENV_FILE" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+values = {}
+for raw in path.read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    if "=" not in line:
+        raise SystemExit("protected Worker env contains a malformed declaration")
+    key, value = line.split("=", 1)
+    if key in values:
+        raise SystemExit(f"protected Worker env repeats {key}")
+    values[key] = value
+
+for key in (
+    "AGENT_BACKEND",
+    "PLANNING_BACKEND",
+    "EXECUTION_BACKEND",
+    "DEBUG_REPAIR_BACKEND",
+    "REPAIR_BACKEND",
+    "COMPLETION_REPAIR_BACKEND",
+):
+    if values.get(key) != "openai_chat_completions":
+        raise SystemExit(f"{key} must be openai_chat_completions for protected G1 delivery")
+if values.get("PLANNING_PROVIDER") != "direct_openai_compatible":
+    raise SystemExit("PLANNING_PROVIDER must be direct_openai_compatible")
+for key in (
+    "PLANNING_DIRECT_BASE_URL",
+    "PLANNING_DIRECT_MODEL",
+    "PLANNING_REPAIR_BASE_URL",
+    "PLANNING_REPAIR_MODEL",
+    "DEBUG_REPAIR_BASE_URL",
+    "DEBUG_REPAIR_MODEL",
+    "COMPLETION_REPAIR_MODEL",
+    "EXECUTION_MODEL",
+    "OPENAI_CHAT_COMPLETIONS_BASE_URL",
+    "OPENAI_CHAT_COMPLETIONS_MODEL",
+):
+    value = values.get(key, "")
+    if not value or "<" in value or "@MODEL@" in value:
+        raise SystemExit(f"protected Worker structured provider setting is unresolved: {key}")
+PY
+}
+
+product_normal_env_value() {
+    local name="$1"
+    docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
+        'pid=$(cat "$1") || exit 1; tr "\\0" "\\n" < "/proc/$pid/environ" | awk -F= -v key="$2" '\''$1 == key { print substr($0, length(key) + 2); exit }'\''' \
+        /bin/sh "$PRODUCT_NORMAL_REPO_ROOT/run/backend.pid" "$name"
+}
+
+product_normal_service_status() {
+    docker exec "$PRODUCT_NORMAL_CONTAINER" \
+        "$PRODUCT_NORMAL_REPO_ROOT/venv/bin/python3" \
+        "$PRODUCT_NORMAL_REPO_ROOT/scripts/maintenance/project_process.py" status \
+        --root "$PRODUCT_NORMAL_REPO_ROOT" \
+        --state-root "$PRODUCT_NORMAL_REPO_ROOT/run" \
+        --service "$1" >/dev/null 2>&1
+}
+
+product_validate_normal_control_plane() {
+    local normal_id network_members status
+    [[ $(docker inspect -f '{{.State.Running}}' "$PRODUCT_NORMAL_CONTAINER" 2>/dev/null) == true ]] ||
+        refuse "normal control-plane container is not running"
+    [[ $(docker exec "$PRODUCT_NORMAL_CONTAINER" test -d "$PRODUCT_NORMAL_REPO_ROOT"; echo $?) == 0 ]] ||
+        refuse "normal control-plane repository root is unavailable"
+    normal_id=$(docker inspect -f '{{.Id}}' "$PRODUCT_NORMAL_CONTAINER") ||
+        refuse "normal control-plane container identity is unavailable"
+    network_members=$(docker network inspect "$PRODUCT_NETWORK" --format '{{json .Containers}}' 2>/dev/null) ||
+        refuse "existing normal control-plane network is unavailable"
+    [[ $network_members == *"$normal_id"* ]] ||
+        refuse "normal control-plane container is not attached to P43_G1_PRODUCT_NETWORK"
+
+    product_shared_redis_url_check
+    local expected_database="sqlite:///$PRODUCT_DB_DIR/orchestrator.db"
+    [[ $(product_normal_env_value DATABASE_URL) == "$expected_database" ]] ||
+        refuse "normal API database does not match the protected Worker database"
+    [[ $(product_normal_env_value WORKSPACE_ROOT) == "$PRODUCT_WORKSPACE_ROOT" ]] ||
+        refuse "normal API workspace does not match the protected Worker workspace"
+    [[ $(product_normal_env_value RUNTIME_ROOT) == "$PRODUCT_RUNTIME_ROOT" ]] ||
+        refuse "normal API runtime does not match the protected Worker runtime"
+    [[ $(product_normal_env_value CELERY_QUEUE_NAME) == "$PRODUCT_QUEUE" ]] ||
+        refuse "normal control plane queue does not match the protected Worker queue"
+    [[ $(product_normal_env_value CELERY_BROKER_URL) == "$PRODUCT_BROKER_URL" ]] ||
+        refuse "normal control plane broker does not match the protected Worker broker"
+    [[ $(product_normal_env_value CELERY_RESULT_BACKEND) == "$PRODUCT_RESULT_BACKEND" ]] ||
+        refuse "normal control plane result backend does not match the protected Worker backend"
+
+    for status in backend beat; do
+        product_normal_service_status "$status" ||
+            refuse "normal $status must remain running during protected Worker use"
+    done
+    if product_normal_service_status worker; then
+        refuse "ordinary normal Worker is still consuming the protected queue"
+    else
+        status=$?
+        [[ $status -eq 1 ]] || refuse "ordinary normal Worker status could not be verified"
+    fi
 }
 
 product_validate_authority() {
@@ -1763,11 +1906,18 @@ product_validate_authority() {
     [[ -f $PRODUCT_RELEASE/.orchestrator-release-identity.json && -f $PRODUCT_RELEASE/release-manifest.json ]] ||
         refuse "protected release identity metadata is missing"
     [[ ! -e $PRODUCT_RELEASE/.env ]] || refuse "protected release contains a project .env"
-    [[ -f $PRODUCT_API_ENV_FILE && ! -L $PRODUCT_API_ENV_FILE ]] || refuse "API env file is unavailable or a symlink"
+    if ! product_existing_control_plane; then
+        [[ -f $PRODUCT_API_ENV_FILE && ! -L $PRODUCT_API_ENV_FILE ]] || refuse "API env file is unavailable or a symlink"
+        [[ $(stat -c '%u:%a' "$PRODUCT_API_ENV_FILE") == 0:600 ]] || refuse "API env file must be root-owned mode 600"
+    fi
     [[ -f $PRODUCT_WORKER_ENV_FILE && ! -L $PRODUCT_WORKER_ENV_FILE ]] || refuse "Worker env file is unavailable or a symlink"
-    [[ $(stat -c '%u:%a' "$PRODUCT_API_ENV_FILE") == 0:600 ]] || refuse "API env file must be root-owned mode 600"
     [[ $(stat -c '%u:%a' "$PRODUCT_WORKER_ENV_FILE") == 0:600 ]] || refuse "Worker env file must be root-owned mode 600"
-    product_redis_url_check
+    product_validate_structured_worker_env
+    if product_existing_control_plane; then
+        product_validate_normal_control_plane
+    else
+        product_redis_url_check
+    fi
     /usr/bin/python3 -I - "$PRODUCT_ROOT" "$PRODUCT_RELEASE" "$PRODUCT_DB_DIR" "$PRODUCT_WORKSPACE_ROOT" \
         "$PRODUCT_RUNTIME_ROOT" "$PRODUCT_CHECKPOINT_DIR" "$PRODUCT_IDENTITY_ROOT" \
         "$PRODUCT_PIN_PATH" "$PRODUCT_PIN_PROTECTED_ROOT" <<'PY'
@@ -1839,12 +1989,17 @@ cmd_product_check() {
                 refuse "a protected product container already exists: $name" ;;
         esac
     done <<<"$existing"
-    docker network inspect "$PRODUCT_NETWORK" >/dev/null 2>&1 &&
-        refuse "protected product network already exists; inspect or rollback it first"
+    if product_existing_control_plane; then
+        docker network inspect "$PRODUCT_NETWORK" >/dev/null 2>&1 ||
+            refuse "configured normal control-plane network is unavailable"
+    else
+        docker network inspect "$PRODUCT_NETWORK" >/dev/null 2>&1 &&
+            refuse "protected product network already exists; inspect or rollback it first"
+        docker image inspect "$PRODUCT_REDIS_IMAGE" >/dev/null 2>&1 ||
+            refuse "configured product Redis image is not present locally"
+    fi
     docker network inspect "$PRODUCT_PROVIDER_NETWORK" >/dev/null 2>&1 ||
         refuse "configured provider network is unavailable"
-    docker image inspect "$PRODUCT_REDIS_IMAGE" >/dev/null 2>&1 ||
-        refuse "configured product Redis image is not present locally"
     systemctl is-active --quiet "$C2_SERVICE" && refuse "$C2_SERVICE is already active; product prepare owns its lifecycle"
     "$HOST_SCRIPT" c2-preflight
     product_state_report
@@ -1908,10 +2063,73 @@ pin['approval'] = {
     'approved_at': stamp(now),
     'expires_at': stamp(now + dt.timedelta(hours=4)),
 }
+
 print(json.dumps(pin, sort_keys=True))
 PY
     chown root:root "$PRODUCT_PIN_PATH"
     chmod 0444 "$PRODUCT_PIN_PATH"
+}
+
+product_broker_readiness() {
+    docker run --rm --pull=never --network "$PRODUCT_NETWORK" \
+        --user "$WORKER_UID:$WORKER_UID" --read-only --cap-drop=ALL \
+        --security-opt=no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,size=16m \
+        --env-file "$PRODUCT_WORKER_ENV_FILE" \
+        -e "CELERY_BROKER_URL=$PRODUCT_BROKER_URL" \
+        -e "CELERY_RESULT_BACKEND=$PRODUCT_RESULT_BACKEND" \
+        --entrypoint python3 "$PRODUCT_IMAGE" - <<'PY'
+import os
+import redis
+
+for name in ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND"):
+    redis.Redis.from_url(
+        os.environ[name], socket_connect_timeout=2, socket_timeout=2
+    ).ping()
+print("PRODUCT_REDIS=READY")
+PY
+}
+
+product_start_c2() {
+    "$HOST_SCRIPT" c2-install --operator-approved
+    systemctl start "$C2_SERVICE"
+    for _ in $(seq 1 50); do [[ -S "$C2_RUN/launcher.sock" ]] && break; sleep 0.2; done
+    [[ -S "$C2_RUN/launcher.sock" ]] || refuse "protected C2 Launcher socket did not appear"
+    PRODUCT_C2_GID=$(getent group p43-sandbox-c2 | cut -d: -f3)
+    [[ -n $PRODUCT_C2_GID ]] || refuse "protected C2 Worker group is unavailable"
+}
+
+product_launch_worker() {
+    local c2gid="$1"
+    local -a common
+    mapfile -t common < <(product_common_mounts)
+    docker run -d --pull=never --name "$PRODUCT_WORKER" --network "$PRODUCT_NETWORK" \
+        --user "$WORKER_UID:$WORKER_UID" --group-add "$c2gid" \
+        --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --tmpfs /tmp:rw,nosuid,nodev,size=64m --pids-limit=256 --memory=1g --cpus=1 \
+        --env-file "$PRODUCT_WORKER_ENV_FILE" -e WORKER_ALLOW_PROTECTED_START=1 \
+        -e WORKER_ENV_FILE=/etc/orchestrator-worker/worker.env \
+        -e WORKER_ENVIRONMENT=protected-product -e WORKER_ISOLATION_MODE=protected-product \
+        -e WORKER_BROKER_NAMESPACE=orchestrator-g1-product \
+        -e WORKER_BRIDGE_MODE=c2b-sandbox \
+        -e C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION=topology-c-v1 \
+        -e EXECUTION_ENABLED=true -e CONTROLLED_WORKER_IDENTITY_REQUIRED=true \
+        -e WORKER_IDENTITY_SOURCE=container-start \
+        -e WORKER_INSTANCE_ID="$PRODUCT_INSTANCE_ID" \
+        -e WORKER_QUEUE_NAME="$PRODUCT_QUEUE" -e CELERY_QUEUE_NAME="$PRODUCT_QUEUE" \
+        -e CELERY_BROKER_URL="$PRODUCT_BROKER_URL" -e CELERY_RESULT_BACKEND="$PRODUCT_RESULT_BACKEND" \
+        -e DATABASE_URL="sqlite:///$PRODUCT_DB_DIR/orchestrator.db" \
+        -e WORKER_SOURCE_ROOT="$PRODUCT_RELEASE" -e WORKER_APP_ROOT="$PRODUCT_RELEASE" \
+        -e WORKER_DATABASE_DIR="$PRODUCT_DB_DIR" -e WORKER_RUNTIME_ROOT="$PRODUCT_RUNTIME_ROOT" \
+        -e WORKER_CHECKPOINT_DIR="$PRODUCT_CHECKPOINT_DIR" -e WORKER_IDENTITY_ROOT="$PRODUCT_IDENTITY_ROOT" \
+        -e WORKSPACE_ROOT="$PRODUCT_WORKSPACE_ROOT" -e RUNTIME_ROOT="$PRODUCT_RUNTIME_ROOT" \
+        -e CHECKPOINT_DIR="$PRODUCT_CHECKPOINT_DIR" -e WORKER_CANDIDATE_PIN_PATH="$PRODUCT_PIN_PATH" \
+        -e WORKER_CANDIDATE_PIN_PROTECTED_ROOT="$PRODUCT_PIN_PROTECTED_ROOT" \
+        -e CONTROLLED_WORKER_NODE_IDENTITY=orchestrator-worker-g1-product \
+        -v "$PRODUCT_WORKER_ENV_FILE:/etc/orchestrator-worker/worker.env:ro" \
+        "${common[@]}" -v "$C2_RUN:$C2_RUN:ro" \
+        -v "$C2_WORKER_KEY:/run/secrets/p43-sandbox-bridge-c2.key:ro" \
+        -w "$PRODUCT_RELEASE" "$PRODUCT_IMAGE" >/dev/null
+    docker network connect "$PRODUCT_PROVIDER_NETWORK" "$PRODUCT_WORKER"
 }
 
 product_api_env_args() {
@@ -1951,18 +2169,24 @@ cmd_product_prepare() {
     need_approval "${1:-}"
     product_validate_authority
     cmd_product_check
-    install -d -o root -g root -m 0700 "$PRODUCT_ROOT" "$PRODUCT_ROOT/redis" "$(dirname "$PRODUCT_PIN_PATH")"
+    install -d -o root -g root -m 0700 "$PRODUCT_ROOT" "$(dirname "$PRODUCT_PIN_PATH")"
+    product_existing_control_plane || install -d -o root -g root -m 0700 "$PRODUCT_ROOT/redis"
     install -d -o "$WORKER_UID" -g "$WORKER_UID" -m 0700 "$PRODUCT_IDENTITY_ROOT"
     touch "$PRODUCT_PIN_PATH"
     chown root:root "$PRODUCT_PIN_PATH"
     chmod 0444 "$PRODUCT_PIN_PATH"
     product_build_pin
-    "$HOST_SCRIPT" c2-install --operator-approved
-    systemctl start "$C2_SERVICE"
-    for _ in $(seq 1 50); do [[ -S "$C2_RUN/launcher.sock" ]] && break; sleep 0.2; done
-    [[ -S "$C2_RUN/launcher.sock" ]] || refuse "protected C2 Launcher socket did not appear"
-    local c2gid
-    c2gid=$(getent group p43-sandbox-c2 | cut -d: -f3)
+    product_start_c2
+    local c2gid="$PRODUCT_C2_GID"
+    if product_existing_control_plane; then
+        product_broker_readiness
+        product_launch_worker "$c2gid"
+        wait_for_worker_identity "$PRODUCT_WORKER" "$PRODUCT_ROOT/worker-startup.log" 60
+        printf 'G1_PRODUCT_PREPARED=1 control_plane=normal worker=%s queue=%s db=%s\n' \
+            "$PRODUCT_WORKER" "$PRODUCT_QUEUE" "$PRODUCT_DB_DIR/orchestrator.db"
+        info "normal API, Dashboard, Redis and Beat remain operator-owned; only the ordinary Worker was replaced by the protected Worker"
+        return 0
+    fi
     docker network create --internal "$PRODUCT_NETWORK" >/dev/null
     docker run -d --pull=never --name "$PRODUCT_REDIS" --network "$PRODUCT_NETWORK" \
         --user "$REDIS_UID:$REDIS_UID" --read-only --cap-drop=ALL \
@@ -1983,28 +2207,8 @@ cmd_product_prepare() {
         --security-opt=no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,size=64m \
         -w "$PRODUCT_RELEASE" "${api_env[@]}" "${common[@]}" \
         --entrypoint python3 "$PRODUCT_IMAGE" -m celery -A app.celery_app beat --loglevel=INFO >/dev/null
-    docker run -d --name "$PRODUCT_WORKER" --network "$PRODUCT_NETWORK" \
-        --user "$WORKER_UID:$WORKER_UID" --group-add "$c2gid" \
-        --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
-        --tmpfs /tmp:rw,nosuid,nodev,size=64m --pids-limit=256 --memory=1g --cpus=1 \
-        --env-file "$PRODUCT_WORKER_ENV_FILE" -e WORKER_ALLOW_PROTECTED_START=1 \
-        -e WORKER_ENV_FILE=/etc/orchestrator-worker/worker.env \
-        -e WORKER_INSTANCE_ID="$PRODUCT_INSTANCE_ID" \
-        -e WORKER_QUEUE_NAME="$PRODUCT_QUEUE" -e CELERY_QUEUE_NAME="$PRODUCT_QUEUE" \
-        -e CELERY_BROKER_URL="$PRODUCT_BROKER_URL" -e CELERY_RESULT_BACKEND="$PRODUCT_RESULT_BACKEND" \
-        -e DATABASE_URL="sqlite:///$PRODUCT_DB_DIR/orchestrator.db" \
-        -e WORKER_SOURCE_ROOT="$PRODUCT_RELEASE" -e WORKER_APP_ROOT="$PRODUCT_RELEASE" \
-        -e WORKER_DATABASE_DIR="$PRODUCT_DB_DIR" -e WORKER_RUNTIME_ROOT="$PRODUCT_RUNTIME_ROOT" \
-        -e WORKER_CHECKPOINT_DIR="$PRODUCT_CHECKPOINT_DIR" -e WORKER_IDENTITY_ROOT="$PRODUCT_IDENTITY_ROOT" \
-        -e WORKSPACE_ROOT="$PRODUCT_WORKSPACE_ROOT" -e RUNTIME_ROOT="$PRODUCT_RUNTIME_ROOT" \
-        -e CHECKPOINT_DIR="$PRODUCT_CHECKPOINT_DIR" -e WORKER_CANDIDATE_PIN_PATH="$PRODUCT_PIN_PATH" \
-        -e WORKER_CANDIDATE_PIN_PROTECTED_ROOT="$PRODUCT_PIN_PROTECTED_ROOT" \
-        -e CONTROLLED_WORKER_NODE_IDENTITY=orchestrator-worker-g1-product \
-        -v "$PRODUCT_WORKER_ENV_FILE:/etc/orchestrator-worker/worker.env:ro" \
-        "${common[@]}" -v "$C2_RUN:$C2_RUN:ro" \
-        -v "$C2_WORKER_KEY:/run/secrets/p43-sandbox-bridge-c2.key:ro" \
-        -w "$PRODUCT_RELEASE" "$PRODUCT_IMAGE" >/dev/null
-    docker network connect "$PRODUCT_PROVIDER_NETWORK" "$PRODUCT_WORKER"
+    product_launch_worker "$c2gid"
+    wait_for_worker_identity "$PRODUCT_WORKER" "$PRODUCT_ROOT/worker-startup.log" 60
     printf 'G1_PRODUCT_PREPARED=1 api=%s beat=%s worker=%s queue=%s db=%s\n' \
         "$PRODUCT_API" "$PRODUCT_BEAT" "$PRODUCT_WORKER" "$PRODUCT_QUEUE" "$PRODUCT_DB_DIR/orchestrator.db"
     info "Dashboard/API is the normal product endpoint on http://127.0.0.1:$PRODUCT_HOST_PORT; no broker purge or historical replay was performed"
@@ -2013,13 +2217,18 @@ cmd_product_prepare() {
 cmd_product_rollback() {
     need_approval "${1:-}"
     product_required
-    for name in "$PRODUCT_WORKER" "$PRODUCT_BEAT" "$PRODUCT_API" "$PRODUCT_REDIS"; do
-        docker rm -f "$name" >/dev/null 2>&1 || true
-    done
-    docker network rm "$PRODUCT_NETWORK" >/dev/null 2>&1 || true
+    if product_existing_control_plane; then
+        docker rm -f "$PRODUCT_WORKER" >/dev/null 2>&1 || true
+    else
+        for name in "$PRODUCT_WORKER" "$PRODUCT_BEAT" "$PRODUCT_API" "$PRODUCT_REDIS"; do
+            docker rm -f "$name" >/dev/null 2>&1 || true
+        done
+        docker network rm "$PRODUCT_NETWORK" >/dev/null 2>&1 || true
+    fi
     systemctl stop "$C2_SERVICE" >/dev/null 2>&1 || true
     "$HOST_SCRIPT" c2-rollback --operator-approved
-    printf 'G1_PRODUCT_ROLLBACK=STOPPED state_preserved=%s\n' "$PRODUCT_ROOT"
+    printf 'G1_PRODUCT_ROLLBACK=STOPPED control_plane=%s state_preserved=%s\n' \
+        "$PRODUCT_CONTROL_PLANE" "$PRODUCT_ROOT"
 }
 
 # Before any submission no completion can be admitted (window unarmed); keep
