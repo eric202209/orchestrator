@@ -2183,7 +2183,7 @@ SH
 }
 
 g1_redis_handoff() {
-    local redis_password="$REDIS_PASSWORD" unauth_result
+    local redis_password="$REDIS_PASSWORD" unauth_result redis_probe
     docker network inspect "$PRODUCT_NETWORK" >/dev/null 2>&1 && return 1
     g1_route_check || return 1
     docker network create --internal --subnet "$G1_PRODUCT_SUBNET" "$PRODUCT_NETWORK" >/dev/null || return 1
@@ -2244,7 +2244,16 @@ finally:
   if os.path.exists(temporary): os.unlink(temporary)
 ' "$PRODUCT_NORMAL_REDIS_CONFIG_FILE" || return 1
     docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start || return 1
-    g1_auth_redis ping | grep -qx PONG || return 1
+    for _ in $(seq 1 30); do
+        if redis_probe=$(g1_auth_redis ping 2>&1) && [[ "$redis_probe" == PONG ]]; then
+            break
+        fi
+        [[ $_ -lt 30 ]] || {
+            printf '%s\n' "$redis_probe" >&2
+            return 1
+        }
+        sleep 1
+    done
     unauth_result="$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h "$G1_NORMAL_REDIS_IP" -p 6379 --raw ping 2>&1 || true)"
     case "$unauth_result" in *NOAUTH*|*WRONGPASS*) ;; *) return 1 ;; esac
     docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/start.sh" || return 1

@@ -1009,6 +1009,20 @@ def test_g1_preflight_has_no_mutating_host_operations():
         assert forbidden not in preflight
 
 
+def test_g1_redis_handoff_waits_for_authenticated_redis_readiness():
+    script = (REPO / "scripts/maintenance/p43_c2_live_run.sh").read_text()
+    handoff = re.search(
+        r"(?ms)^g1_redis_handoff\(\) \{.*?^\}\n\ng1_write_worker_env",
+        script,
+    )
+    assert handoff is not None
+    body = handoff.group(0)
+    assert "for _ in $(seq 1 30)" in body
+    assert "g1_auth_redis ping 2>&1" in body
+    assert '[[ "$redis_probe" == PONG ]]' in body
+    assert "sleep 1" in body
+
+
 # --- 6. SQLite writer lock through the real execution loop -----------------
 
 
