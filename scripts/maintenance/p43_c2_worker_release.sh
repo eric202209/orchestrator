@@ -20,6 +20,11 @@ refuse() {
     exit 78
 }
 
+g1_require_host_root() {
+    [[ $EUID -eq 0 && ! -e /.dockerenv && ! -e /run/.containerenv ]] ||
+        refuse "G1 entry point requires Host root outside a container"
+}
+
 git_safe() {
     [[ "${1:-}" == -C && -n "${2:-}" ]] || refuse "internal Git invocation is not scoped"
     local repo=$2
@@ -30,12 +35,88 @@ git_safe() {
         -c core.attributesFile=/dev/null -c "safe.directory=$repo" "$@"
 }
 
+g1_validate_entry_args() {
+    local candidate="$1" tree="$2" requested_repo="$3"
+    [[ "$candidate" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ && "$requested_repo" == /* ]] ||
+        refuse "G1 entry point requires full candidate/tree ids and an absolute Host checkout"
+    local resolved_repo
+    resolved_repo=$(git_safe -C "$requested_repo" rev-parse --show-toplevel)
+    [[ "$resolved_repo" == "$requested_repo" ]] || refuse "Host checkout did not resolve exactly"
+    [[ "$(git_safe -C "$requested_repo" rev-parse HEAD)" == "$candidate" ]] ||
+        refuse "Host checkout HEAD does not match candidate"
+    [[ "$(git_safe -C "$requested_repo" rev-parse "$candidate^{tree}")" == "$tree" ]] ||
+        refuse "Host checkout tree does not match candidate"
+    [[ -z "$(git_safe -C "$requested_repo" status --porcelain)" ]] || refuse "Host checkout is dirty"
+}
+
+g1_run_reviewed_live() {
+    local candidate="$1" requested_repo="$2"
+    shift 2
+    git_safe -C "$requested_repo" show "$candidate:scripts/maintenance/p43_c2_live_run.sh" |
+        /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root \
+        P43_C2_RUNNER_REPO="$requested_repo" /bin/bash -s -- "$@"
+}
+
+g1_entrypoint() {
+    local command="$1" candidate="$2" tree="$3" requested_repo="$4" approval="${5:-}"
+    g1_validate_entry_args "$candidate" "$tree" "$requested_repo"
+    g1_require_host_root
+    case "$command" in
+        g1-preflight)
+            g1_run_reviewed_live "$candidate" "$requested_repo" g1-preflight "$candidate" "$tree" "$requested_repo"
+            ;;
+        g1-deploy)
+            [[ "$approval" == --operator-approved ]] || refuse "g1-deploy requires --operator-approved"
+            if ! g1_run_reviewed_live "$candidate" "$requested_repo" g1-preflight "$candidate" "$tree" "$requested_repo"; then
+                exit 1
+            fi
+            if ! g1_run_reviewed_live "$candidate" "$requested_repo" g1-stage "$candidate" "$tree" "$requested_repo"; then
+                if ! g1_run_reviewed_live "$candidate" "$requested_repo" g1-rollback --operator-approved; then
+                    echo "G1_DEPLOYMENT=RECOVERY_REQUIRED" >&2
+                fi
+                exit 1
+            fi
+            if ! bash /opt/orchestrator-releases/c2-c3b/scripts/maintenance/p43_c2_live_run.sh \
+                g1-deploy-protected --operator-approved; then
+                if ! bash /opt/orchestrator-releases/c2-c3b/scripts/maintenance/p43_c2_live_run.sh \
+                    g1-rollback --operator-approved; then
+                    echo "G1_DEPLOYMENT=RECOVERY_REQUIRED" >&2
+                fi
+                exit 1
+            fi
+            ;;
+        g1-status)
+            g1_run_reviewed_live "$candidate" "$requested_repo" g1-status
+            ;;
+        g1-rollback)
+            [[ "$approval" == --operator-approved ]] || refuse "g1-rollback requires --operator-approved"
+            g1_run_reviewed_live "$candidate" "$requested_repo" g1-rollback --operator-approved
+            ;;
+        *)
+            refuse "unknown G1 entry command: $command"
+            ;;
+    esac
+}
+
+case "${1:-}" in
+    g1-preflight|g1-status)
+        [[ $# -eq 4 ]] || refuse "usage: $0 {$1} <candidate> <tree> <host-repo>"
+        g1_entrypoint "$1" "$2" "$3" "$4"
+        exit 0
+        ;;
+    g1-deploy|g1-rollback)
+        [[ $# -eq 5 ]] || refuse "usage: $0 {$1} <candidate> <tree> <host-repo> --operator-approved"
+        g1_entrypoint "$1" "$2" "$3" "$4" "$5"
+        exit 0
+        ;;
+esac
+
 if [[ $# -eq 3 && $1 == stage ]]; then
     host_stage=0
     # Resolve the checkout from the script location before invoking Git. The
     # previous subdirectory-scoped rev-parse supplied that subdirectory as
     # safe.directory, while Git validates the repository root instead.
-    repo=$(cd "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+    repo=${P43_C2_RUNNER_REPO:-$(cd "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)}
     [[ -d "$repo/.git" || -L "$repo/.git" ]] || refuse "repository root is unavailable"
 elif [[ $# -eq 5 && $1 == stage-host ]]; then
     host_stage=1
@@ -60,8 +141,12 @@ if (( host_stage )); then
         refuse "repository tree does not match independently supplied candidate tree"
     [[ -z "$(git_safe -C "$repo" status --porcelain)" ]] ||
         refuse "repository working tree is not clean"
-    git_safe -C "$repo" show "$commit:scripts/maintenance/p43_c2_worker_release.sh" |
-        /usr/bin/cmp -s - "${BASH_SOURCE[0]}" || refuse "stager is not the committed candidate version"
+    # G1 supplies this only while piping this exact candidate object into Bash;
+    # direct stage-host execution remains bound to its on-disk source copy.
+    if [[ "${P43_C2_REVIEWED_STREAM:-}" != 1 ]]; then
+        git_safe -C "$repo" show "$commit:scripts/maintenance/p43_c2_worker_release.sh" |
+            /usr/bin/cmp -s - "${BASH_SOURCE[0]}" || refuse "stager is not the committed candidate version"
+    fi
 fi
 tree=$(git_safe -C "$repo" rev-parse "$commit^{tree}")
 if (( host_stage )); then out=$4; else out=$3; fi

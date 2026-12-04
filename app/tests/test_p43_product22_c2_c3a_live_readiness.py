@@ -15,6 +15,7 @@ import logging
 import os
 import pwd
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -817,6 +818,184 @@ def test_g1_protected_worker_template_keeps_all_execution_repair_roles_structure
     ):
         assert env[name] == "openai_chat_completions"
     assert env["CELERY_BROKER_PASSWORD"] == "<configured-private-redis-secret>"
+
+
+def _g1_fixture_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    repo = tmp_path / "host-checkout"
+    (repo / "scripts/maintenance").mkdir(parents=True)
+    for source in (
+        REPO / "scripts/maintenance/p43_c2_worker_release.sh",
+        REPO / "scripts/maintenance/p43_c2_live_run.sh",
+    ):
+        target = repo / "scripts/maintenance" / source.name
+        target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "G1 fixture"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "g1-fixture@example.invalid"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "fixture"], check=True)
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    tree = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return repo, head, tree
+
+
+def test_g1_entrypoint_rejects_exact_candidate_tree_mismatch_before_live_control_flow(
+    tmp_path,
+):
+    repo, head, _ = _g1_fixture_repo(tmp_path)
+    result = subprocess.run(
+        [
+            "bash",
+            str(repo / "scripts/maintenance/p43_c2_worker_release.sh"),
+            "g1-preflight",
+            head,
+            "0" * 40,
+            str(repo),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 78
+    assert "Host checkout tree does not match candidate" in result.stderr
+    assert "G1_PREFLIGHT" not in result.stdout
+
+
+def test_g1_entrypoint_rejects_dirty_bootstrap_checkout(tmp_path):
+    repo, head, tree = _g1_fixture_repo(tmp_path)
+    live = repo / "scripts/maintenance/p43_c2_live_run.sh"
+    live.write_text(
+        live.read_text(encoding="utf-8") + "\n# dirty fixture\n", encoding="utf-8"
+    )
+    result = subprocess.run(
+        [
+            "bash",
+            str(repo / "scripts/maintenance/p43_c2_worker_release.sh"),
+            "g1-preflight",
+            head,
+            tree,
+            str(repo),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 78
+    assert "Host checkout is dirty" in result.stderr
+
+
+def test_g1_entrypoint_requires_host_root_after_exact_identity_validation(tmp_path):
+    repo, head, tree = _g1_fixture_repo(tmp_path)
+    result = subprocess.run(
+        [
+            "bash",
+            str(repo / "scripts/maintenance/p43_c2_worker_release.sh"),
+            "g1-status",
+            head,
+            tree,
+            str(repo),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 78
+    assert "Host root outside a container" in result.stderr
+    rollback = subprocess.run(
+        [
+            "bash",
+            str(repo / "scripts/maintenance/p43_c2_worker_release.sh"),
+            "g1-rollback",
+            head,
+            tree,
+            str(repo),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert rollback.returncode == 78
+    assert "--operator-approved" in rollback.stderr
+
+
+def test_g1_state_is_persisted_without_interactive_exports(tmp_path):
+    script = (REPO / "scripts/maintenance/p43_c2_live_run.sh").read_text(
+        encoding="utf-8"
+    )
+    functions = []
+    for name in ("g1_state_get", "g1_state_update", "g1_state_start"):
+        match = re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}", script)
+        assert match is not None
+        functions.append(match.group(0))
+    command = "\n".join(
+        [
+            "set -euo pipefail",
+            f"PRODUCT_ROOT={shlex.quote(str(tmp_path / 'product'))}",
+            "G1_PRODUCT_ROOT=$PRODUCT_ROOT",
+            "G1_STATE_DIR=$PRODUCT_ROOT/deployment",
+            "G1_STATE_FILE=$G1_STATE_DIR/state.env",
+            *functions,
+            "g1_state_start release-staged oldhead oldtree instance-1",
+            "g1_state_update candidate_head newhead",
+            "g1_state_update candidate_tree newtree",
+            'test "$(g1_state_get stage)" = release-staged',
+            'test "$(g1_state_get candidate_head)" = newhead',
+            'test "$(stat -c \'%a\' "$G1_STATE_FILE")" = 600',
+            "g1_state_update stage ready",
+            'test "$(g1_state_get stage)" = ready',
+        ]
+    )
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_g1_bootstrap_executes_exact_reviewed_live_source_and_is_minimal():
+    release = (REPO / "scripts/maintenance/p43_c2_worker_release.sh").read_text()
+    live = (REPO / "scripts/maintenance/p43_c2_live_run.sh").read_text()
+    assert 'show "$candidate:scripts/maintenance/p43_c2_live_run.sh"' in release
+    assert "/usr/bin/env -i PATH=/usr/bin:/bin HOME=/root" in release
+    assert 'P43_C2_RUNNER_REPO="$requested_repo"' in release
+    assert "g1-preflight" in release and "g1-deploy" in release
+    assert "g1-status" in release and "g1-rollback" in release
+    assert "g1-deploy-protected" in live
+    assert "g1_state_update" in live
+    assert "cmd_product_rollback --operator-approved" in live
+    assert "normal_env_uid" in live and "redis_original_mode" in live
+    assert "protected-worker-present" in live
+    assert "g1-stage" in release and "g1-rollback --operator-approved" in release
+    assert "g1-deploy requires --operator-approved" in release
+    assert "g1-rollback requires --operator-approved" in release
+    assert '/bin/bash -s -- "$@"' in release
+    assert "g1_git" in live and "safe.directory=$repo" in live
+    assert "P43_C2_REVIEWED_STREAM=1" in live
+    assert "/bin/bash -s -- stage-host" in live
+    assert "g1_verify_normal_owners" in live
+
+
+def test_g1_preflight_has_no_mutating_host_operations():
+    script = (REPO / "scripts/maintenance/p43_c2_live_run.sh").read_text()
+    match = re.search(r"(?ms)^g1_preflight\(\) \{.*?^\}\n\ng1_stage_candidate", script)
+    assert match is not None
+    preflight = match.group(0)
+    for forbidden in (
+        "docker network create",
+        "docker network connect",
+        "mv --",
+        "install -d",
+        "service redis-server stop",
+    ):
+        assert forbidden not in preflight
 
 
 # --- 6. SQLite writer lock through the real execution loop -----------------

@@ -50,7 +50,11 @@
 # ai-agent, the production database, Redis, or workspace. No automatic retry.
 set -euo pipefail
 
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+if [[ "${1:-}" == g1-* && -n "${P43_C2_RUNNER_REPO:-}" ]]; then
+    REPO=$P43_C2_RUNNER_REPO
+else
+    REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+fi
 HOST_SCRIPT=$REPO/scripts/maintenance/p43_sandbox_bridge_host.sh
 ROOT=/srv/p43-c2
 EVIDENCE=/root/p43-c2-evidence
@@ -1724,6 +1728,882 @@ PRODUCT_BEAT=orchestrator-g1-product-beat
 PRODUCT_WORKER=orchestrator-g1-product-worker
 PRODUCT_IMAGE=orchestrator-worker:g1-product
 PRODUCT_NODE=orchestrator-worker-g1-product@$PRODUCT_INSTANCE_ID
+PRODUCT_ROLLBACK_MODE=0
+
+# G1 operator entry point. These are deployment authority constants, not
+# interactive-shell inputs. Secrets remain in the normal control-plane env,
+# the protected Worker env, or the existing C2 credential files.
+G1_HISTORICAL_RELEASE_HEAD=7d80db9e3c439c46f171a1e37462edafb6c79893
+G1_HISTORICAL_RELEASE_TREE=16710e260759f65ca6a0d6f520c1058fde80a44c
+G1_RELEASE=/opt/orchestrator-releases/c2-c3b
+G1_HOST_REPO=/home/ericgx10/ai/openclaw-test/persist/workspace/vault/orchestrator
+G1_NORMAL_CONTAINER=ai-agent
+G1_NORMAL_REPO_ROOT=/root/.openclaw/workspace/vault/orchestrator
+G1_HOST_WORKSPACE=/home/ericgx10/ai/openclaw-test/persist/workspace/vault/projects
+G1_HOST_RUNTIME=/home/ericgx10/ai/openclaw-test/persist/workspace/vault/orchestrator/runtime
+G1_HOST_CHECKPOINTS=/home/ericgx10/ai/openclaw-test/persist/workspace/vault/orchestrator/checkpoints
+G1_CONTAINER_WORKSPACE=/root/.openclaw/workspace/vault/projects
+G1_CONTAINER_RUNTIME=/root/.openclaw/workspace/vault/orchestrator/runtime
+G1_CONTAINER_CHECKPOINTS=/root/.openclaw/workspace/vault/orchestrator/checkpoints
+G1_PRODUCT_ROOT=/var/lib/orchestrator-g1-product
+G1_PRODUCT_NETWORK=orchestrator-g1-normal-worker-net
+G1_PRODUCT_SUBNET=172.30.0.0/28
+G1_NORMAL_REDIS_IP=172.30.0.2
+G1_PROVIDER_NETWORK=openclaw-test_claw-net
+G1_QUEUE=orchestrator-product
+G1_STATE_DIR=
+G1_STATE_FILE=
+
+g1_require_host_root() {
+    [[ $EUID -eq 0 && ! -e /.dockerenv && ! -e /run/.containerenv ]] ||
+        refuse "G1 command requires Host root outside a container"
+}
+
+g1_git() {
+    local repo="$1"
+    shift
+    [[ "$repo" == /* && -d "$repo/.git" ]] || refuse "Host checkout is unavailable"
+    /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 \
+        GIT_OPTIONAL_LOCKS=0 GIT_PAGER=cat \
+        /usr/bin/git -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+        -c core.attributesFile=/dev/null -c "safe.directory=$repo" -C "$repo" "$@"
+}
+
+g1_state_get() {
+    local key="$1"
+    [[ -f "$G1_STATE_FILE" && ! -L "$G1_STATE_FILE" ]] || return 1
+    awk -F= -v wanted="$key" '$1 == wanted {print substr($0, index($0, "=") + 1); exit}' \
+        "$G1_STATE_FILE"
+}
+
+g1_state_update() {
+    local key="$1" value="$2" temporary
+    [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || refuse "G1 state value contains a newline"
+    install -d -o root -g root -m 0700 "$G1_STATE_DIR"
+    temporary=$(mktemp "$G1_STATE_DIR/.state.XXXXXX")
+    if [[ -f "$G1_STATE_FILE" ]]; then
+        awk -F= -v wanted="$key" -v replacement="$value" '
+            BEGIN { found = 0 }
+            $1 == wanted { print wanted "=" replacement; found = 1; next }
+            { print }
+            END { if (!found) print wanted "=" replacement }
+        ' "$G1_STATE_FILE" >"$temporary"
+    else
+        printf 'schema_version=1\n%s=%s\n' "$key" "$value" >"$temporary"
+    fi
+    chown root:root "$temporary"
+    chmod 0600 "$temporary"
+    mv -f -- "$temporary" "$G1_STATE_FILE"
+}
+
+g1_state_start() {
+    local stage="$1" previous_head="$2" previous_tree="$3" instance="$4"
+    install -d -o root -g root -m 0700 "$G1_PRODUCT_ROOT" "$G1_STATE_DIR"
+    g1_state_update stage "$stage"
+    g1_state_update previous_head "$previous_head"
+    g1_state_update previous_tree "$previous_tree"
+    g1_state_update instance_id "$instance"
+    g1_state_update updated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+
+g1_load_context() {
+    local requested_head="${1:-}" requested_tree="${2:-}" saved_instance
+    PRODUCT_CONTROL_PLANE=normal
+    PRODUCT_ROOT="$G1_PRODUCT_ROOT"
+    PRODUCT_RELEASE="$G1_RELEASE"
+    PRODUCT_DB_DIR="$G1_HOST_REPO"
+    PRODUCT_DB_CONTAINER_DIR="$G1_NORMAL_REPO_ROOT"
+    PRODUCT_WORKSPACE_ROOT="$G1_HOST_WORKSPACE"
+    PRODUCT_WORKSPACE_CONTAINER_ROOT="$G1_CONTAINER_WORKSPACE"
+    PRODUCT_RUNTIME_ROOT="$G1_HOST_RUNTIME"
+    PRODUCT_RUNTIME_CONTAINER_ROOT="$G1_CONTAINER_RUNTIME"
+    PRODUCT_CHECKPOINT_DIR="$G1_HOST_CHECKPOINTS"
+    PRODUCT_CHECKPOINT_CONTAINER_DIR="$G1_CONTAINER_CHECKPOINTS"
+    PRODUCT_IDENTITY_ROOT="$G1_PRODUCT_ROOT/identity"
+    PRODUCT_PIN_PATH="$G1_PRODUCT_ROOT/worker-pin.json"
+    PRODUCT_PIN_PROTECTED_ROOT="$G1_PRODUCT_ROOT/identity"
+    PRODUCT_WORKER_ENV_FILE="$G1_PRODUCT_ROOT/worker.env"
+    PRODUCT_CANDIDATE="$requested_head"
+    PRODUCT_TREE="$requested_tree"
+    PRODUCT_OPERATOR="$(id -un)"
+    PRODUCT_QUEUE="$G1_QUEUE"
+    PRODUCT_BROKER_URL="redis://$G1_NORMAL_REDIS_IP:6379/0"
+    PRODUCT_RESULT_BACKEND="redis://$G1_NORMAL_REDIS_IP:6379/1"
+    PRODUCT_NETWORK="$G1_PRODUCT_NETWORK"
+    PRODUCT_PROVIDER_NETWORK="$G1_PROVIDER_NETWORK"
+    PRODUCT_NORMAL_CONTAINER="$G1_NORMAL_CONTAINER"
+    PRODUCT_NORMAL_REPO_ROOT="$G1_NORMAL_REPO_ROOT"
+    PRODUCT_NORMAL_ENV_FILE="$G1_NORMAL_REPO_ROOT/.env"
+    PRODUCT_NORMAL_RESTORE_ENV_FILE="$G1_NORMAL_REPO_ROOT/run/g1-normal-env.restore"
+    PRODUCT_NORMAL_REDIS_OWNER=container-service
+    PRODUCT_NORMAL_REDIS_SERVICE=redis-server
+    PRODUCT_NORMAL_REDIS_CONFIG_FILE=/etc/redis/redis.conf
+    PRODUCT_NORMAL_REDIS_RESTORE_FILE="$G1_NORMAL_REPO_ROOT/run/g1-redis-config.restore"
+    G1_STATE_DIR="$PRODUCT_ROOT/deployment"
+    G1_STATE_FILE="$G1_STATE_DIR/state.env"
+    saved_instance=$(g1_state_get instance_id 2>/dev/null || true)
+    PRODUCT_INSTANCE_ID=${saved_instance:-g1-product-$(date -u +%Y%m%d%H%M%S)-$$}
+    PRODUCT_NODE="orchestrator-worker-g1-product@$PRODUCT_INSTANCE_ID"
+    if [[ -z "$PRODUCT_CANDIDATE" && -f "$PRODUCT_RELEASE/release-manifest.json" ]]; then
+        read -r PRODUCT_CANDIDATE PRODUCT_TREE < <(/usr/bin/python3 -I - "$PRODUCT_RELEASE" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+manifest = json.loads((root / "release-manifest.json").read_text(encoding="utf-8"))
+marker = json.loads((root / ".orchestrator-release-identity.json").read_text(encoding="utf-8"))
+if (manifest.get("kind") != "p43-host-source" or marker.get("kind") != "git-archive-release" or
+        marker.get("candidate_head") != manifest.get("candidate_head") or
+        marker.get("candidate_tree") != manifest.get("candidate_tree")):
+    raise SystemExit("protected release identity is inconsistent")
+print(manifest["candidate_head"], manifest["candidate_tree"])
+PY
+        )
+    fi
+    [[ -n "$PRODUCT_CANDIDATE" && -n "$PRODUCT_TREE" ]] ||
+        refuse "protected candidate identity is unavailable"
+    if [[ -f "$PRODUCT_RELEASE/scripts/maintenance/p43_sandbox_bridge_host.sh" ]]; then
+        HOST_SCRIPT="$PRODUCT_RELEASE/scripts/maintenance/p43_sandbox_bridge_host.sh"
+    fi
+}
+
+g1_release_identity() {
+    /usr/bin/python3 -I - "$1" <<'PY'
+import json, pathlib, stat, sys
+root = pathlib.Path(sys.argv[1])
+if root.is_symlink() or not root.is_dir():
+    raise SystemExit("release root is absent or a symlink")
+if (root.stat().st_uid, stat.S_IMODE(root.stat().st_mode)) != (0, 0o555):
+    raise SystemExit("release root ownership or mode is unsafe")
+manifest_path = root / "release-manifest.json"
+marker_path = root / ".orchestrator-release-identity.json"
+for path in (manifest_path, marker_path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o222:
+        raise SystemExit("release identity metadata is unsafe")
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+marker = json.loads(marker_path.read_text(encoding="utf-8"))
+head, tree = manifest.get("candidate_head"), manifest.get("candidate_tree")
+if (manifest.get("kind") != "p43-host-source" or marker.get("kind") != "git-archive-release" or
+        marker.get("candidate_head") != head or marker.get("candidate_tree") != tree):
+    raise SystemExit("release identity is inconsistent")
+print(head, tree)
+PY
+}
+
+g1_release_consumers() {
+    local consumers
+    consumers="$({
+        for container_id in $(docker ps -q); do
+            docker inspect --format '{{.Name}} {{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' \
+                "$container_id"
+        done
+    } | awk -v release="$PRODUCT_RELEASE" '$2 == release || $4 == release {print}')"
+    if [[ -n "$consumers" ]]; then
+        printf '%s\n' "$consumers" >&2
+        refuse "protected release has active consumers"
+    fi
+    printf 'RELEASE_CONSUMERS=none\n'
+}
+
+g1_route_check() {
+    docker network ls -q | xargs -r docker network inspect \
+        --format '{{range .IPAM.Config}}{{.Subnet}}{{"\n"}}{{end}}' |
+        /usr/bin/python3 -c '
+import ipaddress, sys
+target = ipaddress.ip_network(sys.argv[1], strict=False)
+for raw in sys.stdin:
+    raw = raw.strip()
+    if raw and target.overlaps(ipaddress.ip_network(raw, strict=False)):
+        raise SystemExit("docker-subnet-overlap:" + raw)
+' "$G1_PRODUCT_SUBNET" || refuse "Docker network overlaps $G1_PRODUCT_SUBNET"
+    ip -4 route show | awk '$1 != "default" && $1 ~ /^[0-9]+\./ {print $1}' |
+        /usr/bin/python3 -c '
+import ipaddress, sys
+target = ipaddress.ip_network(sys.argv[1], strict=False)
+for raw in sys.stdin:
+    raw = raw.strip()
+    if raw:
+        try:
+            current = ipaddress.ip_network(raw, strict=False)
+        except ValueError:
+            continue
+        if target.overlaps(current):
+            raise SystemExit("Host-route-overlap:" + raw)
+' "$G1_PRODUCT_SUBNET" || refuse "Host route overlaps $G1_PRODUCT_SUBNET"
+}
+
+g1_verify_normal_owners() {
+    local candidate="$1" host_repo="$2" owner
+    for owner in start.sh stop_all.sh; do
+        g1_git "$host_repo" show "$candidate:$owner" |
+            docker exec -i "$PRODUCT_NORMAL_CONTAINER" cmp - "$PRODUCT_NORMAL_REPO_ROOT/$owner" ||
+            refuse "normal control-plane owner is not the exact candidate source: $owner"
+    done
+}
+
+g1_preflight() {
+    local candidate="${1:-}" tree="${2:-}" host_repo="${3:-$REPO}" old_head old_tree state_stage
+    g1_require_host_root
+    [[ "$candidate" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ ]] ||
+        refuse "G1 preflight requires full candidate and tree ids"
+    [[ "$host_repo" == /* && -d "$host_repo/.git" ]] || refuse "Host checkout is unavailable"
+    g1_load_context "$candidate" "$tree"
+    test "$(g1_git "$host_repo" rev-parse HEAD)" = "$candidate" ||
+        refuse "Host checkout HEAD does not match candidate"
+    test "$(g1_git "$host_repo" rev-parse "$candidate^{tree}")" = "$tree" ||
+        refuse "Host checkout tree does not match candidate"
+    test -z "$(g1_git "$host_repo" status --porcelain)" || refuse "Host checkout is dirty"
+    g1_verify_normal_owners "$candidate" "$host_repo"
+    read -r old_head old_tree < <(g1_release_identity "$PRODUCT_RELEASE")
+    state_stage=$(g1_state_get stage 2>/dev/null || true)
+    if [[ -z "$state_stage" || "$state_stage" == rolled-back || "$state_stage" == recovered ]]; then
+        [[ "$old_head" == "$G1_HISTORICAL_RELEASE_HEAD" && "$old_tree" == "$G1_HISTORICAL_RELEASE_TREE" ]] ||
+            refuse "initial protected release is not the historical Phase 43 identity"
+    else
+        [[ "$old_head" == "$(g1_state_get candidate_head)" && "$old_tree" == "$(g1_state_get candidate_tree)" ]] ||
+            refuse "current protected release does not match persisted deployment state"
+        refuse "deployment state is already active; use g1-status or g1-rollback"
+    fi
+    P43_C2_CANDIDATE="$old_head" P43_C2_CANDIDATE_TREE="$old_tree" \
+        bash "$PRODUCT_RELEASE/scripts/maintenance/p43_sandbox_bridge_host.sh" source-check >/dev/null ||
+        refuse "historical protected release integrity check failed"
+    systemctl is-active --quiet "$C1B_SERVICE" || refuse "existing C1 service is not active"
+    systemctl is-active --quiet "$C2_SERVICE" && refuse "C2 Launcher is already active"
+    [[ ! -e "$C2_WORKER_KEY" && ! -S "$C2_RUN/launcher.sock" ]] || refuse "C2 state is already present"
+    docker inspect "$G1_PROVIDER_NETWORK" >/dev/null 2>&1 || refuse "provider network is unavailable"
+    docker network inspect "$PRODUCT_NETWORK" >/dev/null 2>&1 && refuse "G1 product network already exists"
+    g1_release_consumers
+    g1_route_check
+    printf 'G1_PREFLIGHT=READY candidate=%s tree=%s previous=%s/%s network=%s\n' \
+        "$candidate" "$tree" "$old_head" "$old_tree" "$PRODUCT_NETWORK"
+}
+
+g1_stage_candidate() {
+    local candidate="$1" tree="$2" host_repo="$3" old_head old_tree old_release failed_release
+    g1_require_host_root
+    g1_load_context "$candidate" "$tree"
+    read -r old_head old_tree < <(g1_release_identity "$PRODUCT_RELEASE")
+    old_release="$PRODUCT_RELEASE-preserved-$old_head"
+    [[ ! -e "$old_release" && ! -L "$old_release" ]] || refuse "preserved release path already exists"
+    g1_release_consumers
+    g1_state_start release-preserving "$old_head" "$old_tree" "$PRODUCT_INSTANCE_ID"
+    g1_state_update candidate_head "$candidate"
+    g1_state_update candidate_tree "$tree"
+    g1_state_update previous_release "$old_release"
+    g1_state_update current_release "$PRODUCT_RELEASE"
+    mv -- "$PRODUCT_RELEASE" "$old_release"
+    if ! g1_git "$host_repo" show "$candidate:scripts/maintenance/p43_c2_worker_release.sh" |
+        /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root \
+        P43_C2_RUNNER_REPO="$host_repo" P43_C2_REVIEWED_STREAM=1 \
+        /bin/bash -s -- stage-host "$candidate" "$tree" "$PRODUCT_RELEASE" "$host_repo"; then
+        failed_release="$PRODUCT_RELEASE-failed-$candidate-$(date -u +%Y%m%d%H%M%S)"
+        if [[ -e "$PRODUCT_RELEASE" || -L "$PRODUCT_RELEASE" ]]; then
+            mv -- "$PRODUCT_RELEASE" "$failed_release"
+            printf 'G1_FAILED_PARTIAL_RELEASE=%s\n' "$failed_release" >&2
+        fi
+        mv -- "$old_release" "$PRODUCT_RELEASE"
+        g1_state_set_stage recovered
+        refuse "candidate staging failed; previous release restored"
+    fi
+    g1_load_context "$candidate" "$tree"
+    g1_state_start release-staged "$old_head" "$old_tree" "$PRODUCT_INSTANCE_ID"
+    g1_state_update candidate_head "$candidate"
+    g1_state_update candidate_tree "$tree"
+    g1_state_update previous_release "$old_release"
+    g1_state_update current_release "$PRODUCT_RELEASE"
+    printf 'G1_RELEASE_STAGE=READY candidate=%s tree=%s preserved=%s\n' \
+        "$candidate" "$tree" "$old_release"
+}
+
+g1_state_set_stage() {
+    g1_state_update stage "$1"
+    g1_state_update updated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+
+g1_snapshot_normal() {
+    local uid gid mode env_uid env_gid env_mode persistence lastsave product_queue historical_queue
+    docker exec "$PRODUCT_NORMAL_CONTAINER" test -d /var/lib/redis || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" test -f "$PRODUCT_NORMAL_ENV_FILE" || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" mkdir -p "$PRODUCT_NORMAL_REPO_ROOT/run" || return 1
+    env_uid=$(docker exec "$PRODUCT_NORMAL_CONTAINER" stat -c %u "$PRODUCT_NORMAL_ENV_FILE") || return 1
+    env_gid=$(docker exec "$PRODUCT_NORMAL_CONTAINER" stat -c %g "$PRODUCT_NORMAL_ENV_FILE") || return 1
+    env_mode=$(docker exec "$PRODUCT_NORMAL_CONTAINER" stat -c %a "$PRODUCT_NORMAL_ENV_FILE") || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
+        'install -o "$3" -g "$4" -m "$5" "$1" "$2"' /bin/sh \
+        "$PRODUCT_NORMAL_ENV_FILE" "$PRODUCT_NORMAL_RESTORE_ENV_FILE" "$env_uid" "$env_gid" "$env_mode" || return 1
+    uid=$(docker exec "$PRODUCT_NORMAL_CONTAINER" stat -c %u "$PRODUCT_NORMAL_REDIS_CONFIG_FILE") || return 1
+    gid=$(docker exec "$PRODUCT_NORMAL_CONTAINER" stat -c %g "$PRODUCT_NORMAL_REDIS_CONFIG_FILE") || return 1
+    mode=$(docker exec "$PRODUCT_NORMAL_CONTAINER" stat -c %a "$PRODUCT_NORMAL_REDIS_CONFIG_FILE") || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
+        'install -o "$3" -g "$4" -m 600 "$1" "$2"' /bin/sh \
+        "$PRODUCT_NORMAL_REDIS_CONFIG_FILE" "$PRODUCT_NORMAL_REDIS_RESTORE_FILE" "$uid" "$gid" || return 1
+    g1_state_update redis_original_uid "$uid"
+    g1_state_update redis_original_gid "$gid"
+    g1_state_update redis_original_mode "$mode"
+    g1_state_update normal_env_uid "$env_uid"
+    g1_state_update normal_env_gid "$env_gid"
+    g1_state_update normal_env_mode "$env_mode"
+    g1_state_set_stage maintenance-open
+    docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/stop_all.sh" || return 1
+    if docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/venv/bin/python3" \
+        "$PRODUCT_NORMAL_REPO_ROOT/scripts/maintenance/project_process.py" status \
+        --root "$PRODUCT_NORMAL_REPO_ROOT" --state-root "$PRODUCT_NORMAL_REPO_ROOT/run" --service worker; then
+        echo "ordinary normal Worker is still running" >&2
+        return 1
+    else
+        [[ $? -eq 1 ]] || return 1
+    fi
+    local clients bad_clients
+    clients=$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h 127.0.0.1 -p 6379 --raw client list) || return 1
+    bad_clients=$(printf '%s\n' "$clients" | awk '
+      { for (i = 1; i <= NF; i++) if ($i ~ /^addr=/) {
+          split($i, pair, "="); split(pair[2], endpoint, ":");
+          if (endpoint[1] != "127.0.0.1" && endpoint[1] != "::1") print $0
+        }}')
+    [[ -z "$bad_clients" ]] || { echo "non-loopback Redis client exists" >&2; return 1; }
+    persistence=$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h 127.0.0.1 -p 6379 --raw \
+        config get appendonly save dir dbfilename) || return 1
+    lastsave=$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h 127.0.0.1 -p 6379 --raw lastsave) || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h 127.0.0.1 -p 6379 bgsave >/dev/null || return 1
+    for _ in $(seq 1 30); do
+        local info
+        info=$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h 127.0.0.1 -p 6379 --raw info persistence) || return 1
+        if printf '%s\n' "$info" | grep -qx 'rdb_bgsave_in_progress:0' &&
+           printf '%s\n' "$info" | grep -qx 'rdb_last_bgsave_status:ok'; then
+            break
+        fi
+        [[ $_ -lt 30 ]] || return 1
+        sleep 1
+    done
+    local after
+    after=$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h 127.0.0.1 -p 6379 --raw lastsave) || return 1
+    [[ "$after" -ge "$lastsave" ]] || return 1
+    product_queue_before=$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h 127.0.0.1 -p 6379 --raw llen "$PRODUCT_QUEUE") || return 1
+    historical_queue_before=$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h 127.0.0.1 -p 6379 --raw llen celery) || return 1
+    product_digest_before=$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h 127.0.0.1 -p 6379 --raw lrange "$PRODUCT_QUEUE" 0 -1 | sha256sum | awk '{print $1}') || return 1
+    historical_digest_before=$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h 127.0.0.1 -p 6379 --raw lrange celery 0 -1 | sha256sum | awk '{print $1}') || return 1
+    [[ "$product_queue_before" =~ ^[0-9]+$ && "$historical_queue_before" =~ ^[0-9]+$ ]] || return 1
+    local backup_dir
+    backup_dir="$PRODUCT_ROOT/redis-persistence-$(date -u +%Y%m%dT%H%M%SZ)"
+    install -d -o root -g root -m 0700 "$backup_dir" || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" tar -C /var/lib/redis -cf - . | tar -C "$backup_dir" -xf - || return 1
+    find "$backup_dir" -type f -exec chmod 600 {} +
+    cat >"$backup_dir/state.before" <<EOF
+redis_original_uid=$uid
+redis_original_gid=$gid
+redis_original_mode=$mode
+normal_env_uid=$env_uid
+normal_env_gid=$env_gid
+normal_env_mode=$env_mode
+redis_lastsave_before=$lastsave
+redis_lastsave_after=$after
+product_queue_before=$product_queue_before
+historical_queue_before=$historical_queue_before
+product_digest_before=$product_digest_before
+historical_digest_before=$historical_digest_before
+EOF
+    chmod 600 "$backup_dir/state.before"
+    g1_state_update redis_original_uid "$uid"
+    g1_state_update redis_original_gid "$gid"
+    g1_state_update redis_original_mode "$mode"
+    g1_state_update normal_env_uid "$env_uid"
+    g1_state_update normal_env_gid "$env_gid"
+    g1_state_update normal_env_mode "$env_mode"
+    g1_state_update redis_lastsave_after "$after"
+    g1_state_update product_queue_before "$product_queue_before"
+    g1_state_update historical_queue_before "$historical_queue_before"
+    g1_state_update product_digest_before "$product_digest_before"
+    g1_state_update historical_digest_before "$historical_digest_before"
+    g1_state_update backup_dir "$backup_dir"
+    REDIS_PASSWORD=$(openssl rand -hex 32) || return 1
+    [[ "$REDIS_PASSWORD" =~ ^[0-9a-f]{64}$ ]] || return 1
+    export REDIS_PASSWORD
+    printf 'G1_MAINTENANCE=SNAPSHOT_READY\nREDIS_PERSISTENCE=BGSAVE_OK\n'
+}
+
+g1_restore_normal() {
+    local ok=0 members uid gid mode env_uid env_gid env_mode historical_before
+    if docker inspect "$PRODUCT_WORKER" >/dev/null 2>&1; then
+        printf 'G1_RECOVERY_NETWORK_PRESERVED reason=protected-worker-present\n' >&2
+        return 1
+    fi
+    uid=$(g1_state_get redis_original_uid) || return 1
+    gid=$(g1_state_get redis_original_gid) || return 1
+    mode=$(g1_state_get redis_original_mode) || return 1
+    env_uid=$(g1_state_get normal_env_uid) || return 1
+    env_gid=$(g1_state_get normal_env_gid) || return 1
+    env_mode=$(g1_state_get normal_env_mode) || return 1
+    historical_before=$(g1_state_get historical_queue_before 2>/dev/null || true)
+    docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/stop_all.sh" || ok=1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" stop || ok=1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
+        'install -o "$3" -g "$4" -m "$5" "$1" "$2"' /bin/sh \
+        "$PRODUCT_NORMAL_REDIS_RESTORE_FILE" "$PRODUCT_NORMAL_REDIS_CONFIG_FILE" "$uid" "$gid" "$mode" || ok=1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
+        'install -o "$3" -g "$4" -m "$5" "$1" "$2"' /bin/sh \
+        "$PRODUCT_NORMAL_RESTORE_ENV_FILE" "$PRODUCT_NORMAL_ENV_FILE" "$env_uid" "$env_gid" "$env_mode" || ok=1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start || ok=1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/start.sh" || ok=1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:8080/health >/dev/null || ok=1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:3000/ >/dev/null || ok=1
+    for service in backend beat worker; do
+        product_normal_service_status "$service" || ok=1
+    done
+    if [[ -n "$historical_before" ]]; then
+        [[ "$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h 127.0.0.1 -p 6379 --raw llen celery 2>/dev/null || true)" == "$historical_before" ]] || ok=1
+    else
+        ok=1
+    fi
+    [[ "$(docker exec "$PRODUCT_NORMAL_CONTAINER" stat -c %u:%g "$PRODUCT_NORMAL_REDIS_CONFIG_FILE")" == "$uid:$gid" ]] || ok=1
+    [[ "$(docker exec "$PRODUCT_NORMAL_CONTAINER" stat -c %a "$PRODUCT_NORMAL_REDIS_CONFIG_FILE")" == "$mode" ]] || ok=1
+    if docker network inspect "$PRODUCT_NETWORK" >/dev/null 2>&1; then
+        members=$(docker network inspect "$PRODUCT_NETWORK" --format '{{range .Containers}}{{.Name}} {{end}}' | xargs) || ok=1
+        if [[ "$ok" -eq 0 && ( -z "$members" || "$members" == "$PRODUCT_NORMAL_CONTAINER" ) ]]; then
+            [[ -z "$members" ]] || docker network disconnect "$PRODUCT_NETWORK" "$PRODUCT_NORMAL_CONTAINER" || ok=1
+            docker network rm "$PRODUCT_NETWORK" >/dev/null || ok=1
+        else
+            printf 'G1_RECOVERY_NETWORK_PRESERVED members=%s\n' "$members" >&2
+            ok=1
+        fi
+    fi
+    unset REDIS_PASSWORD
+    return "$ok"
+}
+
+g1_auth_redis() {
+    docker exec -i "$PRODUCT_NORMAL_CONTAINER" /bin/sh -s "$PRODUCT_NORMAL_ENV_FILE" "$G1_NORMAL_REDIS_IP" "$@" <<'SH'
+set -eu
+env_file=$1
+redis_host=$2
+shift 2
+password="$(awk -F= '$1 == "CELERY_BROKER_PASSWORD" {sub(/^[^=]*=/, ""); print; exit}' "$env_file")"
+test -n "$password"
+REDISCLI_AUTH="$password" exec redis-cli -h "$redis_host" -p 6379 --raw "$@"
+SH
+}
+
+g1_redis_handoff() {
+    local redis_password="$REDIS_PASSWORD" unauth_result
+    docker network inspect "$PRODUCT_NETWORK" >/dev/null 2>&1 && return 1
+    g1_route_check || return 1
+    docker network create --internal --subnet "$G1_PRODUCT_SUBNET" "$PRODUCT_NETWORK" >/dev/null || return 1
+    docker network connect --ip "$G1_NORMAL_REDIS_IP" "$PRODUCT_NETWORK" "$PRODUCT_NORMAL_CONTAINER" || return 1
+    [[ "$(docker network inspect "$PRODUCT_NETWORK" --format '{{.Internal}}')" == true ]] || return 1
+    [[ "$(docker network inspect "$PRODUCT_NETWORK" --format '{{range .Containers}}{{.Name}} {{end}}' | xargs)" == "$PRODUCT_NORMAL_CONTAINER" ]] || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/stop_all.sh" || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" stop || return 1
+    printf '%s\0' "$redis_password" | docker exec -i "$PRODUCT_NORMAL_CONTAINER" \
+        /usr/bin/python3 -c '
+import pathlib, sys, tempfile, os
+path = pathlib.Path(sys.argv[1])
+secret = sys.stdin.buffer.read().rstrip(b"\0").decode()
+updates = {
+  "ORCHESTRATOR_REDIS_BIND_ADDRESS": "172.30.0.2",
+  "CELERY_BROKER_PASSWORD": secret,
+  "CELERY_BROKER_URL": "redis://172.30.0.2:6379/0",
+  "CELERY_RESULT_BACKEND": "redis://172.30.0.2:6379/1",
+  "CELERY_QUEUE_NAME": "orchestrator-product",
+  "ORCHESTRATOR_PROTECTED_WORKER_HANDOFF": "true",
+}
+lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+out = [line for line in lines if line.split("=", 1)[0].strip() not in updates]
+out.extend(name + "=" + value + "\n" for name, value in updates.items())
+fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent, text=True)
+try:
+  with os.fdopen(fd, "w", encoding="utf-8") as stream:
+    stream.writelines(out); stream.flush(); os.fsync(stream.fileno())
+  os.chown(temporary, 0, 0); os.chmod(temporary, 0o600); os.replace(temporary, path)
+finally:
+  if os.path.exists(temporary): os.unlink(temporary)
+' "$PRODUCT_NORMAL_ENV_FILE" || return 1
+    printf '%s\0' "$redis_password" | docker exec -i "$PRODUCT_NORMAL_CONTAINER" \
+        /usr/bin/python3 -c '
+import pathlib, stat, sys, tempfile, os
+path = pathlib.Path(sys.argv[1])
+secret = sys.stdin.buffer.read().rstrip(b"\0").decode()
+old = path.stat(); out = []; protected = False
+for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+  fields = line.strip().split()
+  directive = fields[0].lower() if fields and not fields[0].startswith("#") else ""
+  if directive in {"bind", "requirepass"}: continue
+  if directive == "protected-mode":
+    if not protected: out.append("protected-mode yes\n"); protected = True
+    continue
+  out.append(line)
+if not protected: out.append("protected-mode yes\n")
+out.append("bind 127.0.0.1 172.30.0.2\n")
+out.append("requirepass " + secret + "\n")
+secure_mode = stat.S_IMODE(old.st_mode) & 0o660
+if not secure_mode & 0o400: raise SystemExit("Redis config owner cannot read authenticated configuration")
+fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent, text=True)
+try:
+  with os.fdopen(fd, "w", encoding="utf-8") as stream:
+    stream.writelines(out); stream.flush(); os.fsync(stream.fileno())
+  os.chown(temporary, old.st_uid, old.st_gid); os.chmod(temporary, secure_mode); os.replace(temporary, path)
+finally:
+  if os.path.exists(temporary): os.unlink(temporary)
+' "$PRODUCT_NORMAL_REDIS_CONFIG_FILE" || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start || return 1
+    g1_auth_redis ping | grep -qx PONG || return 1
+    unauth_result="$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h "$G1_NORMAL_REDIS_IP" -p 6379 --raw ping 2>&1 || true)"
+    case "$unauth_result" in *NOAUTH*|*WRONGPASS*) ;; *) return 1 ;; esac
+    docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/start.sh" || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:8080/health >/dev/null || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:3000/ >/dev/null || return 1
+    if docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/venv/bin/python3" \
+        "$PRODUCT_NORMAL_REPO_ROOT/scripts/maintenance/project_process.py" status \
+        --root "$PRODUCT_NORMAL_REPO_ROOT" --state-root "$PRODUCT_NORMAL_REPO_ROOT/run" --service worker; then
+        echo "ordinary normal Worker is still running after handoff" >&2
+        return 1
+    else
+        [[ $? -eq 1 ]] || return 1
+    fi
+    g1_state_set_stage redis-handoff
+    printf 'G1_REDIS_HANDOFF=READY\nNORMAL_CONTROL_PLANE=READY\n'
+}
+
+g1_write_worker_env() {
+    local instance="$PRODUCT_INSTANCE_ID" provider_key
+    install -d -o root -g root -m 0700 "$PRODUCT_ROOT" "$PRODUCT_IDENTITY_ROOT" || return 1
+    test -f "$PRODUCT_RELEASE/config/worker-protected-product.env.example" || return 1
+    install -o root -g root -m 600 "$PRODUCT_RELEASE/config/worker-protected-product.env.example" "$PRODUCT_WORKER_ENV_FILE" || return 1
+    provider_key="$(docker exec -i "$PRODUCT_NORMAL_CONTAINER" /bin/sh -s extractor "$PRODUCT_NORMAL_REPO_ROOT" <<'SH'
+set -eu
+pid=$(cat "$1/run/backend.pid")
+tr '\0' '\n' <"/proc/$pid/environ" | awk -F= '$1 == "OPENAI_API_KEY" {print substr($0, index($0, "=") + 1); exit}'
+SH
+)"
+    test -n "$provider_key" || return 1
+    /usr/bin/python3 - "$PRODUCT_WORKER_ENV_FILE" "$instance" 3< <(
+        printf '%s\0%s\0' "$REDIS_PASSWORD" "$provider_key"
+    ) <<'PY'
+import os
+import pathlib
+import sys
+import tempfile
+
+path = pathlib.Path(sys.argv[1])
+with os.fdopen(3, "rb") as secret_stream:
+    parts = secret_stream.read().split(b"\0")
+if len(parts) < 2 or not parts[0] or not parts[1]:
+    raise SystemExit("missing protected secret input")
+redis_password, provider_key = parts[0].decode(), parts[1].decode()
+values = {
+    "WORKER_QUEUE_NAME": "orchestrator-product",
+    "CELERY_QUEUE_NAME": "orchestrator-product",
+    "WORKER_INSTANCE_ID": sys.argv[2],
+    "WORKER_CANDIDATE_PIN_PATH": "/var/lib/orchestrator-g1-product/worker-pin.json",
+    "WORKER_CANDIDATE_PIN_PROTECTED_ROOT": "/var/lib/orchestrator-g1-product/identity",
+    "WORKER_APP_ROOT": "/opt/orchestrator-releases/c2-c3b",
+    "WORKER_SOURCE_ROOT": "/opt/orchestrator-releases/c2-c3b",
+    "WORKER_DATABASE_DIR": "/root/.openclaw/workspace/vault/orchestrator",
+    "WORKER_RUNTIME_ROOT": "/root/.openclaw/workspace/vault/orchestrator/runtime",
+    "WORKER_CHECKPOINT_DIR": "/root/.openclaw/workspace/vault/orchestrator/checkpoints",
+    "WORKER_IDENTITY_ROOT": "/var/lib/orchestrator-g1-product/identity",
+    "DATABASE_URL": "sqlite:////root/.openclaw/workspace/vault/orchestrator/orchestrator.db",
+    "WORKSPACE_ROOT": "/root/.openclaw/workspace/vault/projects",
+    "RUNTIME_ROOT": "/root/.openclaw/workspace/vault/orchestrator/runtime",
+    "CHECKPOINT_DIR": "/root/.openclaw/workspace/vault/orchestrator/checkpoints",
+    "CELERY_BROKER_PASSWORD": redis_password,
+    "AGENT_MODEL": "qwen-local",
+    "PLANNER_MODEL": "qwen-local",
+    "EXECUTION_MODEL": "qwen-local",
+    "PLANNING_DIRECT_MODEL": "qwen-local",
+    "PLANNING_REPAIR_MODEL": "qwen-local",
+    "DEBUG_REPAIR_MODEL": "qwen-local",
+    "COMPLETION_REPAIR_MODEL": "qwen-local",
+    "OPENAI_CHAT_COMPLETIONS_MODEL": "qwen-local",
+    "PLANNING_DIRECT_BASE_URL": "http://ai-gateway:8000/v1",
+    "PLANNING_REPAIR_BASE_URL": "http://ai-gateway:8000/v1",
+    "DEBUG_REPAIR_BASE_URL": "http://ai-gateway:8000/v1",
+    "OPENAI_CHAT_COMPLETIONS_BASE_URL": "http://ai-gateway:8000/v1",
+    "OPENAI_BASE_URL": "http://ai-gateway:8000/v1",
+    "OLLAMA_AGENT_MODEL": "qwen-local",
+    "OLLAMA_BASE_URL": "http://ai-gateway:8000",
+    "OPENAI_API_KEY": provider_key,
+    "OPENAI_CHAT_COMPLETIONS_API_KEY": provider_key,
+    "PLANNING_DIRECT_API_KEY": provider_key,
+    "PLANNING_REPAIR_API_KEY": provider_key,
+    "DEBUG_REPAIR_API_KEY": provider_key,
+}
+lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+out, seen = [], set()
+for line in lines:
+    name = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else ""
+    if name in values:
+        out.append(name + "=" + values[name] + "\n")
+        seen.add(name)
+    else:
+        out.append(line)
+for name, value in values.items():
+    if name not in seen:
+        out.append(name + "=" + value + "\n")
+if any("<" in line or "@MODEL@" in line for line in out if not line.lstrip().startswith("#")):
+    raise SystemExit("unresolved protected Worker env")
+fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent, text=True)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.writelines(out)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chown(temporary, 0, 0)
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+PY
+    unset provider_key
+    [[ "$(stat -c '%u:%a' "$PRODUCT_WORKER_ENV_FILE")" == 0:600 ]]
+}
+
+g1_readiness_probe() {
+    local queue_before historical_before digest_before historical_digest_before lastsave_after
+    queue_before=$(g1_state_get product_queue_before) || return 1
+    historical_before=$(g1_state_get historical_queue_before) || return 1
+    digest_before=$(g1_state_get product_digest_before) || return 1
+    historical_digest_before=$(g1_state_get historical_digest_before) || return 1
+    lastsave_after=$(g1_state_get redis_lastsave_after) || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:8080/health >/dev/null || return 1
+    docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:3000/ >/dev/null || return 1
+    local mobile_key
+    mobile_key="$(docker exec -i "$PRODUCT_NORMAL_CONTAINER" /bin/sh -s extractor "$PRODUCT_NORMAL_REPO_ROOT" <<'SH'
+set -eu
+pid=$(cat "$1/run/backend.pid")
+tr '\0' '\n' <"/proc/$pid/environ" | awk -F= '$1 == "MOBILE_GATEWAY_API_KEY" {print substr($0, index($0, "=") + 1); exit}'
+SH
+)"
+    test -n "$mobile_key" || return 1
+    printf '%s' "$mobile_key" | docker exec -i "$PRODUCT_NORMAL_CONTAINER" /usr/bin/python3 -c '
+import sys, urllib.request
+key = sys.stdin.read()
+with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8080/api/v1/mobile/projects", headers={"X-OpenClaw-API-Key": key}), timeout=10) as response:
+    response.read()
+' || return 1
+    unset mobile_key
+    g1_auth_redis ping | grep -qx PONG || return 1
+    [[ "$(g1_auth_redis llen "$PRODUCT_QUEUE")" == "$queue_before" ]] || return 1
+    [[ "$(g1_auth_redis llen celery)" == "$historical_before" ]] || return 1
+    [[ "$(g1_auth_redis lrange "$PRODUCT_QUEUE" 0 -1 | sha256sum | awk '{print $1}')" == "$digest_before" ]] || return 1
+    [[ "$(g1_auth_redis lrange celery 0 -1 | sha256sum | awk '{print $1}')" == "$historical_digest_before" ]] || return 1
+    printf '%s\n' "$(g1_auth_redis info persistence)" | grep -qx 'rdb_last_bgsave_status:ok' || return 1
+    [[ "$(g1_auth_redis lastsave)" -ge "$lastsave_after" ]] || return 1
+    systemctl is-active --quiet "$C1B_SERVICE" || return 1
+    systemctl is-active --quiet "$C2_SERVICE" || return 1
+    [[ -S "$C2_RUN/launcher.sock" && -f "$C2_WORKER_KEY" ]] || return 1
+    [[ "$(docker network inspect "$PRODUCT_NETWORK" --format '{{.Internal}}')" == true ]] || return 1
+    local members
+    members=$(docker network inspect "$PRODUCT_NETWORK" --format '{{range .Containers}}{{println .Name}}{{end}}' | sort | paste -sd, -) || return 1
+    [[ "$members" == "$PRODUCT_NORMAL_CONTAINER,orchestrator-g1-product-worker" ]] || return 1
+    docker inspect --format '{{.State.Status}} {{.Config.User}}' "$PRODUCT_WORKER" | grep -qx 'running 10001:10001' || return 1
+    docker inspect "$PRODUCT_WORKER" --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' | grep -Fq "$PRODUCT_DB_DIR -> $PRODUCT_DB_CONTAINER_DIR" || return 1
+    docker inspect "$PRODUCT_WORKER" --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' | grep -Fq "$PRODUCT_WORKSPACE_ROOT -> $PRODUCT_WORKSPACE_CONTAINER_ROOT" || return 1
+    docker inspect "$PRODUCT_WORKER" --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' | grep -Fq "$PRODUCT_RUNTIME_ROOT -> $PRODUCT_RUNTIME_CONTAINER_ROOT" || return 1
+    docker inspect "$PRODUCT_WORKER" --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' | grep -Fq "$PRODUCT_CHECKPOINT_DIR -> $PRODUCT_CHECKPOINT_CONTAINER_DIR" || return 1
+    docker exec "$PRODUCT_WORKER" /bin/sh -c 'test -r /opt/orchestrator-releases/c2-c3b/release-manifest.json && test -r /root/.openclaw/workspace/vault/orchestrator/orchestrator.db && test -w /root/.openclaw/workspace/vault/orchestrator/runtime && test -w /root/.openclaw/workspace/vault/orchestrator/checkpoints' || return 1
+    grep -Fq 'status=IDENTITY_VERIFIED pin_status=PIN_MATCHED' "$PRODUCT_ROOT/worker-startup.log" || return 1
+    docker network inspect "$PRODUCT_PROVIDER_NETWORK" --format '{{range .Containers}}{{.Name}} {{end}}' | grep -qw ai-gateway || return 1
+    docker exec -i "$PRODUCT_NORMAL_CONTAINER" /bin/sh -s <<'SH'
+set -eu
+cd /root/.openclaw/workspace/vault/orchestrator
+venv/bin/python3 - <<'PY'
+from app.celery_app import celery_app
+workers = celery_app.control.inspect(timeout=5).active_queues() or {}
+if len(workers) != 1:
+    raise SystemExit("expected one protected queue consumer")
+node, queues = next(iter(workers.items()))
+names = {item.get("name") for item in queues or []}
+if not node.startswith("orchestrator-worker-g1-product@") or names != {"orchestrator-product"}:
+    raise SystemExit("unexpected protected queue owner")
+print("SOLE_PROTECTED_QUEUE_OWNER=READY")
+PY
+SH
+}
+
+g1_deploy_protected() {
+    g1_require_host_root
+    need_approval "${1:-}"
+    g1_load_context
+    [[ "$(g1_state_get stage 2>/dev/null || true)" == release-staged ]] ||
+        refuse "G1 deployment requires a staged release state"
+    P43_C2_CANDIDATE="$PRODUCT_CANDIDATE" P43_C2_CANDIDATE_TREE="$PRODUCT_TREE" \
+        bash "$PRODUCT_RELEASE/scripts/maintenance/p43_sandbox_bridge_host.sh" source-check >/dev/null ||
+        refuse "staged protected release integrity check failed"
+    if ! g1_snapshot_normal; then
+        if [[ -n "$(g1_state_get redis_original_uid 2>/dev/null || true)" ]] && g1_restore_normal; then
+            g1_state_set_stage normal-recovered
+            printf 'G1_RECOVERY=normal-product-restored stage=maintenance-snapshot\n' >&2
+        elif [[ -n "$(g1_state_get redis_original_uid 2>/dev/null || true)" ]]; then
+            g1_state_set_stage recovery-required
+            printf 'G1_RECOVERY=REQUIRED stage=maintenance-snapshot\n' >&2
+        else
+            g1_state_set_stage release-staged
+            printf 'G1_DEPLOYMENT=BLOCKED stage=maintenance-snapshot\n' >&2
+        fi
+        return 1
+    fi
+    g1_state_set_stage maintenance-open
+    if ! g1_redis_handoff; then
+        if g1_restore_normal; then
+            g1_state_set_stage normal-recovered
+            printf 'G1_RECOVERY=normal-product-restored stage=redis-handoff\n' >&2
+        else
+            g1_state_set_stage recovery-required
+            printf 'G1_RECOVERY=REQUIRED stage=redis-handoff\n' >&2
+        fi
+        return 1
+    fi
+    if ! g1_write_worker_env; then
+        if g1_restore_normal; then
+            g1_state_set_stage normal-recovered
+            printf 'G1_RECOVERY=normal-product-restored stage=worker-env\n' >&2
+        else
+            g1_state_set_stage recovery-required
+            printf 'G1_RECOVERY=REQUIRED stage=worker-env\n' >&2
+        fi
+        return 1
+    fi
+    if ! (cmd_product_check); then
+        if g1_restore_normal; then
+            g1_state_set_stage normal-recovered
+            printf 'G1_RECOVERY=normal-product-restored stage=product-check\n' >&2
+        else
+            g1_state_set_stage recovery-required
+            printf 'G1_RECOVERY=REQUIRED stage=product-check\n' >&2
+        fi
+        return 1
+    fi
+    g1_state_set_stage product-check
+    if ! (cmd_product_prepare --operator-approved); then
+        if (cmd_product_rollback --operator-approved); then
+            g1_state_set_stage normal-recovered
+            printf 'G1_RECOVERY=existing-product-rollback-succeeded stage=product-prepare\n' >&2
+        else
+            g1_state_set_stage recovery-required
+            printf 'G1_RECOVERY=REQUIRED stage=product-prepare\n' >&2
+        fi
+        return 1
+    fi
+    g1_state_set_stage product-prepared
+    if ! g1_readiness_probe; then
+        if (cmd_product_rollback --operator-approved); then
+            g1_state_set_stage normal-recovered
+            printf 'G1_RECOVERY=existing-product-rollback-succeeded stage=readiness\n' >&2
+        else
+            g1_state_set_stage recovery-required
+            printf 'G1_RECOVERY=REQUIRED stage=readiness\n' >&2
+        fi
+        return 1
+    fi
+    g1_state_set_stage ready
+    printf 'G1_DEPLOYMENT=READY candidate=%s tree=%s queue=%s\n' \
+        "$PRODUCT_CANDIDATE" "$PRODUCT_TREE" "$PRODUCT_QUEUE"
+}
+
+g1_restore_previous_release() {
+    local previous_release failed_release current_head current_tree
+    previous_release=$(g1_state_get previous_release) || return 1
+    if [[ ! -d "$previous_release" || -L "$previous_release" ]]; then
+        if [[ -d "$PRODUCT_RELEASE" && ! -L "$PRODUCT_RELEASE" ]]; then
+            read -r current_head current_tree < <(g1_release_identity "$PRODUCT_RELEASE") || return 1
+            if [[ "$current_head" == "$(g1_state_get previous_head)" &&
+                "$current_tree" == "$(g1_state_get previous_tree)" ]]; then
+                g1_state_set_stage rolled-back
+                printf 'G1_RELEASE=UNCHANGED previous=%s\n' "$PRODUCT_RELEASE"
+                return 0
+            fi
+        fi
+        return 1
+    fi
+    g1_release_consumers
+    failed_release="$PRODUCT_RELEASE-failed-deployment-$(date -u +%Y%m%d%H%M%S)"
+    if [[ -e "$PRODUCT_RELEASE" || -L "$PRODUCT_RELEASE" ]]; then
+        mv -- "$PRODUCT_RELEASE" "$failed_release" || return 1
+    fi
+    mv -- "$previous_release" "$PRODUCT_RELEASE" || return 1
+    g1_state_set_stage rolled-back
+    g1_state_update failed_release "$failed_release"
+    printf 'G1_RELEASE=RESTORED previous=%s failed=%s\n' "$previous_release" "$failed_release"
+}
+
+g1_status() {
+    local stage
+    g1_require_host_root
+    g1_load_context
+    stage=$(g1_state_get stage 2>/dev/null || true)
+    if [[ -z "$stage" ]]; then
+        printf 'G1_STATUS=NOT_DEPLOYED release=%s\n' "$PRODUCT_RELEASE"
+        return 0
+    fi
+    printf 'G1_STATUS_STATE=%s candidate=%s tree=%s\n' "$stage" \
+        "$(g1_state_get candidate_head 2>/dev/null || true)" \
+        "$(g1_state_get candidate_tree 2>/dev/null || true)"
+    if [[ "$stage" == ready ]]; then
+        if g1_readiness_probe; then
+            printf 'G1_STATUS=READY queue=%s\n' "$PRODUCT_QUEUE"
+        else
+            printf 'G1_STATUS=NOT_READY reason=protected-runtime-check-failed\n'
+        fi
+    elif [[ "$stage" == rolled-back || "$stage" == recovered ]]; then
+        printf 'G1_STATUS=ROLLED_BACK\n'
+    else
+        printf 'G1_STATUS=RECOVERY_REQUIRED stage=%s\n' "$stage"
+    fi
+}
+
+g1_rollback() {
+    g1_require_host_root
+    need_approval "${1:-}"
+    g1_load_context
+    local stage
+    stage=$(g1_state_get stage 2>/dev/null || true)
+    [[ -n "$stage" ]] || { printf 'G1_ROLLBACK=NOOP state=absent\n'; return 0; }
+    case "$stage" in
+        product-check|product-prepared|ready)
+            if ! (cmd_product_rollback --operator-approved); then
+                g1_state_set_stage recovery-required
+                printf 'G1_ROLLBACK=BLOCKED reason=existing-product-rollback-failed\n' >&2
+                return 1
+            fi
+            ;;
+        maintenance-open|redis-handoff)
+            if ! g1_restore_normal; then
+                g1_state_set_stage recovery-required
+                printf 'G1_ROLLBACK=BLOCKED reason=normal-product-restore-failed\n' >&2
+                return 1
+            fi
+            ;;
+        release-preserving|release-staged|normal-recovered|recovery-required)
+            if [[ "$stage" == recovery-required && -n "$(g1_state_get redis_original_uid 2>/dev/null || true)" ]]; then
+                if docker inspect "$PRODUCT_WORKER" >/dev/null 2>&1; then
+                    (cmd_product_rollback --operator-approved) || {
+                        printf 'G1_ROLLBACK=BLOCKED reason=protected-product-rollback-failed\n' >&2
+                        return 1
+                    }
+                else
+                    g1_restore_normal || {
+                        printf 'G1_ROLLBACK=BLOCKED reason=normal-product-restore-failed\n' >&2
+                        return 1
+                    }
+                fi
+            fi
+            ;;
+        rolled-back|recovered)
+            printf 'G1_ROLLBACK=NOOP state=%s\n' "$stage"
+            return 0
+            ;;
+        *)
+            g1_state_set_stage recovery-required
+            refuse "unknown persisted G1 deployment state: $stage"
+            ;;
+    esac
+    g1_restore_previous_release || {
+        g1_state_set_stage recovery-required
+        printf 'G1_ROLLBACK=BLOCKED reason=release-restore-failed\n' >&2
+        return 1
+    }
+    printf 'G1_ROLLBACK=RESTORED normal_control_plane=READY c1=preserved\n'
+}
 
 product_existing_control_plane() {
     [[ $PRODUCT_CONTROL_PLANE == normal ]]
@@ -1974,10 +2854,19 @@ product_validate_normal_control_plane() {
         refuse "normal control-plane container is not attached to P43_G1_PRODUCT_NETWORK"
     [[ $(docker network inspect "$PRODUCT_NETWORK" --format '{{.Internal}}') == true ]] ||
         refuse "P43_G1_PRODUCT_NETWORK must be Docker-internal"
-    local network_names
+    local network_names sorted_network_names expected_normal expected_both
     network_names=$(docker network inspect "$PRODUCT_NETWORK" --format '{{range .Containers}}{{.Name}} {{end}}' | xargs)
-    [[ $network_names == "$PRODUCT_NORMAL_CONTAINER" ]] ||
-        refuse "P43_G1_PRODUCT_NETWORK must contain only the normal control-plane container before prepare"
+    sorted_network_names=$(printf '%s\n' $network_names | sort | paste -sd' ' -)
+    expected_normal=$(printf '%s\n' "$PRODUCT_NORMAL_CONTAINER" | sort | paste -sd' ' -)
+    expected_both=$(printf '%s\n' "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_WORKER" | sort | paste -sd' ' -)
+    if [[ "$PRODUCT_ROLLBACK_MODE" == 1 ]]; then
+        [[ "$sorted_network_names" == "$expected_normal" ||
+            "$sorted_network_names" == "$expected_both" ]] ||
+            refuse "P43_G1_PRODUCT_NETWORK contains an unexpected rollback member"
+    else
+        [[ "$sorted_network_names" == "$expected_normal" ]] ||
+            refuse "P43_G1_PRODUCT_NETWORK must contain only the normal control-plane container before prepare"
+    fi
 
     product_shared_redis_url_check
     product_normal_redis_auth_check
@@ -2310,16 +3199,27 @@ product_normal_network_cleanup() {
 }
 
 product_normal_restore() {
+    local redis_uid=0 redis_gid=0 redis_mode=600 env_uid=0 env_gid=0 env_mode=600
+    if [[ -n "${G1_STATE_FILE:-}" && -f "$G1_STATE_FILE" ]]; then
+        redis_uid=$(g1_state_get redis_original_uid 2>/dev/null || echo 0)
+        redis_gid=$(g1_state_get redis_original_gid 2>/dev/null || echo 0)
+        redis_mode=$(g1_state_get redis_original_mode 2>/dev/null || echo 600)
+        env_uid=$(g1_state_get normal_env_uid 2>/dev/null || echo 0)
+        env_gid=$(g1_state_get normal_env_gid 2>/dev/null || echo 0)
+        env_mode=$(g1_state_get normal_env_mode 2>/dev/null || echo 600)
+    fi
     docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/stop_all.sh"
     if [[ $PRODUCT_NORMAL_REDIS_OWNER == container-service ]]; then
         docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" stop
         docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
-            'install -o 0 -g 0 -m 600 "$1" "$2"' \
-            /bin/sh "$PRODUCT_NORMAL_REDIS_RESTORE_FILE" "$PRODUCT_NORMAL_REDIS_CONFIG_FILE"
+            'install -o "$3" -g "$4" -m "$5" "$1" "$2"' \
+            /bin/sh "$PRODUCT_NORMAL_REDIS_RESTORE_FILE" "$PRODUCT_NORMAL_REDIS_CONFIG_FILE" \
+            "$redis_uid" "$redis_gid" "$redis_mode"
     fi
     docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
-        'install -o 0 -g 0 -m 600 "$1" "$2"' \
-        /bin/sh "$PRODUCT_NORMAL_RESTORE_ENV_FILE" "$PRODUCT_NORMAL_ENV_FILE"
+        'install -o "$3" -g "$4" -m "$5" "$1" "$2"' \
+        /bin/sh "$PRODUCT_NORMAL_RESTORE_ENV_FILE" "$PRODUCT_NORMAL_ENV_FILE" \
+        "$env_uid" "$env_gid" "$env_mode"
     if [[ $PRODUCT_NORMAL_REDIS_OWNER == container-service ]]; then
         docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start
     fi
@@ -2382,6 +3282,7 @@ cmd_product_prepare() {
 
 cmd_product_rollback() {
     need_approval "${1:-}"
+    PRODUCT_ROLLBACK_MODE=1
     product_required
     product_path_inputs
     if product_existing_control_plane; then
@@ -2431,5 +3332,10 @@ case "${1:-}" in
     product-check) cmd_product_check ;;
     product-prepare) cmd_product_prepare "${2:-}" ;;
     product-rollback) cmd_product_rollback "${2:-}" ;;
-    *) echo "usage: $0 {check|setup --operator-approved|boundary|submit --operator-approved [exit-check|reference|probe|model]|evaluate reference|naive|model|evidence|cleanup --operator-approved|run-model-window --operator-approved|product-check|product-prepare --operator-approved|product-rollback --operator-approved}" >&2; exit 64 ;;
+    g1-preflight) g1_preflight "${2:-}" "${3:-}" "${4:-}" ;;
+    g1-stage) g1_stage_candidate "${2:-}" "${3:-}" "${4:-}" ;;
+    g1-deploy-protected) g1_deploy_protected "${2:-}" ;;
+    g1-status) g1_status ;;
+    g1-rollback) g1_rollback "${2:-}" ;;
+    *) echo "usage: $0 {check|setup --operator-approved|boundary|submit --operator-approved [exit-check|reference|probe|model]|evaluate reference|naive|model|evidence|cleanup --operator-approved|run-model-window --operator-approved|product-check|product-prepare --operator-approved|product-rollback --operator-approved|g1-preflight <candidate> <tree> <host-repo>|g1-stage <candidate> <tree> <host-repo>|g1-deploy-protected --operator-approved|g1-status|g1-rollback --operator-approved}" >&2; exit 64 ;;
 esac
