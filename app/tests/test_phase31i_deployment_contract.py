@@ -40,7 +40,9 @@ def test_start_uses_bounded_expected_node_celery_control_readiness():
     assert "--expected-node" in START
     assert "CELERY_CONTROL_READINESS_TIMEOUT_SECONDS:-30" in START
     assert "CELERY_CONTROL_READINESS_INTERVAL_SECONDS:-1" in START
-    assert ': "${CELERY_WORKER_NODE_IDENTITY:=celery@$(hostname)}"' in START
+    assert (
+        ': "${CELERY_WORKER_NODE_IDENTITY:=orchestrator-product@$(hostname)}"' in START
+    )
     assert 'local expected_worker_node="${CELERY_WORKER_NODE_IDENTITY}"' in START
 
 

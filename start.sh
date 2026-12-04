@@ -37,7 +37,7 @@ STARTED_SERVICES=()
 
 normalize_execution_enabled() {
     if [[ ! -v EXECUTION_ENABLED ]]; then
-        EXECUTION_ENABLED=false
+        EXECUTION_ENABLED=true
     fi
 
     local execution_value="${EXECUTION_ENABLED}"
@@ -100,13 +100,15 @@ load_env() {
         done < "${env_file}"
     fi
 
-    # The canonical historical deployment is a control-plane launch unless
-    # execution is explicitly opted in through the environment or .env. This
-    # preserves an existing host Redis and prevents accidental Worker/Beat
-    # startup when the local .env omits the capability gate.
+    # The canonical product deployment follows the application default when
+    # the environment does not override it. Generated-code containment is a
+    # separate runtime capability reported by the API and remains fail-closed
+    # in the Worker/execution owners when the protected Gateway is unavailable.
     if ! normalize_execution_enabled; then
         return 78
     fi
+    : "${CELERY_QUEUE_NAME:=orchestrator-product}"
+    export CELERY_QUEUE_NAME
     : "${DATABASE_URL:=${CANONICAL_DATABASE_URL}}"
     : "${WORKSPACE_ROOT:=${HOST_WORKSPACE_ROOT:-${OPENCLAW_WORKSPACE:-${CANONICAL_WORKSPACE_ROOT}}}}"
     : "${RUNTIME_ROOT:=${CANONICAL_RUNTIME_ROOT}}"
@@ -132,8 +134,11 @@ path_is_disjoint() {
 apply_startup_profile() {
     STARTUP_PROFILE="${ORCHESTRATOR_STARTUP_PROFILE:-canonical}"
     : "${FRONTEND_PORT:=3000}"
-    : "${CELERY_QUEUE_NAME:=celery}"
-    : "${CELERY_WORKER_NODE_IDENTITY:=celery@$(hostname)}"
+    # Keep ordinary product traffic off the historical default queue unless an
+    # operator explicitly selects a queue. This preserves retained legacy
+    # deliveries while allowing the normal container Worker/Beat to start.
+    : "${CELERY_QUEUE_NAME:=orchestrator-product}"
+    : "${CELERY_WORKER_NODE_IDENTITY:=orchestrator-product@$(hostname)}"
     export FRONTEND_PORT CELERY_QUEUE_NAME CELERY_WORKER_NODE_IDENTITY
 
     case "${STARTUP_PROFILE}" in

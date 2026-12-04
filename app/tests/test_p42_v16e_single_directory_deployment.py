@@ -89,7 +89,7 @@ def test_startup_load_env_supplies_defaults_without_env_file(tmp_path: Path) -> 
     assert result.returncode == 0, result.stderr
 
 
-def test_startup_defaults_to_control_plane_when_execution_is_unset(
+def test_startup_defaults_to_normal_product_when_execution_is_unset(
     tmp_path: Path,
 ) -> None:
     command = (
@@ -109,7 +109,7 @@ def test_startup_defaults_to_control_plane_when_execution_is_unset(
     )
 
     assert defaulted.returncode == 0
-    assert defaulted.stdout.strip().endswith("disabled")
+    assert defaulted.stdout.strip().endswith("enabled")
 
     (tmp_path / ".env").write_text("EXECUTION_ENABLED=true\n", encoding="utf-8")
     explicit = subprocess.run(

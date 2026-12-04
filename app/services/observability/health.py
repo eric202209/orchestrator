@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from urllib.parse import urlparse
 
 from sqlalchemy import text
@@ -12,9 +13,37 @@ from app.services.agents.agent_backends import (
     UnsupportedAgentBackendError,
     get_backend_descriptor,
 )
+from app.services.orchestration.worker_boundary import protected_product_execution_mode
 
 
 TEST_RUNTIME_BACKENDS = frozenset({"stub_success", "stub_capacity"})
+
+
+def _execution_capability_payload() -> dict:
+    """Describe control-plane readiness separately from generated-code safety."""
+
+    if not settings.EXECUTION_ENABLED:
+        return {
+            "status": "disabled",
+            "reason": "execution_disabled",
+            "action": "Set EXECUTION_ENABLED=true in the normal product environment and restart the supported startup entrypoint.",
+            "live_verified": False,
+        }
+
+    if protected_product_execution_mode(os.environ):
+        return {
+            "status": "configured",
+            "reason": "protected_execution_worker_contract_configured",
+            "action": "Verify the authenticated C2 Gateway, Worker identity and containment readiness before accepting coding work.",
+            "live_verified": False,
+        }
+
+    return {
+        "status": "unavailable",
+        "reason": "protected_execution_boundary_unavailable",
+        "action": "Provision or connect the existing authenticated C2 Gateway and protected Worker; local generated-code fallback is not permitted.",
+        "live_verified": False,
+    }
 
 
 def api_root_payload() -> dict:
@@ -38,6 +67,10 @@ def health_payload() -> tuple[dict, int]:
         "version": settings.VERSION,
         "runtime_profile": settings.RUNTIME_PROFILE,
         "agent_backend": settings.AGENT_BACKEND,
+        "capabilities": {
+            "control_plane": {"status": "ready"},
+            "generated_code_execution": _execution_capability_payload(),
+        },
     }
     overall_status = "healthy"
 

@@ -84,6 +84,49 @@ def test_start_uses_application_boolean_tokens(value, normalized, tmp_path):
     assert result.stdout == normalized
 
 
+def test_start_defaults_to_normal_product_runtime_and_isolates_legacy_queue(tmp_path):
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; PROJECT_ROOT="$2"; unset EXECUTION_ENABLED CELERY_QUEUE_NAME; '
+            'load_env; apply_startup_profile; printf "%s %s" "$EXECUTION_ENABLED" "$CELERY_QUEUE_NAME"',
+            "_",
+            str(START),
+            str(tmp_path),
+        ],
+        cwd=ROOT,
+        env=_test_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == "true orchestrator-product"
+
+
+def test_start_preserves_explicit_product_queue_configuration(tmp_path):
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; PROJECT_ROOT="$2"; load_env; apply_startup_profile; printf "%s" "$CELERY_QUEUE_NAME"',
+            "_",
+            str(START),
+            str(tmp_path),
+        ],
+        cwd=ROOT,
+        env=_test_env(CELERY_QUEUE_NAME="operator-selected-queue"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == "operator-selected-queue"
+
+
 def test_start_refusal_preserves_existing_logs(tmp_path):
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
@@ -412,6 +455,49 @@ def test_health_treats_enabled_test_backend_as_admitted(monkeypatch):
     assert payload["status"] == "healthy"
     assert payload["checks"]["backend"] == "ok"
     assert payload["details"]["backend"]["name"] == "stub_success"
+
+
+def test_health_reports_missing_generated_code_containment_without_hiding_control_plane(
+    monkeypatch,
+):
+    from app.services.observability import health
+
+    class _Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, _statement):
+            return None
+
+    class _Redis:
+        def ping(self):
+            return True
+
+    monkeypatch.setattr(health.engine, "connect", lambda: _Connection())
+    monkeypatch.setattr(health, "get_pool_status", lambda: {})
+    monkeypatch.setattr("redis.Redis", lambda **_kwargs: _Redis())
+    monkeypatch.setattr(health.settings, "ENABLE_TEST_RUNTIME_BACKENDS", True)
+    monkeypatch.setattr(health.settings, "AGENT_BACKEND", "stub_success")
+    monkeypatch.setattr(health.settings, "EXECUTION_ENABLED", True)
+    for name in (
+        "WORKER_ENVIRONMENT",
+        "WORKER_ISOLATION_MODE",
+        "WORKER_BRIDGE_MODE",
+        "C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION",
+        "CONTROLLED_WORKER_IDENTITY_REQUIRED",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    payload, status_code = health.health_payload()
+
+    assert status_code == 200
+    capability = payload["details"]["capabilities"]["generated_code_execution"]
+    assert capability["status"] == "unavailable"
+    assert capability["reason"] == "protected_execution_boundary_unavailable"
+    assert "authenticated C2 Gateway" in capability["action"]
 
 
 def test_startup_failure_cleanup_is_explicitly_owned_by_startup():
