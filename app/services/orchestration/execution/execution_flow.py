@@ -470,6 +470,8 @@ def execute_verification_command(
         )
 
     from app.services.orchestration.execution.sandbox_gateway import (
+        LOCAL_EXECUTION_CONTAINMENT_UNAVAILABLE,
+        local_workspace_execution_admitted,
         sandbox_c2_mode_enabled,
     )
 
@@ -506,11 +508,54 @@ def execute_verification_command(
         )
         return result_with_evidence(portable_result, evidence)
 
+    # P46B-01: outside C2 there is no containment boundary for workspace code.
+    # Only read-only inspection runs locally, with host tools and without the
+    # workspace interpreter, virtualenv or PYTHONPATH; everything else is a
+    # typed not-started refusal unless the explicit trusted grant is held.
+    inspection_only = False
+    if not local_workspace_execution_admitted():
+        from app.services.orchestration.phases.execution_local_steps import (
+            _is_read_only_inspection_command,
+        )
+
+        if not _is_read_only_inspection_command(raw_command):
+            refusal_output = (
+                "Local execution refused: generated-code containment is "
+                f"unavailable for `{raw_command[:200]}`"
+            )
+            evidence = _verification_evidence_record(
+                declared_command=raw_command,
+                executed_command=raw_command,
+                command_execution_status="rejected",
+                verification_status="failed",
+                process_exit_code=None,
+                started_at=None,
+                ended_at=None,
+                duration_seconds=None,
+                stdout_bytes=None,
+                stderr_bytes=None,
+                output_text=refusal_output,
+                execution_kind="not_started",
+                capture_error=LOCAL_EXECUTION_CONTAINMENT_UNAVAILABLE,
+            )
+            return result_with_evidence(
+                {
+                    "success": False,
+                    "command": raw_command,
+                    "returncode": 126,
+                    "output": refusal_output,
+                },
+                evidence,
+            )
+        inspection_only = True
+
     python_rewrite = raw_command in {"python", "python3"} or raw_command.startswith(
         ("python ", "python3 ")
     )
     try:
-        resolved_python = resolve_project_python(project_dir)
+        resolved_python = (
+            None if inspection_only else resolve_project_python(project_dir)
+        )
     except ProjectPythonResolutionError as exc:
         if python_rewrite:
             evidence = _verification_evidence_record(
@@ -557,9 +602,10 @@ def execute_verification_command(
         if resolved_python is not None:
             python_dir = str(Path(resolved_python).parent)
             env["PATH"] = python_dir + os.pathsep + env.get("PATH", "")
-        env = workspace_python_command_env(project_dir, raw_command, base_env=env)
-        env = _inject_project_venv_path(project_dir, env)
-        env = _strip_orchestrator_pip_shadow(project_dir, raw_command, env)
+        if not inspection_only:
+            env = workspace_python_command_env(project_dir, raw_command, base_env=env)
+            env = _inject_project_venv_path(project_dir, env)
+            env = _strip_orchestrator_pip_shadow(project_dir, raw_command, env)
         started_at = datetime.now(UTC).isoformat()
         started_monotonic = time.monotonic()
         completed = subprocess.run(

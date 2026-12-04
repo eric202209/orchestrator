@@ -252,6 +252,28 @@ def _apply_ci_shard_markers(items: list[pytest.Item]) -> None:
 
 
 @pytest.fixture(autouse=True)
+def trusted_local_execution_for_controlled_fixtures(request):
+    """P46B-01: provider-free fixtures are reviewed, controlled workspaces.
+
+    Production refuses local execution of workspace code without a containment
+    boundary. This suite's fixtures run their own trusted code, so the explicit
+    in-process grant applies here; tests marked
+    ``production_execution_boundary`` exercise the production default instead.
+    Nothing outside this test process can obtain the grant.
+    """
+
+    if request.node.get_closest_marker("production_execution_boundary"):
+        yield
+        return
+    from app.services.orchestration.execution.sandbox_gateway import (
+        trusted_local_workspace_execution,
+    )
+
+    with trusted_local_workspace_execution():
+        yield
+
+
+@pytest.fixture(autouse=True)
 def isolated_workspace_root(monkeypatch, tmp_path, db_session_factory):
     workspace_root = tmp_path / "workspace-root"
     monkeypatch.setenv("OPENCLAW_WORKSPACE", str(workspace_root))

@@ -291,7 +291,7 @@ def dispatch_execution_runtime_step(
         refuse_local_execution,
     )
 
-    refuse_local_execution("execution_runtime_dispatch")
+    refuse_local_execution("execution_runtime_dispatch", executes_workspace_code=False)
 
     runtime_started_at = time.monotonic()
     provider_start_timestamp = datetime.now(UTC).isoformat()

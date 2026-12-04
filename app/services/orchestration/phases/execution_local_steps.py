@@ -43,6 +43,21 @@ def _verification_can_replace_stale_commands(step: dict[str, Any]) -> bool:
     return True
 
 
+_FIND_EXECUTING_OR_WRITING_ACTIONS = frozenset(
+    {
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-delete",
+        "-fls",
+        "-fprint",
+        "-fprint0",
+        "-fprintf",
+    }
+)
+
+
 def _is_read_only_inspection_command(command: str) -> bool:
     normalized = " ".join(str(command or "").strip().split())
     if not normalized:
@@ -59,6 +74,16 @@ def _is_read_only_inspection_command(command: str) -> bool:
     if not tokens:
         return False
     executable = tokens[0]
+    # P46B-01: these options run or write through helper programs, so the
+    # command is not read-only inspection.
+    if executable == "find" and any(
+        token in _FIND_EXECUTING_OR_WRITING_ACTIONS for token in tokens[1:]
+    ):
+        return False
+    if executable in {"rg", "ripgrep"} and any(
+        token.startswith(("--pre", "--hostname-bin")) for token in tokens[1:]
+    ):
+        return False
     if executable in {"grep", "rg", "ripgrep"}:
         path_tokens = [
             token

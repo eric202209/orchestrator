@@ -3,8 +3,12 @@
 Gateway execution is gated to a reviewed C2 mode
 (``WORKER_BRIDGE_MODE=c2b-sandbox`` plus either the disposable evaluator
 contract or the protected-product Topology C contract).
-Outside that mode the existing structured execution behavior is unchanged,
-but provider-native execution is refused unless a protected adapter owns it.
+Outside that mode no containment boundary exists: provider-native execution
+is refused unless a protected adapter owns it, and (P46B-01) every local
+channel that would run workspace-controlled code refuses unless the caller
+holds the explicit in-process trusted grant
+(``trusted_local_workspace_execution``) used only by provider-free regression
+fixtures. Structured file ops and read-only inspection remain admitted.
 Inside C2 mode, two operations are routed:
 a self-contained ``python -c 'import sys; sys.exit(<int>)'`` verification
 command (C2-C2B), and (P43-PRODUCT-23A) an admitted pytest command or the
@@ -33,6 +37,7 @@ import secrets
 import stat
 import shlex
 import socket
+import threading
 import time
 import uuid
 from typing import Any, Callable, Iterator
@@ -118,10 +123,59 @@ def require_protected_provider_execution(
     )
 
 
-def refuse_local_execution(route: str) -> None:
+LOCAL_EXECUTION_CONTAINMENT_UNAVAILABLE = "generated_code_containment_unavailable"
+
+_trusted_local_execution_lock = threading.Lock()
+_trusted_local_execution_depth = 0
+
+
+@contextmanager
+def trusted_local_workspace_execution() -> Iterator[None]:
+    """P46B-01: explicit in-process grant for reviewed provider-free fixtures.
+
+    No environment variable, setting, Task/Plan field, provider response or
+    workspace file reaches this grant; only Python code that enters this
+    context does, and no production module does. It never applies in C2 mode,
+    where the Gateway remains the only executable route.
+    """
+
+    global _trusted_local_execution_depth
+    with _trusted_local_execution_lock:
+        _trusted_local_execution_depth += 1
+    try:
+        yield
+    finally:
+        with _trusted_local_execution_lock:
+            _trusted_local_execution_depth -= 1
+
+
+def local_workspace_execution_admitted() -> bool:
+    """Whether a local subprocess may run workspace-controlled code.
+
+    Outside C2 mode there is no containment boundary for generated code, so
+    only the explicit trusted grant admits it. Inside C2 mode the Gateway owns
+    execution and local execution is never admitted.
+    """
+
+    if sandbox_c2_mode_enabled():
+        return False
+    return _trusted_local_execution_depth > 0
+
+
+def refuse_local_execution(route: str, *, executes_workspace_code: bool = True) -> None:
+    """Refuse a local execution route that the active boundary cannot contain.
+
+    ``executes_workspace_code=False`` marks a route (the runtime reasoning
+    dispatch) that runs no workspace code itself; it keeps the C2-only refusal.
+    """
+
     if sandbox_c2_mode_enabled():
         raise SandboxLocalExecutionRefused(
             f"c2_sandbox_mode_refuses_local_execution:{route}"
+        )
+    if executes_workspace_code and not local_workspace_execution_admitted():
+        raise SandboxLocalExecutionRefused(
+            f"{LOCAL_EXECUTION_CONTAINMENT_UNAVAILABLE}:{route}"
         )
 
 
@@ -785,8 +839,11 @@ __all__ = [
     "SandboxExecutionGateway",
     "SandboxGatewayOutcome",
     "SandboxLocalExecutionRefused",
+    "LOCAL_EXECUTION_CONTAINMENT_UNAVAILABLE",
+    "local_workspace_execution_admitted",
     "require_protected_provider_execution",
     "refuse_local_execution",
+    "trusted_local_workspace_execution",
     "resolve_attempt_authority",
     "sandbox_c2_mode_enabled",
     "sandboxable_python_script",

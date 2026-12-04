@@ -675,7 +675,9 @@ def _execute_command(
     was captured before the deadline, without the runner's timeout marker.
     """
     from app.services.orchestration.execution.sandbox_gateway import (
+        LOCAL_EXECUTION_CONTAINMENT_UNAVAILABLE,
         execute_candidate_command_in_sandbox,
+        local_workspace_execution_admitted,
         sandbox_c2_mode_enabled,
     )
 
@@ -684,6 +686,10 @@ def _execute_command(
         return execute_candidate_command_in_sandbox(
             project_dir=project_dir, command=command, timeout_seconds=timeout_seconds
         )
+    if not local_workspace_execution_admitted():
+        # P46B-01: no containment boundary; same contract as a Gateway refusal
+        # (OSError = never started: a failed check, never a pass or fallback).
+        raise OSError(f"{LOCAL_EXECUTION_CONTAINMENT_UNAVAILABLE}:candidate_validation")
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTEST_ADDOPTS"] = (
