@@ -1017,10 +1017,104 @@ def test_g1_redis_handoff_waits_for_authenticated_redis_readiness():
     )
     assert handoff is not None
     body = handoff.group(0)
-    assert "for _ in $(seq 1 30)" in body
+    assert "for attempt in $(seq 1 30)" in body
     assert "g1_auth_redis ping 2>&1" in body
     assert '[[ "$redis_probe" == PONG ]]' in body
+    assert '[[ "$attempt" -eq 30 ]]' in body
     assert "sleep 1" in body
+
+
+def test_g1_redis_handoff_persists_secret_safe_failure_operation(tmp_path):
+    script = (REPO / "scripts/maintenance/p43_c2_live_run.sh").read_text()
+
+    def function(name):
+        if name == "g1_redis_handoff":
+            return (
+                "g1_redis_handoff() {"
+                + script.split("g1_redis_handoff() {", 1)[1].split(
+                    "\n\ng1_write_worker_env", 1
+                )[0]
+            )
+        match = re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}", script)
+        assert match is not None
+        return match.group(0)
+
+    functions = "\n\n".join(
+        function(name)
+        for name in (
+            "g1_state_update",
+            "g1_state_set_stage",
+            "g1_redis_failure_class",
+            "g1_record_redis_failure",
+            "g1_redis_fail",
+            "g1_auth_redis",
+            "g1_redis_handoff",
+        )
+    )
+    product_root = tmp_path / "product"
+    command = "\n".join(
+        [
+            "set -euo pipefail",
+            f"PRODUCT_ROOT={shlex.quote(str(product_root))}",
+            "G1_PRODUCT_ROOT=$PRODUCT_ROOT",
+            "G1_STATE_DIR=$PRODUCT_ROOT/deployment",
+            "G1_STATE_FILE=$G1_STATE_DIR/state.env",
+            "PRODUCT_NETWORK=orchestrator-g1-normal-worker-net",
+            "G1_PRODUCT_SUBNET=172.30.0.0/28",
+            "PRODUCT_NORMAL_CONTAINER=ai-agent",
+            "G1_NORMAL_REDIS_IP=172.30.0.2",
+            "PRODUCT_NORMAL_REDIS_SERVICE=redis-server",
+            "PRODUCT_NORMAL_REPO_ROOT=/root/orchestrator",
+            "PRODUCT_NORMAL_ENV_FILE=/root/orchestrator/.env",
+            "PRODUCT_NORMAL_REDIS_CONFIG_FILE=/etc/redis/redis.conf",
+            "REDIS_PASSWORD=supersecret",
+            "refuse() { return 78; }",
+            "g1_route_check() { return 0; }",
+            # The fake Host run makes Redis unavailable to the authenticated
+            # probe after service start, while every earlier handoff step passes.
+            "docker() {",
+            '    if [[ "$1" == network && "$2" == inspect && "$3" == "$PRODUCT_NETWORK" && "${4:-}" != --format ]]; then return 1; fi',
+            '    if [[ "$1" == network && "$2" == inspect ]]; then',
+            "        [[ \"${5:-}\" == *Internal* ]] && printf 'true\\n' || printf 'ai-agent\\n'",
+            "        return 0",
+            "    fi",
+            '    if [[ "$1" == exec ]]; then',
+            '        if [[ "${4:-}" == /bin/sh && "${5:-}" == -s ]]; then',
+            "            printf 'Could not connect to Redis at 172.30.0.2:6379: Connection refused\\n'; return 1",
+            "        fi",
+            "        return 0",
+            "    fi",
+            "    return 0",
+            "}",
+            "install() {",
+            "    local -a args=()",
+            "    while (($#)); do",
+            '        case "$1" in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac',
+            "    done",
+            '    command install "${args[@]}"',
+            "}",
+            "chown() { :; }",
+            "sleep() { :; }",
+            functions,
+            "g1_auth_redis() { printf 'Could not connect to Redis at 172.30.0.2:6379: Connection refused\\n'; return 1; }",
+            "set +e",
+            "g1_redis_handoff",
+            "handoff_result=$?",
+            "set -e",
+            "[[ $handoff_result -ne 0 ]] || exit 1",
+        ]
+    )
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert (
+        "G1_REDIS_HANDOFF_FAILURE operation=authenticated-readiness result=connection-refused"
+        in result.stderr
+    )
+    state = (product_root / "deployment/state.env").read_text(encoding="utf-8")
+    assert "failure_stage=redis-handoff" in state
+    assert "failure_operation=authenticated-readiness" in state
+    assert "failure_result=connection-refused" in state
+    assert "supersecret" not in result.stdout + result.stderr + state
 
 
 # --- 6. SQLite writer lock through the real execution loop -----------------

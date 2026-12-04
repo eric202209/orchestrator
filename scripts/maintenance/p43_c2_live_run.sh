@@ -2020,6 +2020,35 @@ g1_state_set_stage() {
     g1_state_update updated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 
+g1_redis_failure_class() {
+    local output="${1:-}"
+    case "$output" in
+        *NOAUTH*|*WRONGPASS*) printf 'authentication-failed\n' ;;
+        *"Connection refused"*) printf 'connection-refused\n' ;;
+        *"No route to host"*) printf 'network-unreachable\n' ;;
+        *timed\ out*|*Timeout*) printf 'connection-timeout\n' ;;
+        *"Could not connect"*) printf 'redis-unreachable\n' ;;
+        *) printf 'command-failed\n' ;;
+    esac
+}
+
+g1_record_redis_failure() {
+    local operation="$1" result="$2"
+    g1_state_update failure_stage redis-handoff || return 1
+    g1_state_update failure_operation "$operation" || return 1
+    g1_state_update failure_result "$result" || return 1
+    g1_state_update failure_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || return 1
+    printf 'G1_REDIS_HANDOFF_FAILURE operation=%s result=%s\n' "$operation" "$result" >&2
+}
+
+g1_redis_fail() {
+    local operation="$1" result="${2:-command-failed}"
+    if ! g1_record_redis_failure "$operation" "$result"; then
+        printf 'G1_REDIS_HANDOFF_DIAGNOSTICS=UNAVAILABLE operation=%s\n' "$operation" >&2
+    fi
+    return 1
+}
+
 g1_snapshot_normal() {
     local uid gid mode env_uid env_gid env_mode persistence lastsave product_queue historical_queue
     docker exec "$PRODUCT_NORMAL_CONTAINER" test -d /var/lib/redis || return 1
@@ -2183,16 +2212,40 @@ SH
 }
 
 g1_redis_handoff() {
-    local redis_password="$REDIS_PASSWORD" unauth_result redis_probe
-    docker network inspect "$PRODUCT_NETWORK" >/dev/null 2>&1 && return 1
-    g1_route_check || return 1
-    docker network create --internal --subnet "$G1_PRODUCT_SUBNET" "$PRODUCT_NETWORK" >/dev/null || return 1
-    docker network connect --ip "$G1_NORMAL_REDIS_IP" "$PRODUCT_NETWORK" "$PRODUCT_NORMAL_CONTAINER" || return 1
-    [[ "$(docker network inspect "$PRODUCT_NETWORK" --format '{{.Internal}}')" == true ]] || return 1
-    [[ "$(docker network inspect "$PRODUCT_NETWORK" --format '{{range .Containers}}{{.Name}} {{end}}' | xargs)" == "$PRODUCT_NORMAL_CONTAINER" ]] || return 1
-    docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/stop_all.sh" || return 1
-    docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" stop || return 1
-    printf '%s\0' "$redis_password" | docker exec -i "$PRODUCT_NORMAL_CONTAINER" \
+    local redis_password="$REDIS_PASSWORD" unauth_result redis_probe attempt
+    if docker network inspect "$PRODUCT_NETWORK" >/dev/null 2>&1; then
+        g1_redis_fail private-network-precondition network-already-exists || true
+        return 1
+    fi
+    if ! g1_route_check; then
+        g1_redis_fail route-check || true
+        return 1
+    fi
+    if ! docker network create --internal --subnet "$G1_PRODUCT_SUBNET" "$PRODUCT_NETWORK" >/dev/null; then
+        g1_redis_fail private-network-create || true
+        return 1
+    fi
+    if ! docker network connect --ip "$G1_NORMAL_REDIS_IP" "$PRODUCT_NETWORK" "$PRODUCT_NORMAL_CONTAINER"; then
+        g1_redis_fail private-network-connect || true
+        return 1
+    fi
+    if [[ "$(docker network inspect "$PRODUCT_NETWORK" --format '{{.Internal}}')" != true ]]; then
+        g1_redis_fail private-network-internal || true
+        return 1
+    fi
+    if [[ "$(docker network inspect "$PRODUCT_NETWORK" --format '{{range .Containers}}{{.Name}} {{end}}' | xargs)" != "$PRODUCT_NORMAL_CONTAINER" ]]; then
+        g1_redis_fail private-network-membership || true
+        return 1
+    fi
+    if ! docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/stop_all.sh"; then
+        g1_redis_fail normal-quiesce-before-redis || true
+        return 1
+    fi
+    if ! docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" stop; then
+        g1_redis_fail redis-service-stop || true
+        return 1
+    fi
+    if ! printf '%s\0' "$redis_password" | docker exec -i "$PRODUCT_NORMAL_CONTAINER" \
         /usr/bin/python3 -c '
 import pathlib, sys, tempfile, os
 path = pathlib.Path(sys.argv[1])
@@ -2215,8 +2268,11 @@ try:
   os.chown(temporary, 0, 0); os.chmod(temporary, 0o600); os.replace(temporary, path)
 finally:
   if os.path.exists(temporary): os.unlink(temporary)
-' "$PRODUCT_NORMAL_ENV_FILE" || return 1
-    printf '%s\0' "$redis_password" | docker exec -i "$PRODUCT_NORMAL_CONTAINER" \
+' "$PRODUCT_NORMAL_ENV_FILE"; then
+        g1_redis_fail normal-env-mutation || true
+        return 1
+    fi
+    if ! printf '%s\0' "$redis_password" | docker exec -i "$PRODUCT_NORMAL_CONTAINER" \
         /usr/bin/python3 -c '
 import pathlib, stat, sys, tempfile, os
 path = pathlib.Path(sys.argv[1])
@@ -2242,32 +2298,59 @@ try:
   os.chown(temporary, old.st_uid, old.st_gid); os.chmod(temporary, secure_mode); os.replace(temporary, path)
 finally:
   if os.path.exists(temporary): os.unlink(temporary)
-' "$PRODUCT_NORMAL_REDIS_CONFIG_FILE" || return 1
-    docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start || return 1
-    for _ in $(seq 1 30); do
+' "$PRODUCT_NORMAL_REDIS_CONFIG_FILE"; then
+        g1_redis_fail redis-config-mutation || true
+        return 1
+    fi
+    if ! docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start; then
+        g1_redis_fail redis-service-start || true
+        return 1
+    fi
+    for attempt in $(seq 1 30); do
         if redis_probe=$(g1_auth_redis ping 2>&1) && [[ "$redis_probe" == PONG ]]; then
             break
         fi
-        [[ $_ -lt 30 ]] || {
-            printf '%s\n' "$redis_probe" >&2
+        if [[ "$attempt" -eq 30 ]]; then
+            g1_redis_fail authenticated-readiness "$(g1_redis_failure_class "$redis_probe")" || true
             return 1
-        }
+        fi
         sleep 1
     done
     unauth_result="$(docker exec "$PRODUCT_NORMAL_CONTAINER" redis-cli -h "$G1_NORMAL_REDIS_IP" -p 6379 --raw ping 2>&1 || true)"
-    case "$unauth_result" in *NOAUTH*|*WRONGPASS*) ;; *) return 1 ;; esac
-    docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/start.sh" || return 1
-    docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:8080/health >/dev/null || return 1
-    docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:3000/ >/dev/null || return 1
+    case "$unauth_result" in
+        *NOAUTH*|*WRONGPASS*) ;;
+        *)
+            g1_redis_fail unauthenticated-readiness "$(g1_redis_failure_class "$unauth_result")" || true
+            return 1
+            ;;
+    esac
+    if ! docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/start.sh"; then
+        g1_redis_fail normal-start || true
+        return 1
+    fi
+    if ! docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:8080/health >/dev/null; then
+        g1_redis_fail api-health || true
+        return 1
+    fi
+    if ! docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:3000/ >/dev/null; then
+        g1_redis_fail dashboard-health || true
+        return 1
+    fi
     if docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/venv/bin/python3" \
         "$PRODUCT_NORMAL_REPO_ROOT/scripts/maintenance/project_process.py" status \
         --root "$PRODUCT_NORMAL_REPO_ROOT" --state-root "$PRODUCT_NORMAL_REPO_ROOT/run" --service worker; then
-        echo "ordinary normal Worker is still running after handoff" >&2
+        g1_redis_fail ordinary-worker-quiescence still-running || true
         return 1
     else
-        [[ $? -eq 1 ]] || return 1
+        if [[ $? -ne 1 ]]; then
+            g1_redis_fail ordinary-worker-quiescence status-command-failed || true
+            return 1
+        fi
     fi
-    g1_state_set_stage redis-handoff
+    if ! g1_state_set_stage redis-handoff; then
+        g1_redis_fail state-update || true
+        return 1
+    fi
     printf 'G1_REDIS_HANDOFF=READY\nNORMAL_CONTROL_PLANE=READY\n'
 }
 
@@ -2536,7 +2619,7 @@ g1_restore_previous_release() {
 }
 
 g1_status() {
-    local stage
+    local stage failure_operation failure_result
     g1_require_host_root
     g1_load_context
     stage=$(g1_state_get stage 2>/dev/null || true)
@@ -2547,6 +2630,12 @@ g1_status() {
     printf 'G1_STATUS_STATE=%s candidate=%s tree=%s\n' "$stage" \
         "$(g1_state_get candidate_head 2>/dev/null || true)" \
         "$(g1_state_get candidate_tree 2>/dev/null || true)"
+    failure_operation=$(g1_state_get failure_operation 2>/dev/null || true)
+    failure_result=$(g1_state_get failure_result 2>/dev/null || true)
+    if [[ -n "$failure_operation" ]]; then
+        printf 'G1_LAST_FAILURE=stage=redis-handoff operation=%s result=%s\n' \
+            "$failure_operation" "$failure_result"
+    fi
     if [[ "$stage" == ready ]]; then
         if g1_readiness_probe; then
             printf 'G1_STATUS=READY queue=%s\n' "$PRODUCT_QUEUE"
