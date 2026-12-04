@@ -30,11 +30,10 @@ def make_redis_client() -> Any:
     import redis
 
     url = urlparse(settings.CELERY_BROKER_URL)
-    separate_password = None
-    if os.environ.get("WORKER_ISOLATION_MODE", "").strip() == "disposable":
-        # Match Celery's C2 contract: the disposable password is supplied
-        # separately so credential material never enters the broker URL.
-        separate_password = os.environ.get("CELERY_BROKER_PASSWORD") or None
+    # Match the Celery contract: the Redis password is supplied separately so
+    # credential material never enters the broker URL. This applies to the
+    # normal control plane and both protected/disposable Worker contracts.
+    separate_password = os.environ.get("CELERY_BROKER_PASSWORD") or None
     return redis.Redis(
         host=url.hostname or "localhost",
         port=url.port or 6379,

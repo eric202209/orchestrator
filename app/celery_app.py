@@ -330,10 +330,11 @@ celery_app.conf.update(
     },
 )
 
-# C2-C3B: the disposable Redis credential stays out of the broker/result URLs,
-# which the Worker configuration fingerprint projects and refuses when they
-# carry credentials. Celery applies these to the URL host. Disposable only.
-if _disposable_worker_enabled() and os.environ.get("CELERY_BROKER_PASSWORD"):
+# Redis credentials stay out of the broker/result URLs, which the Worker
+# configuration fingerprint projects and refuses when they carry credentials.
+# The same separate-password contract is used by the normal control plane and
+# the protected product Worker; isolated disposable mode remains supported.
+if os.environ.get("CELERY_BROKER_PASSWORD"):
     celery_app.conf.broker_password = os.environ["CELERY_BROKER_PASSWORD"]
     celery_app.conf.redis_password = os.environ["CELERY_BROKER_PASSWORD"]
 

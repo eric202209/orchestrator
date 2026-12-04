@@ -1702,6 +1702,12 @@ PRODUCT_NETWORK=${P43_G1_PRODUCT_NETWORK:-orchestrator-g1-product-net}
 PRODUCT_PROVIDER_NETWORK=${P43_G1_PRODUCT_PROVIDER_NETWORK:-}
 PRODUCT_NORMAL_CONTAINER=${P43_G1_PRODUCT_NORMAL_CONTAINER:-}
 PRODUCT_NORMAL_REPO_ROOT=${P43_G1_PRODUCT_NORMAL_REPO_ROOT:-}
+PRODUCT_NORMAL_ENV_FILE=${P43_G1_PRODUCT_NORMAL_ENV_FILE:-}
+PRODUCT_NORMAL_RESTORE_ENV_FILE=${P43_G1_PRODUCT_NORMAL_RESTORE_ENV_FILE:-}
+PRODUCT_NORMAL_REDIS_OWNER=${P43_G1_PRODUCT_NORMAL_REDIS_OWNER:-}
+PRODUCT_NORMAL_REDIS_SERVICE=${P43_G1_PRODUCT_NORMAL_REDIS_SERVICE:-redis-server}
+PRODUCT_NORMAL_REDIS_CONFIG_FILE=${P43_G1_PRODUCT_NORMAL_REDIS_CONFIG_FILE:-}
+PRODUCT_NORMAL_REDIS_RESTORE_FILE=${P43_G1_PRODUCT_NORMAL_REDIS_RESTORE_FILE:-}
 PRODUCT_REDIS_IMAGE=${P43_G1_PRODUCT_REDIS_IMAGE:-}
 PRODUCT_HOST_PORT=${P43_G1_PRODUCT_HOST_PORT:-8080}
 PRODUCT_INSTANCE_ID=${P43_G1_PRODUCT_INSTANCE_ID:-g1-product-$(date -u +%Y%m%d%H%M%S)-$$}
@@ -1729,7 +1735,11 @@ product_required() {
         P43_G1_PRODUCT_RESULT_BACKEND P43_G1_PRODUCT_PROVIDER_NETWORK
     )
     if product_existing_control_plane; then
-        required_names+=(P43_G1_PRODUCT_NORMAL_CONTAINER P43_G1_PRODUCT_NORMAL_REPO_ROOT)
+        required_names+=(
+            P43_G1_PRODUCT_NORMAL_CONTAINER P43_G1_PRODUCT_NORMAL_REPO_ROOT
+            P43_G1_PRODUCT_NORMAL_ENV_FILE P43_G1_PRODUCT_NORMAL_RESTORE_ENV_FILE
+            P43_G1_PRODUCT_NORMAL_REDIS_OWNER
+        )
     else
         required_names+=(P43_G1_PRODUCT_API_ENV_FILE P43_G1_PRODUCT_REDIS_IMAGE)
     fi
@@ -1753,6 +1763,22 @@ product_path_inputs() {
             refuse "P43_G1_PRODUCT_NORMAL_CONTAINER contains unsafe characters"
         [[ $PRODUCT_NORMAL_REPO_ROOT == /* && $PRODUCT_NORMAL_REPO_ROOT != / ]] ||
             refuse "P43_G1_PRODUCT_NORMAL_REPO_ROOT must be an absolute non-root path"
+        for name in PRODUCT_NORMAL_ENV_FILE PRODUCT_NORMAL_RESTORE_ENV_FILE; do
+            value=${!name}
+            [[ $value == /* && $value != / && $value != *$'\n'* && $value != *$'\r'* ]] ||
+                refuse "$name must be an absolute non-root path without newlines"
+        done
+        [[ $PRODUCT_NORMAL_REDIS_OWNER == project-startup || $PRODUCT_NORMAL_REDIS_OWNER == container-service ]] ||
+            refuse "P43_G1_PRODUCT_NORMAL_REDIS_OWNER must be project-startup or container-service"
+        if [[ $PRODUCT_NORMAL_REDIS_OWNER == container-service ]]; then
+            [[ $PRODUCT_NORMAL_REDIS_SERVICE =~ ^[A-Za-z0-9_.@-]+$ ]] ||
+                refuse "P43_G1_PRODUCT_NORMAL_REDIS_SERVICE contains unsafe characters"
+            for name in PRODUCT_NORMAL_REDIS_CONFIG_FILE PRODUCT_NORMAL_REDIS_RESTORE_FILE; do
+                value=${!name}
+                [[ $value == /* && $value != / && $value != *$'\n'* && $value != *$'\r'* ]] ||
+                    refuse "$name must be an absolute non-root path without newlines"
+            done
+        fi
     fi
 }
 
@@ -1777,6 +1803,8 @@ broker, result = (urlsplit(value) for value in sys.argv[1:])
 for label, parsed in (("broker", broker), ("result backend", result)):
     if parsed.scheme not in {"redis", "rediss"} or not parsed.hostname:
         raise SystemExit(f"{label} must be a redis:// or rediss:// URL")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise SystemExit(f"{label} must not carry credentials or query data")
     if parsed.port is None or parsed.port < 1 or parsed.port > 65535:
         raise SystemExit(f"{label} must include a valid TCP port")
     if parsed.path not in {"/0", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9"}:
@@ -1786,6 +1814,41 @@ for label, parsed in (("broker", broker), ("result backend", result)):
 if broker.hostname.lower() != result.hostname.lower() or broker.port != result.port:
     raise SystemExit("broker and result backend must target the same reachable Redis service")
 PY
+}
+
+product_normal_redis_auth_check() {
+    local normal_password worker_password_hash normal_password_hash
+    worker_password_hash=$(/usr/bin/python3 -I - "$PRODUCT_WORKER_ENV_FILE" <<'PY'
+import hashlib
+from pathlib import Path
+import sys
+
+values = {}
+for raw in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    if "=" not in line:
+        raise SystemExit("protected Worker env contains a malformed declaration")
+    key, value = line.split("=", 1)
+    if key in values:
+        raise SystemExit(f"protected Worker env repeats {key}")
+    values[key] = value
+
+password = values.get("CELERY_BROKER_PASSWORD", "")
+if not password or "<" in password or "@MODEL@" in password:
+    raise SystemExit("protected Worker Redis password is unresolved")
+if any(character.isspace() for character in password) or "#" in password:
+    raise SystemExit("protected Worker Redis password is not Redis-config-safe")
+print(hashlib.sha256(password.encode()).hexdigest())
+PY
+) || refuse "protected Worker Redis authentication is invalid"
+    normal_password=$(product_normal_env_value CELERY_BROKER_PASSWORD) ||
+        refuse "normal control plane Redis password is unavailable"
+    [[ -n $normal_password ]] || refuse "normal control plane Redis password is empty"
+    normal_password_hash=$(printf '%s' "$normal_password" | sha256sum | awk '{print $1}')
+    [[ $normal_password_hash == "$worker_password_hash" ]] ||
+        refuse "normal control plane and protected Worker Redis passwords differ"
 }
 
 product_validate_structured_worker_env() {
@@ -1838,9 +1901,41 @@ PY
 
 product_normal_env_value() {
     local name="$1"
+    local service="${2:-backend}"
     docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
         'pid=$(cat "$1") || exit 1; tr "\\0" "\\n" < "/proc/$pid/environ" | awk -F= -v key="$2" '\''$1 == key { print substr($0, length(key) + 2); exit }'\''' \
-        /bin/sh "$PRODUCT_NORMAL_REPO_ROOT/run/backend.pid" "$name"
+        /bin/sh "$PRODUCT_NORMAL_REPO_ROOT/run/$service.pid" "$name"
+}
+
+product_normal_rollback_contract() {
+    docker exec "$PRODUCT_NORMAL_CONTAINER" test -x "$PRODUCT_NORMAL_REPO_ROOT/stop_all.sh" ||
+        refuse "normal stop_all.sh owner is unavailable"
+    docker exec "$PRODUCT_NORMAL_CONTAINER" test -x "$PRODUCT_NORMAL_REPO_ROOT/start.sh" ||
+        refuse "normal start.sh owner is unavailable"
+    docker exec "$PRODUCT_NORMAL_CONTAINER" test -f "$PRODUCT_NORMAL_ENV_FILE" ||
+        refuse "normal control-plane env file is unavailable"
+    docker exec "$PRODUCT_NORMAL_CONTAINER" test ! -L "$PRODUCT_NORMAL_ENV_FILE" ||
+        refuse "normal control-plane env file must not be a symlink"
+    docker exec "$PRODUCT_NORMAL_CONTAINER" test -f "$PRODUCT_NORMAL_RESTORE_ENV_FILE" ||
+        refuse "normal Redis/broker rollback snapshot is unavailable"
+    docker exec "$PRODUCT_NORMAL_CONTAINER" test ! -L "$PRODUCT_NORMAL_RESTORE_ENV_FILE" ||
+        refuse "normal Redis/broker rollback snapshot must not be a symlink"
+    [[ $(docker exec "$PRODUCT_NORMAL_CONTAINER" stat -c '%u:%a' "$PRODUCT_NORMAL_RESTORE_ENV_FILE") == 0:600 ]] ||
+        refuse "normal Redis/broker rollback snapshot must be root-owned mode 600"
+    if [[ $PRODUCT_NORMAL_REDIS_OWNER == container-service ]]; then
+        docker exec "$PRODUCT_NORMAL_CONTAINER" command -v service >/dev/null 2>&1 ||
+            refuse "normal Redis container-service owner is unavailable"
+        docker exec "$PRODUCT_NORMAL_CONTAINER" test -f "$PRODUCT_NORMAL_REDIS_CONFIG_FILE" ||
+            refuse "normal Redis service configuration is unavailable"
+        docker exec "$PRODUCT_NORMAL_CONTAINER" test ! -L "$PRODUCT_NORMAL_REDIS_CONFIG_FILE" ||
+            refuse "normal Redis service configuration must not be a symlink"
+        docker exec "$PRODUCT_NORMAL_CONTAINER" test -f "$PRODUCT_NORMAL_REDIS_RESTORE_FILE" ||
+            refuse "normal Redis service rollback snapshot is unavailable"
+        docker exec "$PRODUCT_NORMAL_CONTAINER" test ! -L "$PRODUCT_NORMAL_REDIS_RESTORE_FILE" ||
+            refuse "normal Redis service rollback snapshot must not be a symlink"
+        [[ $(docker exec "$PRODUCT_NORMAL_CONTAINER" stat -c '%u:%a' "$PRODUCT_NORMAL_REDIS_RESTORE_FILE") == 0:600 ]] ||
+            refuse "normal Redis service rollback snapshot must be root-owned mode 600"
+    fi
 }
 
 product_normal_service_status() {
@@ -1864,21 +1959,40 @@ product_validate_normal_control_plane() {
         refuse "existing normal control-plane network is unavailable"
     [[ $network_members == *"$normal_id"* ]] ||
         refuse "normal control-plane container is not attached to P43_G1_PRODUCT_NETWORK"
+    [[ $(docker network inspect "$PRODUCT_NETWORK" --format '{{.Internal}}') == true ]] ||
+        refuse "P43_G1_PRODUCT_NETWORK must be Docker-internal"
+    local network_names
+    network_names=$(docker network inspect "$PRODUCT_NETWORK" --format '{{range .Containers}}{{.Name}} {{end}}' | xargs)
+    [[ $network_names == "$PRODUCT_NORMAL_CONTAINER" ]] ||
+        refuse "P43_G1_PRODUCT_NETWORK must contain only the normal control-plane container before prepare"
 
     product_shared_redis_url_check
+    product_normal_redis_auth_check
     local expected_database="sqlite:///$PRODUCT_DB_DIR/orchestrator.db"
-    [[ $(product_normal_env_value DATABASE_URL) == "$expected_database" ]] ||
-        refuse "normal API database does not match the protected Worker database"
-    [[ $(product_normal_env_value WORKSPACE_ROOT) == "$PRODUCT_WORKSPACE_ROOT" ]] ||
-        refuse "normal API workspace does not match the protected Worker workspace"
-    [[ $(product_normal_env_value RUNTIME_ROOT) == "$PRODUCT_RUNTIME_ROOT" ]] ||
-        refuse "normal API runtime does not match the protected Worker runtime"
-    [[ $(product_normal_env_value CELERY_QUEUE_NAME) == "$PRODUCT_QUEUE" ]] ||
-        refuse "normal control plane queue does not match the protected Worker queue"
-    [[ $(product_normal_env_value CELERY_BROKER_URL) == "$PRODUCT_BROKER_URL" ]] ||
-        refuse "normal control plane broker does not match the protected Worker broker"
-    [[ $(product_normal_env_value CELERY_RESULT_BACKEND) == "$PRODUCT_RESULT_BACKEND" ]] ||
-        refuse "normal control plane result backend does not match the protected Worker backend"
+    local expected_redis_bind
+    expected_redis_bind=$(/usr/bin/python3 -I - "$PRODUCT_BROKER_URL" <<'PY'
+from urllib.parse import urlsplit
+import sys
+print(urlsplit(sys.argv[1]).hostname or "")
+PY
+) || refuse "protected Worker broker host cannot be parsed"
+    for service in backend beat; do
+        [[ $(product_normal_env_value DATABASE_URL "$service") == "$expected_database" ]] ||
+            refuse "normal $service database does not match the protected Worker database"
+        [[ $(product_normal_env_value WORKSPACE_ROOT "$service") == "$PRODUCT_WORKSPACE_ROOT" ]] ||
+            refuse "normal $service workspace does not match the protected Worker workspace"
+        [[ $(product_normal_env_value RUNTIME_ROOT "$service") == "$PRODUCT_RUNTIME_ROOT" ]] ||
+            refuse "normal $service runtime does not match the protected Worker runtime"
+        [[ $(product_normal_env_value CELERY_QUEUE_NAME "$service") == "$PRODUCT_QUEUE" ]] ||
+            refuse "normal $service queue does not match the protected Worker queue"
+        [[ $(product_normal_env_value CELERY_BROKER_URL "$service") == "$PRODUCT_BROKER_URL" ]] ||
+            refuse "normal $service broker does not match the protected Worker broker"
+        [[ $(product_normal_env_value CELERY_RESULT_BACKEND "$service") == "$PRODUCT_RESULT_BACKEND" ]] ||
+            refuse "normal $service result backend does not match the protected Worker backend"
+        [[ $(product_normal_env_value ORCHESTRATOR_REDIS_BIND_ADDRESS "$service") == "$expected_redis_bind" ]] ||
+            refuse "normal $service Redis bind address does not match the protected Worker broker host"
+    done
+    product_normal_rollback_contract
 
     for status in backend beat; do
         product_normal_service_status "$status" ||
@@ -1898,7 +2012,9 @@ product_validate_authority() {
     [[ $PRODUCT_QUEUE =~ ^[A-Za-z0-9_.-]+$ ]] || refuse "P43_G1_PRODUCT_QUEUE contains unsafe characters"
     [[ $PRODUCT_CANDIDATE =~ ^[0-9a-f]{40}$ ]] || refuse "P43_G1_PRODUCT_CANDIDATE must be a commit SHA"
     [[ $PRODUCT_TREE =~ ^[0-9a-f]{40}$ ]] || refuse "P43_G1_PRODUCT_TREE must be a tree SHA"
-    [[ $PRODUCT_REDIS_IMAGE =~ @sha256:[0-9a-f]{64}$ ]] || refuse "P43_G1_PRODUCT_REDIS_IMAGE must be digest-pinned"
+    if ! product_existing_control_plane; then
+        [[ $PRODUCT_REDIS_IMAGE =~ @sha256:[0-9a-f]{64}$ ]] || refuse "P43_G1_PRODUCT_REDIS_IMAGE must be digest-pinned"
+    fi
     [[ $PRODUCT_HOST_PORT =~ ^[1-9][0-9]{2,4}$ ]] || refuse "P43_G1_PRODUCT_HOST_PORT is invalid"
     [[ $PRODUCT_NETWORK =~ ^[A-Za-z0-9_.-]+$ && $PRODUCT_PROVIDER_NETWORK =~ ^[A-Za-z0-9_.-]+$ ]] ||
         refuse "product Docker network names contain unsafe characters"
@@ -2083,7 +2199,10 @@ import redis
 
 for name in ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND"):
     redis.Redis.from_url(
-        os.environ[name], socket_connect_timeout=2, socket_timeout=2
+        os.environ[name],
+        password=os.environ.get("CELERY_BROKER_PASSWORD") or None,
+        socket_connect_timeout=2,
+        socket_timeout=2,
     ).ping()
 print("PRODUCT_REDIS=READY")
 PY
@@ -2165,6 +2284,40 @@ product_common_mounts() {
         -v "$PRODUCT_PIN_PATH:$PRODUCT_PIN_PATH:ro"
 }
 
+product_normal_network_cleanup() {
+    local network_names
+    network_names=$(docker network inspect "$PRODUCT_NETWORK" --format '{{range .Containers}}{{.Name}} {{end}}' | xargs) ||
+        refuse "normal-control-plane network disappeared during rollback"
+    [[ $network_names == "$PRODUCT_NORMAL_CONTAINER" ]] ||
+        refuse "refusing to remove a normal-control-plane network with unexpected members"
+    docker network disconnect "$PRODUCT_NETWORK" "$PRODUCT_NORMAL_CONTAINER" ||
+        refuse "could not disconnect the normal control plane after Redis restoration"
+    docker network rm "$PRODUCT_NETWORK" >/dev/null ||
+        refuse "could not remove the temporary normal-control-plane network"
+}
+
+product_normal_restore() {
+    docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/stop_all.sh"
+    if [[ $PRODUCT_NORMAL_REDIS_OWNER == container-service ]]; then
+        docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" stop
+        docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
+            'install -o 0 -g 0 -m 600 "$1" "$2"' \
+            /bin/sh "$PRODUCT_NORMAL_REDIS_RESTORE_FILE" "$PRODUCT_NORMAL_REDIS_CONFIG_FILE"
+    fi
+    docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
+        'install -o 0 -g 0 -m 600 "$1" "$2"' \
+        /bin/sh "$PRODUCT_NORMAL_RESTORE_ENV_FILE" "$PRODUCT_NORMAL_ENV_FILE"
+    if [[ $PRODUCT_NORMAL_REDIS_OWNER == container-service ]]; then
+        docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start
+    fi
+    docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/start.sh"
+    for service in backend beat worker; do
+        product_normal_service_status "$service" ||
+            refuse "normal $service did not return after rollback"
+    done
+    product_normal_network_cleanup
+}
+
 cmd_product_prepare() {
     need_approval "${1:-}"
     product_validate_authority
@@ -2217,16 +2370,21 @@ cmd_product_prepare() {
 cmd_product_rollback() {
     need_approval "${1:-}"
     product_required
+    product_path_inputs
     if product_existing_control_plane; then
+        product_normal_rollback_contract
         docker rm -f "$PRODUCT_WORKER" >/dev/null 2>&1 || true
+        systemctl stop "$C2_SERVICE" >/dev/null 2>&1 || true
+        "$HOST_SCRIPT" c2-rollback --operator-approved
+        product_normal_restore
     else
         for name in "$PRODUCT_WORKER" "$PRODUCT_BEAT" "$PRODUCT_API" "$PRODUCT_REDIS"; do
             docker rm -f "$name" >/dev/null 2>&1 || true
         done
         docker network rm "$PRODUCT_NETWORK" >/dev/null 2>&1 || true
+        systemctl stop "$C2_SERVICE" >/dev/null 2>&1 || true
+        "$HOST_SCRIPT" c2-rollback --operator-approved
     fi
-    systemctl stop "$C2_SERVICE" >/dev/null 2>&1 || true
-    "$HOST_SCRIPT" c2-rollback --operator-approved
     printf 'G1_PRODUCT_ROLLBACK=STOPPED control_plane=%s state_preserved=%s\n' \
         "$PRODUCT_CONTROL_PLANE" "$PRODUCT_ROOT"
 }

@@ -98,7 +98,7 @@ def health_payload() -> tuple[dict, int]:
             host=broker_url.hostname or "localhost",
             port=broker_url.port or 6379,
             db=int((broker_url.path or "/0").lstrip("/") or "0"),
-            password=broker_url.password,
+            password=os.environ.get("CELERY_BROKER_PASSWORD") or broker_url.password,
             socket_connect_timeout=2,
             socket_timeout=2,
         )

@@ -1243,11 +1243,11 @@ def test_entrypoint_exec_argv_and_node_identity(tmp_path):
     ]
 
 
-# --- Disposable broker credential ------------------------------------------
+# --- Separate broker credential --------------------------------------------
 
 
-@pytest.mark.parametrize("isolation", ["disposable", ""])
-def test_broker_password_applies_only_in_disposable_mode(tmp_path, isolation):
+@pytest.mark.parametrize("isolation", ["disposable", "protected-product", ""])
+def test_broker_password_applies_to_supported_product_modes(tmp_path, isolation):
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "WORKER_ISOLATION_MODE": isolation,
@@ -1271,7 +1271,7 @@ def test_broker_password_applies_only_in_disposable_mode(tmp_path, isolation):
     )
     assert out.returncode == 0, out.stderr[-2000:]
     broker, backend, uri = out.stdout.split()
-    expected = "offline-test-only" if isolation else "None"
+    expected = "offline-test-only"
     assert (broker, backend) == (expected, expected)
     assert "offline-test-only" not in uri
 
@@ -1306,13 +1306,22 @@ def test_broker_password_applies_only_in_disposable_mode(tmp_path, isolation):
             "url-password",
         ),
         (
-            "",
+            "protected-product",
             "redis://127.0.0.1:6379/12",
-            "must-be-ignored-outside-disposable-mode",
+            "protected-product-password",
             "127.0.0.1",
             12,
             None,
+            "protected-product-password",
+        ),
+        (
+            "",
+            "redis://127.0.0.1:6379/13",
+            "normal-product-password",
+            "127.0.0.1",
+            13,
             None,
+            "normal-product-password",
         ),
     ],
 )

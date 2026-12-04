@@ -751,7 +751,15 @@ def test_g1_product_owner_can_attach_only_the_protected_worker_to_normal_control
         "product_existing_control_plane",
         "PRODUCT_NORMAL_CONTAINER",
         "PRODUCT_NORMAL_REPO_ROOT",
+        "PRODUCT_NORMAL_ENV_FILE",
+        "PRODUCT_NORMAL_RESTORE_ENV_FILE",
+        "PRODUCT_NORMAL_REDIS_OWNER",
+        "PRODUCT_NORMAL_REDIS_CONFIG_FILE",
+        "PRODUCT_NORMAL_REDIS_RESTORE_FILE",
         "product_validate_normal_control_plane",
+        "product_normal_redis_auth_check",
+        "product_normal_restore",
+        "product_normal_network_cleanup",
         "product_broker_readiness",
         "product_launch_worker",
     ):
@@ -763,6 +771,9 @@ def test_g1_product_owner_can_attach_only_the_protected_worker_to_normal_control
     assert "product_launch_worker" in prepare
     assert 'docker network create --internal "$PRODUCT_NETWORK"' in prepare
     assert "normal API, Dashboard, Redis and Beat remain operator-owned" in prepare
+    rollback = product.split("cmd_product_rollback()", 1)[1]
+    assert "product_normal_restore" in rollback
+    assert "c2-rollback --operator-approved" in rollback
 
 
 def test_g1_protected_worker_template_keeps_all_execution_repair_roles_structured():
@@ -782,6 +793,7 @@ def test_g1_protected_worker_template_keeps_all_execution_repair_roles_structure
         "COMPLETION_REPAIR_BACKEND",
     ):
         assert env[name] == "openai_chat_completions"
+    assert env["CELERY_BROKER_PASSWORD"] == "<configured-private-redis-secret>"
 
 
 # --- 6. SQLite writer lock through the real execution loop -----------------

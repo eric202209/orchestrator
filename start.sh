@@ -35,6 +35,13 @@ STARTUP_PROFILE="${ORCHESTRATOR_STARTUP_PROFILE:-canonical}"
 ENV_LOADED=false
 STARTED_SERVICES=()
 
+protected_worker_handoff() {
+    case "${ORCHESTRATOR_PROTECTED_WORKER_HANDOFF:-}" in
+        1|true|yes|on|y|t) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 normalize_execution_enabled() {
     if [[ ! -v EXECUTION_ENABLED ]]; then
         EXECUTION_ENABLED=true
@@ -328,8 +335,74 @@ validate_startup_config() {
     if [ "${STARTUP_PROFILE}" = isolated ]; then
         validate_isolated_runtime_config
     else
-        validate_canonical_deployment_config
+        validate_canonical_deployment_config || return $?
+        validate_canonical_redis_config
     fi
+}
+
+validate_canonical_redis_config() {
+    execution_enabled || return 0
+    /usr/bin/python3 -I - <<'PY'
+import ipaddress
+import os
+from urllib.parse import urlsplit
+
+def fail(message):
+    raise SystemExit(message)
+
+values = {}
+for name in ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND"):
+    default = "redis://localhost:6379/0" if name == "CELERY_BROKER_URL" else "redis://localhost:6379/1"
+    raw = os.environ.get(name, default)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:
+        fail(f"{name} is not a valid Redis URL: {exc}")
+    if parsed.scheme not in {"redis", "rediss"} or not parsed.hostname:
+        fail(f"{name} must be a redis:// or rediss:// URL")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        fail(f"{name} must not carry credentials or query data; use CELERY_BROKER_PASSWORD")
+    if parsed.port is None or not 1 <= parsed.port <= 65535:
+        fail(f"{name} must include a valid TCP port")
+    database = parsed.path.lstrip("/")
+    if database not in {str(index) for index in range(10)}:
+        fail(f"{name} must use one explicit Redis database 0-9")
+    values[name] = parsed
+
+broker = values["CELERY_BROKER_URL"]
+result = values["CELERY_RESULT_BACKEND"]
+if (broker.hostname.lower(), broker.port) != (result.hostname.lower(), result.port):
+    fail("CELERY_BROKER_URL and CELERY_RESULT_BACKEND must use the same Redis host and port")
+
+password = os.environ.get("CELERY_BROKER_PASSWORD", "")
+if any(character.isspace() for character in password) or "#" in password:
+    fail("CELERY_BROKER_PASSWORD must be a Redis-config-safe single token")
+
+bind_address = os.environ.get("ORCHESTRATOR_REDIS_BIND_ADDRESS", "").strip()
+if bind_address:
+    try:
+        bind = ipaddress.ip_address(bind_address)
+    except ValueError as exc:
+        fail(f"ORCHESTRATOR_REDIS_BIND_ADDRESS must be a literal private IP: {exc}")
+    if (
+        not bind.is_private
+        or bind.is_loopback
+        or bind.is_unspecified
+        or bind.is_multicast
+        or bind.is_link_local
+    ):
+        fail("ORCHESTRATOR_REDIS_BIND_ADDRESS must be a non-loopback private IP")
+    if broker.hostname.lower() != bind_address.lower() or broker.port != 6379:
+        fail("Redis URLs must target ORCHESTRATOR_REDIS_BIND_ADDRESS:6379")
+    if not password:
+        fail("CELERY_BROKER_PASSWORD is required for a private shared Redis endpoint")
+elif not all(parsed.hostname.lower() in {"localhost", "127.0.0.1", "::1"} for parsed in values.values()):
+    if not password:
+        fail("CELERY_BROKER_PASSWORD is required for a non-loopback Redis endpoint")
+
+if os.environ.get("ORCHESTRATOR_PROTECTED_WORKER_HANDOFF", "").strip().lower() in {"1", "true", "yes", "on", "y", "t"} and os.environ.get("EXECUTION_ENABLED", "").lower() != "true":
+    fail("ORCHESTRATOR_PROTECTED_WORKER_HANDOFF requires EXECUTION_ENABLED=true")
+PY
 }
 
 validate_canonical_deployment_config() {
@@ -778,6 +851,7 @@ import redis
 
 redis.Redis.from_url(
     os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0"),
+    password=os.environ.get("CELERY_BROKER_PASSWORD") or None,
     socket_connect_timeout=2,
     socket_timeout=2,
 ).ping()
@@ -851,6 +925,10 @@ start_redis() {
         return 1
     fi
 
+    local redis_bind_address="${ORCHESTRATOR_REDIS_BIND_ADDRESS:-127.0.0.1}"
+    local redis_runtime_root="${RUNTIME_ROOT:-${PROJECT_ROOT}/runtime}"
+    local redis_config="${redis_runtime_root}/redis-startup.conf"
+
     # The configured broker may already be owned by the container entrypoint
     # or an operator. A successful PING proves that endpoint is usable without
     # transferring its lifecycle ownership to this script.
@@ -866,10 +944,15 @@ import os
 from urllib.parse import urlsplit
 
 url = urlsplit(os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0"))
+bind_address = os.environ.get("ORCHESTRATOR_REDIS_BIND_ADDRESS", "127.0.0.1")
+allowed_hosts = {bind_address.lower()}
+if bind_address == "127.0.0.1":
+    allowed_hosts.add("localhost")
 if (
     url.scheme != "redis"
-    or url.hostname not in {"localhost", "127.0.0.1"}
+    or (url.hostname or "").lower() not in allowed_hosts
     or (url.port or 6379) != 6379
+    or url.username
     or url.password
 ):
     raise SystemExit(1)
@@ -879,7 +962,7 @@ PY
         return 1
     fi
 
-    if ! require_port_available 127.0.0.1 6379; then
+    if ! require_port_available "${redis_bind_address}" 6379; then
         return 1
     fi
     command -v redis-server >/dev/null 2>&1 || {
@@ -889,8 +972,28 @@ PY
     if ! cd "${PROJECT_ROOT}"; then
         return 1
     fi
-    setsid nohup redis-server \
-        --bind 127.0.0.1 --port 6379 --daemonize no --dir /tmp \
+    if [ -L "${redis_config}" ] || { [ -e "${redis_config}" ] && [ ! -f "${redis_config}" ]; }; then
+        echo -e "${RED}❌ Refusing unsafe Redis configuration path: ${redis_config}${NC}" >&2
+        return 78
+    fi
+    local redis_config_tmp="${redis_config}.tmp.$$"
+    if ! (
+        umask 077
+        {
+            printf 'bind %s\n' "${redis_bind_address}"
+            printf 'port 6379\nprotected-mode yes\ndaemonize no\ndir /tmp\n'
+            if [ -n "${CELERY_BROKER_PASSWORD:-}" ]; then
+                printf 'requirepass %s\n' "${CELERY_BROKER_PASSWORD}"
+            fi
+        } > "${redis_config_tmp}"
+        chmod 0600 "${redis_config_tmp}"
+        mv -f -- "${redis_config_tmp}" "${redis_config}"
+    ); then
+        rm -f -- "${redis_config_tmp}"
+        echo -e "${RED}❌ Redis startup configuration could not be secured.${NC}" >&2
+        return 1
+    fi
+    setsid nohup redis-server "${redis_config}" \
         >> "${LOG_DIR}/redis.log" 2>&1 &
     local redis_pid=$!
     if ! record_service_process redis "${redis_pid}"; then
@@ -902,7 +1005,7 @@ PY
             return 1
         fi
         if configured_redis_ping >/dev/null 2>&1; then
-            echo -e "${GREEN}✅ Project Redis started on 127.0.0.1:6379${NC}"
+            echo -e "${GREEN}✅ Project Redis started on ${redis_bind_address}:6379${NC}"
             echo ""
             return 0
         fi
@@ -1033,6 +1136,8 @@ start_backend() {
 # Function to start workers
 start_workers() {
     echo -e "${BLUE}👷 Starting Celery Workers...${NC}"
+    local handoff=false
+    protected_worker_handoff && handoff=true
     
     if ! cd "${PROJECT_ROOT}"; then
         return 1
@@ -1045,7 +1150,9 @@ start_workers() {
     echo -e "${GREEN}✅ Environment loaded for workers${NC}"
     normalize_runtime_ownership
     
-    if process_helper status --root "${PROJECT_ROOT}" --service worker; then
+    if [ "${handoff}" = true ]; then
+        echo -e "${YELLOW}⏸️  Ordinary Worker intentionally withheld for protected Worker handoff${NC}"
+    elif process_helper status --root "${PROJECT_ROOT}" --service worker; then
         echo -e "${RED}❌ A verified project Worker is already running.${NC}" >&2
         return 1
     else
@@ -1055,6 +1162,9 @@ start_workers() {
         fi
     fi
     
+    if [ "${handoff}" = true ]; then
+        :
+    else
     # Start worker in background
     # LOGS DIRECTIVE: Write directly to root logs/ for history preservation.
     # Concurrency defaults to a bounded value rather than Celery's default
@@ -1102,6 +1212,7 @@ start_workers() {
         echo -e "${RED}❌ Worker failed to start!${NC}"
         echo -e "${YELLOW}Check logs: cat logs/worker.log${NC}"
         return 1
+    fi
     fi
 
     if ! require_no_owned_service beat \
@@ -1422,29 +1533,33 @@ check_health() {
             success=false
         fi
 
-        # A worker process and its log-level "ready" message are not sufficient:
-        # Celery remote control can become available just after process startup.
-        # Require the worker started by this topology to answer within a bounded
-        # monotonic window; the helper fails closed on PID exit, no response,
-        # broker/probe failure, or an unexpected node.
-        local worker_pid=""
-        if process_helper status --root "${PROJECT_ROOT}" --service worker; then
-            worker_pid="$(cat "${PID_DIR}/worker.pid")"
-        fi
-        local expected_worker_node="${CELERY_WORKER_NODE_IDENTITY}"
-        if [ -n "${worker_pid}" ] && "${VENV_DIR}/bin/python3" \
-            "${PROJECT_ROOT}/scripts/maintenance/wait_for_celery_worker.py" \
-            --celery "${VENV_DIR}/bin/celery" \
-            --pid "${worker_pid}" \
-            --expected-node "${expected_worker_node}" \
-            --timeout-seconds "${CELERY_CONTROL_READINESS_TIMEOUT_SECONDS:-30}" \
-            --interval-seconds "${CELERY_CONTROL_READINESS_INTERVAL_SECONDS:-1}"; then
-            echo -e "${GREEN}✅ Celery worker is responding${NC}"
+        if protected_worker_handoff; then
+            echo -e "${YELLOW}⏸️  Ordinary Worker withheld for protected Worker handoff${NC}"
         else
-            echo -e "${RED}❌ Celery worker is not responding${NC}"
-            echo -e "${YELLOW}Expected worker node: ${expected_worker_node}${NC}"
-            echo -e "${YELLOW}Check logs: tail -40 logs/worker.log${NC}"
-            success=false
+            # A worker process and its log-level "ready" message are not sufficient:
+            # Celery remote control can become available just after process startup.
+            # Require the worker started by this topology to answer within a bounded
+            # monotonic window; the helper fails closed on PID exit, no response,
+            # broker/probe failure, or an unexpected node.
+            local worker_pid=""
+            if process_helper status --root "${PROJECT_ROOT}" --service worker; then
+                worker_pid="$(cat "${PID_DIR}/worker.pid")"
+            fi
+            local expected_worker_node="${CELERY_WORKER_NODE_IDENTITY}"
+            if [ -n "${worker_pid}" ] && "${VENV_DIR}/bin/python3" \
+                "${PROJECT_ROOT}/scripts/maintenance/wait_for_celery_worker.py" \
+                --celery "${VENV_DIR}/bin/celery" \
+                --pid "${worker_pid}" \
+                --expected-node "${expected_worker_node}" \
+                --timeout-seconds "${CELERY_CONTROL_READINESS_TIMEOUT_SECONDS:-30}" \
+                --interval-seconds "${CELERY_CONTROL_READINESS_INTERVAL_SECONDS:-1}"; then
+                echo -e "${GREEN}✅ Celery worker is responding${NC}"
+            else
+                echo -e "${RED}❌ Celery worker is not responding${NC}"
+                echo -e "${YELLOW}Expected worker node: ${expected_worker_node}${NC}"
+                echo -e "${YELLOW}Check logs: tail -40 logs/worker.log${NC}"
+                success=false
+            fi
         fi
 
         # Beat has no remote-control ping; its singleton PID is the bounded

@@ -73,3 +73,12 @@ def test_execution_disabled_start_does_not_initialize_checkout_database():
     ]
     assert "if ! execution_enabled; then" in database
     assert "return 0" in database
+
+
+def test_start_supports_authenticated_private_redis_and_protected_worker_handoff():
+    assert "ORCHESTRATOR_REDIS_BIND_ADDRESS" in START
+    assert "CELERY_BROKER_PASSWORD" in START
+    assert "validate_canonical_redis_config" in START
+    assert "redis-startup.conf" in START
+    assert "protected_worker_handoff" in START
+    assert "Ordinary Worker intentionally withheld" in START
