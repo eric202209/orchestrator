@@ -1718,6 +1718,7 @@ PRODUCT_NORMAL_RESTORE_ENV_FILE=${P43_G1_PRODUCT_NORMAL_RESTORE_ENV_FILE:-}
 PRODUCT_NORMAL_REDIS_OWNER=${P43_G1_PRODUCT_NORMAL_REDIS_OWNER:-}
 PRODUCT_NORMAL_REDIS_SERVICE=${P43_G1_PRODUCT_NORMAL_REDIS_SERVICE:-redis-server}
 PRODUCT_NORMAL_REDIS_CONFIG_FILE=${P43_G1_PRODUCT_NORMAL_REDIS_CONFIG_FILE:-}
+PRODUCT_NORMAL_REDIS_PID_FILE=${P43_G1_PRODUCT_NORMAL_REDIS_PID_FILE:-/run/redis/redis-server.pid}
 PRODUCT_NORMAL_REDIS_RESTORE_FILE=${P43_G1_PRODUCT_NORMAL_REDIS_RESTORE_FILE:-}
 PRODUCT_REDIS_IMAGE=${P43_G1_PRODUCT_REDIS_IMAGE:-}
 PRODUCT_HOST_PORT=${P43_G1_PRODUCT_HOST_PORT:-8080}
@@ -1839,6 +1840,7 @@ g1_load_context() {
     PRODUCT_NORMAL_REDIS_OWNER=container-service
     PRODUCT_NORMAL_REDIS_SERVICE=redis-server
     PRODUCT_NORMAL_REDIS_CONFIG_FILE=/etc/redis/redis.conf
+    PRODUCT_NORMAL_REDIS_PID_FILE=/run/redis/redis-server.pid
     PRODUCT_NORMAL_REDIS_RESTORE_FILE="$G1_NORMAL_REPO_ROOT/run/g1-redis-config.restore"
     G1_STATE_DIR="$PRODUCT_ROOT/deployment"
     G1_STATE_FILE="$G1_STATE_DIR/state.env"
@@ -2049,6 +2051,49 @@ g1_redis_fail() {
     return 1
 }
 
+g1_redis_process_control() {
+    local action="$1"
+    docker exec "$PRODUCT_NORMAL_CONTAINER" /usr/bin/python3 \
+        "$PRODUCT_NORMAL_REPO_ROOT/scripts/maintenance/redis_process_lifecycle.py" \
+        "$action" --config "$PRODUCT_NORMAL_REDIS_CONFIG_FILE" \
+        --pidfile "$PRODUCT_NORMAL_REDIS_PID_FILE" --redis-user redis \
+        --executable /usr/bin/redis-server
+}
+
+g1_stop_normal_redis() {
+    local service_result=0
+    if docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" stop \
+        >/dev/null 2>&1; then
+        :
+    else
+        service_result=$?
+    fi
+    if ! g1_redis_process_control stop >/dev/null; then
+        g1_redis_fail redis-process-stop ownership-unverified || true
+        return 1
+    fi
+    printf 'G1_REDIS_STOP=VERIFIED service_result=%s\n' "$service_result"
+}
+
+g1_start_normal_redis_verified() {
+    local service_result=0
+    if docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start \
+        >/dev/null 2>&1; then
+        :
+    else
+        service_result=$?
+    fi
+    [[ "$service_result" -eq 0 ]] || return 1
+    for _ in $(seq 1 10); do
+        if g1_redis_process_control verify >/dev/null 2>&1; then
+            printf 'G1_REDIS_START=VERIFIED service_result=%s\n' "$service_result"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 g1_snapshot_normal() {
     local uid gid mode env_uid env_gid env_mode persistence lastsave product_queue historical_queue
     docker exec "$PRODUCT_NORMAL_CONTAINER" test -d /var/lib/redis || return 1
@@ -2164,15 +2209,19 @@ g1_restore_normal() {
     env_mode=$(g1_state_get normal_env_mode) || return 1
     historical_before=$(g1_state_get historical_queue_before 2>/dev/null || true)
     docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/stop_all.sh" || ok=1
-    docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" stop || ok=1
+    g1_stop_normal_redis >/dev/null || ok=1
     docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
         'install -o "$3" -g "$4" -m "$5" "$1" "$2"' /bin/sh \
         "$PRODUCT_NORMAL_REDIS_RESTORE_FILE" "$PRODUCT_NORMAL_REDIS_CONFIG_FILE" "$uid" "$gid" "$mode" || ok=1
     docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
         'install -o "$3" -g "$4" -m "$5" "$1" "$2"' /bin/sh \
         "$PRODUCT_NORMAL_RESTORE_ENV_FILE" "$PRODUCT_NORMAL_ENV_FILE" "$env_uid" "$env_gid" "$env_mode" || ok=1
-    docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start || ok=1
-    docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/start.sh" || ok=1
+    if [[ "$ok" -eq 0 ]]; then
+        g1_start_normal_redis_verified || ok=1
+    fi
+    if [[ "$ok" -eq 0 ]]; then
+        docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/start.sh" || ok=1
+    fi
     docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:8080/health >/dev/null || ok=1
     docker exec "$PRODUCT_NORMAL_CONTAINER" curl -fsS http://127.0.0.1:3000/ >/dev/null || ok=1
     for service in backend beat worker; do
@@ -2213,6 +2262,7 @@ SH
 
 g1_redis_handoff() {
     local redis_password="$REDIS_PASSWORD" unauth_result redis_probe attempt
+    local redis_service_start_status=0 lifecycle_ready
     if docker network inspect "$PRODUCT_NETWORK" >/dev/null 2>&1; then
         g1_redis_fail private-network-precondition network-already-exists || true
         return 1
@@ -2241,8 +2291,7 @@ g1_redis_handoff() {
         g1_redis_fail normal-quiesce-before-redis || true
         return 1
     fi
-    if ! docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" stop; then
-        g1_redis_fail redis-service-stop || true
+    if ! g1_stop_normal_redis >/dev/null; then
         return 1
     fi
     if ! printf '%s\0' "$redis_password" | docker exec -i "$PRODUCT_NORMAL_CONTAINER" \
@@ -2302,16 +2351,31 @@ finally:
         g1_redis_fail redis-config-mutation || true
         return 1
     fi
-    if ! docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start; then
-        g1_redis_fail redis-service-start || true
-        return 1
+    if docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start \
+        >/dev/null 2>&1; then
+        :
+    else
+        redis_service_start_status=$?
     fi
     for attempt in $(seq 1 30); do
-        if redis_probe=$(g1_auth_redis ping 2>&1) && [[ "$redis_probe" == PONG ]]; then
+        lifecycle_ready=0
+        if g1_redis_process_control verify >/dev/null 2>&1; then
+            lifecycle_ready=1
+        fi
+        if [[ "$lifecycle_ready" -eq 1 ]] &&
+            redis_probe=$(g1_auth_redis ping 2>&1) && [[ "$redis_probe" == PONG ]]; then
+            [[ "$redis_service_start_status" -eq 0 ]] || {
+                g1_redis_fail redis-service-start command-failed || true
+                return 1
+            }
             break
         fi
         if [[ "$attempt" -eq 30 ]]; then
-            g1_redis_fail authenticated-readiness "$(g1_redis_failure_class "$redis_probe")" || true
+            if [[ "$lifecycle_ready" -eq 0 ]]; then
+                g1_redis_fail redis-process-readiness lifecycle-unverified || true
+            else
+                g1_redis_fail authenticated-readiness "$(g1_redis_failure_class "$redis_probe")" || true
+            fi
             return 1
         fi
         sleep 1
@@ -2764,7 +2828,7 @@ product_path_inputs() {
         if [[ $PRODUCT_NORMAL_REDIS_OWNER == container-service ]]; then
             [[ $PRODUCT_NORMAL_REDIS_SERVICE =~ ^[A-Za-z0-9_.@-]+$ ]] ||
                 refuse "P43_G1_PRODUCT_NORMAL_REDIS_SERVICE contains unsafe characters"
-            for name in PRODUCT_NORMAL_REDIS_CONFIG_FILE PRODUCT_NORMAL_REDIS_RESTORE_FILE; do
+            for name in PRODUCT_NORMAL_REDIS_CONFIG_FILE PRODUCT_NORMAL_REDIS_PID_FILE PRODUCT_NORMAL_REDIS_RESTORE_FILE; do
                 value=${!name}
                 [[ $value == /* && $value != / && $value != *$'\n'* && $value != *$'\r'* ]] ||
                     refuse "$name must be an absolute non-root path without newlines"
@@ -3308,7 +3372,7 @@ product_normal_restore() {
     fi
     docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/stop_all.sh"
     if [[ $PRODUCT_NORMAL_REDIS_OWNER == container-service ]]; then
-        docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" stop
+        g1_stop_normal_redis || refuse "normal Redis did not stop with verified process ownership"
         docker exec "$PRODUCT_NORMAL_CONTAINER" /bin/sh -c \
             'install -o "$3" -g "$4" -m "$5" "$1" "$2"' \
             /bin/sh "$PRODUCT_NORMAL_REDIS_RESTORE_FILE" "$PRODUCT_NORMAL_REDIS_CONFIG_FILE" \
@@ -3319,7 +3383,8 @@ product_normal_restore() {
         /bin/sh "$PRODUCT_NORMAL_RESTORE_ENV_FILE" "$PRODUCT_NORMAL_ENV_FILE" \
         "$env_uid" "$env_gid" "$env_mode"
     if [[ $PRODUCT_NORMAL_REDIS_OWNER == container-service ]]; then
-        docker exec "$PRODUCT_NORMAL_CONTAINER" service "$PRODUCT_NORMAL_REDIS_SERVICE" start
+        g1_start_normal_redis_verified ||
+            refuse "normal Redis did not start with verified process ownership"
     fi
     docker exec "$PRODUCT_NORMAL_CONTAINER" "$PRODUCT_NORMAL_REPO_ROOT/start.sh"
     for service in backend beat worker; do

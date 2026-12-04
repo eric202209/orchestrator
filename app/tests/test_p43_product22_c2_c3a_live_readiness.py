@@ -17,8 +17,10 @@ import pwd
 import re
 import shlex
 import shutil
+import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -756,7 +758,10 @@ def test_g1_product_owner_can_attach_only_the_protected_worker_to_normal_control
         "PRODUCT_NORMAL_RESTORE_ENV_FILE",
         "PRODUCT_NORMAL_REDIS_OWNER",
         "PRODUCT_NORMAL_REDIS_CONFIG_FILE",
+        "PRODUCT_NORMAL_REDIS_PID_FILE",
         "PRODUCT_NORMAL_REDIS_RESTORE_FILE",
+        "g1_stop_normal_redis",
+        "g1_start_normal_redis_verified",
         "product_validate_normal_control_plane",
         "product_normal_redis_auth_check",
         "product_normal_restore",
@@ -1019,6 +1024,8 @@ def test_g1_redis_handoff_waits_for_authenticated_redis_readiness():
     body = handoff.group(0)
     assert "for attempt in $(seq 1 30)" in body
     assert "g1_auth_redis ping 2>&1" in body
+    assert "g1_redis_process_control verify" in body
+    assert "redis-process-readiness" in body
     assert '[[ "$redis_probe" == PONG ]]' in body
     assert '[[ "$attempt" -eq 30 ]]' in body
     assert "sleep 1" in body
@@ -1047,6 +1054,8 @@ def test_g1_redis_handoff_persists_secret_safe_failure_operation(tmp_path):
             "g1_redis_failure_class",
             "g1_record_redis_failure",
             "g1_redis_fail",
+            "g1_redis_process_control",
+            "g1_stop_normal_redis",
             "g1_auth_redis",
             "g1_redis_handoff",
         )
@@ -1067,6 +1076,7 @@ def test_g1_redis_handoff_persists_secret_safe_failure_operation(tmp_path):
             "PRODUCT_NORMAL_REPO_ROOT=/root/orchestrator",
             "PRODUCT_NORMAL_ENV_FILE=/root/orchestrator/.env",
             "PRODUCT_NORMAL_REDIS_CONFIG_FILE=/etc/redis/redis.conf",
+            "PRODUCT_NORMAL_REDIS_PID_FILE=/run/redis/redis-server.pid",
             "REDIS_PASSWORD=supersecret",
             "refuse() { return 78; }",
             "g1_route_check() { return 0; }",
@@ -1115,6 +1125,91 @@ def test_g1_redis_handoff_persists_secret_safe_failure_operation(tmp_path):
     assert "failure_operation=authenticated-readiness" in state
     assert "failure_result=connection-refused" in state
     assert "supersecret" not in result.stdout + result.stderr + state
+
+
+def test_redis_lifecycle_stops_live_listener_with_invalid_service_pid(tmp_path):
+    redis_bin = shutil.which("redis-server")
+    if redis_bin is None:
+        pytest.skip("redis-server is unavailable")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    data_dir = tmp_path / "redis-data"
+    data_dir.mkdir()
+    pidfile = tmp_path / "redis-server.pid"
+    pidfile.write_text("not-a-pid\n", encoding="utf-8")
+    process = subprocess.Popen(
+        [
+            redis_bin,
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--daemonize",
+            "no",
+            "--dir",
+            str(data_dir),
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(
+                    ("127.0.0.1", port), timeout=0.2
+                ) as client:
+                    client.sendall(b"*1\r\n$4\r\nPING\r\n")
+                    if client.recv(16) == b"+PONG\r\n":
+                        break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise AssertionError("diagnostic Redis did not become ready")
+
+        lifecycle_args = [
+            sys.executable,
+            str(MAINT / "redis_process_lifecycle.py"),
+            "--port",
+            str(port),
+            "--bind",
+            "127.0.0.1",
+            "--pidfile",
+            str(pidfile),
+            "--expected-uid",
+            str(os.getuid()),
+            "--executable",
+            str(Path(redis_bin).resolve()),
+        ]
+        verify = subprocess.run(
+            [*lifecycle_args[:2], "verify", *lifecycle_args[2:]],
+            capture_output=True,
+            text=True,
+        )
+        assert verify.returncode == 0, verify.stderr
+        assert "REDIS_LIFECYCLE_READY" in verify.stdout
+
+        result = subprocess.run(
+            [*lifecycle_args[:2], "stop", *lifecycle_args[2:]],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert process.wait(timeout=5) == 0
+        with pytest.raises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=0.2)
+        assert not pidfile.exists()
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
 
 
 # --- 6. SQLite writer lock through the real execution loop -----------------
