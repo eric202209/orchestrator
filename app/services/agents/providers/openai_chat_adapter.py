@@ -58,6 +58,7 @@ Answer concisely and accurately."""
 # ROUTE1-D1: role ownership -- not diagnostic prose -- decides which system
 # contract an execute_task() invocation receives.
 _PLANNING_ROLE = BackendRole.PLANNING.value
+_OFFICIAL_OPENAI_HOSTNAME = "api.openai.com"
 _DEBUG_REPAIR_ROLE = BackendRole.DEBUG_REPAIR.value
 _STEP_SHAPED_ROLES = frozenset(
     {
@@ -272,9 +273,15 @@ class OpenAIChatCompletionsRuntime:
                 return role_key.strip()
         if self.backend_role == _PLANNING_ROLE:
             return self._planning_api_key()
-        return (
-            settings.OPENAI_CHAT_COMPLETIONS_API_KEY or settings.OPENAI_API_KEY or ""
-        ).strip()
+        explicit_key = (settings.OPENAI_CHAT_COMPLETIONS_API_KEY or "").strip()
+        if explicit_key:
+            return explicit_key
+        # P46B-01-R2: the public OPENAI_API_KEY belongs to the official OpenAI
+        # endpoint only. A local or custom gateway without its own credential
+        # is unauthenticated, never sent the public key.
+        if urlsplit(self._base_url).hostname == _OFFICIAL_OPENAI_HOSTNAME:
+            return (settings.OPENAI_API_KEY or "").strip()
+        return ""
 
     def _planning_base_url(self) -> str:
         """Resolve the planning role's own direct endpoint (ROUTE1-D2).
