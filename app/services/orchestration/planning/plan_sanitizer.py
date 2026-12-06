@@ -24,6 +24,14 @@ from app.services.orchestration.operations.file_ops_contract import (
 STRUCTURALLY_EMPTY_FILENAMES = frozenset({"__init__.py", "__init__.pyi", ".gitkeep"})
 
 
+def _contained_verification_route() -> bool:
+    from app.services.orchestration.execution.sandbox_gateway import (
+        sandbox_c2_mode_enabled,
+    )
+
+    return sandbox_c2_mode_enabled()
+
+
 def _uses_background_process(command: str) -> bool:
     text = str(command or "").strip().lower()
     if not text:
@@ -330,6 +338,8 @@ def _extract_top_level_file_verification(step: Dict[str, Any]) -> Optional[str]:
     if expected is None and op_name == "check":
         expected = step.get("content")
     if expected is None:
+        if _contained_verification_route():
+            return None
         return _python_exists_verification_command([path])
     expected_text = str(expected)
     return _python_file_contains_verification_command(path, expected_text)
@@ -707,12 +717,14 @@ def sanitize_common_plan_issues(
                     elif top_level_verification := _extract_top_level_file_verification(
                         operation
                     ):
-                        step.setdefault("verification", top_level_verification)
+                        if not step.get("verification"):
+                            step["verification"] = top_level_verification
             elif top_level_op := _extract_top_level_file_op(raw_step):
                 raw_ops.append(top_level_op)
             raw_ops.extend(_extract_top_level_named_file_ops(raw_step))
             if top_level_verification := _extract_top_level_file_verification(raw_step):
-                step.setdefault("verification", top_level_verification)
+                if not step.get("verification"):
+                    step["verification"] = top_level_verification
 
         raw_ops = [
             _normalize_exact_line_from_task_prompt(operation, task_prompt)
@@ -773,7 +785,7 @@ def sanitize_common_plan_issues(
             and _looks_like_safe_verification_command(verification)
         ):
             commands = [verification]
-        if not verification and expected_files:
+        if not verification and expected_files and not _contained_verification_route():
             verification = _python_exists_verification_command(expected_files)
 
         rollback = _rewrite_trash_rollback(step.get("rollback"))

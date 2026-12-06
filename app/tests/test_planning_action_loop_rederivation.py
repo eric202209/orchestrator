@@ -74,7 +74,7 @@ def test_default_profile_appends_nothing():
     assert PlannerService.apply_prompt_profile("1. base rule\n") == "1. base rule\n"
 
 
-def test_weak_verification_derived_from_write_file_content():
+def test_explicit_weak_verification_is_not_replaced_by_intermediate_write_content():
     step = {
         "step_number": 1,
         "description": "Reject empty project names",
@@ -94,9 +94,8 @@ def test_weak_verification_derived_from_write_file_content():
 
     (strengthened,) = _strengthen_weak_expected_file_verifications([step])
 
-    assert not ValidatorService._verification_is_weak(strengthened["verification"])
-    assert "def reject_empty_project_name(name):" in strengthened["verification"]
-    assert "app/validators.py" in strengthened["verification"]
+    assert strengthened["verification"] == "cat app/validators.py"
+    assert ValidatorService._verification_is_weak(strengthened["verification"])
 
 
 def test_strong_verification_is_left_alone():

@@ -2871,6 +2871,7 @@ class ValidatorService:
                 for step in plan
                 if step.get("step_number") not in missing_verification_steps
                 and not cls._step_is_readonly_inspection(step)
+                and str(step.get("verification") or "").strip()
                 and cls._verification_is_weak(step.get("verification"))
             ]
             if weak_verification_steps:

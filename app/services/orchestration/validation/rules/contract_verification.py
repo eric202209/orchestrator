@@ -324,6 +324,11 @@ def _verification_plan_mutates_app_source_assets(
 
 def _plan_missing_verification_steps(plan: List[Dict[str, Any]]) -> List[int]:
     from ..validator import ValidatorService
+    from app.services.orchestration.execution.sandbox_gateway import (
+        sandbox_c2_mode_enabled,
+    )
+
+    contained = sandbox_c2_mode_enabled()
 
     missing_steps: List[int] = []
     for index, step in enumerate(plan, start=1):
@@ -331,5 +336,22 @@ def _plan_missing_verification_steps(plan: List[Dict[str, Any]]) -> List[int]:
         if ValidatorService._step_is_readonly_inspection(step):
             continue
         if not str(step.get("verification") or "").strip():
+            # The execution consumer checks expected files after structured
+            # operations. A later pytest step supplies behavioral proof; the
+            # Validator separately checks that command against the active route.
+            if (
+                contained
+                and step.get("expected_files")
+                and step.get("ops")
+                and any(
+                    re.match(
+                        r"^python(?:3)? -m pytest(?:\s|$)",
+                        str(later.get("verification") or ""),
+                    )
+                    for later in plan[index:]
+                    if isinstance(later, dict)
+                )
+            ):
+                continue
             missing_steps.append(step_number)
     return [step for step in missing_steps if step is not None]

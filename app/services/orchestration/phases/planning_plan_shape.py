@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.services.orchestration.phases.planning_verification import (
+    _contained_verification_route,
     _python_exists_verification_command,
 )
 
@@ -134,9 +135,13 @@ def split_repaired_single_step_full_lifecycle_plan(
     material_paths = list(dict.fromkeys(op_paths or expected_files))
     original_verification = str(original.get("verification") or "").strip()
     file_presence_verification = (
-        _python_exists_verification_command(material_paths)
-        if material_paths
-        else original_verification
+        None
+        if _contained_verification_route()
+        else (
+            _python_exists_verification_command(material_paths)
+            if material_paths
+            else original_verification
+        )
     )
     final_verification = original_verification or file_presence_verification
     if not (ops or commands) or not final_verification:
