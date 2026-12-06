@@ -13,7 +13,10 @@ from app.services.agents.agent_backends import (
     UnsupportedAgentBackendError,
     get_backend_descriptor,
 )
-from app.services.orchestration.worker_boundary import protected_product_execution_mode
+from app.services.orchestration.worker_boundary import (
+    normal_product_contained_execution_mode,
+    protected_product_execution_mode,
+)
 
 
 TEST_RUNTIME_BACKENDS = frozenset({"stub_success", "stub_capacity"})
@@ -35,6 +38,14 @@ def _execution_capability_payload() -> dict:
             "status": "configured",
             "reason": "protected_execution_worker_contract_configured",
             "action": "Verify the authenticated C2 Gateway, Worker identity and containment readiness before accepting coding work.",
+            "live_verified": False,
+        }
+
+    if normal_product_contained_execution_mode(os.environ):
+        return {
+            "status": "configured",
+            "reason": "normal_product_contained_execution_configured",
+            "action": "Verify the authenticated C2 Gateway and Host Launcher containment before accepting coding work.",
             "live_verified": False,
         }
 

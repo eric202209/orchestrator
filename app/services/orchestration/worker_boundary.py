@@ -34,6 +34,10 @@ C2_DISPOSABLE_EXECUTION_ADMISSION = "c2-c3-single-sandbox-slice"
 PROTECTED_PRODUCT_WORKER_ENVIRONMENT = "protected-product"
 PROTECTED_PRODUCT_WORKER_ISOLATION_MODE = "protected-product"
 C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION = "topology-c-v1"
+# P46B-02: the normal product Worker routes workspace-code execution through
+# the same authenticated C2 Gateway without selecting any isolation-mode
+# deployment contract (controlled identity, release pin, authority paths).
+C2_NORMAL_PRODUCT_EXECUTION_ADMISSION = "normal-product-gateway-v1"
 
 # These values are authority inputs, not model/provider configuration. A
 # future Sandbox adapter must build a provider environment without them.
@@ -51,6 +55,7 @@ WORKER_AUTHORITY_ENV_NAMES = frozenset(
         "WORKER_BRIDGE_MODE",
         "C2_DISPOSABLE_EXECUTION_ADMISSION",
         "C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION",
+        "C2_NORMAL_PRODUCT_EXECUTION_ADMISSION",
         "WORKER_ENV_FILE",
         "WORKER_IDENTITY_SOURCE",
         "WORKER_INSTANCE_ID",
@@ -300,6 +305,28 @@ def protected_product_execution_mode(environment: Mapping[str, str]) -> bool:
     )
 
 
+def normal_product_contained_execution_mode(environment: Mapping[str, str]) -> bool:
+    """P46B-02: normal product Worker whose only executable route is the Gateway.
+
+    Selects the executable boundary alone: no isolation mode is set, so the
+    disposable and Topology C deployment gates (controlled Worker identity,
+    release pin, private authority paths) stay unselected. Attempt authority,
+    snapshot bounds, Launcher authentication and the no-fallback refusal are
+    the Gateway's own and apply unchanged.
+    """
+
+    def value(name: str) -> str:
+        return str(environment.get(name, "") or "").strip()
+
+    return bool(
+        value("WORKER_ISOLATION_MODE") == ""
+        and value("WORKER_BRIDGE_MODE") == C2_BRIDGE_MODE
+        and value("C2_NORMAL_PRODUCT_EXECUTION_ADMISSION")
+        == C2_NORMAL_PRODUCT_EXECUTION_ADMISSION
+        and value("EXECUTION_ENABLED").lower() == "true"
+    )
+
+
 def disposable_c2_publication_admitted(
     environment: Mapping[str, str],
     *,
@@ -421,6 +448,7 @@ def model_environment_authority_violations(
 
 __all__ = [
     "C2_DISPOSABLE_EXECUTION_ADMISSION",
+    "C2_NORMAL_PRODUCT_EXECUTION_ADMISSION",
     "C2_PROTECTED_PRODUCT_EXECUTION_ADMISSION",
     "PROTECTED_PRODUCT_WORKER_ENVIRONMENT",
     "PROTECTED_PRODUCT_WORKER_ISOLATION_MODE",
@@ -434,6 +462,7 @@ __all__ = [
     "WorkerBoundaryViolation",
     "WorkerTaskAdmissionError",
     "model_environment_authority_violations",
+    "normal_product_contained_execution_mode",
     "protected_product_execution_mode",
     "validate_disposable_task_admission",
     "validate_structured_http_provider_contract",

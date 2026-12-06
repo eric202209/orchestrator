@@ -62,7 +62,10 @@ from app.services.sandbox_bridge.contract import (
     encode_tool_invocation,
     validate_snapshot_path,
 )
-from app.services.orchestration.worker_boundary import protected_product_execution_mode
+from app.services.orchestration.worker_boundary import (
+    normal_product_contained_execution_mode,
+    protected_product_execution_mode,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +87,8 @@ def sandbox_c2_mode_enabled() -> bool:
         return os.environ.get("WORKER_BRIDGE_MODE", "").strip() == C2_BRIDGE_MODE
     if mode == "protected-product":
         return protected_product_execution_mode(os.environ)
+    if mode == "":
+        return normal_product_contained_execution_mode(os.environ)
     return False
 
 
