@@ -264,9 +264,8 @@ def test_downstream_failures_do_not_open_the_planning_breaker(product):
         assert _reached_execution(attempt) is reached
     assert planning.session_id == candidate.session_id == verification.session_id
 
-    # A distinct correct Plan: re-accepting a byte-identical one is refused by
-    # Accepted Path Authority, which is independent of this breaker.
-    final = product.attempt(fix=CORRECT_FIX.replace('"-", text', '"-", str(text)'))
+    # The same Plan the rejected candidate attempt already accepted.
+    final = product.attempt()
 
     assert not _refused(final)
     assert product.count(planning.session_id, final.id) == 1

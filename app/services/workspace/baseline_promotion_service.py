@@ -301,7 +301,9 @@ class BaselinePromotionService:
         ``workspace_identity``: the Change Set artifact is the existing durable
         snapshot-transfer boundary, and candidate identity plus the exact
         execution lineage are the continuity proof after Runtime Workspace
-        disposal.
+        disposal.  P46C-01-C5: the workspace the Change Set was captured from
+        (its recorded ``target_path``, not the staging path) selects this
+        attempt's authority when another attempt accepted the same Plan.
 
         ``db is None`` is retained only for provider-free lower-level service
         tests that exercise copy mechanics without an orchestration graph.  All
@@ -365,13 +367,18 @@ class BaselinePromotionService:
                 "publication_plan_missing",
                 "Task has no accepted executable Plan for publication binding",
             )
+        captured_workspace = change_set.get("target_path")
         authority = load_accepted_path_authority(
             self.db,
             task_id=task.id,
             session_id=int(execution.session_id),
             task_execution_id=task_execution_id,
             plan=plan,
-            workspace_identity=None,
+            workspace_identity=(
+                str(Path(str(captured_workspace)).resolve())
+                if captured_workspace
+                else None
+            ),
         )
         violations = publication_scope_violations(
             authority,

@@ -1625,6 +1625,13 @@ def load_accepted_path_authority(
     and then by the canonical identity of the Plan entering Execution; no
     unfenced ``latest`` record is authoritative.  Identical duplicate writes
     are harmless, but conflicting records fail closed.
+
+    P46C-01-C5: the Plan identity names content, not an attempt, so an earlier
+    attempt may have accepted the same Plan.  ``workspace_identity`` is the
+    attempt's own Runtime Workspace (``tasks/<project>/<TaskExecution>``) and
+    is applied before the conflict check: another attempt's authority neither
+    conflicts with nor substitutes for this attempt's.  Without a workspace,
+    every record of the Plan is compared.
     """
 
     from app.services.orchestration.validation.accepted_path_authority import (
@@ -1717,6 +1724,17 @@ def load_accepted_path_authority(
             "authority_plan_identity_mismatch",
             "no accepted authority matches the Plan entering Execution",
         )
+    if workspace_identity is not None:
+        matching = [
+            authority
+            for authority in matching
+            if authority.workspace_identity == str(workspace_identity)
+        ]
+        if not matching:
+            raise PathAuthorityError(
+                "authority_workspace_mismatch",
+                "accepted authority belongs to a different logical workspace",
+            )
 
     payloads = {
         json.dumps(authority.to_dict(), sort_keys=True, separators=(",", ":"))
@@ -1728,15 +1746,7 @@ def load_accepted_path_authority(
             "multiple accepted authorities match the executing Plan",
         )
 
-    authority = matching[0]
-    if workspace_identity is not None and authority.workspace_identity != str(
-        workspace_identity
-    ):
-        raise PathAuthorityError(
-            "authority_workspace_mismatch",
-            "accepted authority belongs to a different logical workspace",
-        )
-    return authority
+    return matching[0]
 
 
 def load_accepted_path_authority_for_execution(

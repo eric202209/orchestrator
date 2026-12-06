@@ -84,7 +84,8 @@ def _seed_publication_evidence(
     }
     authority = AcceptedPathAuthority.create(
         accepted_plan_identity=accepted_plan_identity(plan),
-        workspace_identity=str(Path(project.workspace_path).resolve()),
+        # Capture and Execution use the same attempt workspace.
+        workspace_identity=str(Path(change_set["target_path"]).resolve()),
         maximum_scope_digest="0" * 64,
         grants=[
             PathGrant(
