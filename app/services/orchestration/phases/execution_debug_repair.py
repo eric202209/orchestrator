@@ -20,6 +20,10 @@ from app.runtime_naming import (
 from app.services.orchestration.diagnostics.debug_feedback import (
     debug_repair_source_path,
 )
+from app.services.orchestration.execution.runtime import workspace_snapshot_key
+from app.services.orchestration.execution.structured_op_repair import (
+    AttemptAppendedTest,
+)
 from app.services.orchestration.validation.path_authority import (
     GrantClass,
     GrantProvenance,
@@ -41,6 +45,7 @@ from app.services.observability.planning_provider_evidence import (
     debug_repair_response_evidence_target,
 )
 from app.services.orchestration.state.execution_states import OrchestrationPhase
+from app.services.workspace.workspace_paths import AUTO_SNAPSHOT_ROOT
 
 
 def _is_source_or_test_path(path: Any) -> bool:
@@ -313,6 +318,69 @@ def _safe_relative_op_path(path_value: Any) -> Optional[str]:
     return relative
 
 
+def _debug_repair_attempt_binding(
+    *,
+    accepted_path_authority: Any,
+    accepted_plan: Any,
+    orchestration_state: Any,
+    task_execution_id: Any,
+    task_execution_status: Any,
+    project_dir: Path,
+    task: Any,
+) -> Optional[tuple[str, str, set[str]]]:
+    """Bind test repair to the running, unpublished attempt; ``None`` refuses.
+
+    Returns the workspace identity, the accepted Plan identity, and the
+    independent acceptance paths that no repair may touch.
+    """
+
+    def _status(value: Any) -> str:
+        value = getattr(value, "value", value)
+        return str(value or "").strip().lower()
+
+    if accepted_path_authority is None or task_execution_id is None:
+        return None
+    if _status(task_execution_status) != "running":
+        return None
+    if _status(getattr(orchestration_state, "status", None)) in {
+        "done",
+        "aborted",
+    }:
+        return None
+    if (
+        _status(getattr(task, "workspace_status", None))
+        in {
+            "promoted",
+            "published",
+        }
+        or getattr(task, "promoted_at", None) is not None
+    ):
+        return None
+
+    try:
+        workspace_identity = str(Path(project_dir).resolve())
+        if accepted_path_authority.workspace_identity != workspace_identity:
+            return None
+        plan_identity = accepted_plan_identity(accepted_plan)
+        if accepted_path_authority.accepted_plan_identity != plan_identity:
+            return None
+    except Exception:
+        return None
+
+    try:
+        protected_acceptance = {
+            str(path).strip().replace("\\", "/").lstrip("./")
+            for path in _independent_acceptance_file_paths(
+                str(getattr(orchestration_state, "task_description", "") or "")
+            )
+            if str(path).strip()
+        }
+    except Exception:
+        return None
+
+    return workspace_identity, plan_identity, protected_acceptance
+
+
 def derive_bounded_debug_repair_generated_test_paths(
     *,
     accepted_path_authority: Any,
@@ -333,49 +401,18 @@ def derive_bounded_debug_repair_generated_test_paths(
     APA workspace.  Missing or legacy provenance fails closed.
     """
 
-    def _status(value: Any) -> str:
-        value = getattr(value, "value", value)
-        return str(value or "").strip().lower()
-
-    if accepted_path_authority is None or task_execution_id is None:
+    binding = _debug_repair_attempt_binding(
+        accepted_path_authority=accepted_path_authority,
+        accepted_plan=accepted_plan,
+        orchestration_state=orchestration_state,
+        task_execution_id=task_execution_id,
+        task_execution_status=task_execution_status,
+        project_dir=project_dir,
+        task=task,
+    )
+    if binding is None:
         return ()
-    if _status(task_execution_status) != "running":
-        return ()
-    if _status(getattr(orchestration_state, "status", None)) in {
-        "done",
-        "aborted",
-    }:
-        return ()
-    if (
-        _status(getattr(task, "workspace_status", None))
-        in {
-            "promoted",
-            "published",
-        }
-        or getattr(task, "promoted_at", None) is not None
-    ):
-        return ()
-
-    try:
-        workspace_identity = str(Path(project_dir).resolve())
-        if accepted_path_authority.workspace_identity != workspace_identity:
-            return ()
-        plan_identity = accepted_plan_identity(accepted_plan)
-        if accepted_path_authority.accepted_plan_identity != plan_identity:
-            return ()
-    except Exception:
-        return ()
-
-    try:
-        protected_acceptance = {
-            str(path).strip().replace("\\", "/").lstrip("./")
-            for path in _independent_acceptance_file_paths(
-                str(getattr(orchestration_state, "task_description", "") or "")
-            )
-            if str(path).strip()
-        }
-    except Exception:
-        return ()
+    workspace_identity, plan_identity, protected_acceptance = binding
 
     plan_creation_paths_by_step: dict[int, set[str]] = {}
     for index, step in enumerate(accepted_plan or [], start=1):
@@ -487,6 +524,107 @@ def derive_bounded_debug_repair_generated_test_paths(
                 seen.add(relative)
                 paths.append(relative)
     return tuple(paths)
+
+
+def derive_bounded_debug_repair_appended_tests(
+    *,
+    accepted_path_authority: Any,
+    accepted_plan: Any,
+    orchestration_state: Any,
+    current_step_result: Any,
+    task_execution_id: Any,
+    task_execution_status: Any,
+    project_dir: Path,
+    task: Any = None,
+) -> dict[str, AttemptAppendedTest]:
+    """Existing test files whose only change is text this attempt appended.
+
+    P46C-01-C4.  Ownership is proved by bytes, not by position or matching
+    text: the current file must equal this TaskExecution's pre-run snapshot
+    followed by the content of the accepted ``append_file`` operations this
+    attempt executed, in order.  Any other operation on the path, or any
+    missing or different evidence, leaves the whole file protected.
+    """
+
+    binding = _debug_repair_attempt_binding(
+        accepted_path_authority=accepted_path_authority,
+        accepted_plan=accepted_plan,
+        orchestration_state=orchestration_state,
+        task_execution_id=task_execution_id,
+        task_execution_status=task_execution_status,
+        project_dir=project_dir,
+        task=task,
+    )
+    if binding is None or getattr(task, "id", None) is None:
+        return {}
+    workspace_identity, plan_identity, protected_acceptance = binding
+    root = Path(workspace_identity)
+    snapshot = (
+        root / AUTO_SNAPSHOT_ROOT / workspace_snapshot_key(task.id, task_execution_id)
+    )
+
+    changed_by_step: dict[int, set[str]] = {}
+    for result in [
+        *(getattr(orchestration_state, "execution_results", None) or []),
+        current_step_result,
+    ]:
+        if (
+            str(getattr(result, "task_execution_id", None)) == str(task_execution_id)
+            and getattr(result, "workspace_identity", None) == workspace_identity
+            and getattr(result, "accepted_plan_identity", None) == plan_identity
+        ):
+            changed_by_step.setdefault(result.step_number, set()).update(
+                result.files_changed or []
+            )
+
+    appended: dict[str, str] = {}
+    excluded: set[str] = set(protected_acceptance)
+    for step_number, step in enumerate(accepted_plan or [], start=1):
+        for operation in (step.get("ops") if isinstance(step, dict) else None) or []:
+            path = _safe_relative_op_path(
+                operation.get("path") if isinstance(operation, dict) else None
+            )
+            if not path:
+                return {}
+            content = operation.get("content")
+            if operation.get("op") != "append_file" or not isinstance(content, str):
+                excluded.add(path)
+            elif path in changed_by_step.get(step_number, ()):
+                appended[path] = appended.get(path, "") + content
+
+    owned: dict[str, AttemptAppendedTest] = {}
+    for path, content in appended.items():
+        if path in excluded or not path.endswith(".py") or not content:
+            continue
+        try:
+            declared = declare(path)
+            grant = accepted_path_authority.grant_for(declared)
+            if (
+                declared.value != path
+                or classify_trust(declared) is not TrustClass.PRODUCT
+                or not is_test_path(path)
+                or grant is None
+                or grant.grant_class is not GrantClass.EXISTING_MUTABLE
+            ):
+                continue
+            before, now = observe(snapshot, declared), observe(root, declared)
+            if before.content_sha256 is None or now.content_sha256 is None:
+                continue
+            test = AttemptAppendedTest(
+                baseline=(snapshot / path).read_bytes(),
+                appended=content.encode("utf-8"),
+            )
+        except (PathAuthorityError, OSError, UnicodeEncodeError):
+            continue
+        # The executor rewrites text files with universal newlines, so a
+        # carriage return could not be preserved byte for byte.
+        if (
+            b"\r" not in test.content
+            and hashlib.sha256(test.baseline).hexdigest() == before.content_sha256
+            and hashlib.sha256(test.content).hexdigest() == now.content_sha256
+        ):
+            owned[path] = test
+    return owned
 
 
 def _bounded_debug_repair_stale_replace_issues(

@@ -20,7 +20,9 @@ from sqlalchemy.orm import Session
 from app.models import LogEntry
 from app.services.orchestration.events.event_types import EventType
 from app.services.orchestration.execution.structured_op_repair import (
+    AttemptAppendedTest,
     normalize_replacement_ops,
+    replace_in_attempt_appended_test,
 )
 from app.services.orchestration.execution.step_support import (
     is_runnable_shell_command_fix,
@@ -401,6 +403,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
     candidate_repair: Optional[Any] = None,
     prior_source_paths: Optional[Iterable[str]] = None,
     authorized_generated_test_paths: Optional[Iterable[str]] = None,
+    appended_tests: Optional[Mapping[str, AttemptAppendedTest]] = None,
     task_description: Optional[str] = None,
     accepted_operations: Optional[Iterable[Mapping[str, Any]]] = None,
 ) -> DebugRepairPromptBuildResult:
@@ -409,6 +412,8 @@ def build_bounded_debug_repair_prompt_with_metadata(
     ``task_description`` is the accepted Task text of the running execution.
     It is rendered as behavioral context only and grants no authority.
     ``accepted_operations`` only locate changed regions of truncated files.
+    ``appended_tests`` are the authorized test paths where only the text this
+    attempt appended may be repaired.
     """
 
     workspace = "current Runtime Workspace"
@@ -452,6 +457,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
             envelope,
             prior_source_paths=prior_source_paths,
             allowed_generated_test_paths=authorized_generated_test_paths,
+            appended_test_paths=appended_tests or (),
             accepted_operations=accepted_operations,
         )
     )
@@ -465,12 +471,14 @@ def build_bounded_debug_repair_prompt_with_metadata(
     changed_file_context_section = (
         f"\n{changed_file_context}\n" if changed_file_context else ""
     )
-    generated_test_paths = _normalized_generated_test_paths(
-        authorized_generated_test_paths
-    )
-    generated_test_contract_section = ""
+    generated_test_paths = [
+        path
+        for path in _normalized_generated_test_paths(authorized_generated_test_paths)
+        if path not in (appended_tests or {})
+    ]
+    generated_test_contract_section = render_appended_test_contract(appended_tests)
     if generated_test_paths:
-        generated_test_contract_section = (
+        generated_test_contract_section += (
             "\nAuthorized generated-test repair contract:\n"
             "- The following exact test path(s) were created by this Task Execution "
             "under the accepted Plan and are conditionally repairable before publication:\n"
@@ -591,6 +599,29 @@ def build_bounded_debug_repair_prompt_with_metadata(
     )
 
 
+def render_appended_test_contract(
+    appended_tests: Optional[Mapping[str, AttemptAppendedTest]],
+) -> str:
+    """Say which lines of an existing test file this repair may change."""
+
+    if not appended_tests:
+        return ""
+    return (
+        "\nAttempt-appended test repair contract:\n"
+        "- This Task Execution appended tests to these existing test file(s). Only "
+        "the appended lines are repairable:\n"
+        + "".join(
+            f"  - {path}: line {test.first_appended_line} to the end of the file\n"
+            for path, test in appended_tests.items()
+        )
+        + "- Every earlier line is a protected baseline test and is immutable.\n"
+        "- Use replace_in_file with exact current appended text that occurs only once "
+        "in the whole file. Never use write_file or append_file on these paths.\n"
+        "- Correct a wrong expectation inside the appended tests. Do not add, remove, "
+        "or rename tests, assertions, or other top-level statements.\n"
+    )
+
+
 def _bounded_debug_repair_task_contract_section(
     task_description: Optional[str],
 ) -> tuple[str, dict[str, Any]]:
@@ -708,6 +739,7 @@ def build_bounded_debug_repair_changed_file_context(
     prior_source_paths: Optional[Iterable[str]] = None,
     allowed_source_paths: Optional[Iterable[str]] = None,
     allowed_generated_test_paths: Optional[Iterable[str]] = None,
+    appended_test_paths: Iterable[str] = (),
     accepted_operations: Optional[Iterable[Mapping[str, Any]]] = None,
 ) -> tuple[str, dict[str, Any]]:
     """Render bounded current source content for a Phase 7F repair prompt.
@@ -719,6 +751,9 @@ def build_bounded_debug_repair_changed_file_context(
     P44-CORE-03 (G2): when the failure output names no usable line of a
     truncated file, ``accepted_operations`` (the Plan's file ops in accepted
     order) locate its changed region; see ``_accepted_operation_anchor_lines``.
+
+    P46C-01-C4: a failing line in an ``appended_test_paths`` file selects its
+    window, because the start of the appended text can hide the failure.
     """
 
     metadata: dict[str, Any] = {
@@ -807,7 +842,9 @@ def build_bounded_debug_repair_changed_file_context(
     included_paths: list[str] = []
     complete_paths: list[str] = []
     truncated_paths: list[str] = []
-    line_references = _traceback_line_references(envelope, project_dir)
+    line_references = _traceback_line_references(
+        envelope, project_dir, appended_test_paths
+    )
     path_operations: dict[str, list[Mapping[str, Any]]] = {}
     for operation in accepted_operations or ():
         if not isinstance(operation, Mapping):
@@ -1065,7 +1102,9 @@ def _accepted_operation_anchor_lines(
 
 
 def _traceback_line_references(
-    envelope: DebugFeedbackEnvelope, project_dir: Path
+    envelope: DebugFeedbackEnvelope,
+    project_dir: Path,
+    appended_test_paths: Iterable[str] = (),
 ) -> dict[str, list[int]]:
     """Map each product source path to the lines the failure output names.
 
@@ -1073,8 +1112,8 @@ def _traceback_line_references(
     traceback order (outermost first) and its last entry is the last line the
     output names.  A repeated line moves to its latest position, so duplicated
     output copies collapse to one call chain.  Paths go through the same
-    normalization as context selection, so tests and paths outside the
-    workspace never yield a reference.
+    normalization as context selection, so paths outside the workspace and
+    tests other than ``appended_test_paths`` never yield a reference.
     """
 
     text = "\n".join(
@@ -1089,6 +1128,8 @@ def _traceback_line_references(
         r"((?:[A-Za-z]:)?[^\s:'\"]+\.py)(?::|\", line )(\d+)\b", text
     ):
         path = _normalize_bounded_debug_repair_source_path(match.group(1), project_dir)
+        if not path and match.group(1) in appended_test_paths:
+            path = match.group(1)
         if path:
             frames = references.setdefault(path, [])
             line = int(match.group(2))
@@ -2322,6 +2363,7 @@ def bounded_debug_repair_ops_authority_rejection(
     project_dir: Path,
     complete_source_paths: Iterable[str] = (),
     generated_test_paths: Iterable[str] = (),
+    appended_test_paths: Iterable[str] = (),
 ) -> Optional[str]:
     """Reject an accepted ``ops_fix`` that its execution could not justify.
 
@@ -2329,10 +2371,14 @@ def bounded_debug_repair_ops_authority_rejection(
     escapes through a symlink, or the accepted plan's path authority grants no
     access to it.  ``missing_source_provenance``: a ``write_file`` replaces an
     existing file whose complete current content was not in the repair prompt.
+
+    ``appended_test_paths`` admits the path only; the replaced text is bounded
+    by ``bounded_debug_repair_effect_rejection`` and again by the executor.
     """
 
     complete = set(complete_source_paths or ())
-    generated = set(_normalized_generated_test_paths(generated_test_paths))
+    appended = set(_normalized_generated_test_paths(appended_test_paths))
+    generated = appended | set(_normalized_generated_test_paths(generated_test_paths))
     for op in ops or []:
         if not isinstance(op, dict):
             continue
@@ -2365,7 +2411,12 @@ def bounded_debug_repair_ops_authority_rejection(
         grant = authority.grant_for(canonical)
         if (
             grant is None
-            or grant.grant_class is not GrantClass.CREATION_AUTHORIZED
+            or grant.grant_class
+            is not (
+                GrantClass.EXISTING_MUTABLE
+                if canonical.value in appended
+                else GrantClass.CREATION_AUTHORIZED
+            )
             or grant.provenance
             not in {
                 GrantProvenance.ACCEPTED_PLAN,
@@ -2383,6 +2434,71 @@ def bounded_debug_repair_ops_authority_rejection(
             or observation.symlink_segment
         ):
             return "unauthorized_source_path"
+    return None
+
+
+def bounded_debug_repair_effect_rejection(
+    ops: Any,
+    *,
+    project_dir: Path,
+    appended_tests: Optional[Mapping[str, AttemptAppendedTest]] = None,
+) -> Optional[str]:
+    """Reject ops by what they would actually do to the current candidate.
+
+    P46C-01-C4.  An op on an ``appended_tests`` file must stay inside the text
+    this attempt appended, and the file must still be in the admitted state.
+    ``no_content_change``: the ops together leave every file as it is, so a
+    rerun could only repeat the failure.  An op whose result is not determined
+    here (for example a stale ``old``) is left to the checks that own it.
+    """
+
+    def encoded(text: str) -> bytes:
+        return text.encode("utf-8", "surrogatepass")
+
+    appended_tests = appended_tests or {}
+    before: dict[str, Optional[bytes]] = {}
+    after: dict[str, Optional[bytes]] = {}
+    undetermined = False
+    for op in ops or []:
+        try:
+            path = declare(op.get("path")).value
+            if path not in before:
+                target = Path(project_dir) / path
+                before[path] = target.read_bytes() if target.is_file() else None
+                after[path] = before[path]
+                if path in appended_tests and (
+                    before[path] != appended_tests[path].content
+                ):
+                    return "appended_test_candidate_stale"
+        except (PathAuthorityError, OSError):
+            undetermined = True
+            continue
+        current, name = after[path], op.get("op")
+        if path in appended_tests:
+            after[path], rejection = replace_in_attempt_appended_test(
+                appended_tests[path], current or b"", op
+            )
+            if rejection == "appended_test_target_missing":
+                undetermined = True
+            elif rejection:
+                return rejection
+            continue
+        old, new, content = op.get("old"), op.get("new"), op.get("content")
+        if name == "replace_in_file" and isinstance(old, str) and isinstance(new, str):
+            if old == new:
+                continue
+            if current is not None and old and encoded(old) in current:
+                after[path] = current.replace(encoded(old), encoded(new), 1)
+                continue
+        elif name == "write_file" and isinstance(content, str):
+            after[path] = encoded(content)
+            continue
+        elif name == "append_file" and isinstance(content, str):
+            after[path] = (current or b"") + encoded(content)
+            continue
+        undetermined = True
+    if before and not undetermined and before == after:
+        return "no_content_change"
     return None
 
 

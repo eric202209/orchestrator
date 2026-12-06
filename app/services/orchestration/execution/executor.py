@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from sqlalchemy.orm import Session
 
@@ -15,6 +15,10 @@ from app.models import LogEntry
 from app.services.orchestration.operations.file_ops_contract import (
     CONTENT_FILE_OPS,
     SUPPORTED_FILE_OPS,
+)
+from app.services.orchestration.execution.structured_op_repair import (
+    AttemptAppendedTest,
+    replace_in_attempt_appended_test,
 )
 from app.services.orchestration.operations.patch_python import try_deterministic_patch
 from app.services.orchestration.operations.source_region_identity import (
@@ -579,6 +583,7 @@ class ExecutorService:
         accepted_path_authority: AcceptedPathAuthority | None = None,
         authority_check: Callable[[], Optional[str]] | None = None,
         debug_repair_generated_test_paths: Iterable[str] = (),
+        debug_repair_appended_tests: Mapping[str, AttemptAppendedTest] | None = None,
         attempt_context: Any = None,
     ) -> Dict[str, Any]:
         """Execute structured file operations without shell quoting.
@@ -587,6 +592,8 @@ class ExecutorService:
         authority is gone; no further op touches the workspace after that.
         In C2 mode ``attempt_context`` (the trusted Worker lifecycle's
         ``SandboxExecutionContext``) is required and re-verified per op.
+        ``debug_repair_appended_tests`` limits a Debug Repair retry to the text
+        this attempt appended to those files, in the exact state it was admitted.
         """
 
         if ops:
@@ -621,6 +628,10 @@ class ExecutorService:
             str(path).strip().replace("\\", "/").lstrip("./")
             for path in debug_repair_generated_test_paths or ()
             if str(path).strip()
+        }
+        appended_tests = dict(debug_repair_appended_tests or {})
+        appended_test_content = {
+            path: owned.content for path, owned in appended_tests.items()
         }
 
         for index, operation in enumerate(ops, start=1):
@@ -680,6 +691,23 @@ class ExecutorService:
                     accepted_path_authority,
                     generated_test_paths,
                 )
+                if declared_relative in appended_tests:
+                    current = appended_test_content[declared_relative]
+                    if not target.is_file() or target.read_bytes() != current:
+                        raise PathAuthorityError(
+                            "appended_test_candidate_stale",
+                            f"{declared_relative} changed after the repair was admitted",
+                        )
+                    current, rejection = replace_in_attempt_appended_test(
+                        appended_tests[declared_relative], current, operation
+                    )
+                    if rejection:
+                        raise PathAuthorityError(
+                            rejection,
+                            f"{op_name} exceeds the text this attempt appended to "
+                            f"{declared_relative}",
+                        )
+                    appended_test_content[declared_relative] = current
             except PathAuthorityError as exc:
                 failure = {
                     "success": False,

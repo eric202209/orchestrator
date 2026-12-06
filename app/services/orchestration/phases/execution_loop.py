@@ -27,6 +27,7 @@ from app.services.orchestration.events.event_types import EventType
 from app.services.orchestration.events.telemetry import emit_phase_event
 from app.services.orchestration.diagnostics.debug_feedback import (
     _debug_repair_normalization_rejected,
+    bounded_debug_repair_effect_rejection,
     bounded_debug_repair_ops_authority_rejection,
     bounded_debug_repair_route_rejection,
     build_bounded_debug_repair_prompt_with_metadata,
@@ -195,6 +196,7 @@ from app.services.orchestration.phases.execution_debug_repair import (
     _is_weak_completion_verifier_failure,
     _mark_bounded_debug_repair_timeout_if_applicable,
     _safe_relative_op_path,
+    derive_bounded_debug_repair_appended_tests,
     derive_bounded_debug_repair_generated_test_paths,
 )
 from app.services.orchestration.prompt_templates import OrchestrationStatus, StepResult
@@ -806,6 +808,7 @@ def execute_step_loop(
     execution_workspace_identity = str(Path(orchestration_state.project_dir).resolve())
     execution_plan_identity = accepted_path_authority.accepted_plan_identity
     debug_repair_generated_test_paths_by_step: dict[int, tuple[str, ...]] = {}
+    debug_repair_appended_tests_by_step: dict[int, dict[str, Any]] = {}
 
     # Synthesize a minimal artifact when resuming from an old checkpoint that
     # predates the reasoning_artifact field (stored None).
@@ -1121,6 +1124,9 @@ def execute_step_loop(
             step_ops,
             accepted_path_authority=accepted_path_authority,
             debug_repair_generated_test_paths=generated_test_paths_for_execution,
+            debug_repair_appended_tests=debug_repair_appended_tests_by_step.get(
+                step_index
+            ),
             authority_check=lambda: _reserve_mutation_authority(
                 db, session_id, task_id
             ),
@@ -2559,20 +2565,29 @@ def execute_step_loop(
             and task_execution_id is not None
             and int(task_execution_id) not in debug_repair_used_ids
         )
+        test_repair_evidence = {
+            "accepted_path_authority": accepted_path_authority,
+            "accepted_plan": accepted_plan_snapshot,
+            "orchestration_state": orchestration_state,
+            "current_step_result": step_record,
+            "task_execution_id": task_execution_id,
+            "task_execution_status": getattr(current_task_execution, "status", None),
+            "project_dir": Path(orchestration_state.project_dir),
+            "task": task,
+        }
         generated_test_paths = (
-            derive_bounded_debug_repair_generated_test_paths(
-                accepted_path_authority=accepted_path_authority,
-                accepted_plan=accepted_plan_snapshot,
-                orchestration_state=orchestration_state,
-                current_step_result=step_record,
-                task_execution_id=task_execution_id,
-                task_execution_status=getattr(current_task_execution, "status", None),
-                project_dir=Path(orchestration_state.project_dir),
-                task=task,
-            )
+            derive_bounded_debug_repair_generated_test_paths(**test_repair_evidence)
             if bounded_debug_repair_allowed
             else ()
         )
+        # P46C-01-C4: existing test files where only this attempt's own
+        # appended text is repairable; every other byte stays protected.
+        appended_tests = (
+            derive_bounded_debug_repair_appended_tests(**test_repair_evidence)
+            if bounded_debug_repair_allowed
+            else {}
+        )
+        repairable_test_paths = (*generated_test_paths, *appended_tests)
         debug_source_api_contract_metadata: dict[str, Any] = {
             "source_api_contract_available": False,
             "source_api_contract_included": False,
@@ -2729,7 +2744,8 @@ def execute_step_loop(
                         debug_feedback_envelope,
                         prior_source_paths=authorized_source_paths,
                         allowed_source_paths=authorized_source_paths,
-                        allowed_generated_test_paths=generated_test_paths,
+                        allowed_generated_test_paths=repairable_test_paths,
+                        appended_test_paths=appended_tests,
                         accepted_operations=_bounded_debug_repair_accepted_operations(
                             orchestration_state, step_index
                         ),
@@ -2744,7 +2760,7 @@ def execute_step_loop(
                 repair_target_paths = [
                     path
                     for path in context_paths
-                    if path in authorized_source_paths or path in generated_test_paths
+                    if path in authorized_source_paths or path in repairable_test_paths
                 ]
                 complete_source_paths = [
                     path
@@ -2762,7 +2778,8 @@ def execute_step_loop(
                         source_context=source_context,
                         repair_target_paths=repair_target_paths,
                         complete_source_paths=complete_source_paths,
-                        authorized_generated_test_paths=generated_test_paths,
+                        authorized_generated_test_paths=repairable_test_paths,
+                        appended_tests=appended_tests,
                         prior_source_paths=prior_source_paths,
                     )
                     debug_source_api_contract_metadata.update(
@@ -2793,7 +2810,8 @@ def execute_step_loop(
                         orchestration_state,
                         step_index,
                     ),
-                    authorized_generated_test_paths=generated_test_paths,
+                    authorized_generated_test_paths=repairable_test_paths,
+                    appended_tests=appended_tests,
                     task_description=prompt,
                     accepted_operations=_bounded_debug_repair_accepted_operations(
                         orchestration_state, step_index
@@ -3252,7 +3270,7 @@ def execute_step_loop(
                     repair_output,
                     envelope=debug_feedback_envelope,
                     source_edit_context=source_edit_context,
-                    authorized_generated_test_paths=generated_test_paths,
+                    authorized_generated_test_paths=repairable_test_paths,
                 )
                 success = normalization_result.payload is not None
                 debug_data = normalization_result.payload
@@ -3274,6 +3292,11 @@ def execute_step_loop(
                         )
                         or (),
                         generated_test_paths=generated_test_paths,
+                        appended_test_paths=appended_tests,
+                    ) or bounded_debug_repair_effect_rejection(
+                        debug_data.get("ops"),
+                        project_dir=Path(orchestration_state.project_dir),
+                        appended_tests=appended_tests,
                     )
                     if ops_authority_rejection:
                         normalization_result = _debug_repair_normalization_rejected(
@@ -3663,7 +3686,7 @@ def execute_step_loop(
                             correction_parsed,
                             envelope=debug_feedback_envelope,
                             source_edit_context=True,
-                            authorized_generated_test_paths=generated_test_paths,
+                            authorized_generated_test_paths=repairable_test_paths,
                         )
                         if correction_success
                         else None
@@ -3703,6 +3726,14 @@ def execute_step_loop(
                         correction_rejection_reason = "placeholder_debug_ops_rejected"
                     elif corrected_stale_issues:
                         correction_rejection_reason = "stale_replace_after_correction"
+                    else:
+                        correction_rejection_reason = (
+                            bounded_debug_repair_effect_rejection(
+                                corrected_debug_data.get("ops"),
+                                project_dir=correction_project_dir,
+                                appended_tests=appended_tests,
+                            )
+                        )
 
                     if correction_rejection_reason:
                         correction_raw_output_excerpt = _debug_repair_output_excerpt(
@@ -4261,7 +4292,7 @@ def execute_step_loop(
                                         _e54_retry_parsed,
                                         envelope=debug_feedback_envelope,
                                         source_edit_context=_e54_retry_src_ctx,
-                                        authorized_generated_test_paths=generated_test_paths,
+                                        authorized_generated_test_paths=repairable_test_paths,
                                     )
                                     if _e54_retry_ok
                                     else None
@@ -4274,6 +4305,13 @@ def execute_step_loop(
                                 if (
                                     _e54_retry_data is not None
                                     and _e54_retry_data.get("fix_type") == "ops_fix"
+                                    and not bounded_debug_repair_effect_rejection(
+                                        _e54_retry_data.get("ops"),
+                                        project_dir=Path(
+                                            orchestration_state.project_dir
+                                        ),
+                                        appended_tests=appended_tests,
+                                    )
                                 ):
                                     _e54_retry_sig_violations = (
                                         check_bounded_debug_repair_signature_contract(
@@ -4503,6 +4541,9 @@ def execute_step_loop(
                     ):
                         step["commands"] = [verification_fix]
                     step_updated = True
+                debug_repair_appended_tests_by_step[step_index] = (
+                    appended_tests if fix_type == "ops_fix" else {}
+                )
                 if fix_type == "ops_fix" and generated_test_paths:
                     generated_paths_used = {
                         _safe_relative_op_path(operation.get("path"))

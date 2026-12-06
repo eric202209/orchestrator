@@ -6,11 +6,12 @@ import difflib
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from app.services.orchestration.diagnostics.debug_feedback import (
     DebugFeedbackEnvelope,
     build_debug_source_contract,
+    render_appended_test_contract,
 )
 from app.services.orchestration.diagnostics.evidence_capsule import (
     infer_missing_python_module_target,
@@ -191,6 +192,7 @@ def build_bounded_diff_repair_prompt(
     repair_target_paths: Optional[List[str]] = None,
     complete_source_paths: Optional[List[str]] = None,
     authorized_generated_test_paths: Optional[Iterable[str]] = None,
+    appended_tests: Optional[Mapping[str, Any]] = None,
     prior_source_paths: Optional[Iterable[str]] = None,
 ) -> str:
     targets = [
@@ -240,15 +242,21 @@ def build_bounded_diff_repair_prompt(
         if source_context
         else "\nCurrent source context: (none supplied)\n"
     )
+    appended_test_section = render_appended_test_contract(appended_tests)
+    created_tests = [
+        path for path in generated_tests if path not in (appended_tests or {})
+    ]
     generated_test_section = ""
     generated_test_rule = "6. Do not modify tests or rewrite unrelated files.\n"
-    if generated_tests:
+    if created_tests:
         generated_test_section = (
             "\nAuthorized generated-test paths (conditionally repairable before publication):\n"
-            + "".join(f"- {path}\n" for path in generated_tests)
+            + "".join(f"- {path}\n" for path in created_tests)
             + "Only these exact paths may receive replace_in_file operations, using current visible text. Existing baseline tests, protected acceptance files, and all other test paths remain immutable.\n"
         )
         generated_test_rule = "6. Do not modify existing baseline tests, protected acceptance files, or any test path not listed in the authorized generated-test paths section.\n"
+    if appended_tests:
+        generated_test_rule = "6. Do not modify baseline tests, protected acceptance files, or any test text outside the test repair contracts above.\n"
     return (
         "Return a bare JSON array of exactly one structured source repair object. "
         "Do not return prose, markdown, comments, explanations, or fenced code.\n\n"
@@ -266,6 +274,7 @@ def build_bounded_diff_repair_prompt(
         f"Complete current source files shown: {complete_section}\n"
         f"{source_context_section}"
         f"{generated_test_section}"
+        f"{appended_test_section}"
         "Rules:\n"
         "1. The parser accepts one object with repair_type or fix_type set to ops_fix, "
         "an ops array, and verification_command.\n"
