@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict
 
-from app.models import TaskExecution, TaskStatus
+from app.models import LogEntry, TaskExecution, TaskStatus
 from app.services.orchestration.context.assembly import compress_orchestration_context
 from app.services.orchestration.lifecycle.transitions import (
     LifecycleTransitionError,
@@ -2402,9 +2402,9 @@ def _is_repairable_malformed_shell_quoting_violation(exc: Exception) -> bool:
 class _PlanningRetryState:
     """Track retry/repair attempts to implement circuit breaking.
 
-    persisted_failures: count of prior failed TaskExecution rows for this
-    task/session loaded from DB at planning start.  Survives worker restarts
-    so the circuit breaker cannot be reset to zero by a crash.
+    persisted_failures: count of prior TaskExecutions for this task/session
+    that failed in Planning, loaded from DB at planning start.  Survives worker
+    restarts so the circuit breaker cannot be reset to zero by a crash.
     """
 
     def __init__(self, persisted_failures: int = 0):
@@ -3380,19 +3380,147 @@ def _last_plan_output_snippet(planning_result: dict, max_chars: int = 400) -> st
     return text
 
 
+def _terminalize_open_planning_circuit(
+    *,
+    ctx: OrchestrationRunContext,
+    retry_state: _PlanningRetryState,
+    planning_result: dict[str, Any],
+) -> dict[str, Any]:
+    """Refuse or end Planning at the open breaker (admission and in-run)."""
+
+    has_persisted = retry_state.persisted_failures > 0
+    cb_reason = (
+        "planning_circuit_breaker_opened_persisted_attempts"
+        if has_persisted
+        else "planning_circuit_breaker_opened"
+    )
+    total_failures = retry_state.consecutive_failures + retry_state.persisted_failures
+    root_cause = _terminal_planning_root_cause(retry_state)
+    ctx.orchestration_state.status = OrchestrationStatus.ABORTED
+    ctx.orchestration_state.abort_reason = (
+        f"Planning failed {total_failures} time(s) "
+        f"({retry_state.persisted_failures} prior + "
+        f"{retry_state.consecutive_failures} this run); "
+        "circuit breaker opened to prevent infinite retry loop"
+    )
+    emit_phase_event(
+        ctx.orchestration_state,
+        ctx.emit_live,
+        level="ERROR",
+        phase="planning",
+        message=(
+            f"[ORCHESTRATION] Planning circuit breaker opened after "
+            f"{total_failures} failure(s) "
+            f"({retry_state.persisted_failures} persisted + "
+            f"{retry_state.consecutive_failures} in-session)"
+        ),
+        details={
+            "reason": cb_reason,
+            "persisted_failures": retry_state.persisted_failures,
+            "consecutive_failures": retry_state.consecutive_failures,
+            "total_failures": total_failures,
+            "terminal_state": cb_reason,
+            "planning_root_cause": root_cause,
+        },
+    )
+    last_snippet = _last_plan_output_snippet(planning_result)
+    last_repair = retry_state.last_repair_reason or "none"
+    cb_failure_reason = (
+        f"Planning failed {total_failures} time(s) "
+        f"({retry_state.persisted_failures} prior + "
+        f"{retry_state.consecutive_failures} this run). "
+        f"Last repair reason: {last_repair}. "
+        + (
+            f"Last plan output: {last_snippet}"
+            if last_snippet
+            else "No plan output was produced."
+        )
+    )
+    _finalize_planning_terminal_failure(
+        ctx=ctx,
+        failure_type=cb_reason,
+        failure_reason=cb_failure_reason,
+        generate_failure_summary=True,
+        planning_root_cause=root_cause,
+    )
+    if ctx.restore_workspace_snapshot_if_needed:
+        ctx.restore_workspace_snapshot_if_needed("planning circuit breaker opened")
+    return {
+        "status": "failed",
+        "reason": cb_reason,
+        "planning_root_cause": root_cause,
+    }
+
+
+def _attempt_failed_in_planning(records: list[dict[str, Any]]) -> bool:
+    """Whether one FAILED attempt's structured log evidence is a Planning failure.
+
+    The last marker wins, because a Celery retry reruns the same TaskExecution:
+    entering Planning qualifies it, reaching execution (an accepted Plan) or
+    being refused by the already-open breaker does not.  An attempt without
+    usable evidence (legacy, or past log retention) still counts; one whose
+    recorded phases never include Planning does not.
+    """
+
+    qualifies: bool | None = None
+    phases: set[str] = set()
+    for record in records:
+        phases.add(str(record.get("phase") or ""))
+        grounding = record.get("planner_grounding")
+        runtime_context = (
+            grounding.get("runtime_planner_context")
+            if isinstance(grounding, dict)
+            else None
+        )
+        if record.get("event_type") == "planner_execution_start":
+            qualifies = False
+        elif (
+            isinstance(runtime_context, dict)
+            and runtime_context.get("stage") == "planning_phase_start"
+        ):
+            qualifies = True
+        elif (
+            record.get("reason") == "planning_circuit_breaker_opened_persisted_attempts"
+            and record.get("consecutive_failures") == 0
+        ):
+            qualifies = False
+    if qualifies is None:
+        phases.discard("")
+        return not phases or "planning" in phases
+    return qualifies
+
+
 def _count_prior_failed_planning_executions(ctx: OrchestrationRunContext) -> int:
+    """Count earlier attempts of this Task and Session that failed in Planning."""
+
     if not ctx.db or not ctx.task_id or not ctx.session_id:
         return 0
     try:
-        query = ctx.db.query(TaskExecution).filter(
+        query = ctx.db.query(TaskExecution.id).filter(
             TaskExecution.task_id == ctx.task_id,
             TaskExecution.session_id == ctx.session_id,
             TaskExecution.status == TaskStatus.FAILED,
         )
         if ctx.task_execution_id:
             query = query.filter(TaskExecution.id < ctx.task_execution_id)
-        count = query.count()
-        return count if isinstance(count, int) else 0
+        evidence: dict[int, list[dict[str, Any]]] = {row.id: [] for row in query}
+        if not evidence:
+            return 0
+        for execution_id, log_metadata in (
+            ctx.db.query(LogEntry.task_execution_id, LogEntry.log_metadata)
+            .filter(
+                LogEntry.task_execution_id.in_(list(evidence)),
+                LogEntry.log_metadata.isnot(None),
+            )
+            .order_by(LogEntry.id)
+        ):
+            try:
+                record = json.loads(log_metadata)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                evidence[execution_id].append(record)
+        return sum(map(_attempt_failed_in_planning, evidence.values()))
     except Exception:
         return 0
 

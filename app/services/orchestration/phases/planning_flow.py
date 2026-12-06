@@ -160,6 +160,7 @@ from app.services.orchestration.phases.planning_support import (
     _should_repair_truncated_single_step_plan,
     _terminal_validation_failure_details,
     _terminal_planning_root_cause,
+    _terminalize_open_planning_circuit,
     _task1_bootstrap_second_repair_rejection_reasons,
     _truncated_multistep_collapse_diagnostics,
     _usable_knowledge_context,
@@ -234,6 +235,23 @@ def execute_planning_phase(
         ctx.logger.debug(
             "[ORCHESTRATION] Failed to persist planning phase start event/snapshot: %s",
             exc,
+        )
+
+    # Persisted failures are settled before this attempt starts, so an already
+    # open breaker is refused before Discovery or Planning spends a request.
+    persisted_failures = _count_prior_failed_planning_executions(ctx)
+    retry_state = _PlanningRetryState(persisted_failures=persisted_failures)
+    if persisted_failures > 0:
+        ctx.logger.warning(
+            "[ORCHESTRATION] session_id=%s task_id=%s "
+            "persisted_planning_failures=%d — circuit breaker seeded from DB",
+            ctx.session_id,
+            ctx.task_id,
+            persisted_failures,
+        )
+    if retry_state.circuit_open:
+        return _terminalize_open_planning_circuit(
+            ctx=ctx, retry_state=retry_state, planning_result={}
         )
 
     ctx.workflow_profile = get_workflow_profile(
@@ -538,8 +556,6 @@ def execute_planning_phase(
         )
         used_minimal_planning_prompt = True
 
-    persisted_failures = _count_prior_failed_planning_executions(ctx)
-    retry_state = _PlanningRetryState(persisted_failures=persisted_failures)
     retry_state.minimal_prompt_used = used_minimal_planning_prompt
     command_only_operation_preservation_baseline = None
 
@@ -595,86 +611,15 @@ def execute_planning_phase(
             "reason": "planning_validation_failed_after_repair",
         }
 
-    if persisted_failures > 0:
-        ctx.logger.warning(
-            "[ORCHESTRATION] session_id=%s task_id=%s "
-            "persisted_planning_failures=%d — circuit breaker seeded from DB",
-            ctx.session_id,
-            ctx.task_id,
-            persisted_failures,
-        )
     try:
         while True:
             # Circuit breaker: abort after too many consecutive validation failures.
             # Combined count includes persisted failures from prior executions so
             # a worker restart cannot reset the counter to zero (F12).
             if retry_state.circuit_open:
-                has_persisted = retry_state.persisted_failures > 0
-                cb_reason = (
-                    "planning_circuit_breaker_opened_persisted_attempts"
-                    if has_persisted
-                    else "planning_circuit_breaker_opened"
+                return _terminalize_open_planning_circuit(
+                    ctx=ctx, retry_state=retry_state, planning_result=planning_result
                 )
-                total_failures = (
-                    retry_state.consecutive_failures + retry_state.persisted_failures
-                )
-                root_cause = _terminal_planning_root_cause(retry_state)
-                ctx.orchestration_state.status = OrchestrationStatus.ABORTED
-                ctx.orchestration_state.abort_reason = (
-                    f"Planning failed {total_failures} time(s) "
-                    f"({retry_state.persisted_failures} prior + "
-                    f"{retry_state.consecutive_failures} this run); "
-                    "circuit breaker opened to prevent infinite retry loop"
-                )
-                emit_phase_event(
-                    ctx.orchestration_state,
-                    ctx.emit_live,
-                    level="ERROR",
-                    phase="planning",
-                    message=(
-                        f"[ORCHESTRATION] Planning circuit breaker opened after "
-                        f"{total_failures} failure(s) "
-                        f"({retry_state.persisted_failures} persisted + "
-                        f"{retry_state.consecutive_failures} in-session)"
-                    ),
-                    details={
-                        "reason": cb_reason,
-                        "persisted_failures": retry_state.persisted_failures,
-                        "consecutive_failures": retry_state.consecutive_failures,
-                        "total_failures": total_failures,
-                        "terminal_state": cb_reason,
-                        "planning_root_cause": root_cause,
-                    },
-                )
-                last_snippet = _last_plan_output_snippet(planning_result)
-                last_repair = retry_state.last_repair_reason or "none"
-                cb_failure_reason = (
-                    f"Planning failed {total_failures} time(s) "
-                    f"({retry_state.persisted_failures} prior + "
-                    f"{retry_state.consecutive_failures} this run). "
-                    f"Last repair reason: {last_repair}. "
-                    + (
-                        f"Last plan output: {last_snippet}"
-                        if last_snippet
-                        else "No plan output was produced."
-                    )
-                )
-                _finalize_planning_terminal_failure(
-                    ctx=ctx,
-                    failure_type=cb_reason,
-                    failure_reason=cb_failure_reason,
-                    generate_failure_summary=True,
-                    planning_root_cause=root_cause,
-                )
-                if ctx.restore_workspace_snapshot_if_needed:
-                    ctx.restore_workspace_snapshot_if_needed(
-                        "planning circuit breaker opened"
-                    )
-                return {
-                    "status": "failed",
-                    "reason": cb_reason,
-                    "planning_root_cause": root_cause,
-                }
 
             output_result = planning_result.get("output", {})
             ctx.logger.info(

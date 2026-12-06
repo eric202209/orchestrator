@@ -78,6 +78,12 @@ RECOVERY_POLICY_V1: dict[str, PolicyRule] = {
         consumes_budget=False,
         note="planning lock contention — no recovery",
     ),
+    "planning_circuit_open": PolicyRule(
+        failure_class="planning_circuit_open",
+        strategy=STRATEGY_TERMINAL,
+        consumes_budget=False,
+        note="P46C-01-C3: Planning circuit breaker already open — no recovery",
+    ),
     "project_mutation_lock_conflict": PolicyRule(
         failure_class="project_mutation_lock_conflict",
         strategy=STRATEGY_TERMINAL,

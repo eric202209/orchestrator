@@ -95,6 +95,15 @@ class FailureClassifier:
                 **common,
             )
 
+        # P46C-01-C3: an open Planning circuit breaker refuses provider work; a
+        # reflection request would spend the one it exists to prevent.
+        if "planning_circuit_breaker_opened_persisted_attempts" in exc_str:
+            return make_failure_event(
+                failure_class="planning_circuit_open",
+                source="planning",
+                **common,
+            )
+
         if getattr(exc, "code", None) in {
             "provider_configuration_invalid",
             "provider_context_insufficient",
