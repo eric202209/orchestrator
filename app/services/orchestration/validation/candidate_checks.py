@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import difflib
 from dataclasses import dataclass, field
 import errno
 import hashlib
@@ -730,6 +731,257 @@ def _process_start_failure_evidence(exc: OSError) -> dict[str, Any]:
     }
 
 
+# P46C-01-C2: contained mode cannot run ``git diff --check``. The C2 route
+# admits only pytest/compileall, and local git on a candidate worktree would
+# honour candidate-controlled attributes and filters. So the default rules of
+# that command are applied in process, to inert bytes: the pre-run snapshot
+# (the Change Set's own baseline) against the candidate. The rules are
+# core.whitespace defaults (blank-at-eol, space-before-tab, blank-at-eof) plus
+# leftover conflict markers of git's default size, on lines added relative to
+# the baseline. Like git on an untracked path, files with no baseline are not
+# checked, and binary files (NUL in the first 8000 bytes) are skipped.
+# Configured core.whitespace and whitespace/conflict-marker-size attributes
+# are not consulted.
+DIFF_CHECK_CONTRACT = "git-default-diff-check/1"
+_DIFF_CHECK_SPACE = frozenset(b" \t\n\r")  # git's isspace()
+_DIFF_CHECK_BINARY_PROBE_BYTES = 8000
+_DIFF_CHECK_MARKER_SIZE = 7
+_DIFF_CHECK_MAX_ALIGNED_LINES = 5000
+
+
+class _DiffCheckInputError(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _diff_check_lines(data: bytes) -> list[bytes]:
+    """Split into records keeping ``\\n`` (never on a bare ``\\r``)."""
+
+    parts = data.split(b"\n")
+    lines = [part + b"\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def _diff_check_line_errors(line: bytes) -> list[str]:
+    """git's checkdiff errors for one added line (record keeps its ``\\n``)."""
+
+    errors = []
+    size = _DIFF_CHECK_MARKER_SIZE
+    if (
+        len(line) >= size
+        and line[:1] in (b"<", b"=", b">", b"|")
+        and line[:size] == line[:1] * size
+        # An unterminated last record ends where git sees whitespace.
+        and (len(line) == size or line[size] in _DIFF_CHECK_SPACE)
+    ):
+        errors.append("leftover conflict marker")
+    content = line[:-1] if line.endswith(b"\n") else line
+    whitespace = []
+    if content and content[-1] in _DIFF_CHECK_SPACE:
+        whitespace.append("trailing whitespace")
+    written = 0
+    for index, char in enumerate(content):
+        if char == 0x20:
+            continue
+        if char != 0x09:
+            break
+        if written < index:
+            whitespace.append("space before tab in indent")
+            break
+        written = index + 1
+    if whitespace:
+        errors.append(", ".join(whitespace) + ".")
+    return errors
+
+
+def _diff_check_line_report(path: str, number: int, line: bytes) -> list[str]:
+    """git's per-line report: messages, echoing the line after whitespace errors."""
+
+    report = []
+    for error in _diff_check_line_errors(line):
+        report.append(f"{path}:{number}: {error}")
+        if error.endswith("."):
+            text = line.decode("utf-8", errors="replace")
+            report.append("+" + (text[:-1] if text.endswith("\n") else text))
+    return report
+
+
+def _diff_check_trailing_blank(data: bytes) -> int:
+    """Port of git diff.c ``count_trailing_blank`` (default rules)."""
+
+    count = 0
+    if not data:
+        return count
+    end = len(data) - 1
+    if data[end] == 0x0A:
+        end -= 1
+    while 0 < end:
+        previous = end
+        while previous >= 0 and data[previous] != 0x0A:
+            previous -= 1
+        if any(char not in _DIFF_CHECK_SPACE for char in data[previous + 1 : end + 1]):
+            break
+        count += 1
+        end = previous - 1
+    return count
+
+
+def diff_check_problems(path: str, before: bytes, after: bytes) -> list[str]:
+    """``git diff --check`` output lines for one tracked path (inert bytes)."""
+
+    if b"\0" in after[:_DIFF_CHECK_BINARY_PROBE_BYTES]:
+        return []  # git skips only a binary postimage
+    old_lines, new_lines = _diff_check_lines(before), _diff_check_lines(after)
+    defective = {
+        index: errors
+        for index, line in enumerate(new_lines)
+        if (errors := _diff_check_line_errors(line))
+    }
+    problems: list[str] = []
+    if defective:
+        baseline = set(old_lines)
+        if any(new_lines[index] in baseline for index in defective):
+            # Only a defect whose exact line also exists in the baseline can
+            # be unchanged. Like xdiff, trim the common ends first, then align
+            # the bounded middle (SequenceMatcher is quadratic in the worst case).
+            limit = min(len(old_lines), len(new_lines))
+            head = 0
+            while head < limit and old_lines[head] == new_lines[head]:
+                head += 1
+            tail = 0
+            while tail < limit - head and old_lines[-1 - tail] == new_lines[-1 - tail]:
+                tail += 1
+            old_mid = old_lines[head : len(old_lines) - tail]
+            new_mid = new_lines[head : len(new_lines) - tail]
+            if max(len(old_mid), len(new_mid)) > _DIFF_CHECK_MAX_ALIGNED_LINES:
+                raise _DiffCheckInputError("diff_check_alignment_bound_exceeded")
+            matcher = difflib.SequenceMatcher(None, old_mid, new_mid, False)
+            added = {
+                head + index
+                for tag, _i1, _i2, j1, j2 in matcher.get_opcodes()
+                if tag in ("insert", "replace")
+                for index in range(j1, j2)
+            }
+        else:
+            added = set(defective)
+        for index in sorted(defective):
+            if index in added:
+                problems.extend(
+                    _diff_check_line_report(path, index + 1, new_lines[index])
+                )
+    old_blank = _diff_check_trailing_blank(before)
+    new_blank = _diff_check_trailing_blank(after)
+    if new_blank > old_blank:
+        line = len(new_lines) - new_blank + 1
+        problems.append(f"{path}:{line}: new blank line at EOF.")
+    return problems
+
+
+def _read_observed_file(root: Path, path: Any, sha256: str, length: int) -> bytes:
+    """Read exactly the regular file ``observe`` just measured and hashed."""
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(root.joinpath(*path.segments), flags)
+    try:
+        chunks, total = [], 0
+        while chunk := os.read(descriptor, 64 * 1024):
+            total += len(chunk)
+            if total > length:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+    data = b"".join(chunks)
+    if total != length or hashlib.sha256(data).hexdigest() != sha256:
+        raise _DiffCheckInputError("diff_check_input_changed")
+    return data
+
+
+def _diff_check_inputs(
+    snapshot_root: Path, candidate_root: Path, relative_path: str
+) -> tuple[bytes, bytes] | None:
+    """Baseline and candidate bytes, or None where git checks nothing."""
+
+    try:
+        declared = declare(relative_path)
+        baseline = observe(snapshot_root, declared)
+        candidate = observe(candidate_root, declared)
+    except (PathAuthorityError, PathDeclarationError) as exc:
+        raise _DiffCheckInputError(getattr(exc, "code", "diff_check_path_invalid"))
+    if baseline.symlink_segment or candidate.symlink_segment:
+        raise _DiffCheckInputError("diff_check_path_symlink")
+    if EntryType.MISSING in (baseline.entry_type, candidate.entry_type):
+        # Deleted (nothing added) or new (untracked for git): not checked.
+        return None
+    observations = (baseline, candidate)
+    if any(item.entry_type is not EntryType.REGULAR_FILE for item in observations):
+        raise _DiffCheckInputError("diff_check_input_not_regular_file")
+    if any(item.content_sha256 is None for item in observations):
+        raise _DiffCheckInputError("diff_check_input_too_large")
+    try:
+        return tuple(  # type: ignore[return-value]
+            _read_observed_file(
+                root, declared, item.content_sha256, int(item.byte_length or 0)
+            )
+            for root, item in ((snapshot_root, baseline), (candidate_root, candidate))
+        )
+    except OSError:
+        raise _DiffCheckInputError("diff_check_input_unreadable")
+
+
+def _in_process_diff_check(
+    *, project_dir: Path, change_set: Mapping[str, Any], paths: Sequence[str]
+) -> CandidateFinding | None:
+    """Contained-mode ``git diff --check``: one finding, or None when clean."""
+
+    snapshot_path = change_set.get("snapshot_path")
+    evidence: dict[str, Any] = {
+        "check": "in_process_diff_check",
+        "contract": DIFF_CHECK_CONTRACT,
+        "paths": list(paths),
+    }
+    problems: list[str] = []
+    try:
+        if not isinstance(snapshot_path, str) or not snapshot_path.strip():
+            raise _DiffCheckInputError("diff_check_baseline_missing")
+        snapshot_root = Path(snapshot_path)
+        if not snapshot_root.is_dir() or snapshot_root.is_symlink():
+            raise _DiffCheckInputError("diff_check_baseline_missing")
+        for relative_path in paths:
+            inputs = _diff_check_inputs(snapshot_root, project_dir, relative_path)
+            if inputs is not None:
+                problems.extend(diff_check_problems(relative_path, *inputs))
+    except _DiffCheckInputError as exc:
+        return CandidateFinding(
+            rule_id="git_diff_check_infrastructure_failure",
+            source="git_diff_check",
+            category="infrastructure",
+            severity="error",
+            attribution="unknown",
+            repairable=False,
+            message="Candidate-scoped git diff check could not be performed",
+            evidence={**evidence, "infrastructure_failure": exc.reason},
+        )
+    if not problems:
+        return None
+    return CandidateFinding(
+        rule_id="candidate_diff_check_failed",
+        source="git_diff_check",
+        category="static",
+        severity="error",
+        attribution="candidate_introduced",
+        repairable=True,
+        message="Candidate-scoped git diff check failed",
+        evidence={
+            **evidence,
+            "output": "\n".join(problems)[:_COMMAND_OUTPUT_LIMIT],
+        },
+    )
+
+
 def _acceptance_output_metadata(output: str, *, retained: bool) -> dict[str, Any]:
     # Measured over the decoded, combined stdout/stderr text the command produced
     # (never raw process bytes, never runner-added markers).  ``retained_chars``
@@ -1451,7 +1703,20 @@ def validate_candidate_delta(
                     )
                 )
 
-        if (project_dir / ".git").exists():
+        from app.services.orchestration.execution.sandbox_gateway import (
+            sandbox_c2_mode_enabled,
+        )
+
+        if (project_dir / ".git").exists() and sandbox_c2_mode_enabled():
+            if observed_paths:
+                diff_finding = _in_process_diff_check(
+                    project_dir=project_dir,
+                    change_set=change_set,
+                    paths=observed_paths,
+                )
+                if diff_finding is not None:
+                    findings.append(diff_finding)
+        elif (project_dir / ".git").exists():
             changed_paths = observed_paths
             if changed_paths:
                 quoted_paths = " ".join(shlex.quote(path) for path in changed_paths)
