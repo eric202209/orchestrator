@@ -324,13 +324,17 @@ class OllamaRuntime:
                     "response_format"
                 )
             )
-        output = await self._chat(
-            system=_GENERIC_SYSTEM if planning or structured_response else _STEP_SYSTEM,
-            user=prompt,
-            timeout=timeout_seconds,
-            planning=planning,
-            invocation_options=invocation_options,
-        )
+        chat_kwargs: dict[str, Any] = {
+            "system": (
+                _GENERIC_SYSTEM if planning or structured_response else _STEP_SYSTEM
+            ),
+            "user": prompt,
+            "timeout": timeout_seconds,
+            "planning": planning,
+        }
+        if invocation_options is not None:
+            chat_kwargs["invocation_options"] = invocation_options
+        output = await self._chat(**chat_kwargs)
         return {"status": "completed", "output": output}
 
     async def invoke_prompt(
@@ -347,13 +351,15 @@ class OllamaRuntime:
         # PlanningSessionService owns the artifact contract and sends it in
         # the rendered user prompt. Provider adapters must not redefine it.
         system = _GENERIC_SYSTEM
-        output = await self._chat(
-            system=system,
-            user=prompt,
-            timeout=timeout_seconds,
-            planning=session_prefix == "planning",
-            invocation_options=invocation_options,
-        )
+        chat_kwargs: dict[str, Any] = {
+            "system": system,
+            "user": prompt,
+            "timeout": timeout_seconds,
+            "planning": session_prefix == "planning",
+        }
+        if invocation_options is not None:
+            chat_kwargs["invocation_options"] = invocation_options
+        output = await self._chat(**chat_kwargs)
         return {
             "status": "completed",
             "output": output,
