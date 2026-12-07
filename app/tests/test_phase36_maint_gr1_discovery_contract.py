@@ -107,7 +107,6 @@ def test_capture_redacts_secrets_but_retains_hash_and_shape(tmp_path):
     ("value", "reason"),
     [
         ("not json", "discovery_output_not_json"),
-        ('```json\n{"action":"stop"}\n```', "discovery_output_not_json"),
         ('{"action":"stop","extra":true}', "discovery_stop_has_extra_fields"),
         (
             '{"action":"search_text","query":"x","paths":[]}',
@@ -118,6 +117,65 @@ def test_capture_redacts_secrets_but_retains_hash_and_shape(tmp_path):
 def test_invalid_discovery_representations_remain_fail_closed(value, reason):
     with pytest.raises(DiscoveryContractError, match=reason):
         parse_discovery_request(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{"action":"read_file","path":"scripts/README.md"}',
+        '```json\n{"action":"read_file","path":"scripts/README.md"}\n```',
+        '```\n{"action":"read_file","path":"scripts/README.md"}\n```',
+    ],
+)
+def test_one_complete_json_fence_is_normalized_before_discovery_admission(value):
+    request = parse_discovery_request(value)
+
+    assert request.action == "read_file"
+    assert request.path == "scripts/README.md"
+
+
+def test_one_complete_json_fence_preserves_stop_semantics():
+    request = parse_discovery_request('```json\n{"action":"stop"}\n```')
+
+    assert request.action == "stop"
+
+
+@pytest.mark.parametrize(
+    ("value", "reason"),
+    [
+        (
+            '```json\n{"action":"read_file","path":"scripts/README.md"}',
+            "discovery_output_not_json",
+        ),
+        (
+            '```json\n{"action":"read_file","path":"scripts/README.md"}\n```\n'
+            '```json\n{"action":"stop"}\n```',
+            "discovery_output_not_json",
+        ),
+        (
+            '```json\n{"action":"read_file",}\n```',
+            "discovery_output_not_json",
+        ),
+        (
+            '```json\n{"action":"read_file","path":"scripts/README.md"}\n```\n'
+            "Explanation",
+            "discovery_output_not_json",
+        ),
+        (
+            'prefix\n```json\n{"action":"read_file","path":"scripts/README.md"}\n```',
+            "discovery_output_not_json",
+        ),
+        ('```python\n{"action":"stop"}\n```', "discovery_output_not_json"),
+    ],
+)
+def test_ambiguous_or_invalid_fences_remain_fail_closed(value, reason):
+    with pytest.raises(DiscoveryContractError, match=reason):
+        parse_discovery_request(value)
+
+
+def test_valid_json_with_wrong_discovery_shape_still_fails_after_normalization():
+    with pytest.raises(DiscoveryContractError, match="discovery_output_not_object"):
+        parse_discovery_request("```json\n[]\n```")
 
 
 def test_valid_canonical_discovery_json_remains_accepted():

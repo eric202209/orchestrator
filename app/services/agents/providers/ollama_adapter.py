@@ -306,16 +306,30 @@ class OllamaRuntime:
         *,
         diagnostic_label: Optional[str] = None,
         diagnostic_metadata: Optional[dict[str, Any]] = None,
+        invocation_options: RuntimeInvocationOptions | None = None,
         **kwargs,
     ) -> dict[str, Any]:
         planning = str(diagnostic_label or "").upper().endswith("PLANNING")
+        structured_response = False
         if isinstance(diagnostic_metadata, dict):
             planning = planning or bool(diagnostic_metadata.get("planning_attempt"))
+            structured_response = (
+                str(diagnostic_metadata.get("response_mode") or "").strip().lower()
+                == "structured_json"
+            )
+        if invocation_options is not None:
+            structured_response = structured_response or bool(
+                invocation_options.response_schema
+                or dict(invocation_options.extra_provider_options or {}).get(
+                    "response_format"
+                )
+            )
         output = await self._chat(
-            system=_GENERIC_SYSTEM if planning else _STEP_SYSTEM,
+            system=_GENERIC_SYSTEM if planning or structured_response else _STEP_SYSTEM,
             user=prompt,
             timeout=timeout_seconds,
             planning=planning,
+            invocation_options=invocation_options,
         )
         return {"status": "completed", "output": output}
 

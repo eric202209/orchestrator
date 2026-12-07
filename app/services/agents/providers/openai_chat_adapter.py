@@ -936,6 +936,7 @@ class OpenAIChatCompletionsRuntime:
         self,
         diagnostic_label: Optional[str],
         diagnostic_metadata: Optional[dict[str, Any]],
+        invocation_options: RuntimeInvocationOptions | None = None,
     ) -> str:
         """Select the system contract from role ownership (ROUTE1-D1).
 
@@ -957,7 +958,23 @@ class OpenAIChatCompletionsRuntime:
 
         if self.backend_role == _PLANNING_ROLE:
             return _GENERIC_SYSTEM
+        structured_response = False
+        if isinstance(diagnostic_metadata, dict):
+            structured_response = str(
+                diagnostic_metadata.get("response_mode") or ""
+            ).strip().lower() == "structured_json" or bool(
+                diagnostic_metadata.get("planning_attempt")
+            )
+        if invocation_options is not None:
+            structured_response = structured_response or bool(
+                invocation_options.response_schema
+                or dict(invocation_options.extra_provider_options or {}).get(
+                    "response_format"
+                )
+            )
         if self.backend_role in _STEP_SHAPED_ROLES:
+            if structured_response:
+                return _GENERIC_SYSTEM
             return _STEP_SYSTEM
         planning = str(diagnostic_label or "").upper().endswith("PLANNING")
         if isinstance(diagnostic_metadata, dict):
@@ -976,7 +993,9 @@ class OpenAIChatCompletionsRuntime:
         **kwargs,
     ) -> dict[str, Any]:
         del log_callback
-        system = self._execute_task_system_prompt(diagnostic_label, diagnostic_metadata)
+        system = self._execute_task_system_prompt(
+            diagnostic_label, diagnostic_metadata, invocation_options
+        )
         # ``execute_task`` historically builds its own role-owned system
         # message. Preserve that contract while allowing one invocation to
         # add a standard request option such as discovery JSON output.

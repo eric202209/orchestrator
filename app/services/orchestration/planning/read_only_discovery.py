@@ -67,6 +67,10 @@ DISCOVERY_ADMISSION_REQUIRED = "REQUIRED_MISSING_GROUNDING"
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _COMMAND_SYNTAX_RE = re.compile(r"(?:&&|\|\||;|\$\(|`|[<>])")
 _SEARCH_LINE_RE = re.compile(r"^(.+?):([0-9]+):(.*)$")
+_DISCOVERY_JSON_FENCE_RE = re.compile(
+    r"\A```(?P<language>json)?[ \t]*\r?\n" r"(?P<body>.*)\r?\n```[ \t]*\Z",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 class DiscoveryContractError(ValueError):
@@ -486,6 +490,13 @@ def parse_discovery_request(output_text: str) -> DiscoveryRequest:
     text = str(output_text or "").strip()
     if not text:
         raise DiscoveryContractError("discovery_output_empty")
+    if text.startswith("```"):
+        match = _DISCOVERY_JSON_FENCE_RE.fullmatch(text)
+        if match is None:
+            raise DiscoveryContractError("discovery_output_not_json")
+        text = match.group("body").strip()
+        if not text:
+            raise DiscoveryContractError("discovery_output_not_json")
     try:
         payload = json.loads(text)
     except (TypeError, json.JSONDecodeError) as exc:
@@ -620,6 +631,7 @@ def run_discovery_stage(
         "task_id": ctx.task_id,
         "task_execution_id": ctx.task_execution_id,
         "stage": "read_only_discovery",
+        "response_mode": "structured_json",
         "max_discovery_turns": 1,
     }
     if capture_path is not None:

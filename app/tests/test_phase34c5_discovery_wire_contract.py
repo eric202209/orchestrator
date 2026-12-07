@@ -246,6 +246,48 @@ def test_extracted_content_survives_parser_failure_with_deterministic_reason(
     assert artifact["parser"]["reason"] == "discovery_output_not_json"
 
 
+def test_retained_fenced_discovery_action_reaches_read_only_consumer(
+    tmp_path, monkeypatch
+):
+    artifact_path = tmp_path / "retained-fenced-discovery.json"
+    readme = tmp_path / "scripts" / "README.md"
+    readme.parent.mkdir()
+    readme.write_text("# Scripts\n", encoding="utf-8")
+    _FakeAsyncClient.response_body = {
+        "model": "Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf",
+        "choices": [
+            {
+                "message": {
+                    "content": (
+                        "```json\n"
+                        '{"action":"read_file","path":"scripts/README.md"}'
+                        "\n```"
+                    )
+                },
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    runtime = _runtime(monkeypatch, artifact_path)
+
+    observation = run_discovery_stage(
+        ctx=_context(tmp_path, runtime),
+        planning_timeout_seconds=120,
+        extract_structured_text=lambda value: str(value),
+        planner_service=_planner(),
+        emit_phase_event=lambda *args, **kwargs: None,
+        capture_path=artifact_path,
+    )
+
+    assert observation.action == "read_file"
+    assert observation.paths == ("scripts/README.md",)
+    assert observation.content == "# Scripts\n"
+    artifact = json_module_load(artifact_path)
+    assert artifact["stages"]["parser_input"].startswith("```json")
+    assert artifact["parser"]["success"] is True
+    assert artifact["parser"]["action"] == "read_file"
+
+
 def runtime_invocation_options():
     from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 

@@ -83,7 +83,11 @@ def _prepare(root: Path, text: str, action: dict | None = None):
             calls.append(prompt)
             return {
                 "status": "completed",
-                "output": json.dumps(action or {"action": "stop"}),
+                "output": (
+                    action
+                    if isinstance(action, str)
+                    else json.dumps(action or {"action": "stop"})
+                ),
             }
 
     ctx = SimpleNamespace(
@@ -150,6 +154,25 @@ def test_a_example_path_does_not_end_planning(tmp_path):
     # The unresolved mention stays visible as missing and creates nothing.
     assert result.files[EXAMPLE].status == SOURCE_STATUS_MISSING
     assert result.files[EXAMPLE].creation_authorized is False
+
+
+def test_a_retained_fenced_discovery_supplies_source_context_to_planning(tmp_path):
+    root = _frozen(tmp_path, "a")
+    fenced = (
+        "```json\n"
+        + json.dumps(RETAINED["discovery_answer_a"], separators=(",", ":"))
+        + "\n```"
+    )
+
+    result = _prepare(root, TASKS["a"]["text"], fenced)
+
+    assert result.failure is None
+    assert len(result.calls) == 1
+    assert result.files[README].status == SOURCE_STATUS_EXISTING
+    assert result.files[README].content.startswith(TASKS["a"]["files"][README][:1800])
+    assert result.files[README].truncated is True
+    assert result.files[README].version_identity
+    assert result.files[README].content_hash
 
 
 def test_a_unresolved_mention_grants_no_write(tmp_path):

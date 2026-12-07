@@ -231,6 +231,24 @@ def test_execution_role_still_receives_step_contract(db_session):
     )
 
 
+def test_execution_role_structured_response_metadata_uses_generic_contract(
+    db_session,
+):
+    runtime = _runtime(db_session, BackendRole.EXECUTION)
+
+    assert (
+        runtime._execute_task_system_prompt(
+            DISCOVERY_LABEL,
+            {"stage": "read_only_discovery", "response_mode": "structured_json"},
+        )
+        is _GENERIC_SYSTEM
+    )
+    assert (
+        runtime._execute_task_system_prompt("STEP", {"stage": "execution"})
+        is _STEP_SYSTEM
+    )
+
+
 @pytest.mark.parametrize(
     "role",
     [BackendRole.REPAIR, BackendRole.DEBUG_REPAIR, BackendRole.COMPLETION_REPAIR],
