@@ -98,6 +98,7 @@ from app.services.orchestration.phases.planning_operation_repair_control import 
 )
 from app.services.orchestration.phases.planning_plan_shape import (
     prune_unmaterialized_expected_files as _prune_unmaterialized_expected_files,
+    single_step_plan_is_complete_for_contained_route,
     split_repaired_single_step_full_lifecycle_plan as _split_repaired_single_step_full_lifecycle_plan,
 )
 from app.services.orchestration.phases.planning_task1_bootstrap import (
@@ -929,6 +930,9 @@ def execute_planning_phase(
                     and ctx.execution_profile == "full_lifecycle"
                     and bool(getattr(ctx, "workspace_has_existing_files", False))
                     and not verification_only_task
+                    and not single_step_plan_is_complete_for_contained_route(
+                        extracted_plan
+                    )
                 ):
                     single_step_full_lifecycle_plan = True
 

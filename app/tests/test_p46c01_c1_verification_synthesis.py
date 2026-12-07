@@ -103,9 +103,11 @@ def test_split_keeps_explicit_pytest_and_avoids_inline_existence(monkeypatch, tm
             }
         ]
     )
-    assert split[1]["verification"] is None
-    assert split[2]["verification"] == "python -m pytest tests -q"
-    assert c2_sandbox_route_admits_verification(split[2]["verification"], tmp_path)
+    # P46D-05: no inspection step on the contained route.
+    implement, verify = split
+    assert implement["verification"] is None
+    assert verify["verification"] == "python -m pytest tests -q"
+    assert c2_sandbox_route_admits_verification(verify["verification"], tmp_path)
 
 
 def test_faithful_synthetic_whole_plan_passes_contained_validator(

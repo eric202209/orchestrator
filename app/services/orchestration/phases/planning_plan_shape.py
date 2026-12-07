@@ -98,6 +98,27 @@ def prune_unmaterialized_expected_files(
     }
 
 
+def single_step_plan_is_complete_for_contained_route(extracted_plan: Any) -> bool:
+    """Whether one operation step without verification needs no further steps.
+
+    P46D-05: the contained route has no inspection channel, so a separate
+    inspection step must not be required. Plan validation still decides
+    whether the Task needs a verification or tests.
+    """
+
+    if not _contained_verification_route():
+        return False
+    if not isinstance(extracted_plan, list) or len(extracted_plan) != 1:
+        return False
+    step = extracted_plan[0]
+    return (
+        isinstance(step, dict)
+        and isinstance(step.get("ops"), list)
+        and bool(step["ops"])
+        and not str(step.get("verification") or "").strip()
+    )
+
+
 def split_repaired_single_step_full_lifecycle_plan(
     extracted_plan: Any,
 ) -> list[dict[str, Any]] | None:
@@ -158,7 +179,7 @@ def split_repaired_single_step_full_lifecycle_plan(
     if ops:
         implementation_step["ops"] = ops
 
-    return [
+    steps: list[dict[str, Any]] = [
         {
             "step_number": 1,
             "description": "Inspect the current workspace",
@@ -177,3 +198,10 @@ def split_repaired_single_step_full_lifecycle_plan(
             "expected_files": [],
         },
     ]
+    if _contained_verification_route():
+        # P46D-05: this route refuses inspection commands, so adding one would
+        # make Plan validation reject the model's otherwise valid Plan.
+        steps = steps[1:]
+        for step_number, step in enumerate(steps, start=1):
+            step["step_number"] = step_number
+    return steps
