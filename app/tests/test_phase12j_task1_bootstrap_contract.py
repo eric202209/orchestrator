@@ -267,7 +267,7 @@ def test_task1_unknown_type_with_explicit_tests_remains_conservative(tmp_path):
     assert "task1_bootstrap_missing_expected_test_files" in contract["violation_codes"]
 
 
-def test_task1_mixed_code_component_requires_test_diagnostic(tmp_path):
+def test_task1_mixed_code_component_does_not_require_tests(tmp_path):
     verdict = validate_task1_bootstrap_contract(
         plan=[
             _step(
@@ -291,10 +291,10 @@ def test_task1_mixed_code_component_requires_test_diagnostic(tmp_path):
     )
 
     contract = verdict.to_dict()
-    assert not verdict.passed
+    # P46C-05A-R1: source beside documentation is not a request for tests.
+    assert verdict.passed, verdict.violations
     assert contract["bootstrap_task_type"] == "MIXED"
-    assert contract["expected_test_reason"] == "mixed_task_code_component"
-    assert "task1_bootstrap_missing_expected_test_files" in contract["violation_codes"]
+    assert contract["expected_test_reason"] is None
 
 
 def test_task1_repair_source_preservation_is_not_enough_when_tests_disappear(tmp_path):

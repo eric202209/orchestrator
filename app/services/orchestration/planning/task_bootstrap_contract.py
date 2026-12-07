@@ -26,7 +26,6 @@ TEST_ROOTS = {"test", "tests", "spec", "specs"}
 VERIFICATION_HELPER_SCRIPT_RE = re.compile(r"(?:^|/)verify_task1_step\d+\.py$")
 EXPECTED_TEST_REASON_EXPLICIT_CODE_TEST_INTENT = "explicit_code_test_intent"
 EXPECTED_TEST_REASON_EXISTING_PROJECT_TESTS_PRESENT = "existing_project_tests_present"
-EXPECTED_TEST_REASON_MIXED_TASK_CODE_COMPONENT = "mixed_task_code_component"
 EXPECTED_TEST_REASON_UNKNOWN_CONSERVATIVE = "unknown_conservative"
 EXPECTED_TEST_REASON_ARTIFACT_ONLY_NO_CODE_TEST_INTENT = (
     "artifact_only_no_code_test_intent"
@@ -588,50 +587,6 @@ def _verification_commands(plan: list[dict[str, Any]]) -> list[str]:
     return list(dict.fromkeys(commands))
 
 
-def _has_explicit_code_test_intent(task_prompt: str) -> bool:
-    """Broad greenfield test intent: the Task concerns tests at all.
-
-    Deliberately wider than the explicit new-test requirement (a greenfield
-    Task that names pytest needs a test file to run). It does not override an
-    explicit "do not add tests" / "no additional tests are required".
-    """
-
-    requirement = explicit_test_writing_requirement(task_prompt)
-    if requirement.required:
-        return True
-    if requirement.prohibited:
-        return False
-    prompt_lower = str(task_prompt or "").lower()
-    positive_test_intent_text = re.sub(
-        r"\b(?:do not|don't|without)\s+"
-        r"(?:create|write|add|implement|include|use|update|provide)\b"
-        r"[^.;\n]*(?:tests?|pytest|unit\s+tests?|test\s+files?)",
-        " ",
-        prompt_lower,
-    )
-    positive_test_intent_text = re.sub(
-        r"\b(?:pytest|unit\s+tests?|tests?|test\s+files?|test\s+coverage)\b"
-        r"\s*,?\s+(?:if|when|where|as)\s+"
-        r"(?:needed|necessary|appropriate|applicable|required)\b",
-        " ",
-        positive_test_intent_text,
-    )
-    explicit_patterns = [
-        r"\b(?:with|include|add|write|create|update|provide)\s+"
-        r"(?:pytest|unit\s+tests?|tests?|test\s+files?|test\s+coverage)\b",
-        r"\b(?:with|include|add|write|create|update|provide)\s+"
-        r"(?:new\s+)?(?:regression\s+)?(?:tests?|coverage)\b",
-        r"\bwith\b[^.;\n]{0,80}\btests?\b",
-        r"\band\s+(?:pytest|unit\s+tests?|tests?|test\s+files?|test\s+coverage)\b",
-        r"\b[a-z_][a-z0-9_-]*\s+tests?\b",
-        r"\b(?:pytest|unit\s+tests?|test\s+files?|test\s+coverage)\b",
-        r"\btests?\s+(?:for|that|cover|exercise|import)\b",
-    ]
-    return any(
-        re.search(pattern, positive_test_intent_text) for pattern in explicit_patterns
-    )
-
-
 # P44-CORE-02: the one interpretation of an explicit new-test requirement.
 # Bootstrap, the Validator requested-test gate, first-pass Planning and
 # Planning Repair all read it from ``explicit_test_writing_requirement``.
@@ -697,14 +652,11 @@ class ExplicitTestRequirement:
     """Whether the Task explicitly requires new or extended tests.
 
     ``sentences`` are the Task's own sentences that state the requirement,
-    verbatim and bounded. ``prohibited`` records an explicit "do not add
-    tests" / "no additional tests are required" with no requirement beside
-    it in the same sentence; it only vetoes the broad greenfield reading. A
-    prohibition against *modifying* existing tests is neither.
+    verbatim and bounded. A prohibition against adding or modifying tests is
+    not a requirement.
     """
 
     sentences: tuple[str, ...] = ()
-    prohibited: bool = False
 
     @property
     def required(self) -> bool:
@@ -769,28 +721,20 @@ def explicit_test_writing_requirement(task_text: str) -> ExplicitTestRequirement
     """The canonical reading of the Task's explicit new-test requirement."""
 
     sentences: list[str] = []
-    prohibited = False
     for sentence in _task_sentences(task_text):
         lowered = sentence.lower()
         clauses = [clause.strip() for clause in re.split(r";", lowered)]
-        if any(_TEST_PROHIBITION_RE.search(clause) for clause in clauses):
-            prohibited = prohibited or not any(
-                _clause_requires_new_tests(_TEST_PROHIBITION_RE.sub(" ", clause))
-                for clause in clauses
-            )
         if any(_clause_requires_new_tests(clause) for clause in clauses):
             sentences.append(sentence[:240])
-    return ExplicitTestRequirement(
-        sentences=tuple(dict.fromkeys(sentences)), prohibited=prohibited
-    )
+    return ExplicitTestRequirement(sentences=tuple(dict.fromkeys(sentences)))
 
 
 def _has_explicit_new_test_writing_intent(task_prompt: str) -> bool:
     """Whether the Task explicitly asks to write new or extended tests.
 
-    Unlike `_has_explicit_code_test_intent`, this does not fire for
-    verification commands ("verify with python3 -m pytest -q"), references to
-    the existing suite ("so the existing tests pass"), directory scope
+    This does not fire for verification commands ("verify with python3 -m
+    pytest -q"), references to the existing suite ("so the existing tests
+    pass"), directory scope
     ("scoped to the src/ and tests/ files"), optional or conditional wording
     ("add tests if needed"), or explicit prohibitions.
     """
@@ -802,41 +746,26 @@ def _expected_test_reason(
     *,
     bootstrap_task_type: BootstrapTaskType,
     task_prompt: str,
-    all_paths: set[str],
     existing_files: set[str],
-    source_candidates: list[str],
 ) -> str | None:
-    existing_tests_present = any(_is_test_path(path) for path in existing_files)
-    has_explicit_test_intent = _has_explicit_code_test_intent(task_prompt)
+    """Why this Task must write tests, or why it need not.
 
-    # When existing tests are present, only override to EXPLICIT_CODE_TEST_INTENT
-    # if the prompt unambiguously asks to WRITE new tests (not just run them).
-    # Verification commands ("python3 -m pytest -q") and references to the
-    # existing suite ("so the existing tests pass") must not trigger enforcement.
-    if existing_tests_present and bootstrap_task_type in {
-        BootstrapTaskType.SOURCE_CODE,
-        BootstrapTaskType.MIXED,
-    }:
-        if _has_explicit_new_test_writing_intent(task_prompt):
-            return EXPECTED_TEST_REASON_EXPLICIT_CODE_TEST_INTENT
-        return EXPECTED_TEST_REASON_EXISTING_PROJECT_TESTS_PRESENT
+    Only the canonical requirement in the Task text can demand tests: not the
+    Plan's paths, the Task's order, or a project without tests.
+    """
 
-    # Existing tests present but task type is ARTIFACT_ONLY or UNKNOWN.
-    if existing_tests_present:
-        return EXPECTED_TEST_REASON_EXISTING_PROJECT_TESTS_PRESENT
+    requires_new_tests = _has_explicit_new_test_writing_intent(task_prompt)
 
-    if has_explicit_test_intent and bootstrap_task_type in {
+    if requires_new_tests and bootstrap_task_type in {
         BootstrapTaskType.SOURCE_CODE,
         BootstrapTaskType.MIXED,
     }:
         return EXPECTED_TEST_REASON_EXPLICIT_CODE_TEST_INTENT
 
-    if bootstrap_task_type == BootstrapTaskType.MIXED and source_candidates:
-        return EXPECTED_TEST_REASON_MIXED_TASK_CODE_COMPONENT
+    if any(_is_test_path(path) for path in existing_files):
+        return EXPECTED_TEST_REASON_EXISTING_PROJECT_TESTS_PRESENT
 
-    if bootstrap_task_type == BootstrapTaskType.UNKNOWN and (
-        has_explicit_test_intent or any(_is_source_path(path) for path in all_paths)
-    ):
+    if requires_new_tests and bootstrap_task_type == BootstrapTaskType.UNKNOWN:
         return EXPECTED_TEST_REASON_UNKNOWN_CONSERVATIVE
 
     if bootstrap_task_type == BootstrapTaskType.ARTIFACT_ONLY:
@@ -1149,9 +1078,7 @@ def build_task1_bootstrap_contract(
         expected_test_reason = _expected_test_reason(
             bootstrap_task_type=fallback_task_type,
             task_prompt=task_prompt,
-            all_paths=all_paths,
             existing_files=normalized_existing_files,
-            source_candidates=source_candidates,
         )
         return TaskBootstrapContract(
             bootstrap_task_type=fallback_task_type,
@@ -1204,9 +1131,7 @@ def build_task1_bootstrap_contract(
     expected_test_reason = _expected_test_reason(
         bootstrap_task_type=bootstrap_task_type,
         task_prompt=task_prompt,
-        all_paths=all_paths,
         existing_files=normalized_existing_files,
-        source_candidates=source_candidates,
     )
     if bootstrap_task_type == BootstrapTaskType.ARTIFACT_ONLY:
         required_source_files = []

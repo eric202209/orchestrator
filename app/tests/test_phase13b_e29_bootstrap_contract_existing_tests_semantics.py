@@ -251,9 +251,7 @@ def test_expected_test_reason_existing_plus_explicit_writing_intent_returns_expl
     reason = _expected_test_reason(
         bootstrap_task_type=BootstrapTaskType.SOURCE_CODE,
         task_prompt="Implement the feature with unit tests.",
-        all_paths={"src/app.py"},
         existing_files={"tests/test_existing.py"},
-        source_candidates=["src/app.py"],
     )
     assert reason == EXPECTED_TEST_REASON_EXPLICIT_CODE_TEST_INTENT
 
@@ -285,9 +283,7 @@ def test_expected_test_reason_existing_tests_source_fix_prompt_returns_existing(
             "Do not create new files. Do not edit tests. "
             "Verify with python3 -m pytest -q."
         ),
-        all_paths={"src/money/money.py"},
         existing_files={"tests/test_money.py"},
-        source_candidates=["src/money/money.py"],
     )
     assert reason_money == EXPECTED_TEST_REASON_EXISTING_PROJECT_TESTS_PRESENT
 
@@ -299,13 +295,11 @@ def test_expected_test_reason_existing_tests_source_fix_prompt_returns_existing(
             "to the existing src/ and tests/ files. "
             "Verify with python3 -m pytest -q."
         ),
-        all_paths={"src/medium_cli/cli.py"},
         existing_files={
             "tests/test_cli.py",
             "tests/test_store.py",
             "tests/test_summary.py",
         },
-        source_candidates=["src/medium_cli/cli.py"],
     )
     assert reason_cli == EXPECTED_TEST_REASON_EXISTING_PROJECT_TESTS_PRESENT
 

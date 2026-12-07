@@ -38,7 +38,6 @@ from app.services.orchestration.planning.task_bootstrap_contract import (
     EXPECTED_TEST_REASON_EXPLICIT_CODE_TEST_INTENT,
     BootstrapTaskType,
     _expected_test_reason,
-    _has_explicit_code_test_intent,
     _has_explicit_new_test_writing_intent,
 )
 from app.services.orchestration.validation.validator import ValidatorService
@@ -142,9 +141,7 @@ def test_explicit_new_test_requirement_is_recognised_consistently(text):
         _expected_test_reason(
             bootstrap_task_type=BootstrapTaskType.SOURCE_CODE,
             task_prompt=text,
-            all_paths={"src/app.py"},
             existing_files={"tests/test_existing.py"},
-            source_candidates=["src/app.py"],
         )
         == EXPECTED_TEST_REASON_EXPLICIT_CODE_TEST_INTENT
     )
@@ -158,9 +155,7 @@ def test_non_requirements_are_not_converted_into_test_writing(text):
         _expected_test_reason(
             bootstrap_task_type=BootstrapTaskType.SOURCE_CODE,
             task_prompt=text,
-            all_paths={"src/app.py"},
             existing_files={"tests/test_existing.py"},
-            source_candidates=["src/app.py"],
         )
         == EXPECTED_TEST_REASON_EXISTING_PROJECT_TESTS_PRESENT
     )
@@ -172,7 +167,14 @@ def test_non_requirements_are_not_converted_into_test_writing(text):
 )
 def test_greenfield_explicit_prohibition_does_not_require_tests(text):
     task = f"Create the slugify module in src/slug.py. {text}"
-    assert not _has_explicit_code_test_intent(task)
+    assert (
+        _expected_test_reason(
+            bootstrap_task_type=BootstrapTaskType.SOURCE_CODE,
+            task_prompt=task,
+            existing_files=set(),
+        )
+        is None
+    )
 
 
 def test_u3_task_requirement_sentences():
