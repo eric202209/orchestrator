@@ -747,24 +747,29 @@ def _verification_refusal_class(capture_error: str, reason: str) -> str:
 
 
 def verification_refusal(result: Dict[str, Any]) -> Optional[Dict[str, str]]:
-    """The typed refusal of a failed verification that never started.
+    """The typed refusal of a verification without an accepted result.
 
     P44-CORE-01: read from the evidence record every refusal producer of
     ``execute_verification_command`` already writes, never from the output
-    text. ``None`` for a command that ran, whatever its outcome.
+    text. ``None`` for a command whose result was accepted, whatever its
+    outcome. P46D-04: ``execution_kind`` is present only when the command ran
+    and its result was discarded, or when whether it ran is unknown.
     """
 
     evidence = result.get("verification_evidence")
     if result.get("success") or not isinstance(evidence, dict):
         return None
-    if (
-        evidence.get("command_execution_status") != "rejected"
-        or evidence.get("execution_kind") != "not_started"
-    ):
+    if evidence.get("command_execution_status") != "rejected":
         return None
     capture_error = str(evidence.get("capture_error") or "")
     reason = str(result.get("sandbox_rejection") or capture_error)
+    execution_kind = str(evidence.get("execution_kind") or "")
     return {
+        **(
+            {"execution_kind": execution_kind}
+            if execution_kind in {"host_sandbox", "unknown"}
+            else {}
+        ),
         "refusal_class": _verification_refusal_class(capture_error, reason),
         "reason": reason,
         "capture_error": capture_error,
@@ -807,21 +812,31 @@ def _execute_verification_in_sandbox(
         sandboxable_python_script,
     )
 
-    def refused(reason: str) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    def refused(
+        reason: str,
+        *,
+        execution_kind: str = "not_started",
+        started_at: Optional[str] = None,
+        ended_at: Optional[str] = None,
+        result: Any = None,
+    ) -> tuple[Dict[str, Any], Dict[str, Any]]:
+        # P46D-04: a discarded result stays rejected and its output unused, but
+        # the record says whether the Sandbox process is known to have run.
+        ran = execution_kind == "host_sandbox" and result is not None
         output = f"Sandbox gateway refused verification command: {reason}"
         evidence = _verification_evidence_record(
             declared_command=raw_command,
             executed_command=raw_command,
             command_execution_status="rejected",
             verification_status="failed",
-            process_exit_code=None,
-            started_at=None,
-            ended_at=None,
-            duration_seconds=None,
+            process_exit_code=result.exit_code if ran else None,
+            started_at=started_at if ran else None,
+            ended_at=ended_at if ran else None,
+            duration_seconds=float(result.duration) if ran else None,
             stdout_bytes=None,
             stderr_bytes=None,
             output_text=output,
-            execution_kind="not_started",
+            execution_kind=execution_kind,
             capture_error="sandbox_gateway_rejected",
         )
         return (
@@ -858,7 +873,13 @@ def _execute_verification_in_sandbox(
         )
     ended_at = datetime.now(UTC).isoformat()
     if not outcome.accepted or outcome.result is None:
-        return refused(outcome.reason or "sandbox_result_missing")
+        return refused(
+            outcome.reason or "sandbox_result_missing",
+            execution_kind=outcome.execution_kind,
+            started_at=started_at,
+            ended_at=ended_at,
+            result=outcome.result,
+        )
     result = outcome.result
     stdout_bytes = result.stdout.encode("utf-8")
     stderr_bytes = result.stderr.encode("utf-8")

@@ -25,6 +25,7 @@ from app.models import (
 )
 from app.services.agents.agent_runtime import (
     BackendRole,
+    UnsupportedCapabilityError,
     create_agent_runtime,
     resolve_backend_name_for_role,
 )
@@ -1807,6 +1808,7 @@ async def stop_session_lifecycle(
         # A queued autonomous continuation has no live provider session to
         # stop.  Revocation below is the authoritative action and fences the
         # delayed delivery.  Keep the runtime stop for active generations.
+        runtime_stop = "skipped"
         if not force and normalized_status != "retry_pending":
             runtime = create_agent_runtime(
                 db,
@@ -1815,7 +1817,14 @@ async def stop_session_lifecycle(
                 role=BackendRole.EXECUTION,
                 backend_override=backend_lease.get("backend_id"),
             )
-            await runtime.stop_session()
+            try:
+                await runtime.stop_session()
+                runtime_stop = "stopped"
+            except UnsupportedCapabilityError:
+                # P46D-04: a stateless chat backend owns no runtime session, so
+                # there is nothing to stop beyond the delivery revoked above.
+                # Every other runtime stop failure still fails the Stop.
+                runtime_stop = "unsupported"
 
         _running_link = (
             db.query(SessionTask)
@@ -1833,6 +1842,14 @@ async def stop_session_lifecycle(
             initiated_by,
             source,
         )
+        stopped_execution_ids = [
+            row.id
+            for row in db.query(TaskExecution.id).filter(
+                TaskExecution.session_id == session_id,
+                TaskExecution.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING]),
+            )
+        ]
+        TaskService(db).cancel_task_execution_change_sets(stopped_execution_ids)
         reset_count = _reset_running_session_tasks(
             db,
             session_id=session_id,
@@ -1896,6 +1913,7 @@ async def stop_session_lifecycle(
                         "source": source or "unspecified",
                         "revoked_task_ids": revoked_ids,
                         "backend_lease": backend_lease,
+                        "runtime_stop": runtime_stop,
                         "checkpoint_name": checkpoint_name,
                         "reset_running_tasks": reset_count,
                         "reset_orphan_running_tasks": orphan_reset_count,

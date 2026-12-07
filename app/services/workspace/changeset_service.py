@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
-from app.models import LogEntry, Project, Task, TaskExecutionChangeSet
+from app.models import LogEntry, Project, Task, TaskExecutionChangeSet, TaskStatus
 from app.services.orchestration.review_policy import decide_change_set_review
 from app.services.workspace.permissions import ensure_shared_tree
 from app.services.workspace.control_state_paths import (
@@ -563,6 +563,26 @@ class ChangesetService:
         if not record.disposition:
             record.disposition = "captured"
         return record
+
+    def cancel_task_execution_change_sets(self, execution_ids: list[int]) -> None:
+        """Align captured Change Sets with attempts an operator Stop cancels.
+
+        P46D-04: the Worker records the Task status it saw while terminating or
+        handing off a retry, i.e. before Stop commits. Content, artifact and
+        disposition are kept. The caller commits.
+        """
+
+        status = TaskStatus.CANCELLED.value
+        for record in self.db.query(TaskExecutionChangeSet).filter(
+            TaskExecutionChangeSet.task_execution_id.in_(execution_ids),
+            TaskExecutionChangeSet.disposition == "captured",
+        ):
+            decision = project_execution_review_decision(record.review_decision, status)
+            if isinstance(decision, dict):
+                decision = {**decision, "execution_status": status}
+                record.review_decision = decision
+                record.review_reason = decision.get("reason")
+            record.status = status
 
     def mark_task_execution_change_set_disposition(
         self,

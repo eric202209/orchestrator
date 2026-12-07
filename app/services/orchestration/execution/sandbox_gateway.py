@@ -95,6 +95,12 @@ def sandbox_c2_mode_enabled() -> bool:
 class SandboxLocalExecutionRefused(RuntimeError):
     """A model-influenced local execution route is not authorized."""
 
+    failure_category = "execution_route_refused"
+
+
+class SandboxLateResult(RuntimeError):
+    """The command was submitted, but its attempt lost authority meanwhile."""
+
 
 _PROVIDER_NATIVE_EXECUTION_ROLES = frozenset(
     {"execution", "debug_repair", "repair", "completion_repair"}
@@ -321,6 +327,10 @@ def execute_candidate_command_in_sandbox(
     outcome = gateway.execute_pytest(
         context, args, Path(project_dir), max(1, int(timeout_seconds)), tool=tool
     )
+    if str(outcome.reason or "").startswith("late_result:"):
+        # P46D-04: no candidate finding. The stale completion ends here,
+        # without repair, failure or publication writes.
+        raise SandboxLateResult(str(outcome.reason))
     if not outcome.accepted or outcome.result is None:
         raise OSError(f"sandbox_gateway_refused:{outcome.reason}")
     result = outcome.result
@@ -340,6 +350,18 @@ class SandboxGatewayOutcome:
     reason: str | None = None
     result: ExecutionResult | None = None
     authorization: dict[str, Any] | None = None
+
+    @property
+    def execution_kind(self) -> str:
+        """What is known about the Sandbox process, accepted result or not."""
+
+        status = self.result.execution_status if self.result else None
+        if status in {"SUCCESS", "EXECUTION_FAILED", "TIMEOUT"}:
+            return "host_sandbox"
+        if self.authorization is None or status == "REJECTED":
+            return "not_started"  # never submitted, or refused by the Launcher
+        # Submitted, but the reply was lost, invalid or inconclusive.
+        return "unknown"
 
 
 class SandboxAuthorityError(RuntimeError):

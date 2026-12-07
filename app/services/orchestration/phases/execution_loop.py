@@ -514,7 +514,7 @@ def _fail_verification_not_started(
     restore_workspace_snapshot_if_needed: Any,
     write_project_state_snapshot_fn: Any,
 ) -> dict[str, Any]:
-    """End the attempt after a verification the route refused to start.
+    """End the attempt after a verification without an accepted result.
 
     P44-CORE-01: the refusal is typed by the producer's evidence record, so
     neither source-editing Debug Repair nor a legacy debugging prompt runs.
@@ -525,8 +525,12 @@ def _fail_verification_not_started(
     failure_category, reason = _VERIFICATION_REFUSAL_TERMINALS.get(
         refusal_class, _VERIFICATION_REFUSAL_TERMINALS["runtime_admission"]
     )
+    outcome = {
+        "host_sandbox": "Verification result discarded",
+        "unknown": "Verification result unavailable",
+    }.get(refusal.get("execution_kind", ""), "Verification not started")
     terminal_message = (
-        f"Verification not started on step {step_index + 1}: the execution route "
+        f"{outcome} on step {step_index + 1}: the execution route "
         f"refused `{refusal.get('command', '')[:200]}` "
         f"({refusal_class}: {refusal.get('reason', '')}); no repair can run it"
     )
@@ -563,7 +567,7 @@ def _fail_verification_not_started(
             event_type=EventType.PHASE_FINISHED,
             details={
                 "phase": "executing",
-                "status": "verification_not_started",
+                "status": outcome.lower().replace(" ", "_"),
                 "step_index": step_index + 1,
                 "failure_category": failure_category,
                 "reason": reason,

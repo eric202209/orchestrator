@@ -325,6 +325,33 @@ class FailureCoordinator:
         logger = ctx.logger if ctx else logging.getLogger(__name__)
         error_handler = ctx.error_handler if ctx else None
 
+        def _preserve_committed_cancellation() -> None:
+            """Re-raise without lifecycle writes once Stop cancelled the attempt.
+
+            P46D-04: a column query reads committed state, not the Worker's
+            stale ORM rows. A late failure must not turn a stopped attempt into
+            a failed one or reopen its Session.
+            """
+
+            if ctx is None or not ctx.task_execution_id:
+                return
+            committed = (
+                db.query(TaskExecution.status)
+                .filter(TaskExecution.id == ctx.task_execution_id)
+                .scalar()
+            )
+            if committed == TaskStatus.CANCELLED:
+                db.rollback()
+                logger.info(
+                    "[ORCHESTRATION] Task execution %s was already cancelled; "
+                    "late failure not applied: %s",
+                    ctx.task_execution_id,
+                    exc,
+                )
+                raise exc
+
+        _preserve_committed_cancellation()
+
         # Phase 36 E3 deliberately delays reflection/classification until the
         # attempt has entered the nonterminal recovery state below.  This
         # closes the former interval in which reflection could run while the
@@ -405,6 +432,11 @@ class FailureCoordinator:
             or "canonical_workspace_pollution_detected" in str(exc)
             or "read_only_discovery_failed_closed" in str(exc)
         )
+        # P46D-04: a containment refusal is decided by the Plan, configuration
+        # and attempt authority; the same attempt is refused again.
+        is_containment_refusal = (
+            getattr(exc, "failure_category", None) == "execution_route_refused"
+        )
         is_bounded_debug_repair_timeout = _is_bounded_debug_repair_timeout(
             exc, runtime_diagnostics
         )
@@ -425,6 +457,7 @@ class FailureCoordinator:
             and not is_planning_lock_wait_timeout
             and not is_project_mutation_lock_conflict
             and not is_discovery_terminal_failure
+            and not is_containment_refusal
             and not _is_celery_retry_exempt_category(failure_category_for_retry)
         )
         is_timeout = (
@@ -481,6 +514,7 @@ class FailureCoordinator:
             and not is_timeout
             and not is_project_mutation_lock_conflict
             and not is_discovery_terminal_failure
+            and not is_containment_refusal
             and not _is_retry_exempt_category(failure_category_for_retry)
             and getattr(task, "workspace_status", None) != "changes_requested"
             and _automatic_recovery_rerun_allowed(
@@ -717,6 +751,8 @@ class FailureCoordinator:
         if not session_task_link:
             session_task_link = get_latest_session_task_link_fn(db, session_id, task_id)
         completed_at = datetime.now(UTC)
+        # Reflection above may have taken a provider call's time.
+        _preserve_committed_cancellation()
         # A fenced handoff's Task/SessionTask facts were committed by Planning
         # and may since belong to a successor continuation; only its own
         # attempt row is marked here.

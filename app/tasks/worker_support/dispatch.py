@@ -563,7 +563,10 @@ def _emit_dispatch_rejected(
                 getattr(current_execution, "status", None),
             )
         )
-        if not has_progressed_owner and current_task and current_link:
+        # P46D-04: Stop already settled this attempt. Failing its Task and link
+        # here would be copied back onto the cancelled execution.
+        stopped = getattr(current_execution, "status", None) == TaskStatus.CANCELLED
+        if not has_progressed_owner and not stopped and current_task and current_link:
             finalize_attempt_planning_failure(
                 task=current_task,
                 session_task_link=current_link,

@@ -24,7 +24,10 @@ from app.services.agents.agent_backends import (
     require_backend_descriptor,
     resolve_execution_topology,
 )
-from app.services.agents.interfaces import AgentRuntime
+from app.services.agents.interfaces import (  # noqa: F401
+    AgentRuntime,
+    UnsupportedCapabilityError,
+)
 from app.services.agents.provider_deadline import (
     ProviderDeadline,
     invoke_with_provider_deadline,

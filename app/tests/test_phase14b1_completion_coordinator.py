@@ -379,7 +379,8 @@ def test_completion_propagates_registered_intent_and_publishes_when_eligible(
     assert review_kwargs["planner_contract"] == ctx.planner_contract
     assert review_kwargs["template_review_policy"] is None
     assert ctx.task_service.promote_change_set_into_baseline.called
-    assert publication_order == ["guarded", "promoted"]
+    # P46D-04: the captured Change Set commit is fenced like its publication.
+    assert publication_order == ["guarded", "guarded", "promoted"]
     ctx.task_service.auto_publish_task_into_baseline.assert_not_called()
     assert len(validator_calls) == 2
     assert validator_calls[0]["candidate_change_set"] is not None

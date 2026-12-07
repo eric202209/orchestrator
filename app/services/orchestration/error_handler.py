@@ -716,7 +716,8 @@ class EnhancedErrorHandler:
                 logger.warning(f"[RETRY] Skipping retry for: {pattern}")
                 return False
 
-        logger.info("[RETRY] Transient error eligible for retry for %s", step_name)
+        # Error text only; policy and capacity decide whether one is scheduled.
+        logger.info("[RETRY] Error text does not exclude a retry for %s", step_name)
         return True
 
     def create_retry_error(

@@ -49,7 +49,10 @@ from app.services.orchestration.phases.completion_workspace import (
 )
 from app.services.orchestration.review_policy import decide_change_set_review
 from app.services.orchestration.run_state import mark_task_attempt_failed
-from app.services.orchestration.run_state.transitions import reserve_task_completion
+from app.services.orchestration.run_state.transitions import (
+    TaskCompletionRejected,
+    reserve_task_completion,
+)
 from app.services.orchestration.state.execution_states import (
     OrchestrationPhase,
     TerminalReason,
@@ -410,6 +413,7 @@ class CompletionCoordinator:
 
         from app.services.orchestration.execution.sandbox_gateway import (
             SandboxExecutionContext,
+            SandboxLateResult,
             bound_sandbox_execution_context,
         )
 
@@ -425,7 +429,10 @@ class CompletionCoordinator:
             else None
         )
         with bound_sandbox_execution_context(context):
-            return self._complete_task(ctx=ctx, **kwargs)
+            try:
+                return self._complete_task(ctx=ctx, **kwargs)
+            except SandboxLateResult as exc:
+                raise TaskCompletionRejected(str(exc)) from exc
 
     def _complete_task(
         self,
@@ -548,6 +555,25 @@ class CompletionCoordinator:
                 raise
             _checkpoint(operation, "success")
             return result
+
+        def _require_active_attempt() -> None:
+            """Fence a completion write on this attempt's live claim (P46D-04).
+
+            The existing completion reservation: it raises
+            ``TaskCompletionRejected`` after a committed Stop or a newer Session
+            generation, which the Worker ends without any lifecycle write. It
+            holds the Task write lock until the caller's next commit.
+            """
+
+            if ctx.task_execution_id:
+                reserve_task_completion(
+                    db,
+                    task.id,
+                    task_execution_id=ctx.task_execution_id,
+                    expected_session_instance_id=getattr(
+                        ctx, "claimed_session_instance_id", None
+                    ),
+                )
 
         logger.info("[ORCHESTRATION] Phase 5: TASK_SUMMARY - summarizing completion")
         emit_phase_event(
@@ -782,6 +808,9 @@ class CompletionCoordinator:
             }
             while completion_validation.repairable_findings:
                 completion_validation_before_repair = completion_validation
+                # No provider request or candidate edit for a stopped attempt.
+                _require_active_attempt()
+                db.commit()
                 repair_result = _attempt_completion_repair(
                     ctx=ctx,
                     completion_validation=completion_validation,
@@ -852,6 +881,7 @@ class CompletionCoordinator:
                     if ctx.task_execution_id
                     else None
                 )
+                _require_active_attempt()
                 mark_task_attempt_failed(
                     task=task,
                     session_task_link=session_task_link,
@@ -965,6 +995,7 @@ class CompletionCoordinator:
                     if ctx.task_execution_id
                     else None
                 )
+                _require_active_attempt()
                 mark_task_attempt_failed(
                     task=task,
                     session_task_link=session_task_link,
@@ -1079,6 +1110,8 @@ class CompletionCoordinator:
                     require_accepted_path_authority=True,
                 ),
             )
+            # The next commit also publishes the captured Change Set record.
+            _require_active_attempt()
             record_validation_verdict(
                 db,
                 session_id,
@@ -1102,6 +1135,7 @@ class CompletionCoordinator:
                     if ctx.task_execution_id
                     else None
                 )
+                _require_active_attempt()
                 mark_task_attempt_failed(
                     task=task,
                     session_task_link=session_task_link,
@@ -1571,6 +1605,7 @@ class CompletionCoordinator:
                         if ctx.task_execution_id
                         else None
                     )
+                    _require_active_attempt()
                     mark_task_attempt_failed(
                         task=task,
                         session_task_link=session_task_link,

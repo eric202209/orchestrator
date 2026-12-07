@@ -492,6 +492,9 @@ class TaskService:
             status=status,
         )
 
+    def cancel_task_execution_change_sets(self, execution_ids: list[int]) -> None:
+        self.changesets.cancel_task_execution_change_sets(execution_ids)
+
     def mark_task_execution_change_set_disposition(
         self,
         *,
