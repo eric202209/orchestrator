@@ -54,7 +54,9 @@ from app.services.orchestration.planning.source_api_contract import (
 )
 from app.services.orchestration.planning.source_materialization import (
     is_concrete_source_materialization_path,
+    is_missing_module_the_tests_import,
     plan_source_materialization_paths,
+    planner_expected_source_paths,
 )
 from app.services.orchestration.state.persistence import append_orchestration_event
 from app.services.orchestration.types import OrchestrationRunContext, ValidationVerdict
@@ -345,6 +347,8 @@ def arbitrate_planning_repair_candidate(
     materialization_regression_paths = _materialization_regression_paths(
         arbitration,
         ctx.orchestration_state.project_dir,
+        task_text=ctx.prompt,
+        planner_contract=getattr(ctx, "planner_contract", None),
     )
     if (
         materialization_regression_paths
@@ -1263,7 +1267,18 @@ def _emit_planning_repair_arbitration(
 def _materialization_regression_paths(
     arbitration: dict[str, Any],
     project_dir: str | Path | None = None,
+    *,
+    task_text: str = "",
+    planner_contract: Any = None,
 ) -> list[str]:
+    """Return required source the repair no longer materializes.
+
+    The previous Plan was rejected, so its targets are proposals.  A repair that
+    leaves no source change is a regression.  One that moves the change must
+    keep a dropped path only if the Task or planner contract names it, or if it
+    is a missing module that the project's own tests import (Phase 12H).
+    """
+
     materialization = arbitration.get("source_materialization")
     if not isinstance(materialization, dict):
         return []
@@ -1281,11 +1296,24 @@ def _materialization_regression_paths(
     }
     if not previous_paths:
         return []
-    return [
+    dropped = [
         path
         for path in previous_paths
         if path not in repaired_paths
         and _is_required_source_materialization_path(path, project_dir)
+    ]
+    if not dropped or materialization.get("status") == "removed":
+        return dropped
+    named = set(
+        planner_expected_source_paths(
+            task_description=task_text, planner_contract=planner_contract
+        )
+    )
+    root = Path(str(project_dir or "."))
+    return [
+        path
+        for path in dropped
+        if path in named or is_missing_module_the_tests_import(root, path)
     ]
 
 

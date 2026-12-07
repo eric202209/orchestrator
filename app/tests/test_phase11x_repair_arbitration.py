@@ -61,6 +61,17 @@ def test_arbitration_labels_removed_materialization_and_verification(tmp_path: P
 def test_materialization_regression_detects_moved_expected_source_path(
     tmp_path: Path,
 ):
+    # P46C-06-R1: the path is required because the project's test imports it,
+    # not because the rejected Plan chose it.
+    for relative, text in (
+        ("src/import_repair/__init__.py", ""),
+        (
+            "tests/test_formatters.py",
+            "from import_repair.formatters import normalize_greeting\n",
+        ),
+    ):
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text(text, encoding="utf-8")
     previous_plan = [
         {
             "step_number": 1,
@@ -107,7 +118,7 @@ def test_materialization_regression_detects_moved_expected_source_path(
         "repaired_paths": ["src/import_repair/formatter.py"],
     }
     assert "removed_materialization" in result["regression_labels"]
-    assert _materialization_regression_paths(result) == [
+    assert _materialization_regression_paths(result, tmp_path) == [
         "src/import_repair/formatters.py"
     ]
     assert _repair_root_cause_from_arbitration(result) == (

@@ -406,6 +406,49 @@ _NEGATED_TARGET_MODIFICATION = re.compile(
 )
 
 
+_SENTENCE_BOUNDARY = re.compile(r"[.!?:]\s+|[;\n]")
+_LIST_ITEM_PREFIX = re.compile(r"\s*(?:[-*]|\d+[.)])\s*[`'\"]?")
+_PATH_LIST_CONNECTOR = re.compile(r"(?:[\s,`'\"]|\band\b|\bor\b)*")
+_CHANGE_VERBS = (
+    r"add|adjust|change|correct|create|delete|edit|ensure|extend|fix|handle"
+    r"|implement|improve|modify|move|optimi[sz]e|refactor|remove|rename|repair"
+    r"|replace|resolve|rewrite|support|update|write"
+)
+_REQUIRED_CHANGE = re.compile(rf"\b(?:{_CHANGE_VERBS})\b", re.IGNORECASE)
+# Words after which a path illustrates the change instead of receiving it.
+_ILLUSTRATION = re.compile(
+    r"\b(?:so|becomes?|examples?|such\s+as|instead\s+of)\b", re.IGNORECASE
+)
+# A directive opens its clause; "a documentation change" is not one.
+_DIRECTIVE = r"(?:^\W*|\b(?:and|then|to|please|must|should)\s+|,\s*)(?P<verb>{verbs})\b"
+_CHANGE_DIRECTIVE = re.compile(_DIRECTIVE.format(verbs=_CHANGE_VERBS), re.IGNORECASE)
+_READ_ONLY_DIRECTIVE = re.compile(
+    r"^\W*(?:please\s+)?(?:analy[sz]e|audit|check|describe|document|explain|inspect"
+    r"|list|report|review|run|summari[sz]e|verify)\b",
+    re.IGNORECASE,
+)
+_REPAIR_VERBS = frozenset({"correct", "fix", "implement", "repair", "resolve"})
+_NEGATED_CHANGE_CLAUSE = re.compile(
+    r"\b(?:do\s+not|don't|must\s+not|should\s+not|never|without)\b[^.;\n]*",
+    re.IGNORECASE,
+)
+_MAKE_PASS = re.compile(
+    r"\b(?:make|get|ensure)\b[^\n]*\bpass(?:es|ing)?\b", re.IGNORECASE
+)
+_FAILING = re.compile(r"\bfail\w*", re.IGNORECASE)
+_WRITTEN_FINDINGS = re.compile(
+    r"\s+(?:[\w-]+\s+){0,3}(?:report|summary|findings|analysis)\b", re.IGNORECASE
+)
+# "<verb> the typo in docs/guide.md": the file itself is what changes.  A
+# purpose clause ("... so tests/test_x.py passes") ends the object.
+_DIRECT_FILE_OBJECT = re.compile(
+    r"\s+(?:(?!(?:so|such|until|because|and|then|see|as)\b)[\w'-]+\s+){0,8}"
+    r"[`'\"]?(?P<path>[\w./-]+\.[A-Za-z0-9]+)",
+    re.IGNORECASE,
+)
+_DOCUMENT_SUFFIXES = (".md", ".rst", ".txt")
+
+
 def _hint_is_usable(text: str) -> bool:
     candidate = text.strip()
     if len(candidate) < _HINT_MINIMUM_LENGTH:
@@ -528,6 +571,81 @@ def _explicitly_requested_for_modification(
         start = index + len(relative_path)
 
 
+def _requires_existing_source(task_description: str, relative_path: str) -> bool:
+    """Whether the Task asks to change this path, not merely mentions it.
+
+    The path must be an object of the last change verb before it in its
+    sentence, alone or in a list: "Update a/x.py and b/y.py" requires both,
+    "Update a/x.py so it matches b/y.py" only the first.
+    """
+
+    text = str(task_description or "")
+    start = 0
+    while True:
+        index = text.find(relative_path, start)
+        if index < 0:
+            return False
+        before = _SENTENCE_BOUNDARY.split(text[:index])[-1]
+        if _LIST_ITEM_PREFIX.fullmatch(before):
+            # "Update:\n- a/x.py\n- b/y.py": the heading governs each item.
+            headings = [
+                line
+                for line in text[:index].splitlines()[:-1]
+                if line.rstrip().endswith(":")
+            ]
+            before = headings[-1] if headings else before
+        verbs = list(_REQUIRED_CHANGE.finditer(before))
+        if verbs and not _NEGATED_TARGET_MODIFICATION.search(before[-120:]):
+            between = before[verbs[-1].end() :]
+            first = _HINT_PATH_RE.search(between)
+            if not _ILLUSTRATION.search(between) and (
+                first is None
+                or _PATH_LIST_CONNECTOR.fullmatch(
+                    _HINT_PATH_RE.sub("", between[first.start() :])
+                )
+            ):
+                return True
+        start = index + len(relative_path)
+
+
+def requests_unnamed_implementation_change(task_description: str) -> bool:
+    """Whether the Task needs source behind the tests and documents it names.
+
+    It does unless every directive is recognizably read-only, test writing, or
+    an edit of a named test or document.  The default is deliberate: a misread
+    Task then costs one bounded Discovery turn, not a Plan for unseen source.
+    """
+
+    from app.services.orchestration.planning.orientation_import_facts import (
+        is_test_path,
+    )
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        explicit_test_writing_requirement,
+    )
+
+    self_contained = False
+    for sentence in _SENTENCE_BOUNDARY.split(str(task_description or "")):
+        text = _NEGATED_CHANGE_CLAUSE.sub(" ", sentence)
+        if _MAKE_PASS.search(text):
+            return True
+        writes_tests = explicit_test_writing_requirement(sentence).required
+        self_contained |= writes_tests or bool(_READ_ONLY_DIRECTIVE.search(text))
+        for directive in _CHANGE_DIRECTIVE.finditer(text):
+            repairs = directive.group("verb").lower() in _REPAIR_VERBS
+            if (writes_tests and not repairs) or _WRITTEN_FINDINGS.match(
+                text, directive.end()
+            ):
+                continue
+            target = _DIRECT_FILE_OBJECT.match(text, directive.end())
+            if target is None or (repairs and _FAILING.search(target.group(0))):
+                return True
+            path = target.group("path")
+            if not (is_test_path(path) or path.endswith(_DOCUMENT_SUFFIXES)):
+                return True
+            self_contained = True
+    return not self_contained
+
+
 def _acceptance_context_supporting_paths(
     root: Path, task_description: str
 ) -> tuple[str, ...]:
@@ -551,10 +669,13 @@ def _acceptance_context_supporting_paths(
         return acceptance_paths
 
 
-def acceptance_implementation_imports(root: Path, task_description: str) -> Any:
+def acceptance_implementation_imports(
+    root: Path, task_description: str, named_paths: Iterable[str] = ()
+) -> Any:
     """Return the existing implementation the required acceptance exercises.
 
-    These are the acceptance files' direct first-party non-test imports, plus
+    Tests among ``named_paths`` count as acceptance under any heading.  The
+    result is the test files' direct first-party non-test imports, plus
     one further hop only through package ``__init__.py`` facades, whose
     re-exports name the implementation modules.  The bound is the existing
     direct-import limit; nothing is materialized and no authority is granted.
@@ -570,7 +691,12 @@ def acceptance_implementation_imports(root: Path, task_description: str) -> Any:
         is_test_path,
     )
 
-    acceptance_paths = _independent_acceptance_file_paths(task_description)
+    acceptance_paths = _ordered_unique_paths(
+        [
+            *_independent_acceptance_file_paths(task_description),
+            *(path for path in named_paths if is_test_path(path)),
+        ]
+    )
     if not acceptance_paths:
         return DirectImportExpansion()
     try:
@@ -593,6 +719,40 @@ def acceptance_implementation_imports(root: Path, task_description: str) -> Any:
             first.exceeded or second.exceeded or len(resolved) > MAX_DIRECT_IMPORT_FILES
         ),
     )
+
+
+def implementation_source_paths(
+    materialization: PlannerSourceMaterialization,
+) -> list[str]:
+    """Non-test source that is materialized or authorized for creation."""
+
+    from app.services.orchestration.planning.orientation_import_facts import (
+        is_test_path,
+    )
+
+    return [
+        item.relative_path
+        for item in materialization.files
+        if (item.content is not None or item.creation_authorized)
+        and Path(item.relative_path).suffix.lower() in IMPLEMENTATION_SOURCE_EXTENSIONS
+        and not is_test_path(item.relative_path)
+    ]
+
+
+def is_missing_module_the_tests_import(root: Path, relative_path: str) -> bool:
+    """Whether an absent file is a module the project's own tests require."""
+
+    if (root / relative_path).exists():
+        return False
+    from app.services.project.source_imports import extract_python_test_contract
+
+    contract = extract_python_test_contract(root)
+    if contract is None:
+        return False
+    if relative_path in {path for path, _reason in contract.missing_source_targets}:
+        return True
+    # The contract reads five test files; a fuller suite cannot clear the path.
+    return contract.truncated or len(contract.test_files) >= 5
 
 
 def extract_source_target_hints(
@@ -1325,12 +1485,18 @@ def materialize_planner_source_context(
 
     root = Path(project_dir).resolve()
     identity = _workspace_identity_text(root, workspace_identity)
+    declared_expected_paths = [
+        *planner_contract_source_paths(planner_contract),
+        *planner_contract_test_paths(planner_contract),
+        *expected_paths,
+    ]
+    declared_expected_set = set(_ordered_unique_paths(declared_expected_paths))
     requested_expected_paths = [
         *planner_expected_source_paths(
             task_description=task_description,
             planner_contract=planner_contract,
         ),
-        *expected_paths,
+        *declared_expected_paths,
     ]
     unsafe_expected = _unsafe_requested_paths(requested_expected_paths)
     expected = _ordered_unique_paths(requested_expected_paths)
@@ -1400,6 +1566,7 @@ def materialize_planner_source_context(
     unavailable: list[str] = [
         f"{relative_path}:unsafe_path" for relative_path in unsafe_expected
     ]
+    unresolved_mentions: list[str] = []
     total_bytes = 0
 
     for index, relative_path in enumerate(selected):
@@ -1493,7 +1660,13 @@ def materialize_planner_source_context(
                 )
             )
             if is_expected and reason:
-                unavailable.append(f"{relative_path}:{reason}")
+                required = (
+                    relative_path in declared_expected_set
+                    or _requires_existing_source(task_text, relative_path)
+                )
+                (unavailable if required else unresolved_mentions).append(
+                    f"{relative_path}:{reason}"
+                )
             continue
 
         binary_reason = _binary_or_unreadable(path)
@@ -1678,6 +1851,13 @@ def materialize_planner_source_context(
                 spans=_source_spans(regions) if regions else (),
             )
         )
+
+    # A mention that resolves to no file is tolerated only beside source that
+    # does ground the Task.  Its record stays ``missing``: no write authority.
+    if not any(
+        item.content is not None or item.creation_authorized for item in records
+    ):
+        unavailable.extend(unresolved_mentions)
 
     return PlannerSourceMaterialization(
         workspace_identity=identity,

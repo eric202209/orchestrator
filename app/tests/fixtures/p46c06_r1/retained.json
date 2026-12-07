@@ -1,0 +1,192 @@
+{
+ "discovery_answer_a": {
+  "action": "read_file",
+  "path": "scripts/README.md"
+ },
+ "provenance": {
+  "evidence": "P46C-06 frozen Tasks, TEs 417-419",
+  "triplet_sha256": "c2cb96823885ec889c07f4a078fdf3d1b508a9effbf51bc1ffa3f594184902b6"
+ },
+ "repair_c": {
+  "digests": {
+   "previous_plan_sha256": "585cce75011f26c50782581633f557f091eafdb3f7914a898f4630e8a3a42030",
+   "repair_prompt_sha256": "d39888381207601236edcbe1df5f72d6489e1ec5ee331d4aabd76a2a1fb9558a",
+   "repaired_plan_raw_sha256": "7e314f09a99ea54dfc3e83637964bea1ba1935bcb59fd30f4172a789142d7e92"
+  },
+  "previous_plan": [
+   {
+    "commands": [],
+    "description": "Read source files to identify rounding bug",
+    "expected_files": [],
+    "ops": [
+     {
+      "op": "read_file",
+      "path": "invoicecalc/lines.py"
+     },
+     {
+      "op": "read_file",
+      "path": "invoicecalc/money.py"
+     },
+     {
+      "op": "read_file",
+      "path": "invoicecalc/report.py"
+     },
+     {
+      "op": "read_file",
+      "path": "invoicecalc/__init__.py"
+     }
+    ],
+    "verification": null
+   },
+   {
+    "commands": [],
+    "description": "Fix rounding error in invoice calculation",
+    "expected_files": [
+     "invoicecalc/lines.py"
+    ],
+    "ops": [
+     {
+      "new": "def line_total(unit_cents, quantity, discount_percent):\n    gross = unit_cents * quantity\n    discount = round(gross * discount_percent / 100)\n    return gross - discount",
+      "old": "def line_total(unit_cents, quantity, discount_percent):\n    gross = unit_cents * quantity\n    discount = gross * discount_percent / 100\n    return gross - discount",
+      "op": "replace_in_file",
+      "path": "invoicecalc/lines.py"
+     }
+    ],
+    "verification": null
+   },
+   {
+    "commands": [],
+    "description": "Add focused regression tests for corrected behaviour",
+    "expected_files": [
+     "tests/test_invoice_acceptance.py"
+    ],
+    "ops": [
+     {
+      "content": "from invoicecalc import invoice_total, render_report\n\nITEMS = [{\"sku\": \"C3\", \"unit_cents\": 1015, \"quantity\": 1, \"discount_percent\": 10}]\n\n\ndef test_discounted_line_total():\n    assert invoice_total(ITEMS) == 914\n\n\ndef test_report_shows_corrected_total():\n    assert render_report(ITEMS).splitlines()[-1] == \"TOTAL 9.14\"\n",
+      "op": "write_file",
+      "path": "tests/test_invoice_acceptance.py"
+     }
+    ],
+    "verification": null
+   },
+   {
+    "commands": [
+     "python -m pytest tests/test_invoice_acceptance.py -q"
+    ],
+    "description": "Run acceptance tests to verify fix",
+    "expected_files": [],
+    "verification": "python -m pytest tests/test_invoice_acceptance.py -q"
+   }
+  ],
+  "repaired_plan": [
+   {
+    "commands": [
+     "rg --files . | sort"
+    ],
+    "description": "Inspect the current workspace",
+    "expected_files": [],
+    "ops": [],
+    "rollback": null,
+    "step_number": 1,
+    "verification": null
+   },
+   {
+    "commands": [],
+    "description": "Fix rounding error in apply_discount to use half-up rounding",
+    "expected_files": [
+     "invoicecalc/money.py"
+    ],
+    "ops": [
+     {
+      "new": "    whole, remainder = divmod(cents * (100 - percent), 100)\n    if remainder >= 50:\n        whole += 1\n    return whole",
+      "old": "    whole, remainder = divmod(cents * (100 - percent), 100)\n    if remainder > 50:\n        whole += 1\n    return whole",
+      "op": "replace_in_file",
+      "path": "invoicecalc/money.py"
+     }
+    ],
+    "rollback": null,
+    "step_number": 2,
+    "verification": null
+   },
+   {
+    "commands": [
+     "python -m pytest tests/test_invoice_acceptance.py -q"
+    ],
+    "description": "Verify the requested change",
+    "expected_files": [],
+    "ops": [],
+    "rollback": null,
+    "step_number": 3,
+    "verification": "python -m pytest tests/test_invoice_acceptance.py -q"
+   }
+  ],
+  "repaired_plan_raw": "[\n  {\n    \"description\": \"Fix rounding error in apply_discount to use half-up rounding\",\n    \"ops\": [\n      {\n        \"op\": \"replace_in_file\",\n        \"path\": \"invoicecalc/money.py\",\n        \"old\": \"    whole, remainder = divmod(cents * (100 - percent), 100)\\n    if remainder > 50:\\n        whole += 1\\n    return whole\",\n        \"new\": \"    whole, remainder = divmod(cents * (100 - percent), 100)\\n    if remainder >= 50:\\n        whole += 1\\n    return whole\"\n      }\n    ],\n    \"verification\": \"python -m pytest tests/test_invoice_acceptance.py -q\"\n  }\n]"
+ },
+ "tasks": {
+  "a": {
+   "files": {
+    "scripts/README.md": "# Scripts\n\nOperational scripts kept here are project-specific helpers. Runtime startup is\nhandled by `../start.sh`; service logs are written directly to `../logs/`.\n\n## Session And Replay Inspection\n\n- `capture_replay_report.py` - capture semantic replay reports from event journals.\n- `capture_task_evidence_bundle.py` - capture a stable per-TaskExecution evidence bundle.\n- `inspect_session_state.py` - inspect one session in SQLite.\n- `inspect_task_execution_attempts.py` - inspect task execution attempts.\n- `inspect_event_journal.py` - inspect orchestration event journals.\n- `inspect_runtime_logs.py` - inspect runtime log identity coverage.\n- `inspect_checkpoints.py` - inspect checkpoint contents.\n- `diagnose_planning_stuck.py` - diagnose planning/session stalls.\n- `session_outcome_report.py` - summarize recent session outcomes.\n- `workspace_evidence_report.py` - summarize workspace/change-set evidence for recent task executions.\n- `planning_contract_report.py` - summarize recent planning contract violations.\n- `failure_taxonomy.py` - classify recent failures into reusable failure buckets.\n- `phase18e_collect_real_session_validator_evidence.py` - read-only aggregation of Phase 18B/18C validator/recovery telemetry from persisted sessions and their event journals.\n\n## Planning And Knowledge\n\n- `validate_plan_json.py` - validate planner JSON against the deterministic plan contract.\n- `planning_floor_check.py` - run an OpenClaw planning-floor diagnostic.\n- `ingest_knowledge.py` - ingest knowledge documents into SQLite and Qdrant.\n  For the compact laptop Ollama Docker runtime, prefer\n  `./wsl-start.sh --ollama --ingest-knowledge`, or:\n  `docker compose -f docker-compose.windows.yml exec -T orchestrator python scripts/planning_and_knowledge/ingest_knowledge.py --source-dir /app --qdrant-url http://qdrant:6333`.\n\n## Developer Utilities\n\n- `../wsl-start.sh --ollama` dispatches to `wsl-ollama-start.sh` for the compact WSL2 Docker/Ollama startup path.\n- `developer_utilities/wsl-ollama-start.sh` - implementation used by the public Ollama startup helper.\n- `windows_health_check.ps1` - Windows-side Docker/Ollama/backend health checks.\n- `format-python.sh` - format backend Python files with Black.\n- `security_check.sh` - scan tracked source-like files for likely secret exposure.\n- `orchestrator-mobile-api.sh` - call mobile API endpoints using local env credentials.\n- `kill-all.sh` - force-kill local development processes.\n\n## Maintenance\n\nSee `scripts/maintenance/README.md` for the removal policy. Current contents:\n\n- `check_openai_compatible_endpoint.py` - verify an OpenAI-compatible endpoint is reachable and responding correctly.\n- `score_orchestrator_eval_case.py` - score a single orchestrator eval case against expected outcomes.\n- `planning_contract_report.py` - summarize recent planning contract violations (also listed under Session And Replay).\n- `phase10k_p2_live_pilot_runner.py` - Phase 10K-P2 live evidence pilot runner (imported by `app/tests/`).\n- `reflection_replay.py` - Phase 17B-V offline reflection replay tool: replays `ReflectionRetryStrategy` against a synthetic failure corpus (no runtime mutation, no database).\n\nRetired historical scripts: `phase18f_seed_real_session_evidence.py` and\n`phase18i_machine_a_limited_validation.py` were removed by P44-MAINT-02 after\ntheir Phase 18 results were retained under `docs/roadmap/done/` and\n`docs/roadmap/reports/`. Git history at the entering maintenance commit is\nthe recovery mechanism. Other removed obsolete scripts include old `/tmp`\nlog sync/status/cleanup helpers (current\nstartup no longer writes logs to `/tmp`), and (2026-07) 45 one-off T1/WorkingMemory\nconfirmation and pilot runners superseded by their own findings already captured\nunder `docs/roadmap/done/` and `docs/roadmap/reports/` \u2014 see\n`scripts/maintenance/README.md` for the full list and removal criteria.\n"
+   },
+   "name_only_files": [
+    "scripts/developer_utilities/format-python.sh",
+    "scripts/developer_utilities/kill-all.sh",
+    "scripts/developer_utilities/orchestrator-mobile-api.sh",
+    "scripts/developer_utilities/run_executor_subtask.sh",
+    "scripts/developer_utilities/security_check.sh",
+    "scripts/developer_utilities/windows_health_check.ps1",
+    "scripts/developer_utilities/wsl-ollama-start.sh",
+    "scripts/maintenance/README.md",
+    "scripts/maintenance/check_openai_compatible_endpoint.py",
+    "scripts/maintenance/phase10k_p2_live_pilot_runner.py",
+    "scripts/maintenance/planning_contract_report.py",
+    "scripts/maintenance/reflection_replay.py",
+    "scripts/maintenance/score_orchestrator_eval_case.py",
+    "scripts/planning_and_knowledge/ingest_knowledge.py",
+    "scripts/planning_and_knowledge/planning_floor_check.py",
+    "scripts/planning_and_knowledge/validate_plan_json.py",
+    "scripts/session_and_replay/capture_replay_report.py",
+    "scripts/session_and_replay/capture_task_evidence_bundle.py",
+    "scripts/session_and_replay/diagnose_planning_stuck.py",
+    "scripts/session_and_replay/failure_taxonomy.py",
+    "scripts/session_and_replay/inspect_checkpoints.py",
+    "scripts/session_and_replay/inspect_event_journal.py",
+    "scripts/session_and_replay/inspect_runtime_logs.py",
+    "scripts/session_and_replay/inspect_session_state.py",
+    "scripts/session_and_replay/inspect_task_execution_attempts.py",
+    "scripts/session_and_replay/phase18e_collect_real_session_validator_evidence.py",
+    "scripts/session_and_replay/session_outcome_report.py",
+    "scripts/session_and_replay/workspace_evidence_report.py",
+    "scripts/wsl-ollama-start.sh"
+   ],
+   "text": "The script index in scripts/README.md is out of date. The scripts were moved into subfolders, but most entries still show only the file name, so the listed paths do not exist relative to the scripts/ folder.\n\nUpdate scripts/README.md so that every script entry in its lists starts with the script's path relative to scripts/:\n- The session and replay scripts are in session_and_replay/, except planning_contract_report.py, which is in maintenance/.\n- The planning and knowledge scripts are in planning_and_knowledge/.\n- The developer utilities are in developer_utilities/.\n- The maintenance scripts are in maintenance/.\n\nExample: `inspect_checkpoints.py` becomes `session_and_replay/inspect_checkpoints.py`.\n\nKeep entries that already show a correct path, all headings, all descriptions, the order of the entries and the paragraph about retired scripts as they are.\n\nThis is a documentation change only. Do not change any other file and do not add tests.\n"
+  },
+  "b": {
+   "files": {
+    "cfgmerge/__init__.py": "\"\"\"Layered configuration: defaults, overrides, validation.\"\"\"\n\nfrom .defaults import DEFAULTS\nfrom .loader import load_config\nfrom .merge import deep_merge\nfrom .schema import ConfigError, validate\n\n__all__ = [\"ConfigError\", \"DEFAULTS\", \"deep_merge\", \"load_config\", \"validate\"]\n",
+    "cfgmerge/defaults.py": "\"\"\"Built-in configuration defaults.\"\"\"\n\nDEFAULTS = {\n    \"server\": {\n        \"host\": \"127.0.0.1\",\n        \"port\": 8000,\n        \"tls\": {\"enabled\": False, \"cert\": None, \"ciphers\": [\"TLS_AES_128_GCM_SHA256\"]},\n    },\n    \"logging\": {\"level\": \"INFO\", \"handlers\": [\"console\"]},\n    \"features\": {},\n}\n",
+    "cfgmerge/loader.py": "\"\"\"Loading the effective configuration.\"\"\"\n\nfrom .defaults import DEFAULTS\nfrom .merge import deep_merge\nfrom .schema import validate\n\n\ndef _upgrade_legacy(override):\n    \"\"\"Translate the legacy flat ``tls_enabled`` key into ``server.tls.enabled``.\"\"\"\n\n    if \"tls_enabled\" not in override:\n        return override\n    upgraded = {key: value for key, value in override.items() if key != \"tls_enabled\"}\n    server = dict(upgraded.get(\"server\") or {})\n    tls = dict(server.get(\"tls\") or {})\n    tls[\"enabled\"] = override[\"tls_enabled\"]\n    server[\"tls\"] = tls\n    upgraded[\"server\"] = server\n    return upgraded\n\n\ndef load_config(override=None):\n    \"\"\"The defaults with ``override`` merged in, validated.\"\"\"\n\n    config = deep_merge(DEFAULTS, _upgrade_legacy(dict(override or {})))\n    validate(config)\n    return config\n",
+    "cfgmerge/merge.py": "\"\"\"Merging configuration layers.\"\"\"\n\n\ndef deep_merge(base, override):\n    \"\"\"Return a new dict with ``override`` merged into ``base``.\n\n    Where both sides hold a dict for the same key, the two dicts are merged\n    the same way, at every depth. Any other value in ``override`` (including\n    a list) replaces the value in ``base``; lists are not concatenated.\n    Neither input is modified.\n    \"\"\"\n\n    result = dict(base)\n    for key, value in override.items():\n        if isinstance(value, dict) and isinstance(result.get(key), dict):\n            result[key] = {**result[key], **value}\n        else:\n            result[key] = value\n    return result\n",
+    "cfgmerge/schema.py": "\"\"\"Validating the effective configuration.\"\"\"\n\n\nclass ConfigError(ValueError):\n    \"\"\"The configuration is invalid.\"\"\"\n\n\n_KEYS = {\n    (): {\"server\", \"logging\", \"features\"},\n    (\"server\",): {\"host\", \"port\", \"tls\"},\n    (\"server\", \"tls\"): {\"enabled\", \"cert\", \"ciphers\"},\n    (\"logging\",): {\"level\", \"handlers\"},\n}\n_LEVELS = {\"DEBUG\", \"INFO\", \"WARNING\", \"ERROR\"}\n\n\ndef _check_keys(section, path):\n    allowed = _KEYS.get(path)\n    if allowed is None:\n        return\n    unknown = sorted(set(section) - allowed)\n    if unknown:\n        raise ConfigError(f\"unknown key: {'.'.join(path + (unknown[0],))}\")\n    for key, value in section.items():\n        if isinstance(value, dict):\n            _check_keys(value, path + (key,))\n\n\ndef validate(config):\n    \"\"\"Raise ``ConfigError`` for unknown keys or invalid values.\"\"\"\n\n    _check_keys(config, ())\n    port = config[\"server\"][\"port\"]\n    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:\n        raise ConfigError(\"server.port must be an integer from 1 to 65535\")\n    if config[\"logging\"][\"level\"] not in _LEVELS:\n        raise ConfigError(\"logging.level is not a known level\")\n    if not isinstance(config[\"server\"][\"tls\"][\"enabled\"], bool):\n        raise ConfigError(\"server.tls.enabled must be a boolean\")\n",
+    "tests/test_loader.py": "from cfgmerge import load_config\n\n\ndef test_defaults():\n    config = load_config()\n    assert config[\"server\"][\"port\"] == 8000\n    assert config[\"logging\"][\"level\"] == \"INFO\"\n\n\ndef test_legacy_flat_tls_key():\n    assert load_config({\"tls_enabled\": True})[\"server\"][\"tls\"][\"enabled\"] is True\n",
+    "tests/test_merge.py": "import copy\n\nfrom cfgmerge import DEFAULTS, deep_merge, load_config\n\n\ndef test_flat_override():\n    assert deep_merge({\"a\": 1, \"b\": 2}, {\"a\": 3}) == {\"a\": 3, \"b\": 2}\n\n\ndef test_new_key():\n    assert deep_merge({\"a\": 1}, {\"b\": 2}) == {\"a\": 1, \"b\": 2}\n\n\ndef test_lists_are_replaced():\n    config = load_config({\"logging\": {\"handlers\": [\"file\"]}})\n    assert config[\"logging\"][\"handlers\"] == [\"file\"]\n\n\ndef test_section_override_keeps_siblings():\n    config = load_config({\"server\": {\"port\": 9000}})\n    assert config[\"server\"][\"port\"] == 9000\n    assert config[\"server\"][\"host\"] == \"127.0.0.1\"\n\n\ndef test_nested_override():\n    config = load_config({\"server\": {\"tls\": {\"enabled\": True}}})\n    assert config[\"server\"][\"tls\"] == {\n        \"enabled\": True,\n        \"cert\": None,\n        \"ciphers\": [\"TLS_AES_128_GCM_SHA256\"],\n    }\n    assert config[\"server\"][\"port\"] == 8000\n\n\ndef test_defaults_not_modified():\n    before = copy.deepcopy(DEFAULTS)\n    load_config({\"server\": {\"port\": 9001}, \"logging\": {\"level\": \"DEBUG\"}})\n    assert DEFAULTS == before\n",
+    "tests/test_schema.py": "import pytest\n\nfrom cfgmerge import ConfigError, load_config, validate\n\n\ndef test_unknown_top_level_key():\n    with pytest.raises(ConfigError, match=\"unknown key: bogus\"):\n        load_config({\"bogus\": 1})\n\n\ndef test_invalid_port():\n    with pytest.raises(ConfigError):\n        load_config({\"server\": {\"port\": 0}})\n\n\ndef test_invalid_level():\n    with pytest.raises(ConfigError):\n        load_config({\"logging\": {\"level\": \"LOUD\"}})\n\n\ndef test_validate_accepts_defaults():\n    validate(load_config())\n"
+   },
+   "name_only_files": [],
+   "text": "The test tests/test_merge.py::test_nested_override fails: a nested configuration override replaces the whole nested section instead of merging into it. Make that test pass without breaking the other tests in tests/.\n\nDo not add new tests and do not change the existing tests.\n\nAcceptance: python -m pytest tests/test_merge.py -q\n"
+  },
+  "c": {
+   "files": {
+    "invoicecalc/__init__.py": "\"\"\"Invoice arithmetic in integer cents.\"\"\"\n\nfrom .lines import line_total\nfrom .money import apply_discount, format_cents\nfrom .report import invoice_total, render_report\n\n__all__ = [\"apply_discount\", \"format_cents\", \"invoice_total\", \"line_total\", \"render_report\"]\n",
+    "invoicecalc/lines.py": "\"\"\"Invoice lines.\"\"\"\n\nfrom .money import apply_discount\n\n\ndef line_total(unit_cents, quantity, discount_percent=0):\n    \"\"\"Total of one line in cents: unit price times quantity, then the line\n    discount (rounded once per line by ``apply_discount``).\"\"\"\n\n    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 0:\n        raise ValueError(\"quantity must be a non-negative integer\")\n    if isinstance(unit_cents, bool) or not isinstance(unit_cents, int) or unit_cents < 0:\n        raise ValueError(\"unit_cents must be a non-negative integer\")\n    return apply_discount(unit_cents * quantity, discount_percent)\n",
+    "invoicecalc/money.py": "\"\"\"Integer-cent money helpers. Amounts are never floats.\"\"\"\n\n\ndef _check_cents(cents):\n    if isinstance(cents, bool) or not isinstance(cents, int) or cents < 0:\n        raise ValueError(\"cents must be a non-negative integer\")\n\n\ndef apply_discount(cents, percent):\n    \"\"\"Return ``cents`` reduced by ``percent`` percent, in whole cents.\n\n    The exact amount ``cents * (100 - percent) / 100`` is rounded half-up to\n    whole cents: an exact half cent rounds up (904.5 -> 905), anything below\n    a half rounds down. ``cents`` must be a non-negative integer and\n    ``percent`` an integer from 0 to 100; anything else raises ``ValueError``.\n    \"\"\"\n\n    _check_cents(cents)\n    if isinstance(percent, bool) or not isinstance(percent, int) or not 0 <= percent <= 100:\n        raise ValueError(\"percent must be an integer from 0 to 100\")\n    whole, remainder = divmod(cents * (100 - percent), 100)\n    if remainder > 50:\n        whole += 1\n    return whole\n\n\ndef format_cents(cents):\n    \"\"\"Render integer cents as ``\"<units>.<cents>\"``, e.g. 905 -> \"9.05\".\"\"\"\n\n    _check_cents(cents)\n    return f\"{cents // 100}.{cents % 100:02d}\"\n",
+    "invoicecalc/report.py": "\"\"\"Invoice totals and the printed report.\"\"\"\n\nfrom .lines import line_total\nfrom .money import format_cents\n\n\ndef _line(item):\n    return line_total(item[\"unit_cents\"], item[\"quantity\"], item.get(\"discount_percent\", 0))\n\n\ndef invoice_total(items):\n    \"\"\"Sum of the line totals, in cents.\"\"\"\n\n    total = 0\n    for item in items:\n        total += _line(item)\n    return total\n\n\ndef render_report(items):\n    \"\"\"One row per line, then ``TOTAL <amount>``.\"\"\"\n\n    rows = []\n    for item in items:\n        rows.append(\n            f\"{item['sku']} {item['quantity']} x {format_cents(item['unit_cents'])}\"\n            f\" -{item.get('discount_percent', 0)}% = {format_cents(_line(item))}\"\n        )\n    rows.append(f\"TOTAL {format_cents(invoice_total(items))}\")\n    return \"\\n\".join(rows)\n",
+    "tests/test_invoice_acceptance.py": "from invoicecalc import invoice_total, render_report\n\nITEMS = [{\"sku\": \"C3\", \"unit_cents\": 1015, \"quantity\": 1, \"discount_percent\": 10}]\n\n\ndef test_discounted_line_total():\n    assert invoice_total(ITEMS) == 914\n\n\ndef test_report_shows_corrected_total():\n    assert render_report(ITEMS).splitlines()[-1] == \"TOTAL 9.14\"\n",
+    "tests/test_lines.py": "from invoicecalc import line_total\n\n\ndef test_quantity_multiplies_before_discount():\n    assert line_total(250, 4) == 1000\n    assert line_total(250, 4, 10) == 900\n\n\ndef test_zero_quantity():\n    assert line_total(999, 0, 30) == 0\n",
+    "tests/test_money.py": "import pytest\n\nfrom invoicecalc import apply_discount, format_cents\n\n\n@pytest.mark.parametrize((\"cents\", \"percent\", \"expected\"), [(1234, 0, 1234), (1000, 10, 900), (999, 100, 0), (1001, 10, 901), (1007, 10, 906), (1003, 10, 903), (2499, 25, 1874)])\ndef test_apply_discount(cents, percent, expected):\n    assert apply_discount(cents, percent) == expected\n\n\n@pytest.mark.parametrize(\"percent\", [-1, 101])\ndef test_rejects_out_of_range_percent(percent):\n    with pytest.raises(ValueError):\n        apply_discount(100, percent)\n\n\ndef test_format_cents():\n    assert format_cents(905) == \"9.05\"\n    assert format_cents(7) == \"0.07\"\n",
+    "tests/test_report.py": "from invoicecalc import invoice_total, render_report\n\nITEMS = [\n    {\"sku\": \"A1\", \"unit_cents\": 1000, \"quantity\": 2, \"discount_percent\": 0},\n    {\"sku\": \"B2\", \"unit_cents\": 1001, \"quantity\": 1, \"discount_percent\": 10},\n]\n\n\ndef test_invoice_total():\n    assert invoice_total(ITEMS) == 2000 + 901\n\n\ndef test_render_report():\n    assert render_report(ITEMS).splitlines() == [\n        \"A1 2 x 10.00 -0% = 20.00\",\n        \"B2 1 x 10.01 -10% = 9.01\",\n        \"TOTAL 29.01\",\n    ]\n"
+   },
+   "name_only_files": [],
+   "text": "The invoice report for one line with a unit price of 1015 cents, quantity 1 and a 10% discount shows TOTAL 9.13, but the correct total is 9.14. Other discounted invoices are sometimes one cent short as well. Find and fix the root cause of this rounding error. Amounts must stay in integer cents.\n\nAdd focused regression tests for the corrected behaviour in a new test file under tests/.\n\nAcceptance: python -m pytest tests/test_invoice_acceptance.py -q\n"
+  }
+ }
+}

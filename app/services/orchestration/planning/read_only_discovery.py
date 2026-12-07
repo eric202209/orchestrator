@@ -27,7 +27,9 @@ from app.services.orchestration.planning.source_materialization import (
     TARGET_REGION_IDENTIFIER_LOCATOR,
     PlannerSourceMaterialization,
     acceptance_implementation_imports,
+    implementation_source_paths,
     replacement_target_hints,
+    requests_unnamed_implementation_change,
 )
 from app.services.orchestration.planning.repository_orientation import (
     RepositoryOrientation,
@@ -152,6 +154,9 @@ def _paths_completely_materialized(
     return True
 
 
+IMPLEMENTATION_NOT_GROUNDED = "implementation_source_not_grounded"
+
+
 def assess_discovery_admission(
     *,
     prompt: str,
@@ -168,8 +173,9 @@ def assess_discovery_admission(
     unresolved, beyond the bound, or not completely materialized.
 
     ``acceptance_imports`` (P42-V17-Z) lists the existing implementation the
-    required acceptance file exercises.  Authorized new paths alone do not
-    ground a task while that implementation is beyond the bound or not
+    required acceptance file exercises, and (P46C-06-R1) any test the Task
+    names.  Authorized new paths, or tests and documents alone, do not ground a
+    source change while that implementation is beyond the bound or not
     completely materialized.
     """
 
@@ -189,21 +195,35 @@ def assess_discovery_admission(
             DISCOVERY_ADMISSION_REQUIRED, "no_explicit_source_or_creation_path"
         )
 
-    if all(
+    implementation_incomplete = acceptance_imports is not None and (
+        acceptance_imports.exceeded
+        or not _paths_completely_materialized(
+            acceptance_imports.resolved, materialization
+        )
+    )
+    all_new = all(
         getattr(item, "status", None) == SOURCE_STATUS_NEW
         and bool(getattr(item, "creation_authorized", False))
         for item in expected
+    )
+    if all_new and implementation_incomplete:
+        return DiscoveryAdmission(
+            DISCOVERY_ADMISSION_REQUIRED, "acceptance_implementation_not_grounded"
+        )
+    # P46C-06-R1: a named test or document is not the implementation behind it.
+    if (
+        acceptance_imports is not None
+        and (implementation_incomplete or not acceptance_imports.resolved)
+        and not any(
+            materialization.file_map()[path].expected
+            for path in implementation_source_paths(materialization)
+        )
+        and requests_unnamed_implementation_change(prompt)
     ):
-        if acceptance_imports is not None and (
-            acceptance_imports.exceeded
-            or not _paths_completely_materialized(
-                acceptance_imports.resolved, materialization
-            )
-        ):
-            return DiscoveryAdmission(
-                DISCOVERY_ADMISSION_REQUIRED,
-                "acceptance_implementation_not_grounded",
-            )
+        return DiscoveryAdmission(
+            DISCOVERY_ADMISSION_REQUIRED, IMPLEMENTATION_NOT_GROUNDED
+        )
+    if all_new:
         return DiscoveryAdmission(
             DISCOVERY_ADMISSION_SKIPPED, "authorized_new_paths_are_grounded"
         )
@@ -349,15 +369,23 @@ def prepare_discovery_context(
             supporting_paths=direct_imports.resolved,
             source_cache=source_cache,
         )
+    implementation = acceptance_implementation_imports(
+        Path(ctx.orchestration_state.project_dir),
+        ctx.prompt,
+        [
+            str(getattr(item, "relative_path", ""))
+            for item in materialization.files
+            if bool(getattr(item, "expected", False))
+            and getattr(item, "status", None) == SOURCE_STATUS_EXISTING
+        ],
+    )
     admission = assess_discovery_admission(
         prompt=ctx.prompt,
         planner_contract=ctx.planner_contract,
         materialization=materialization,
         intent_mode=intent_mode,
         direct_imports=direct_imports,
-        acceptance_imports=acceptance_implementation_imports(
-            Path(ctx.orchestration_state.project_dir), ctx.prompt
-        ),
+        acceptance_imports=implementation,
     )
     emit_discovery_admission(
         ctx=ctx, admission=admission, emit_phase_event=emit_phase_event
@@ -383,7 +411,23 @@ def prepare_discovery_context(
             observation=observation,
             materialize=materialize,
             source_cache=source_cache,
+            implementation_paths=(
+                implementation.resolved
+                if admission.reason == IMPLEMENTATION_NOT_GROUNDED
+                else ()
+            ),
         )
+        if (
+            admission.reason == IMPLEMENTATION_NOT_GROUNDED
+            and implementation.resolved
+            # A package facade alone shows no implementation.
+            and all(
+                path.endswith("__init__.py")
+                and any(not p.endswith("__init__.py") for p in implementation.resolved)
+                for path in implementation_source_paths(materialization)
+            )
+        ):
+            raise DiscoveryContractError("implementation_source_not_established")
     ctx.planner_source_materialization = materialization
 
 
@@ -724,8 +768,10 @@ def materialize_observation_source_context(
     observation: DiscoveryObservation,
     materialize: Callable[..., Any],
     source_cache: dict[str, str] | None = None,
+    implementation_paths: tuple[str, ...] = (),
 ) -> Any:
-    paths = observation.materialization_paths()
+    # Observed files first; both share the existing source budgets.
+    paths = (*observation.materialization_paths(), *implementation_paths)
     # Only search hits locate a region; a read_file body is unselected source
     # whose literals trivially match that same file. Observed text stays out of
     # the task description so it gains no task, path, or creation authority.
