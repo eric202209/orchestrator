@@ -80,6 +80,7 @@ from app.services.orchestration.planning.behavioral_repair_contract import (
 )
 from app.services.orchestration.planning.task_bootstrap_contract import (
     BootstrapTaskType,
+    explicit_test_writing_requirement,
     _has_explicit_new_test_writing_intent,
     requirement_satisfying_test_paths,
     build_task1_bootstrap_contract,
@@ -2683,6 +2684,15 @@ class ValidatorService:
 
         task1_bootstrap_contract = None
         task1_forbidden_path_drift: List[str] = []
+        existing_project_files = (
+            {
+                str(path.relative_to(project_dir))
+                for path in project_dir.rglob("*")
+                if path.is_file()
+            }
+            if project_dir is not None
+            else set()
+        )
         for issue_group in (
             unsafe_paths,
             nested_workspace_steps,
@@ -2702,11 +2712,7 @@ class ValidatorService:
                     str(value or "") for value in (title, description, task_prompt)
                 ),
                 forbidden_path_drift=task1_forbidden_path_drift,
-                existing_files={
-                    str(path.relative_to(project_dir))
-                    for path in project_dir.rglob("*")
-                    if path.is_file()
-                },
+                existing_files=existing_project_files,
                 planner_contract=planner_contract,
                 require_registered_contract=is_first_ordered_task,
             )
@@ -2761,10 +2767,13 @@ class ValidatorService:
             and planner_contract is None
             and _has_explicit_new_test_writing_intent(requested_test_text)
         ):
+            requirement = explicit_test_writing_requirement(requested_test_text)
             test_mutation_paths = requirement_satisfying_test_paths(
-                materialized_targets, requested_test_text
+                materialized_targets,
+                requested_test_text,
+                existing_paths=existing_project_files,
             )
-            details["requested_test_deliverable"] = {
+            requested_test_deliverable = {
                 "requested": True,
                 "test_mutation_paths": test_mutation_paths[:20],
                 "code": (
@@ -2773,11 +2782,20 @@ class ValidatorService:
                     else "requested_test_deliverable_missing"
                 ),
             }
+            if requirement.new_file_required:
+                requested_test_deliverable["new_file_required"] = True
+            details["requested_test_deliverable"] = requested_test_deliverable
             if not test_mutation_paths:
                 repairable.append(
-                    "Task explicitly requested regression or new tests, but no "
-                    "plan operation adds or edits a test file (use append_file, "
-                    "replace_in_file, or authorized write_file on a test path)"
+                    (
+                        "Task explicitly requested a new test file, but no plan "
+                        "operation targets a new test-file path"
+                        if requirement.new_file_required
+                        else "Task explicitly requested regression or new tests, "
+                        "but no plan operation adds or edits a test file "
+                        "(use append_file, replace_in_file, or authorized "
+                        "write_file on a test path)"
+                    )
                 )
 
         negative_existing_checks = cls._plan_negative_existing_file_checks(

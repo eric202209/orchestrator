@@ -443,7 +443,11 @@ def _strict_test_evidence(
     existing_files: set[str],
 ) -> tuple[str, list[str], list[str], list[str]]:
     existing_tests = sorted(path for path in existing_files if _is_test_path(path))
-    generated_tests = sorted(path for path in materialized if _is_test_path(path))
+    generated_tests = sorted(
+        path
+        for path in materialized
+        if _is_test_path(path) and _normalize_path(path) not in existing_files
+    )
     known_tests = sorted(set(generated_tests) | set(existing_tests))
     evidence: list[str] = ["TEST_EXPECTATION_DECLARED", "TEST_INTENT_DECISION_RECORDED"]
     rejected: list[str] = []
@@ -615,6 +619,16 @@ _PASSIVE_TEST_WRITING_RE = re.compile(
     r"(?:must|should|shall|need\s+to)\s+be\s+"
     r"(?:added|written|created|included)\b"
 )
+# A narrower requirement than merely asking for tests. Keep this bounded to
+# explicit new/separate test-file wording; do not infer it from a test path or
+# from the operation name.
+_NEW_TEST_FILE_RE = re.compile(
+    r"\b(?:new|separate)\s+(?:(?:[a-z0-9-]+\s+){0,2})test\s+files?\b"
+)
+_NEW_FILE_UNDER_TEST_ROOT_RE = re.compile(
+    r"\bnew\s+files?\b[^.;\n]{0,80}\b(?:under|in)\s+(?:the\s+)?"
+    r"(?:test|tests|spec|specs)(?:/|\b)"
+)
 # "Extend the existing test suite with cases ..."
 _EXTEND_SUITE_RE = re.compile(
     r"\bextend\s+(?:the\s+)?(?:existing\s+|current\s+)?(?:[a-z-]+\s+)?"
@@ -649,7 +663,7 @@ _HYPOTHETICAL_RE = re.compile(
 
 @dataclass(frozen=True)
 class ExplicitTestRequirement:
-    """Whether the Task explicitly requires new or extended tests.
+    """Whether the Task explicitly requires tests and/or a new test file.
 
     ``sentences`` are the Task's own sentences that state the requirement,
     verbatim and bounded. A prohibition against adding or modifying tests is
@@ -657,6 +671,7 @@ class ExplicitTestRequirement:
     """
 
     sentences: tuple[str, ...] = ()
+    new_file_required: bool = False
 
     @property
     def required(self) -> bool:
@@ -700,11 +715,18 @@ def _clause_requires_new_tests(clause: str) -> bool:
     )
 
 
-def requirement_satisfying_test_paths(paths: Any, task_text: str) -> list[str]:
+def requirement_satisfying_test_paths(
+    paths: Any,
+    task_text: str,
+    *,
+    existing_paths: Any = (),
+) -> list[str]:
     """Planned test paths that can satisfy an explicit new-test requirement.
 
     The Task's independent acceptance files never count: adding tests does not
-    authorize editing them (completion rejects a changed acceptance file).
+    authorize editing them (completion rejects a changed acceptance file). When
+    the Task explicitly requires a new test file, an existing path does not
+    satisfy the requirement regardless of the operation name.
     """
 
     from app.services.orchestration.planning.source_materialization import (
@@ -712,21 +734,36 @@ def requirement_satisfying_test_paths(paths: Any, task_text: str) -> list[str]:
     )
 
     protected = set(_independent_acceptance_file_paths(task_text))
+    existing = {_normalize_path(path) for path in existing_paths or ()}
+    new_file_required = explicit_test_writing_requirement(task_text).new_file_required
     return sorted(
-        path for path in paths or () if _is_test_path(path) and path not in protected
+        path
+        for path in paths or ()
+        if _is_test_path(path)
+        and path not in protected
+        and (not new_file_required or _normalize_path(path) not in existing)
     )
 
 
 def explicit_test_writing_requirement(task_text: str) -> ExplicitTestRequirement:
-    """The canonical reading of the Task's explicit new-test requirement."""
+    """The canonical reading of the Task's explicit test requirement."""
 
     sentences: list[str] = []
+    new_file_required = False
     for sentence in _task_sentences(task_text):
         lowered = sentence.lower()
         clauses = [clause.strip() for clause in re.split(r";", lowered)]
         if any(_clause_requires_new_tests(clause) for clause in clauses):
             sentences.append(sentence[:240])
-    return ExplicitTestRequirement(sentences=tuple(dict.fromkeys(sentences)))
+            new_file_required = new_file_required or any(
+                _NEW_TEST_FILE_RE.search(clause)
+                or _NEW_FILE_UNDER_TEST_ROOT_RE.search(clause)
+                for clause in clauses
+            )
+    return ExplicitTestRequirement(
+        sentences=tuple(dict.fromkeys(sentences)),
+        new_file_required=new_file_required,
+    )
 
 
 def _has_explicit_new_test_writing_intent(task_prompt: str) -> bool:
@@ -1220,7 +1257,12 @@ def validate_task1_bootstrap_contract(
     if (
         contract.planner_contract_status == "registered"
         and contract.test_expectation == "EXPECTED_TEST_GENERATED"
-        and not any(_is_test_path(path) for path in _materialized_file_targets(plan))
+        and not any(
+            _is_test_path(path)
+            and _normalize_path(path)
+            not in {_normalize_path(existing) for existing in existing_files or set()}
+            for path in _materialized_file_targets(plan)
+        )
     ):
         violations.append(
             "Task 1 bootstrap requires a generated test artifact, but no test file is materialized"
@@ -1236,7 +1278,9 @@ def validate_task1_bootstrap_contract(
         and contract.expected_test_reason
         != EXPECTED_TEST_REASON_EXISTING_PROJECT_TESTS_PRESENT
         and not requirement_satisfying_test_paths(
-            _materialized_file_targets(plan), task_prompt
+            _materialized_file_targets(plan),
+            task_prompt,
+            existing_paths=existing_files,
         )
     ):
         violations.append(

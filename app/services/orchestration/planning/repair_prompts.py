@@ -2923,11 +2923,21 @@ def _build_requested_test_target_guidance(
         test_files = list(build_project_index(project_dir).test_files)
     except Exception:
         test_files = []
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        explicit_test_writing_requirement,
+    )
+
+    requirement = explicit_test_writing_requirement(task_description)
     protected = set(_independent_acceptance_file_paths(task_description))
     lines = [
         "## REQUESTED TEST DELIVERABLE",
-        "The Task requires new tests and the rejected plan has no test mutation. "
-        "Keep the source fix and add a test step.",
+        (
+            "The Task requires a new test file and the rejected plan has no "
+            "satisfying test mutation. Keep the source fix and add a test step."
+            if requirement.new_file_required
+            else "The Task requires new tests and the rejected plan has no test "
+            "mutation. Keep the source fix and add a test step."
+        ),
     ]
     requirement_lines = _task_test_requirement_lines(task_description)
     if requirement_lines:
@@ -2961,13 +2971,23 @@ def _build_requested_test_target_guidance(
         if pattern
         else "a new test path consistent with the project structure"
     )
-    lines.append(
-        f"New test file (authorized): use write_file with complete tests at "
-        f"{location}. The path must not already exist and must be listed in "
-        "that step's expected_files. Such a path is not an invented path. "
-        "The tests must exercise the behaviour the Task objective describes; "
-        "verify with python3 -m pytest <new test path> -q."
-    )
+    if requirement.new_file_required:
+        lines.append(
+            f"New test file (authorized): use write_file with complete tests at "
+            f"{location}. The path must not already exist and must be listed in "
+            "that step's expected_files. Such a path is not an invented path. "
+            "The tests must exercise the behaviour the Task objective describes; "
+            "verify with python3 -m pytest <new test path> -q."
+        )
+    else:
+        lines.append(
+            f"Test mutation (authorized): extend a materialized existing test "
+            f"with append_file or replace_in_file, or use write_file at a new "
+            f"path following the existing convention, such as {location}. A new "
+            "path must not already exist and must be listed in that step's "
+            "expected_files. The tests must exercise the behaviour the Task "
+            "objective describes; verify with pytest."
+        )
     return "\n".join(lines)
 
 

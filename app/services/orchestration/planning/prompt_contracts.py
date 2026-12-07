@@ -255,15 +255,26 @@ def render_required_test_work(task_text: str | None) -> str:
         explicit_test_writing_requirement,
     )
 
-    sentences = explicit_test_writing_requirement(task_text or "").sentences
+    requirement = explicit_test_writing_requirement(task_text or "")
+    sentences = requirement.sentences
     if not sentences:
         return ""
     quoted = "; ".join(f'"{sentence[:160]}"' for sentence in sentences[:2])
+    if requirement.new_file_required:
+        instruction = (
+            "create a new test file at a path absent from the current workspace "
+            "with a supported file operation, list that path in the step's "
+            "expected_files, and verify by running it"
+        )
+    else:
+        instruction = (
+            "add or extend a test file with a supported file operation "
+            "(an existing editable test or a new test path in that step's "
+            "expected_files) and verify by running it"
+        )
     return (
-        f"Required test work ({quoted}): add or extend a test file with an op "
-        "(a new test path in that step's expected_files, or an existing test "
-        "that is not an acceptance test) and verify by running it; running "
-        "existing tests alone does not satisfy it."
+        f"Required test work ({quoted}): {instruction}; running existing tests "
+        "alone does not satisfy it."
     )
 
 
