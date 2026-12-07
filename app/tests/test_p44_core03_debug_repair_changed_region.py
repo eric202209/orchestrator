@@ -425,7 +425,7 @@ def test_accepted_operations_cover_the_failed_step_and_earlier():
         # The step's command fails as pytest: diff-scoped Debug Repair prompt.
         (
             {"commands": [ACCEPTANCE], "verification": ACCEPTANCE},
-            "exactly one structured source repair object",
+            "exactly one structured repair object",
         ),
     ],
     ids=["bounded", "diff_scoped"],

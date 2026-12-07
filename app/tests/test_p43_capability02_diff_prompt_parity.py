@@ -299,6 +299,7 @@ def _repair_output(path: str, command: str) -> str:
         [
             {
                 "title": "Correct the generated regression call",
+                "diagnosis": "Scripted diagnosis.",
                 "repair_type": "ops_fix",
                 "ops": [
                     {

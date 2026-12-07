@@ -81,7 +81,12 @@ FIX = _replace(WRONG, RIGHT)
 
 
 def _repair(*ops: dict, **extra) -> dict:
-    item = {"repair_type": "ops_fix", "ops": list(ops), "verification_command": VERIFY}
+    item = {
+        "diagnosis": "Scripted diagnosis.",
+        "repair_type": "ops_fix",
+        "ops": list(ops),
+        "verification_command": VERIFY,
+    }
     return {"output": json.dumps([{**item, **extra}])}
 
 

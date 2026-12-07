@@ -2739,6 +2739,9 @@ def execute_step_loop(
                     ):
                         authorized_source_paths.append(source_path)
 
+                accepted_operations = _bounded_debug_repair_accepted_operations(
+                    orchestration_state, step_index
+                )
                 source_context, source_context_metadata = (
                     build_bounded_debug_repair_changed_file_context(
                         debug_feedback_envelope,
@@ -2746,9 +2749,7 @@ def execute_step_loop(
                         allowed_source_paths=authorized_source_paths,
                         allowed_generated_test_paths=repairable_test_paths,
                         appended_test_paths=appended_tests,
-                        accepted_operations=_bounded_debug_repair_accepted_operations(
-                            orchestration_state, step_index
-                        ),
+                        accepted_operations=accepted_operations,
                     )
                 )
                 context_paths = list(
@@ -2781,6 +2782,8 @@ def execute_step_loop(
                         authorized_generated_test_paths=repairable_test_paths,
                         appended_tests=appended_tests,
                         prior_source_paths=prior_source_paths,
+                        accepted_operations=accepted_operations,
+                        source_context_metadata=source_context_metadata,
                     )
                     debug_source_api_contract_metadata.update(
                         {

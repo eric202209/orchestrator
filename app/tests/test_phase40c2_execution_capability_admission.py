@@ -337,7 +337,7 @@ def test_execution_loop_rejects_debug_replacement_outside_accepted_step(
         {
             "status": "completed",
             "output": (
-                '[{"title":"Rerun the suite",'
+                '[{"diagnosis":"Scripted.","title":"Rerun the suite",'
                 '"command":"test -f ./README.md && rg TODO ./README.md",'
                 '"verification_command":"python -m pytest -q tests/test_failure.py"}]'
             ),

@@ -182,6 +182,7 @@ def _source_repair_derived_from_prompt(prompt: str) -> list[dict[str, Any]]:
     return [
         {
             "title": "Strip edge hyphens in slugify",
+            "diagnosis": "Scripted diagnosis.",
             "repair_type": "ops_fix",
             "ops": [
                 {
@@ -519,6 +520,7 @@ def test_wrong_fix_without_usable_repair_fails_truthfully_and_restores(scenario)
 VALID_SOURCE_REPAIR = [
     {
         "title": "Strip edge hyphens in slugify",
+        "diagnosis": "Scripted diagnosis.",
         "repair_type": "ops_fix",
         "ops": [
             {
@@ -535,6 +537,7 @@ VALID_SOURCE_REPAIR = [
 UNSUPPORTED_COMMAND_REPAIR = [
     {
         "title": "Strip edge hyphens in slugify",
+        "diagnosis": "Scripted diagnosis.",
         "command": "sed -i 's/\\.strip()/\\.strip(\"-\")/' textkit/slug.py",
         "verification_command": FOCUSED_TEST,
     }
@@ -742,6 +745,7 @@ def test_diff_scoped_prompt_keeps_unauthorized_source_paths_rejected(scenario):
     unauthorized_repair = [
         {
             "title": "Attempt an out-of-workspace repair",
+            "diagnosis": "Scripted diagnosis.",
             "repair_type": "ops_fix",
             "ops": [
                 {

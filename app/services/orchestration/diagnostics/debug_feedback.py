@@ -69,6 +69,14 @@ _BOUNDED_DEBUG_REPAIR_CALL_CHAIN_PER_FILE_CHARS = 2400
 _BOUNDED_DEBUG_REPAIR_CALL_CHAIN_MAX_CHARS = 5000
 _BOUNDED_DEBUG_REPAIR_TASK_CONTRACT_MAX_CHARS = 1200
 _BOUNDED_DEBUG_REPAIR_FAILURE_EXCERPT_MAX_CHARS = 1800
+_BOUNDED_DEBUG_REPAIR_DIAGNOSIS_MAX_CHARS = 1200
+_PYTEST_EXCERPT_MAX_CHARS = 1200
+_PYTEST_SECTION_RE = re.compile(r"=+ (?:(FAILURES|ERRORS)|.+) =+$")
+_PYTEST_RECORD_RE = re.compile(r"_+ (.*[A-Za-z0-9].*) _+$")
+_PYTEST_TOTALS_RE = re.compile(r"=* ?((?:\d+ [a-z]+(?:, )?)+) in [\d.]+s\b")
+_FAILURE_LOCATION_RE = re.compile(
+    r"((?:[A-Za-z]:)?[^\s:'\"]+\.py)(?::|\", line )(\d+)\b"
+)
 BOUNDED_DEBUG_REPAIR_SUPPORTED_SHAPES = (
     "object: fix_type in {code_fix, command_fix, ops_fix, revise_plan} "
     "with expected_files, verification, or ops",
@@ -152,7 +160,167 @@ def _excerpt(value: Any, max_chars: int = 1200) -> str:
     return text[: max_chars - 3].rstrip() + "..."
 
 
+@dataclass
+class _PytestFailure:
+    """One failure or error block of pytest output.
+
+    ``lines`` holds ``(priority, text)`` in output order; priority 0 lines are
+    the innermost and the first captured location.
+    """
+
+    name: str
+    lines: list[tuple[int, str]] = field(default_factory=list)
+
+    @property
+    def locations(self) -> list[tuple[str, int]]:
+        return [
+            (match.group(1), int(match.group(2)))
+            for _priority, text in self.lines
+            if (match := _location_line(text))
+        ]
+
+
+def _location_line(text: str) -> Optional[re.Match[str]]:
+    stripped = text.strip()
+    match = _FAILURE_LOCATION_RE.search(stripped)
+    if match and stripped[: match.start()] in {"", 'File "'}:
+        return match
+    return None
+
+
+def _pytest_failures(text: str) -> list[_PytestFailure]:
+    """Failure blocks of pytest output, or of an excerpt rendered from it.
+
+    Only pytest's own failure lines are kept: the failing statement (``>``, or
+    the line under a location), ``E`` lines and locations.  Nothing is inferred
+    for a block whose output was cut.
+    """
+
+    failures: list[_PytestFailure] = []
+    in_section = False
+    current: Optional[_PytestFailure] = None
+    statement_lines = 0
+    for raw in str(text or "").splitlines():
+        line = raw.rstrip()[:240]
+        section = _PYTEST_SECTION_RE.match(line)
+        if section:
+            in_section, current = bool(section.group(1)), None
+            continue
+        header = _PYTEST_RECORD_RE.match(raw.rstrip()) if in_section else None
+        if header:
+            current = _PytestFailure(header.group(1)[:200])
+            failures.append(current)
+            statement_lines = 0
+        elif re.match(r"-+ Captured ", line):
+            current = None
+        elif current is None:
+            continue
+        elif re.match(r"E\s", line):
+            if line[1:].strip():
+                first = not any(text[0] == "E" for _, text in current.lines)
+                current.lines.append((1 if first else 3, line))
+            statement_lines = 0
+        elif line.startswith(">"):
+            current.lines.append((2, line))
+            statement_lines = 3
+        elif _location_line(line):
+            current.lines.append((4, line))
+            # Short and native tracebacks print the statement below it.
+            statement_lines = 1 if re.search(r"\bin \S", line) else 0
+        elif line.strip() and not line.strip(" ^~"):
+            continue
+        elif line.strip() and statement_lines:
+            current.lines.append((3, line))
+            statement_lines -= 1
+        else:
+            statement_lines = 0
+    for failure in failures:
+        located = [i for i, (_, t) in enumerate(failure.lines) if _location_line(t)]
+        for index in {*located[:1], *located[-1:]}:
+            failure.lines[index] = (0, failure.lines[index][1])
+    return failures
+
+
+def _pytest_failure_excerpt(*outputs: str) -> str:
+    """Every captured pytest failure within the excerpt limit, else ``""``.
+
+    Identity and location of each failure are placed before any detail, then
+    the limit is filled by detail priority across all failures.  A closing note
+    says when the output or this excerpt is incomplete.
+    """
+
+    captured: list[_PytestFailure] = []
+    reported: Optional[int] = None
+    for output in outputs:
+        for failure in _pytest_failures(output):
+            # stdout and stderr usually carry the same output, sometimes cut.
+            for index, known in enumerate(captured):
+                shared = min(len(known.locations), len(failure.locations))
+                if (
+                    known.name == failure.name
+                    and known.locations[:shared] == failure.locations[:shared]
+                ):
+                    captured[index] = max(known, failure, key=lambda f: len(f.lines))
+                    break
+            else:
+                captured.append(failure)
+        for line in str(output or "").splitlines():
+            totals = _PYTEST_TOTALS_RE.match(line)
+            if totals:
+                counts = re.findall(r"(\d+) (?:failed|errors?)\b", totals.group(1))
+                reported = max(reported or 0, sum(map(int, counts)))
+    if not captured:
+        return ""
+    note = ""
+    if reported is None:
+        note = (
+            "[captured output ends before the pytest totals; "
+            "other failures may be missing]"
+        )
+    elif reported > len(captured):
+        note = f"[{len(captured)} of {reported} reported failures captured]"
+
+    opening = "= FAILURES ="
+    hidden_reserve = len("\n[0000 more captured failures not shown]")
+    remaining = _PYTEST_EXCERPT_MAX_CHARS - len(opening) - len(note) - 1
+    remaining -= hidden_reserve
+    chosen: list[set[int]] = []
+    for failure in captured:
+        identity = {i for i, (priority, _) in enumerate(failure.lines) if not priority}
+        size = len(f"\n_ {failure.name} _") + sum(
+            len(failure.lines[i][1]) + 1 for i in identity
+        )
+        if size > remaining:
+            break
+        remaining -= size
+        chosen.append(identity)
+    details = sorted(
+        (priority, index, position)
+        for index, failure in enumerate(captured[: len(chosen)])
+        for position, (priority, _text) in enumerate(failure.lines)
+        if priority
+    )
+    for _priority, index, position in details:
+        size = len(captured[index].lines[position][1]) + 1
+        if size <= remaining:
+            remaining -= size
+            chosen[index].add(position)
+    rendered = [opening]
+    for failure, positions in zip(captured, chosen):
+        rendered.append(f"_ {failure.name} _")
+        rendered.extend(failure.lines[i][1] for i in sorted(positions))
+    if len(chosen) < len(captured):
+        rendered.append(
+            f"[{len(captured) - len(chosen)} more captured failures not shown]"
+        )
+    if note:
+        rendered.append(note)
+    return "\n".join(rendered)
+
+
 def _first_pytest_excerpt(text: str) -> str:
+    """Line-based excerpt for output without pytest failure blocks."""
+
     lines = str(text or "").splitlines()
     selected: list[str] = []
     markers = (
@@ -283,7 +451,10 @@ def build_debug_feedback_envelope(
         return_code=return_code,
         stdout_excerpt=stdout_excerpt,
         stderr_excerpt=stderr_excerpt,
-        pytest_excerpt=_first_pytest_excerpt(combined_output),
+        pytest_excerpt=(
+            _pytest_failure_excerpt(stdout, stderr)
+            or _first_pytest_excerpt(combined_output)
+        ),
         validator_reasons=reasons[:10],
         changed_files=[str(path) for path in (changed_files or []) if str(path)][:20],
         expected_files=[str(path) for path in (expected_files or []) if str(path)][:20],
@@ -476,6 +647,21 @@ def build_bounded_debug_repair_prompt_with_metadata(
         for path in _normalized_generated_test_paths(authorized_generated_test_paths)
         if path not in (appended_tests or {})
     ]
+    test_repair = bool(generated_test_paths or appended_tests)
+    failure_ownership_section = render_failure_ownership(
+        envelope,
+        created_test_paths=generated_test_paths,
+        appended_tests=appended_tests,
+        accepted_operations=accepted_operations,
+    )
+    if captured_failures_are_visible(envelope, changed_file_context_metadata):
+        # The failing tests are shown as current source below; a raw copy of
+        # the pytest output would repeat them.
+        excerpts = {
+            key: value
+            for key, value in excerpts.items()
+            if key == "pytest_excerpt" or not _pytest_failures(value)
+        }
     generated_test_contract_section = render_appended_test_contract(appended_tests)
     if generated_test_paths:
         generated_test_contract_section += (
@@ -492,19 +678,32 @@ def build_bounded_debug_repair_prompt_with_metadata(
         source_ops_contract_section = (
             "\nSource-context structured repair contract:\n"
             "- For this source-context failure, return repair_type/fix_type ops_fix with an ops array.\n"
-            "- Use structured write_file, append_file, or replace_in_file operations for source changes.\n"
+            "- Use structured write_file, append_file, or replace_in_file operations for file changes.\n"
             "- write_file and append_file operations must include content, not new.\n"
             "- replace_in_file operations must include old and new.\n"
-            "- For source_step_validation, prefer write_file with complete grounded file content when replacing function bodies or when exact current old text is not visible.\n"
-            "- Use replace_in_file only when old is copied exactly from a visible current source excerpt.\n"
-            "- Never infer replace_in_file.old signatures from tests; tests describe expected behavior, not current source text.\n"
-            "- Preserve imports and existing public function/class signatures from source excerpts.\n"
+            + (
+                "- For source_step_validation, prefer write_file with complete grounded file content when replacing function bodies or when exact current old text is not visible.\n"
+                if envelope.failure_class == "source_step_validation" or not test_repair
+                else ""
+            )
+            + "- Use replace_in_file only when old is copied exactly from a visible current source excerpt.\n"
+            + (
+                "- Never infer replace_in_file.old signatures from tests.\n"
+                if test_repair
+                else "- Never infer replace_in_file.old signatures from tests; tests describe expected behavior, not current source text.\n"
+            )
+            + "- Preserve imports and existing public function/class signatures from source excerpts.\n"
             "- Do not use command_fix for source file changes; command_fix is only for verifier/command-only repairs.\n"
             "- Do not use shell commands, heredocs, cat > file, sed, or python -c to mutate files.\n"
             "- Any shell strings must be runnable shell strings, not prose instructions.\n"
             "- Do not use heredoc rewrites.\n"
-            "- Minimal valid source repair example:\n"
-            '  {"repair_type":"ops_fix","ops":[{"op":"write_file","path":"src/...","content":"complete file content"}],"verification_command":"python3 -m pytest -q"}\n'
+            + (
+                "- Minimal valid repair example:\n"
+                '  {"diagnosis":"...","repair_type":"ops_fix","ops":[{"op":"replace_in_file","path":"...","old":"exact current text","new":"replacement"}],"verification_command":"python3 -m pytest -q"}\n'
+                if test_repair
+                else "- Minimal valid source repair example:\n"
+                '  {"diagnosis":"...","repair_type":"ops_fix","ops":[{"op":"write_file","path":"src/...","content":"complete file content"}],"verification_command":"python3 -m pytest -q"}\n'
+            )
         )
     if source_contract:
         if zero_test_collect_only:
@@ -525,8 +724,8 @@ def build_bounded_debug_repair_prompt_with_metadata(
             )
         rules_section = (
             "Rules:\n"
-            "1. Output exactly one JSON array containing one source repair object.\n"
-            "2. The repair object must include repair_type or fix_type set to ops_fix, an ops array, and verification_command.\n"
+            "1. Output exactly one JSON array containing one repair object.\n"
+            "2. The repair object must include diagnosis, then repair_type or fix_type set to ops_fix, an ops array, and verification_command.\n"
             "3. ops must contain structured replace_in_file, write_file, or append_file operations.\n"
             "4. write_file/append_file use content; replace_in_file uses old and new.\n"
             "5. verification_command must be a runnable verification shell string, not a mutation command.\n"
@@ -556,7 +755,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
         rules_section = (
             "Rules:\n"
             "1. Output exactly one JSON array containing one command_fix step object.\n"
-            "2. The step object must include title, command, and verification_command.\n"
+            "2. The step object must include diagnosis, title, command, and verification_command.\n"
             "3. command and verification_command must be runnable shell strings, not prose instructions.\n"
             "4. Keep the fix atomic; do not rewrite unrelated files.\n"
             "5. Do not use heredoc rewrites; keep file changes minimal and command-driven.\n"
@@ -570,7 +769,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
         )
     prompt = (
         "Return a bare JSON array of one minimal debug repair step. "
-        "Do not return prose, markdown, comments, explanations, or fenced code.\n\n"
+        "Do not return prose, markdown, comments, or fenced code outside the JSON.\n\n"
         f"Workspace scope: {workspace}\n"
         f"Failure class: {envelope.failure_class}\n"
         f"Failed command: {envelope.failed_command or '(none recorded)'}\n"
@@ -580,6 +779,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
         f"{json.dumps(envelope.validator_reasons[:8], ensure_ascii=True)}\n"
         "Failure excerpts:\n"
         f"{_render_bounded_failure_excerpts(excerpts)}\n"
+        f"{failure_ownership_section}"
         f"{source_excerpt_section}\n"
         f"{evidence_section}\n"
         f"{source_contract_section}"
@@ -587,6 +787,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
         f"{source_api_contract_section}"
         f"{changed_file_context_section}"
         f"{generated_test_contract_section}"
+        f"{render_diagnosis_contract(test_repair=test_repair)}"
         f"{rules_section}"
     )
     return DebugRepairPromptBuildResult(
@@ -617,8 +818,142 @@ def render_appended_test_contract(
         + "- Every earlier line is a protected baseline test and is immutable.\n"
         "- Use replace_in_file with exact current appended text that occurs only once "
         "in the whole file. Never use write_file or append_file on these paths.\n"
-        "- Correct a wrong expectation inside the appended tests. Do not add, remove, "
-        "or rename tests, assertions, or other top-level statements.\n"
+        "- A wrong input or a wrong expectation inside the appended tests may be "
+        "corrected. Do not add, remove, or rename tests, assertions, or other "
+        "top-level statements, and do not weaken what a test requires.\n"
+    )
+
+
+def render_diagnosis_contract(*, test_repair: bool) -> str:
+    """The explanation every Debug Repair answer gives before its change."""
+
+    causes = (
+        "the implementation, a test input, a test expectation, a baseline regression"
+        if test_repair
+        else "the implementation, a baseline regression"
+    )
+    return (
+        "\nDiagnosis (explanation only; it grants no authority and replaces no check):\n"
+        '- Start the object with "diagnosis": one string of at most 800 characters, '
+        "written before the change.\n"
+        "- For each captured failure, work out the correct result from the "
+        f"requirements and code shown. Say whether {causes} or something else "
+        "is wrong, why the change corrects it, and what stays uncertain.\n"
+    )
+
+
+def captured_failure_excerpt(envelope: DebugFeedbackEnvelope) -> str:
+    """The extracted pytest failures with model-visible paths, else ``""``."""
+
+    if not _pytest_failures(envelope.pytest_excerpt):
+        return ""
+    return _model_visible_workspace_relative_paths(envelope.pytest_excerpt, envelope)
+
+
+def first_captured_failure(envelope: DebugFeedbackEnvelope) -> str:
+    """Test, location and error of the first captured failure, else ``""``."""
+
+    for failure in _pytest_failures(captured_failure_excerpt(envelope)):
+        located = [text.strip() for _, text in failure.lines if _location_line(text)]
+        errors = [text[1:].strip() for _, text in failure.lines if text[0] == "E"]
+        return " ".join([failure.name, *located[:1], *errors[:1]])
+    return ""
+
+
+def captured_failures_are_visible(
+    envelope: DebugFeedbackEnvelope, context_metadata: Mapping[str, Any]
+) -> bool:
+    """True when the file context shows the test line of every captured failure."""
+
+    prefix = "bounded_execution_debug_repair_changed_file_context"
+    windows = context_metadata.get(f"{prefix}_windows") or {}
+    complete = context_metadata.get(f"{prefix}_complete_generated_test_paths") or ()
+    project_dir = Path(envelope.workspace_path or ".")
+    failures = _pytest_failures(envelope.pytest_excerpt)
+    for failure in failures:
+        location = _failing_test_location(failure, project_dir)
+        if location is None:
+            return False
+        path, line = location
+        shown = (windows.get(path) or {}).get("windows") or ()
+        if path not in complete and not any(a <= line <= b for a, b in shown):
+            return False
+    return bool(failures)
+
+
+def _failing_test_location(
+    failure: _PytestFailure, project_dir: Path
+) -> Optional[tuple[str, int]]:
+    for raw_path, line in failure.locations:
+        path = _workspace_relative_path(raw_path, project_dir)
+        if path and is_test_path(path):
+            return path, line
+    return None
+
+
+def render_failure_ownership(
+    envelope: DebugFeedbackEnvelope,
+    *,
+    created_test_paths: Iterable[str] = (),
+    appended_tests: Optional[Mapping[str, AttemptAppendedTest]] = None,
+    accepted_operations: Optional[Iterable[Mapping[str, Any]]] = None,
+) -> str:
+    """Label each captured failing test line with its P46C-01-C4 ownership.
+
+    Created and appended text is what the C4 derivations proved.  A test file
+    the attempt did not touch is baseline; a file it touched without such proof
+    is not established.  Labels describe; they grant nothing.
+    """
+
+    created = set(created_test_paths)
+    touched = (
+        None
+        if accepted_operations is None
+        else {
+            str(path or "").strip().removeprefix("./")
+            for path in (
+                *(operation.get("path") for operation in accepted_operations),
+                *envelope.changed_files,
+            )
+        }
+    )
+    labels: dict[str, list[str]] = {
+        "appended by this attempt": [],
+        "created by this attempt": [],
+        "baseline (protected)": [],
+        "not established (protected)": [],
+    }
+    project_dir = Path(envelope.workspace_path or ".")
+    for failure in _pytest_failures(envelope.pytest_excerpt):
+        location = _failing_test_location(failure, project_dir)
+        if location is None:
+            continue
+        path, line = location
+        test = (appended_tests or {}).get(path)
+        label = "not established (protected)"
+        if test is not None:
+            if line > test.first_appended_line or (
+                line == test.first_appended_line and test.baseline.endswith(b"\n")
+            ):
+                label = "appended by this attempt"
+            elif line < test.first_appended_line:
+                label = "baseline (protected)"
+        elif path in created:
+            label = "created by this attempt"
+        elif touched is not None and path not in touched:
+            label = "baseline (protected)"
+        if f"{path}:{line}" not in labels[label]:
+            labels[label].append(f"{path}:{line}")
+    if not any(labels.values()):
+        return ""
+    return (
+        "Captured failing test lines by owner (what may be repaired; this does not "
+        "say what is wrong):\n"
+        + "".join(
+            f"- {label}: {', '.join(locations)}\n"
+            for label, locations in labels.items()
+            if locations
+        )
     )
 
 
@@ -678,11 +1013,10 @@ def _render_bounded_failure_excerpts(excerpts: dict[str, str]) -> str:
     a ``stderr_excerpt`` identical to ``stdout_excerpt`` is not repeated.
     """
 
-    ordered = {
-        "pytest_excerpt": excerpts.get("pytest_excerpt", ""),
-        "stdout_excerpt": excerpts.get("stdout_excerpt", ""),
-    }
-    if excerpts.get("stderr_excerpt", "") != ordered["stdout_excerpt"]:
+    ordered = {"pytest_excerpt": excerpts.get("pytest_excerpt", "")}
+    if "stdout_excerpt" in excerpts:
+        ordered["stdout_excerpt"] = excerpts["stdout_excerpt"]
+    if excerpts.get("stderr_excerpt", "") != ordered.get("stdout_excerpt", ""):
         ordered["stderr_excerpt"] = excerpts.get("stderr_excerpt", "")
     rendered = json.dumps(ordered, ensure_ascii=True)
     limit = _BOUNDED_DEBUG_REPAIR_FAILURE_EXCERPT_MAX_CHARS
@@ -754,6 +1088,11 @@ def build_bounded_debug_repair_changed_file_context(
 
     P46C-01-C4: a failing line in an ``appended_test_paths`` file selects its
     window, because the start of the appended text can hide the failure.
+
+    P46C-02: captured pytest failures are windowed per failure.  Attempt-owned
+    test files with a failure follow the first source file, and independent
+    failures in one file are never joined into one call chain.  The total bound
+    is unchanged.
     """
 
     metadata: dict[str, Any] = {
@@ -816,6 +1155,18 @@ def build_bounded_debug_repair_changed_file_context(
             ordered_paths.append(path)
             generated_paths.add(path)
 
+    failures = _pytest_failures(envelope.pytest_excerpt)
+    line_references = _traceback_line_references(
+        envelope, project_dir, allowed_generated if failures else appended_test_paths
+    )
+    failure_chains = {
+        path: _failure_chains(failures, path, project_dir) for path in ordered_paths
+    }
+    failing_tests = [path for path in allowed_generated if failure_chains.get(path)]
+    if failing_tests:
+        others = [path for path in ordered_paths if path not in failing_tests]
+        ordered_paths = [*others[:1], *failing_tests, *others[1:]]
+
     lines: list[str] = []
     current_kind: Optional[str] = None
 
@@ -825,12 +1176,11 @@ def build_bounded_debug_repair_changed_file_context(
             return
         current_kind = kind
         if kind == "generated_test":
-            lines.extend(
-                [
-                    "## CURRENT CONTENT OF AUTHORIZED GENERATED TEST FILES",
-                    "Only the exact generated-test paths listed in the authorized contract may be repaired. Files labelled [COMPLETE] are full current test truth; [TRUNCATED] content is not sufficient for a whole-file rewrite.",
-                ]
-            )
+            lines.append("## CURRENT CONTENT OF AUTHORIZED GENERATED TEST FILES")
+            if not failing_tests:  # else left to the test repair contract
+                lines.append(
+                    "Only the exact generated-test paths listed in the authorized contract may be repaired. Files labelled [COMPLETE] are full current test truth; [TRUNCATED] content is not sufficient for a whole-file rewrite."
+                )
         else:
             lines.extend(
                 [
@@ -842,9 +1192,6 @@ def build_bounded_debug_repair_changed_file_context(
     included_paths: list[str] = []
     complete_paths: list[str] = []
     truncated_paths: list[str] = []
-    line_references = _traceback_line_references(
-        envelope, project_dir, appended_test_paths
-    )
     path_operations: dict[str, list[Mapping[str, Any]]] = {}
     for operation in accepted_operations or ():
         if not isinstance(operation, Mapping):
@@ -910,6 +1257,22 @@ def build_bounded_debug_repair_changed_file_context(
         )
         if content_limit < 4:
             break
+        chains = failure_chains[relative_path]
+        if len(chains) > 1 or (chains and relative_path in failing_tests):
+            independent = _independent_failure_block(
+                section_header,
+                content,
+                chains,
+                _BOUNDED_DEBUG_REPAIR_CALL_CHAIN_MAX_CHARS - current_length - 1,
+                first_frame_leads=relative_path in failing_tests,
+            )
+            if independent is not None:
+                block, windows[relative_path] = independent
+                lines.extend(block)
+                call_chain_credit += len("\n".join(block))
+                included_paths.append(relative_path)
+                truncated_paths.append(relative_path)
+                continue
         # P42-V18-D: when verification output names a line of this file, show
         # the exact current bytes around it instead of the leading prefix.
         line_count = content.count("\n") + 1
@@ -1124,9 +1487,7 @@ def _traceback_line_references(
         )
     )
     references: dict[str, list[int]] = {}
-    for match in re.finditer(
-        r"((?:[A-Za-z]:)?[^\s:'\"]+\.py)(?::|\", line )(\d+)\b", text
-    ):
+    for match in _FAILURE_LOCATION_RE.finditer(text):
         path = _normalize_bounded_debug_repair_source_path(match.group(1), project_dir)
         if not path and match.group(1) in appended_test_paths:
             path = match.group(1)
@@ -1137,6 +1498,180 @@ def _traceback_line_references(
                 frames.remove(line)
             frames.append(line)
     return references
+
+
+def _failure_chains(
+    failures: list[_PytestFailure], path: str, project_dir: Path
+) -> list[list[int]]:
+    """Distinct frame lines of ``path``, one list per captured failure."""
+
+    chains: list[list[int]] = []
+    for failure in failures:
+        chain = list(
+            dict.fromkeys(
+                line
+                for raw_path, line in failure.locations
+                if _workspace_relative_path(raw_path, project_dir) == path
+            )
+        )
+        if chain and chain not in chains:
+            chains.append(chain)
+    return chains
+
+
+def _workspace_relative_path(raw_path: str, project_dir: Path) -> str:
+    try:
+        root = project_dir.resolve()
+        return (root / raw_path).resolve().relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return ""
+
+
+def _independent_failure_block(
+    section_header: str,
+    content: str,
+    chains: list[list[int]],
+    room: int,
+    *,
+    first_frame_leads: bool,
+) -> Optional[tuple[list[str], dict[str, Any]]]:
+    """Exact current text around each independent failure of one file.
+
+    Every failure first gets the largest definition around its leading frame
+    (the test body in a test file, the innermost frame in source); remaining
+    frames and then the text between windows are added only if they fit.  When
+    the definitions do not all fit, the larger ones shrink around their line;
+    the last failures are dropped only when no useful window is left.
+    """
+
+    lines = content.split("\n")
+    offsets = [0]
+    for text in lines:
+        offsets.append(offsets[-1] + len(text) + 1)
+    chains = [
+        valid
+        for chain in chains
+        if (valid := [line for line in chain if 1 <= line <= len(lines)])
+    ]
+    leads = list(
+        dict.fromkeys(chain[0 if first_frame_leads else -1] for chain in chains)
+    )
+    text_limit = max(
+        _BOUNDED_DEBUG_REPAIR_CALL_CHAIN_PER_FILE_CHARS,
+        len(leads) * _BOUNDED_DEBUG_REPAIR_CHANGED_FILE_CONTEXT_PER_FILE_CHARS,
+    )
+    definitions = _definition_spans(content)
+
+    def size(span: tuple[int, int]) -> int:
+        return offsets[span[1]] - offsets[span[0] - 1] - 1
+
+    def merged(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+        result: list[tuple[int, int]] = []
+        for first, last in sorted(spans):
+            if result and not "".join(lines[result[-1][1] : first - 1]).strip():
+                result[-1] = (result[-1][0], max(result[-1][1], last))
+            else:
+                result.append((first, last))
+        return result
+
+    def render(spans: list[tuple[int, int]]) -> list[str]:
+        shown = sum(map(size, spans))
+        block = [section_header, _truncated_windows_label(shown, len(content), spans)]
+        position = 0
+        for first, last in spans:
+            if offsets[first - 1] > position:
+                block.append(_window_gap_line(offsets[first - 1] - position))
+            block.append("\n".join(lines[first - 1 : last]))
+            position = offsets[last]
+        if "".join(lines[spans[-1][1] :]).strip():
+            block.append(_window_gap_line(len(content) - position))
+        return block
+
+    def fits(spans: list[tuple[int, int]]) -> bool:
+        return (
+            sum(map(size, spans)) <= text_limit
+            and len("\n".join(render(spans))) <= room
+        )
+
+    def enclosing(line: int) -> tuple[int, int]:
+        return max(
+            [(line, line)]
+            + [
+                span
+                for span in definitions
+                if span[0] <= line <= span[1] and size(span) <= text_limit
+            ],
+            key=size,
+        )
+
+    # Every separate window also costs a gap line and its range in the label.
+    overhead = len(_window_gap_line(len(content))) + 20
+    budget = min(text_limit, room - len("\n".join(render([(1, 1)]))) - overhead)
+    kept = leads[: max(0, budget // (120 + overhead))]
+    if not kept:
+        return None
+    spans = {line: enclosing(line) for line in kept}
+    if not fits(merged(spans.values())):
+        left, pending = budget, sorted(kept, key=lambda line: size(spans[line]))
+        while pending:
+            line = pending.pop(0)
+            share = left // (len(pending) + 1) - overhead
+            if size(spans[line]) > share:
+                local = _traceback_local_source_window(content, line, share)
+                spans[line] = (local[3], local[4]) if local else (line, line)
+            left -= size(spans[line]) + overhead
+    while kept and not fits(merged(spans[line] for line in kept)):
+        kept.pop()
+    if not kept:
+        return None
+    selected = merged(spans[line] for line in kept)
+    for chain in chains:
+        for line in chain:
+            candidate = merged([*selected, enclosing(line)])
+            if fits(candidate):
+                selected = candidate
+    if fits([(selected[0][0], selected[-1][1])]):
+        selected = [(selected[0][0], selected[-1][1])]
+
+    return render(selected), {
+        "selection": "independent_failures",
+        "failure_lines": sorted(kept),
+        "dropped_failure_lines": sorted(set(leads) - set(kept)),
+        "windows": [list(span) for span in selected],
+        "start_line": selected[0][0],
+        "end_line": selected[-1][1],
+    }
+
+
+def _definition_spans(content: str) -> list[tuple[int, int]]:
+    """First and last line of every definition, decorators included."""
+
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return []
+    return [
+        (
+            min([node.lineno, *(d.lineno for d in node.decorator_list)]),
+            node.end_lineno or node.lineno,
+        )
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    ]
+
+
+def _truncated_windows_label(
+    shown_chars: int, total_chars: int, windows: list[tuple[int, int]]
+) -> str:
+    ranges = ", ".join(f"{first}-{last}" for first, last in windows)
+    return (
+        f"[TRUNCATED: {shown_chars} of {total_chars} characters shown, lines "
+        f"{ranges} only; not complete source truth]"
+    )
+
+
+def _window_gap_line(hidden_chars: int) -> str:
+    return f"[TRUNCATION BOUNDARY: {hidden_chars} characters not shown]"
 
 
 def _source_window_block(
@@ -1177,18 +1712,7 @@ def _traceback_call_chain_source_window(
     offsets = [0]
     for text in lines:
         offsets.append(offsets[-1] + len(text) + 1)
-    try:
-        tree = ast.parse(content)
-    except (SyntaxError, ValueError):
-        tree = None
-    definitions = [
-        (
-            min([node.lineno, *(d.lineno for d in node.decorator_list)]),
-            node.end_lineno or node.lineno,
-        )
-        for node in (ast.walk(tree) if tree is not None else ())
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-    ]
+    definitions = _definition_spans(content)
 
     def span_chars(first: int, last: int) -> int:
         return offsets[last] - offsets[first - 1] - 1
@@ -1827,11 +2351,12 @@ def build_debug_source_contract(
         return ""
 
     if generated_test_paths:
+        behavior = _behavior_reachable_from_failures(behavior, envelope, project_dir)
         lines = [
             "Debug source contract:",
             "- Existing baseline tests and protected acceptance files are immutable; only the exact authorized generated-test paths below may be repaired.",
             "- A failing authorized generated test is an observation and may itself be incorrect; check it against the source signature and trusted tests.",
-            "- Repair source code under the required target, or the authorized generated test when its expectation is wrong.",
+            "- Repair the place the evidence shows is wrong: the source, or an input or expectation of an authorized generated test.",
         ]
     else:
         lines = [
@@ -1841,7 +2366,11 @@ def build_debug_source_contract(
             "- Repair source code under the required target.",
         ]
     if targets:
-        lines.append("- Required source target path:")
+        lines.append(
+            "- Possible source repair path(s):"
+            if generated_test_paths
+            else "- Required source target path:"
+        )
         lines.extend(f"  - {target}" for target in targets[:3])
     if behavior:
         lines.append(
@@ -1855,6 +2384,74 @@ def build_debug_source_contract(
         lines.extend(f"  - {item}" for item in argparse_wiring[:6])
     lines.append("- No placeholder/pass/TODO/export-only fixes.")
     return _excerpt("\n".join(lines), max_chars)
+
+
+def _behavior_reachable_from_failures(
+    behavior: list[str], envelope: DebugFeedbackEnvelope, project_dir: Path
+) -> list[str]:
+    """Drop expected behavior of functions no captured failing test can reach.
+
+    Reachability is by name through the workspace's Python definitions and
+    import aliases.  Every line is kept when a file or a failing test cannot be
+    read.
+    """
+
+    failing: list[tuple[str, int]] = []
+    for failure in _pytest_failures(envelope.pytest_excerpt):
+        location = _failing_test_location(failure, project_dir)
+        if location is None:
+            return behavior
+        failing.append(location)
+    if not failing:
+        return behavior
+
+    def names(node: ast.AST) -> set[str]:
+        return {
+            child.id if isinstance(child, ast.Name) else child.attr
+            for child in ast.walk(node)
+            if isinstance(child, (ast.Name, ast.Attribute))
+        }
+
+    references: dict[str, set[str]] = {}
+    reached: set[str] = set()
+    skipped = {"venv", "node_modules"}
+    try:
+        for path in project_dir.rglob("*.py"):
+            relative = path.relative_to(project_dir)
+            if any(part[0] == "." or part in skipped for part in relative.parts):
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.alias) and node.asname:
+                    references.setdefault(node.asname, set()).add(node.name)
+            for node in tree.body:
+                used = names(node)
+                if any(
+                    file == relative.as_posix()
+                    and node.lineno <= line <= (node.end_lineno or node.lineno)
+                    for file, line in failing
+                ):
+                    reached |= used
+                defined = getattr(node, "name", None)
+                for name in {defined} if defined else used:
+                    references.setdefault(name, set()).update(used)
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return behavior
+    if not reached:
+        return behavior
+    pending = list(reached)
+    while pending:
+        for name in references.get(pending.pop(), set()) - reached:
+            reached.add(name)
+            pending.append(name)
+    return [
+        line
+        for line in behavior
+        if not (
+            called := set(re.findall(r"\b([A-Za-z_]\w*)\(", line)) & set(references)
+        )
+        or called & reached
+    ]
 
 
 def _debug_failure_context(envelope: DebugFeedbackEnvelope) -> str:
@@ -2027,6 +2624,7 @@ def parse_bounded_debug_repair_output_strict(
     ops_shape = source_edit_context or fix_type == "ops_fix" or "ops" in item
     allowed_keys = (
         {
+            "diagnosis",
             "title",
             "repair_type",
             "fix_type",
@@ -2035,12 +2633,29 @@ def parse_bounded_debug_repair_output_strict(
             "expected_files",
         }
         if ops_shape
-        else {"title", "command", "verification_command", "expected_files"}
+        else {
+            "diagnosis",
+            "title",
+            "command",
+            "verification_command",
+            "expected_files",
+        }
     )
     if set(item) - allowed_keys:
         return _debug_repair_normalization_rejected(parsed_data, "unsupported_schema")
     if "expected_files" in item and not isinstance(item["expected_files"], list):
         return _debug_repair_normalization_rejected(parsed_data, "unsupported_schema")
+    # P46C-02: required explanation.  Only its shape is checked; nothing below
+    # or downstream admits an operation because of what it says.
+    if "diagnosis" not in item:
+        return _debug_repair_normalization_rejected(parsed_data, "missing_diagnosis")
+    diagnosis = item["diagnosis"]
+    if (
+        not isinstance(diagnosis, str)
+        or not diagnosis.strip()
+        or len(diagnosis) > _BOUNDED_DEBUG_REPAIR_DIAGNOSIS_MAX_CHARS
+    ):
+        return _debug_repair_normalization_rejected(parsed_data, "invalid_diagnosis")
     if ops_shape:
         if fix_type != "ops_fix":
             return _debug_repair_normalization_rejected(
@@ -2059,6 +2674,11 @@ def parse_bounded_debug_repair_output_strict(
         source_edit_context=source_edit_context,
         authorized_generated_test_paths=authorized_generated_test_paths,
     )
+
+
+def _repair_explanation(item: Mapping[str, Any]) -> str:
+    text = item.get("diagnosis") or item.get("title") or "Apply bounded debug repair"
+    return str(text)[:_BOUNDED_DEBUG_REPAIR_DIAGNOSIS_MAX_CHARS]
 
 
 def normalize_bounded_debug_repair_payload_detailed(
@@ -2107,9 +2727,7 @@ def normalize_bounded_debug_repair_payload_detailed(
             payload={
                 "fix_type": "ops_fix",
                 "fix": "",
-                "analysis": str(item.get("title") or "Apply bounded debug repair")[
-                    :1200
-                ],
+                "analysis": _repair_explanation(item),
                 "confidence": "MEDIUM",
                 "verification": verification,
                 "expected_files": [
@@ -2168,7 +2786,7 @@ def normalize_bounded_debug_repair_payload_detailed(
         payload={
             "fix_type": "command_fix",
             "fix": command,
-            "analysis": str(item.get("title") or "Apply bounded debug repair")[:1200],
+            "analysis": _repair_explanation(item),
             "confidence": "MEDIUM",
             "verification": verification,
             "expected_files": [

@@ -298,6 +298,7 @@ def _copy_check_from_primary(prompt: str) -> dict:
         "output": json.dumps(
             [
                 {
+                    "diagnosis": "Scripted diagnosis.",
                     "repair_type": "ops_fix",
                     "ops": [
                         {

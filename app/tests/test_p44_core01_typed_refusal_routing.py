@@ -59,7 +59,7 @@ FAILED_PYTEST = "FAILED tests/test_demo.py::test_value - AssertionError: assert 
 def _ops_fix(verification: str, new: str = "VALUE = 1\n") -> dict:
     return {
         "output": (
-            '[{"repair_type": "ops_fix", "ops": [{"op": "replace_in_file", '
+            '[{"diagnosis": "Scripted.", "repair_type": "ops_fix", "ops": [{"op": "replace_in_file", '
             '"path": "src/demo.py", "old": "VALUE = 3\\n", "new": '
             + repr(new).replace("'", '"')
             + '}], "verification_command": "'

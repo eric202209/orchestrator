@@ -324,6 +324,7 @@ def test_strict_debug_repair_accepts_canonical_command_shape():
             [
                 {
                     "title": "Retry focused verification",
+                    "diagnosis": "Scripted diagnosis.",
                     "command": "python -m pytest -q app/tests/test_demo.py",
                     "verification_command": "python -m pytest -q app/tests/test_demo.py",
                 }
@@ -339,19 +340,19 @@ def test_strict_debug_repair_accepts_canonical_command_shape():
 def test_strict_debug_repair_rejects_empty_command_extra_prose_and_extra_schema():
     cases = (
         (
-            '[{"title":"Retry","command":"","verification_command":"python -m pytest -q"}]',
+            '[{"diagnosis":"Scripted.","title":"Retry","command":"","verification_command":"python -m pytest -q"}]',
             "missing_command",
         ),
         (
-            'Here is the fix: [{"title":"Retry","command":"python -m pytest -q","verification_command":"python -m pytest -q"}]',
+            'Here is the fix: [{"diagnosis":"Scripted.","title":"Retry","command":"python -m pytest -q","verification_command":"python -m pytest -q"}]',
             "json_parse_failed",
         ),
         (
-            '[{"title":"Retry","command":"python -m pytest -q","verification_command":"python -m pytest -q","reason":"extra"}]',
+            '[{"diagnosis":"Scripted.","title":"Retry","command":"python -m pytest -q","verification_command":"python -m pytest -q","reason":"extra"}]',
             "unsupported_schema",
         ),
         (
-            '[{"title":"Retry","command":"curl https://example.invalid","verification_command":"python -m pytest -q"}]',
+            '[{"diagnosis":"Scripted.","title":"Retry","command":"curl https://example.invalid","verification_command":"python -m pytest -q"}]',
             "non_runnable_command",
         ),
     )

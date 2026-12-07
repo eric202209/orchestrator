@@ -1529,6 +1529,7 @@ def test_phase7f_valid_bounded_repair_is_retried_and_succeeds(db_session, tmp_pa
                     [
                         {
                             "title": "Fix test command",
+                            "diagnosis": "Scripted diagnosis.",
                             "command": "python3 -m py_compile tests/test_demo.py",
                             "verification_command": "python3 -m py_compile tests/test_demo.py",
                         }
@@ -1655,6 +1656,7 @@ def test_bounded_execution_debug_repair_rejects_signature_change_before_apply(
     db_session, tmp_path, monkeypatch
 ):
     candidate = {
+        "diagnosis": "Scripted diagnosis.",
         "repair_type": "ops_fix",
         "ops": [
             {
@@ -1686,6 +1688,7 @@ def test_bounded_execution_debug_repair_rejects_duplicate_signature_before_apply
 ):
     content = "def format_summary(total: int, completed: int) -> str:\n    return ''\n\ndef format_summary(store):\n    return str(store)\n"
     candidate = {
+        "diagnosis": "Scripted diagnosis.",
         "repair_type": "ops_fix",
         "ops": [
             {"op": "write_file", "path": "src/pkg/formatting.py", "content": content}
@@ -1903,7 +1906,9 @@ def test_source_step_validation_prompt_includes_medium_test_contract(tmp_path):
     assert (
         "Do not use shell commands, heredocs, cat > file, sed, or python -c" in prompt
     )
-    assert '{"repair_type":"ops_fix","ops":[{"op":"write_file"' in prompt
+    assert (
+        '{"diagnosis":"...","repair_type":"ops_fix","ops":[{"op":"write_file"' in prompt
+    )
     assert '"content":"complete file content"' in prompt
     assert (
         "step object must include title, command, and verification_command"
@@ -2032,7 +2037,10 @@ def test_phase7f_non_source_prompt_does_not_force_ops_fix(tmp_path):
     assert "prefer write_file with complete grounded file content" not in prompt
     assert "Never infer replace_in_file.old signatures from tests" not in prompt
     assert "command_fix step object" in prompt
-    assert "step object must include title, command, and verification_command" in prompt
+    assert (
+        "step object must include diagnosis, title, command, and verification_command"
+        in prompt
+    )
     assert "command-driven" in prompt
 
 
@@ -2606,6 +2614,7 @@ def test_phase7f_ops_fix_stale_replace_correction_prevents_partial_mutation(
                 "output": json.dumps(
                     [
                         {
+                            "diagnosis": "Scripted diagnosis.",
                             "repair_type": "ops_fix",
                             "ops": [
                                 {
@@ -2724,6 +2733,7 @@ def test_phase7f_ops_fix_stale_replace_correction_accepts_write_file(
                 "output": json.dumps(
                     [
                         {
+                            "diagnosis": "Scripted diagnosis.",
                             "repair_type": "ops_fix",
                             "ops": [
                                 {
@@ -2814,6 +2824,7 @@ def test_phase7f_ops_fix_stale_replace_failed_correction_is_rejected(
                 "output": json.dumps(
                     [
                         {
+                            "diagnosis": "Scripted diagnosis.",
                             "repair_type": "ops_fix",
                             "ops": [
                                 {
@@ -2935,6 +2946,7 @@ def test_phase7g_diff_repair_prompt_is_used_when_capsule_available(
                 "output": json.dumps(
                     [
                         {
+                            "diagnosis": "Scripted diagnosis.",
                             "repair_type": "ops_fix",
                             "ops": [
                                 {
@@ -3226,6 +3238,7 @@ def test_phase7f_missing_command_fails_closed_without_second_repair_request(
                 "output": json.dumps(
                     [
                         {
+                            "diagnosis": "Scripted diagnosis.",
                             "title": "Retry verifier",
                             "verification_command": "python -m pytest -q",
                         }

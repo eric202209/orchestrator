@@ -69,6 +69,7 @@ def _ops_fix(old: str) -> dict:
         "output": json.dumps(
             [
                 {
+                    "diagnosis": "Scripted diagnosis.",
                     "repair_type": "ops_fix",
                     "ops": [
                         {

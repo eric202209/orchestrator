@@ -37,6 +37,7 @@ ADMITTED_REPAIR = json.dumps(
     [
         {
             "title": "Fix test command",
+            "diagnosis": "Scripted diagnosis.",
             "command": "python3 -m py_compile tests/test_demo.py",
             "verification_command": "python3 -m py_compile tests/test_demo.py",
         }

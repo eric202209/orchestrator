@@ -11,7 +11,12 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 from app.services.orchestration.diagnostics.debug_feedback import (
     DebugFeedbackEnvelope,
     build_debug_source_contract,
+    captured_failure_excerpt,
+    captured_failures_are_visible,
+    first_captured_failure,
     render_appended_test_contract,
+    render_diagnosis_contract,
+    render_failure_ownership,
 )
 from app.services.orchestration.diagnostics.evidence_capsule import (
     infer_missing_python_module_target,
@@ -176,7 +181,7 @@ def build_diff_capsule(
     return DiffCapsule(
         primary_file=primary_file,
         diff_text=capped_diff,
-        failure_line=failure_line,
+        failure_line=first_captured_failure(envelope)[:500] or failure_line,
         failure_class=envelope.failure_class,
         changed_file_count=len(changed_files),
         workspace_path=str(project_dir),
@@ -194,6 +199,8 @@ def build_bounded_diff_repair_prompt(
     authorized_generated_test_paths: Optional[Iterable[str]] = None,
     appended_tests: Optional[Mapping[str, Any]] = None,
     prior_source_paths: Optional[Iterable[str]] = None,
+    accepted_operations: Optional[Iterable[Mapping[str, Any]]] = None,
+    source_context_metadata: Optional[Mapping[str, Any]] = None,
 ) -> str:
     targets = [
         str(path).strip() for path in repair_target_paths or [] if str(path).strip()
@@ -257,27 +264,50 @@ def build_bounded_diff_repair_prompt(
         generated_test_rule = "6. Do not modify existing baseline tests, protected acceptance files, or any test path not listed in the authorized generated-test paths section.\n"
     if appended_tests:
         generated_test_rule = "6. Do not modify baseline tests, protected acceptance files, or any test text outside the test repair contracts above.\n"
+    diff_text = capsule.diff_text
+    failure_section = ""
+    captured = captured_failure_excerpt(envelope) if envelope is not None else ""
+    if captured:
+        # Every captured failure, not only the failure line above the diff.
+        failure_section = (
+            f"Captured failures:\n{captured}\n"
+            + render_failure_ownership(
+                envelope,
+                created_test_paths=created_tests,
+                appended_tests=appended_tests,
+                accepted_operations=accepted_operations,
+            )
+        )
+        if capsule.primary_file in generated_tests and captured_failures_are_visible(
+            envelope, source_context_metadata or {}
+        ):
+            diff_text = (
+                f"(omitted: {capsule.primary_file} was written by this attempt and "
+                "its failing tests are shown as current content below)"
+            )
     return (
-        "Return a bare JSON array of exactly one structured source repair object. "
-        "Do not return prose, markdown, comments, explanations, or fenced code.\n\n"
+        "Return a bare JSON array of exactly one structured repair object. "
+        "Do not return prose, markdown, comments, or fenced code outside the JSON.\n\n"
         f"Workspace scope: {workspace}\n"
         f"Failure class: {capsule.failure_class}\n"
         f"Primary file: {capsule.primary_file}\n"
         f"Failure line: {capsule.failure_line}\n\n"
         "Unified diff capsule:\n"
-        f"{capsule.diff_text}\n"
+        f"{diff_text}\n"
+        f"{failure_section}"
         f"{evidence_section}\n"
         f"{source_contract_section}"
-        "Repair target paths from the accepted plan's executed source operations "
+        "Repair target paths from the accepted plan's executed operations "
         "(each operation is still checked by Path Authority):\n"
         f"{target_section}\n"
         f"Complete current source files shown: {complete_section}\n"
         f"{source_context_section}"
         f"{generated_test_section}"
         f"{appended_test_section}"
+        f"{render_diagnosis_contract(test_repair=bool(generated_tests))}"
         "Rules:\n"
-        "1. The parser accepts one object with repair_type or fix_type set to ops_fix, "
-        "an ops array, and verification_command.\n"
+        "1. The parser accepts one object with diagnosis, then repair_type or fix_type "
+        "set to ops_fix, an ops array, and verification_command.\n"
         "2. Use only replace_in_file (exact old and new), write_file (complete content), "
         "or append_file (content) operations.\n"
         "3. Use only a repair target path listed above. The diff capsule and source "
@@ -289,7 +319,7 @@ def build_bounded_diff_repair_prompt(
         "mutation command.\n"
         "8. Use relative paths only; no absolute paths, `..`, or `~`.\n"
         "9. Do not include full stdout/stderr, planning context, or session history.\n"
-        '10. Output this shape: [{"title":"...","repair_type":"ops_fix",'
+        '10. Output this shape: [{"diagnosis":"...","repair_type":"ops_fix",'
         '"ops":[{"op":"replace_in_file","path":"...","old":"exact current text",'
         '"new":"replacement"}],"verification_command":"..."}].\n'
     )

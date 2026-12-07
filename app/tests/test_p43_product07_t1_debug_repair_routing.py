@@ -36,6 +36,7 @@ DIFF_FIX = {
     "output": json.dumps(
         [
             {
+                "diagnosis": "Scripted diagnosis.",
                 "repair_type": "ops_fix",
                 "ops": [
                     {
