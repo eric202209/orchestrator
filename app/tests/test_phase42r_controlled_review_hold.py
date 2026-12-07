@@ -32,6 +32,10 @@ def _seed_held_candidate(db_session, tmp_path, monkeypatch):
         template_id="dependency-config-change",
         existing_mutable_paths=("README.md",),
     )
+    # The APA classifies README.md as an existing mutable target. Keep the
+    # disposable canonical baseline consistent with the runtime baseline so
+    # promotion tests exercise review release rather than stale-target refusal.
+    (project_root / "README.md").write_text("before\n", encoding="utf-8")
     ctx.project.user_id = 1
     change_set = TaskService(db_session).get_task_execution_change_set(
         task_execution_id=ctx.task_execution_id
@@ -63,7 +67,7 @@ def test_p42_v17r_operator_acceptance_publishes_held_candidate_once(
     result, ctx, project_root = _seed_held_candidate(db_session, tmp_path, monkeypatch)
 
     assert result["status"] == "completed"
-    assert not (project_root / "README.md").exists()
+    assert (project_root / "README.md").read_text(encoding="utf-8") == "before\n"
 
     accepted = authenticated_client.post(
         f"/api/v1/tasks/{ctx.task_id}/change-set/accept",
@@ -94,7 +98,7 @@ def test_p42_v17r_rejection_restores_without_publication(
     result, ctx, project_root = _seed_held_candidate(db_session, tmp_path, monkeypatch)
 
     assert result["status"] == "completed"
-    assert not (project_root / "README.md").exists()
+    assert (project_root / "README.md").read_text(encoding="utf-8") == "before\n"
 
     rejected = authenticated_client.post(
         f"/api/v1/tasks/{ctx.task_id}/change-set/reject",
