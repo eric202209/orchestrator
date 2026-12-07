@@ -17,6 +17,7 @@ owning TaskExecution to have completed.  No provider is called.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from contextlib import nullcontext
 from pathlib import Path
@@ -169,7 +170,7 @@ def _run_worker(
                     path=declare(TARGET),
                     grant_class=GrantClass.EXISTING_MUTABLE,
                     provenance=GrantProvenance.ACCEPTED_PLAN,
-                    baseline_content_hash="0" * 64,
+                    baseline_content_hash=hashlib.sha256(BEFORE.encode()).hexdigest(),
                 )
             ],
         )

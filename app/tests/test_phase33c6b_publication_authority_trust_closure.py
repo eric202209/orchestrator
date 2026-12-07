@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -52,7 +53,12 @@ def _plan(path: str) -> list[dict]:
     ]
 
 
-def _authority(plan: list[dict], workspace: Path, grants: list[tuple[str, GrantClass]]):
+def _authority(
+    plan: list[dict],
+    workspace: Path,
+    grants: list[tuple[str, GrantClass]],
+    baseline_hashes: dict[str, str] | None = None,
+):
     return AcceptedPathAuthority.create(
         accepted_plan_identity=accepted_plan_identity(plan),
         workspace_identity=str(workspace.resolve()),
@@ -63,7 +69,9 @@ def _authority(plan: list[dict], workspace: Path, grants: list[tuple[str, GrantC
                 grant_class=grant_class,
                 provenance=GrantProvenance.ACCEPTED_PLAN,
                 baseline_content_hash=(
-                    _HASH if grant_class is not GrantClass.CREATION_AUTHORIZED else None
+                    None
+                    if grant_class is GrantClass.CREATION_AUTHORIZED
+                    else (baseline_hashes or {}).get(path, _HASH)
                 ),
             )
             for path, grant_class in grants
@@ -80,6 +88,7 @@ def _seed_publication(
     change_set: dict,
     persist_authority: bool = True,
     validated_identity: str | None = None,
+    baseline_hashes: dict[str, str] | None = None,
 ):
     project_root = tmp_path / "project"
     project_root.mkdir(parents=True)
@@ -113,7 +122,12 @@ def _seed_publication(
     db_session.add(execution)
     db_session.commit()
 
-    authority = _authority(plan, tmp_path / "runtime", grants)
+    authority = _authority(
+        plan,
+        tmp_path / "runtime",
+        grants,
+        baseline_hashes=baseline_hashes,
+    )
     if persist_authority:
         db_session.add(
             TaskCheckpoint(
@@ -188,6 +202,7 @@ def test_valid_modified_file_requires_existing_mutable_and_publishes(
             "modified_files": ["app/real.py"],
             "deleted_files": [],
         },
+        baseline_hashes={"app/real.py": hashlib.sha256(b"baseline\n").hexdigest()},
     )
     (Path(project.workspace_path) / "app").mkdir()
     (Path(project.workspace_path) / "app" / "real.py").write_text("baseline\n")
@@ -219,6 +234,105 @@ def test_valid_creation_requires_creation_authorized(db_session, tmp_path):
 
     assert result["files_copied"] == 1
     assert (Path(project.workspace_path) / "app" / "new.py").exists()
+
+
+def test_creation_does_not_overwrite_unexpected_existing_target(db_session, tmp_path):
+    path = "app/new.py"
+    plan = _plan(path)
+    project, task, _, _, change_set, _ = _seed_publication(
+        db_session,
+        tmp_path,
+        plan=plan,
+        grants=[(path, GrantClass.CREATION_AUTHORIZED)],
+        change_set={"added_files": [path], "modified_files": [], "deleted_files": []},
+    )
+    target = Path(project.workspace_path) / path
+    target.parent.mkdir(parents=True)
+    target.write_text("independent\n", encoding="utf-8")
+
+    with pytest.raises(PathAuthorityError, match="publication_baseline_conflict"):
+        _promote(db_session, project, task, change_set)
+    assert target.read_text(encoding="utf-8") == "independent\n"
+
+
+def test_modified_target_conflict_preflight_is_multi_file_atomic(db_session, tmp_path):
+    paths = ["app/one.py", "app/two.py"]
+    plan = _plan(paths[0])
+    project, task, _, _, change_set, _ = _seed_publication(
+        db_session,
+        tmp_path,
+        plan=plan,
+        grants=[(path, GrantClass.EXISTING_MUTABLE) for path in paths],
+        change_set={"added_files": [], "modified_files": paths, "deleted_files": []},
+        baseline_hashes={
+            path: hashlib.sha256(b"baseline\n").hexdigest() for path in paths
+        },
+    )
+    root = Path(project.workspace_path)
+    for path in paths:
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("baseline\n", encoding="utf-8")
+    (root / paths[1]).write_text("independent\n", encoding="utf-8")
+
+    with pytest.raises(PathAuthorityError, match="publication_baseline_conflict"):
+        _promote(db_session, project, task, change_set)
+    assert (root / paths[0]).read_text(encoding="utf-8") == "baseline\n"
+    assert (root / paths[1]).read_text(encoding="utf-8") == "independent\n"
+
+
+def test_deleted_target_conflict_is_refused_without_deletion(db_session, tmp_path):
+    path = "app/remove.py"
+    plan = _plan(path)
+    project, task, _, _, change_set, _ = _seed_publication(
+        db_session,
+        tmp_path,
+        plan=plan,
+        grants=[(path, GrantClass.DELETION_AUTHORIZED)],
+        change_set={"added_files": [], "modified_files": [], "deleted_files": [path]},
+        baseline_hashes={path: hashlib.sha256(b"baseline\n").hexdigest()},
+    )
+    target = Path(project.workspace_path) / path
+    target.parent.mkdir(parents=True)
+    target.write_text("independent\n", encoding="utf-8")
+
+    with pytest.raises(PathAuthorityError, match="publication_baseline_conflict"):
+        _promote(db_session, project, task, change_set)
+    assert target.read_text(encoding="utf-8") == "independent\n"
+
+
+def test_missing_existing_baseline_hash_fails_closed_before_copy(db_session, tmp_path):
+    path = "app/real.py"
+    plan = _plan(path)
+    project, task, _, _, change_set, _ = _seed_publication(
+        db_session,
+        tmp_path,
+        plan=plan,
+        grants=[(path, GrantClass.EXISTING_MUTABLE)],
+        change_set={"added_files": [], "modified_files": [path], "deleted_files": []},
+        baseline_hashes={path: hashlib.sha256(b"baseline\n").hexdigest()},
+    )
+    target = Path(project.workspace_path) / path
+    target.parent.mkdir(parents=True)
+    target.write_text("baseline\n", encoding="utf-8")
+    checkpoint = (
+        db_session.query(TaskCheckpoint)
+        .filter(
+            TaskCheckpoint.task_id == task.id,
+            TaskCheckpoint.checkpoint_type == "validation_plan",
+        )
+        .one()
+    )
+    payload = json.loads(checkpoint.state_snapshot)
+    payload["details"]["accepted_path_authority"]["grants"][0][
+        "baseline_content_hash"
+    ] = None
+    checkpoint.state_snapshot = json.dumps(payload)
+    db_session.commit()
+
+    with pytest.raises(PathAuthorityError, match="grant_baseline_hash_required"):
+        _promote(db_session, project, task, change_set)
+    assert target.read_text(encoding="utf-8") == "baseline\n"
 
 
 @pytest.mark.parametrize(

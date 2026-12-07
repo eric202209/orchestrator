@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import json
 import re
 import shutil
@@ -29,7 +30,9 @@ from app.services.orchestration.validation.candidate_checks import (
     candidate_delta_identity,
 )
 from app.services.orchestration.validation.path_authority import (
+    GrantClass,
     PathAuthorityError,
+    declare,
     publication_scope_violations,
 )
 from app.services.workspace.canonical_mutation_service import CanonicalMutationService
@@ -65,6 +68,14 @@ class BaselinePromotionService:
 
     def get_project_root(self, project: Project) -> Path:
         return resolve_project_root(project, self.db)
+
+    @staticmethod
+    def _file_digest(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
 
     def get_project_tasks(self, project_id: int) -> list[Task]:
         return (
@@ -284,6 +295,119 @@ class BaselinePromotionService:
             if current.is_symlink():
                 return False
         return True
+
+    def _preflight_target_baselines(
+        self,
+        *,
+        baseline_dir: Path,
+        change_set: dict[str, Any],
+        publication_authority: dict[str, Any] | None,
+    ) -> None:
+        """Refuse publication when a target drifted from its accepted baseline.
+
+        The accepted Path Authority already carries the source-grounding
+        content hash for existing files.  Reuse that evidence at the canonical
+        publication boundary instead of introducing another baseline identity.
+        This is a complete preflight: no copy or deletion is attempted until
+        every declared destination is compatible.
+        """
+
+        if publication_authority is None:
+            # The db-free service seam is retained for historical copy-mechanics
+            # tests. Production publication always resolves an authority above.
+            return
+        authority = publication_authority.get("_authority")
+        if authority is None:
+            raise PathAuthorityError(
+                "publication_baseline_evidence_missing",
+                "publication has no accepted Path Authority baseline evidence",
+            )
+
+        operations = (
+            (
+                "added",
+                GrantClass.CREATION_AUTHORIZED,
+                change_set.get("added_files") or [],
+            ),
+            (
+                "modified",
+                GrantClass.EXISTING_MUTABLE,
+                change_set.get("modified_files") or [],
+            ),
+            (
+                "deleted",
+                GrantClass.DELETION_AUTHORIZED,
+                change_set.get("deleted_files") or [],
+            ),
+        )
+        for operation, required_class, raw_paths in operations:
+            for raw_path in raw_paths:
+                relative = self._safe_change_set_relative_path(str(raw_path))
+                if relative is None:
+                    continue
+                declared = declare(relative.as_posix())
+                grant = authority.grant_for(declared)
+                if grant is None or grant.grant_class is not required_class:
+                    # The scope preflight owns the ordinary authorization
+                    # refusal. Keep this guard fail-closed if that contract is
+                    # ever changed independently.
+                    raise PathAuthorityError(
+                        "publication_baseline_evidence_missing",
+                        f"no applicable baseline grant for {operation}:{relative.as_posix()}",
+                    )
+
+                destination = baseline_dir / relative
+                if operation == "added":
+                    if destination.exists() or destination.is_symlink():
+                        raise PathAuthorityError(
+                            "publication_baseline_conflict",
+                            json.dumps(
+                                {
+                                    "operation": operation,
+                                    "path": relative.as_posix(),
+                                    "reason": "unexpected_existing_target",
+                                },
+                                sort_keys=True,
+                            ),
+                        )
+                    continue
+
+                expected_hash = grant.baseline_content_hash
+                if not expected_hash:
+                    raise PathAuthorityError(
+                        "publication_baseline_evidence_missing",
+                        f"{operation}:{relative.as_posix()} has no baseline content hash",
+                    )
+                if not destination.is_file():
+                    actual = "missing" if not destination.exists() else "non_file"
+                    raise PathAuthorityError(
+                        "publication_baseline_conflict",
+                        json.dumps(
+                            {
+                                "operation": operation,
+                                "path": relative.as_posix(),
+                                "reason": "target_state_changed",
+                                "expected": expected_hash,
+                                "actual": actual,
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+                actual_hash = self._file_digest(destination)
+                if actual_hash != expected_hash:
+                    raise PathAuthorityError(
+                        "publication_baseline_conflict",
+                        json.dumps(
+                            {
+                                "operation": operation,
+                                "path": relative.as_posix(),
+                                "reason": "target_content_changed",
+                                "expected": expected_hash,
+                                "actual": actual_hash,
+                            },
+                            sort_keys=True,
+                        ),
+                    )
 
     def _load_publication_authority(
         self,
@@ -615,6 +739,11 @@ class BaselinePromotionService:
                     "publication_destination_symlink",
                     f"unsafe destination contains a symlink: {relative.as_posix()}",
                 )
+        self._preflight_target_baselines(
+            baseline_dir=baseline_dir,
+            change_set=change_set,
+            publication_authority=publication_authority,
+        )
         baseline_dir.mkdir(parents=True, exist_ok=True)
 
         files_copied = 0

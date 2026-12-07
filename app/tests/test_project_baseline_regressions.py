@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import threading
@@ -82,6 +83,16 @@ def _seed_publication_evidence(
         **{path: GrantClass.EXISTING_MUTABLE for path in modified},
         **{path: GrantClass.DELETION_AUTHORIZED for path in deleted},
     }
+
+    def baseline_hash(path: str) -> str:
+        target = Path(project.workspace_path) / path
+        if target.is_file():
+            return hashlib.sha256(target.read_bytes()).hexdigest()
+        # Keep legacy fixtures that model a missing target deterministic. The
+        # production authority loader still requires real hashes for existing
+        # mutable and deletion grants.
+        return "0" * 64
+
     authority = AcceptedPathAuthority.create(
         accepted_plan_identity=accepted_plan_identity(plan),
         # Capture and Execution use the same attempt workspace.
@@ -93,7 +104,9 @@ def _seed_publication_evidence(
                 grant_class=grant_class,
                 provenance=GrantProvenance.ACCEPTED_PLAN,
                 baseline_content_hash=(
-                    None if grant_class is GrantClass.CREATION_AUTHORIZED else "0" * 64
+                    None
+                    if grant_class is GrantClass.CREATION_AUTHORIZED
+                    else baseline_hash(path)
                 ),
             )
             for path, grant_class in grant_classes.items()
@@ -788,6 +801,9 @@ def test_runtime_change_set_accept_promotes_from_durable_artifact(
     _seed_publication_evidence(db_session, project, task, execution, change_set)
     shutil.rmtree(runtime_root)
 
+    # An unrelated project edit is outside the candidate publication scope.
+    (project_root / "unrelated.txt").write_text("keep me\n", encoding="utf-8")
+
     response = authenticated_client.post(
         f"/api/v1/tasks/{task.id}/accept",
         json={"note": "accepted runtime", "task_execution_id": execution.id},
@@ -800,12 +816,99 @@ def test_runtime_change_set_accept_promotes_from_durable_artifact(
         "after runtime\n"
     )
     assert (project_root / "new.txt").read_text(encoding="utf-8") == "new runtime\n"
+    assert (project_root / "unrelated.txt").read_text(encoding="utf-8") == "keep me\n"
     read_back = task_service.get_task_execution_change_set(
         task_execution_id=execution.id
     )
     assert read_back["disposition"] == "promoted"
     assert read_back["disposition_metadata"]["files_copied"] == 2
     assert body["promotion_note"] == "accepted runtime"
+
+
+def test_change_set_accept_refuses_intervening_canonical_target_change(
+    authenticated_client,
+    db_session,
+    tmp_path: Path,
+):
+    """A reviewed candidate must not overwrite a target changed after capture."""
+    project_root = tmp_path / "stale-target-project"
+    runtime_root = tmp_path / "stale-target-runtime"
+    project_root.mkdir(parents=True)
+    runtime_root.mkdir(parents=True)
+    (project_root / "README.md").write_text("before\n", encoding="utf-8")
+    (runtime_root / "README.md").write_text("before\n", encoding="utf-8")
+
+    project = Project(name="stale-target", workspace_path=str(project_root))
+    task = Task(
+        project_id=1,
+        title="Stale target",
+        description="Refuse stale canonical target",
+        status=TaskStatus.DONE,
+        workspace_status="ready",
+        task_subfolder=None,
+    )
+    session = SessionModel(project_id=1, name="stale-target-session")
+    db_session.add(project)
+    db_session.flush()
+    task.project_id = project.id
+    session.project_id = project.id
+    db_session.add_all([task, session])
+    db_session.commit()
+    db_session.refresh(project)
+    db_session.refresh(task)
+    db_session.refresh(session)
+
+    execution = TaskExecution(
+        session_id=session.id,
+        task_id=task.id,
+        attempt_number=1,
+        status=TaskStatus.DONE,
+    )
+    db_session.add(execution)
+    db_session.commit()
+    db_session.refresh(execution)
+
+    task_service = TaskService(db_session)
+    snapshot_key = workspace_snapshot_key(task.id, execution.id)
+    task_service.create_workspace_snapshot(
+        project,
+        runtime_root,
+        snapshot_key=snapshot_key,
+        snapshot_root=runtime_root,
+        preserve_project_root_rules=True,
+    )
+    (runtime_root / "README.md").write_text("candidate\n", encoding="utf-8")
+    change_set = task_service.persist_task_execution_change_set(
+        project,
+        task,
+        session_id=session.id,
+        task_execution_id=execution.id,
+        snapshot_key=snapshot_key,
+        target_dir=runtime_root,
+        status=TaskStatus.DONE.value,
+    )
+    _seed_publication_evidence(db_session, project, task, execution, change_set)
+    artifact_path = Path(change_set["artifact_path"])
+
+    # Independent user work after the candidate's applicable baseline was
+    # established must remain intact.
+    (project_root / "README.md").write_text("independent\n", encoding="utf-8")
+
+    response = authenticated_client.post(
+        f"/api/v1/tasks/{task.id}/change-set/accept",
+        json={"task_execution_id": execution.id, "note": "stale target"},
+    )
+
+    assert response.status_code == 409
+    assert (project_root / "README.md").read_text(encoding="utf-8") == ("independent\n")
+    db_session.refresh(task)
+    assert task.workspace_status == "ready"
+    read_back = task_service.get_task_execution_change_set(
+        task_execution_id=execution.id
+    )
+    assert read_back["disposition"] == "captured"
+    assert artifact_path.exists()
+    assert Path(change_set["snapshot_path"]).exists()
 
 
 def test_reject_task_execution_change_set_archives_candidate_and_restores_snapshot(
