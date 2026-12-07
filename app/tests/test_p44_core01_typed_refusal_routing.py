@@ -530,12 +530,19 @@ def test_route_refusal_exception_is_terminal_without_reflection():
 
 
 # --- Part E: a repair cannot introduce a verification the route refuses ---------------
+# P46C-05A: an ops repair reruns the accepted verification; the answer's is not read.
 
 
-def test_c2_repair_with_refused_verification_is_rejected_before_mutation(
+def test_c2_repair_with_refused_verification_reruns_the_accepted_one(
     db_session, tmp_path, monkeypatch, c2_env
 ):
-    gateway = _gateway(monkeypatch, [_result("EXECUTION_FAILED", 1, FAILED_PYTEST)])
+    gateway = _gateway(
+        monkeypatch,
+        [
+            _result("EXECUTION_FAILED", 1, FAILED_PYTEST),
+            _result("SUCCESS", 0, "1 passed"),
+        ],
+    )
     ctx, _, runtime, debug_runtime, _, project_dir = _loop(
         db_session,
         tmp_path,
@@ -550,9 +557,10 @@ def test_c2_repair_with_refused_verification_is_rejected_before_mutation(
 
     assert len(debug_runtime.prompts) == 1
     assert runtime.prompts == []
-    assert result["status"] == "failed", result
-    assert "# repaired" not in (project_dir / "src" / "demo.py").read_text()
-    assert len(gateway.calls) == 1
+    assert result["status"] == "completed", result
+    assert "# repaired" in (project_dir / "src" / "demo.py").read_text()
+    assert len(gateway.calls) == 2
+    assert gateway.calls[0] == gateway.calls[1]
 
 
 # --- Negative controls: executed failures keep their repair route ---------------------

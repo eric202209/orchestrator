@@ -69,6 +69,40 @@ def _is_weak_completion_verifier_failure(envelope: Any) -> bool:
     )
 
 
+def accepted_step_verification(
+    accepted_step: Any, envelope: Any, *, is_verification: Callable[[str], bool]
+) -> Optional[str]:
+    """The check a source or test repair of this accepted step reruns.
+
+    P46C-05A: the accepted step owns its verification, so the model does not
+    regenerate it.  The value is only read from the step; admission, route and
+    executor checks still decide whether it may run.
+
+    ``""``: the step declares no command at all and is judged by its expected
+    files and later steps.  ``None``: there is nothing to reuse, because the
+    failed verifier is itself the defect or the step's only evidence is a
+    command that is not a verification.  The answer must then supply one.
+    """
+
+    if not isinstance(accepted_step, dict) or _is_weak_completion_verifier_failure(
+        envelope
+    ):
+        return None
+    verification = str(accepted_step.get("verification") or "").strip()
+    if verification:
+        return verification
+    commands = [
+        str(command).strip()
+        for command in accepted_step.get("commands") or []
+        if str(command or "").strip()
+    ]
+    if not commands:
+        return "" if accepted_step.get("ops") else None
+    if len(commands) == 1 and is_verification(commands[0]):
+        return commands[0]
+    return None
+
+
 def _command_fix_materially_targets_source_or_tests(command: str) -> bool:
     lowered = str(command or "").strip().lower().replace("\\", "/")
     if not any(marker in lowered for marker in ("src/", "tests/", "test/")):
@@ -685,7 +719,12 @@ def _build_bounded_debug_repair_stale_replace_correction_prompt(
     *,
     debug_data: dict[str, Any],
     stale_issues: list[dict[str, Any]],
+    step_owns_verification: bool = False,
 ) -> str:
+    example_verification = ',"verification_command":"python3 -m pytest -q"'
+    if step_owns_verification:
+        example_verification = ""
+        debug_data = {k: v for k, v in debug_data.items() if k != "verification"}
     return (
         "Return only a bare JSON array containing one source repair object. "
         "No markdown. No prose.\n"
@@ -696,7 +735,8 @@ def _build_bounded_debug_repair_stale_replace_correction_prompt(
         "2. write_file with complete grounded file content preserving imports and public signatures.\n"
         "Do not infer old signatures from tests. Do not use shell commands, cat, sed, heredocs, or python -c to mutate files.\n"
         "Schema example:\n"
-        '[{"repair_type":"ops_fix","ops":[{"op":"replace_in_file","path":"src/...","old":"exact current text","new":"replacement"}],"verification_command":"python3 -m pytest -q"}]\n\n'
+        '[{"repair_type":"ops_fix","ops":[{"op":"replace_in_file","path":"src/...","old":"exact current text","new":"replacement"}]'
+        f"{example_verification}}}]\n\n"
         "Prior normalized repair object:\n"
         f"{json.dumps(debug_data, indent=2, sort_keys=True)}\n\n"
         "Failed replace_in_file targets with exact current file excerpts:\n"

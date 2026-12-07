@@ -82,8 +82,8 @@ def _legacy_command_fix(command: str) -> dict:
 
 @pytest.mark.parametrize(
     "response",
-    [_legacy_ops_fix(PY_COMPILE), _legacy_command_fix("cat src/demo.py")],
-    ids=["refused_verification", "refused_inspection_command"],
+    [_legacy_command_fix("cat src/demo.py"), _legacy_command_fix(PY_COMPILE)],
+    ids=["refused_inspection_command", "refused_verification_command"],
 )
 def test_c2_legacy_repair_with_route_refused_action_is_rejected_before_mutation(
     db_session, tmp_path, monkeypatch, c2_env, response  # noqa: F811
@@ -113,11 +113,13 @@ def test_c2_legacy_repair_with_route_refused_action_is_rejected_before_mutation(
     )
 
 
-def test_c2_legacy_repair_with_admitted_verification_still_retries(
-    db_session, tmp_path, monkeypatch, c2_env  # noqa: F811
+# P46C-05A: an ops repair keeps the accepted verification whatever it answers.
+@pytest.mark.parametrize("answered", [PYTEST, PY_COMPILE])
+def test_c2_legacy_ops_repair_retries_with_the_accepted_verification(
+    db_session, tmp_path, monkeypatch, c2_env, answered  # noqa: F811
 ):
     _gateway(monkeypatch, [])
-    _legacy_responses(monkeypatch, [_legacy_ops_fix(PYTEST)])
+    _legacy_responses(monkeypatch, [_legacy_ops_fix(answered)])
     ctx, _, runtime, debug_runtime, _, project_dir = _loop(
         db_session,
         tmp_path,
@@ -135,6 +137,7 @@ def test_c2_legacy_repair_with_admitted_verification_still_retries(
     # non-actionable-fix terminal ends it).
     assert "# repaired" in (project_dir / "src" / "demo.py").read_text()
     assert len(runtime.prompts) == 2
+    assert ctx.orchestration_state.plan[0]["verification"] == PYTEST
     assert result["status"] == "failed"
     assert "debug_repair_command_not_authorized" not in str(
         ctx.orchestration_state.abort_reason

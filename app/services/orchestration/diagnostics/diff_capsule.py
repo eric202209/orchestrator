@@ -17,6 +17,7 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     render_appended_test_contract,
     render_diagnosis_contract,
     render_failure_ownership,
+    render_repair_verification_rule,
 )
 from app.services.orchestration.diagnostics.evidence_capsule import (
     infer_missing_python_module_target,
@@ -201,6 +202,7 @@ def build_bounded_diff_repair_prompt(
     prior_source_paths: Optional[Iterable[str]] = None,
     accepted_operations: Optional[Iterable[Mapping[str, Any]]] = None,
     source_context_metadata: Optional[Mapping[str, Any]] = None,
+    step_owns_verification: bool = False,
 ) -> str:
     targets = [
         str(path).strip() for path in repair_target_paths or [] if str(path).strip()
@@ -264,6 +266,10 @@ def build_bounded_diff_repair_prompt(
         generated_test_rule = "6. Do not modify existing baseline tests, protected acceptance files, or any test path not listed in the authorized generated-test paths section.\n"
     if appended_tests:
         generated_test_rule = "6. Do not modify baseline tests, protected acceptance files, or any test text outside the test repair contracts above.\n"
+    ops_fields = "an ops array, and verification_command"
+    example_verification = ',"verification_command":"..."'
+    if step_owns_verification:
+        ops_fields, example_verification = "and an ops array", ""
     diff_text = capsule.diff_text
     failure_section = ""
     captured = captured_failure_excerpt(envelope) if envelope is not None else ""
@@ -307,7 +313,7 @@ def build_bounded_diff_repair_prompt(
         f"{render_diagnosis_contract(test_repair=bool(generated_tests))}"
         "Rules:\n"
         "1. The parser accepts one object with diagnosis, then repair_type or fix_type "
-        "set to ops_fix, an ops array, and verification_command.\n"
+        f"set to ops_fix, {ops_fields}.\n"
         "2. Use only replace_in_file (exact old and new), write_file (complete content), "
         "or append_file (content) operations.\n"
         "3. Use only a repair target path listed above. The diff capsule and source "
@@ -315,11 +321,10 @@ def build_bounded_diff_repair_prompt(
         "4. For replace_in_file, copy old exactly from the visible current source context.\n"
         "5. Use write_file only for paths listed as complete current source files above.\n"
         f"{generated_test_rule}"
-        "7. verification_command must be a runnable verification shell string, not a "
-        "mutation command.\n"
+        f"7. {render_repair_verification_rule(step_owns_verification)}\n"
         "8. Use relative paths only; no absolute paths, `..`, or `~`.\n"
         "9. Do not include full stdout/stderr, planning context, or session history.\n"
         '10. Output this shape: [{"diagnosis":"...","repair_type":"ops_fix",'
         '"ops":[{"op":"replace_in_file","path":"...","old":"exact current text",'
-        '"new":"replacement"}],"verification_command":"..."}].\n'
+        f'"new":"replacement"}}]{example_verification}}}].\n'
     )

@@ -81,7 +81,8 @@ BOUNDED_DEBUG_REPAIR_SUPPORTED_SHAPES = (
     "object: fix_type in {code_fix, command_fix, ops_fix, revise_plan} "
     "with expected_files, verification, or ops",
     "list: exactly one object with command and verification_command, or "
-    "one source ops_fix object with verification_command",
+    "one source ops_fix object (verification_command only when the accepted "
+    "step has no check of its own)",
 )
 
 _CANNOT_IMPORT_FROM_FILE_RE = re.compile(
@@ -577,6 +578,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
     appended_tests: Optional[Mapping[str, AttemptAppendedTest]] = None,
     task_description: Optional[str] = None,
     accepted_operations: Optional[Iterable[Mapping[str, Any]]] = None,
+    step_owns_verification: bool = False,
 ) -> DebugRepairPromptBuildResult:
     """Render the bounded debug repair prompt with source/API metadata.
 
@@ -585,9 +587,16 @@ def build_bounded_debug_repair_prompt_with_metadata(
     ``accepted_operations`` only locate changed regions of truncated files.
     ``appended_tests`` are the authorized test paths where only the text this
     attempt appended may be repaired.
+    ``step_owns_verification``: a source or test repair reruns the accepted
+    step's own checks, so the answer carries no verification command.
     """
 
     workspace = "current Runtime Workspace"
+    example_verification = (
+        ""
+        if step_owns_verification
+        else ',"verification_command":"python3 -m pytest -q"'
+    )
     zero_test_collect_only = _is_zero_test_collect_only_failure(envelope)
     excerpts = {
         "stdout_excerpt": _model_visible_workspace_relative_paths(
@@ -699,10 +708,14 @@ def build_bounded_debug_repair_prompt_with_metadata(
             "- Do not use heredoc rewrites.\n"
             + (
                 "- Minimal valid repair example:\n"
-                '  {"diagnosis":"...","repair_type":"ops_fix","ops":[{"op":"replace_in_file","path":"...","old":"exact current text","new":"replacement"}],"verification_command":"python3 -m pytest -q"}\n'
+                '  {"diagnosis":"...","repair_type":"ops_fix","ops":[{"op":"replace_in_file","path":"...","old":"exact current text","new":"replacement"}]'
+                + example_verification
+                + "}\n"
                 if test_repair
                 else "- Minimal valid source repair example:\n"
-                '  {"diagnosis":"...","repair_type":"ops_fix","ops":[{"op":"write_file","path":"src/...","content":"complete file content"}],"verification_command":"python3 -m pytest -q"}\n'
+                '  {"diagnosis":"...","repair_type":"ops_fix","ops":[{"op":"write_file","path":"src/...","content":"complete file content"}]'
+                + example_verification
+                + "}\n"
             )
         )
     if source_contract:
@@ -722,13 +735,18 @@ def build_bounded_debug_repair_prompt_with_metadata(
                 "prefer creating that module file instead of editing only a package "
                 "__init__.py.\n"
             )
+        ops_fields = (
+            "and an ops array"
+            if step_owns_verification
+            else "an ops array, and verification_command"
+        )
         rules_section = (
             "Rules:\n"
             "1. Output exactly one JSON array containing one repair object.\n"
-            "2. The repair object must include diagnosis, then repair_type or fix_type set to ops_fix, an ops array, and verification_command.\n"
+            f"2. The repair object must include diagnosis, then repair_type or fix_type set to ops_fix, {ops_fields}.\n"
             "3. ops must contain structured replace_in_file, write_file, or append_file operations.\n"
             "4. write_file/append_file use content; replace_in_file uses old and new.\n"
-            "5. verification_command must be a runnable verification shell string, not a mutation command.\n"
+            f"5. {render_repair_verification_rule(step_owns_verification)}\n"
             "6. Keep the fix atomic; do not rewrite unrelated files.\n"
             "7. Use relative paths only; no absolute paths, `..`, or `~`.\n"
             f"8. Commands execute from the workspace root ({workspace}). Do not cd into the workspace root or any path containing vault/projects; you are already there.\n"
@@ -821,6 +839,20 @@ def render_appended_test_contract(
         "- A wrong input or a wrong expectation inside the appended tests may be "
         "corrected. Do not add, remove, or rename tests, assertions, or other "
         "top-level statements, and do not weaken what a test requires.\n"
+    )
+
+
+def render_repair_verification_rule(step_owns_verification: bool) -> str:
+    """Who supplies the check that runs after a source or test repair."""
+
+    if step_owns_verification:
+        return (
+            "The accepted step's own checks are rerun after the repair; do not "
+            "include a verification command."
+        )
+    return (
+        "verification_command must be a runnable verification shell string, not a "
+        "mutation command."
     )
 
 
@@ -2605,6 +2637,7 @@ def parse_bounded_debug_repair_output_strict(
     envelope: Optional[DebugFeedbackEnvelope] = None,
     source_edit_context: bool = False,
     authorized_generated_test_paths: Optional[Iterable[str]] = None,
+    accepted_verification: Optional[str] = None,
 ) -> DebugRepairNormalizationResult:
     """Parse exactly one canonical bounded repair JSON array, once."""
 
@@ -2673,6 +2706,7 @@ def parse_bounded_debug_repair_output_strict(
         envelope=envelope,
         source_edit_context=source_edit_context,
         authorized_generated_test_paths=authorized_generated_test_paths,
+        accepted_verification=accepted_verification,
     )
 
 
@@ -2687,8 +2721,14 @@ def normalize_bounded_debug_repair_payload_detailed(
     envelope: Optional[DebugFeedbackEnvelope] = None,
     source_edit_context: bool = False,
     authorized_generated_test_paths: Optional[Iterable[str]] = None,
+    accepted_verification: Optional[str] = None,
 ) -> DebugRepairNormalizationResult:
-    """Convert Phase 7F repair output while preserving invalid-branch details."""
+    """Convert Phase 7F repair output while preserving invalid-branch details.
+
+    P46C-05A: with ``accepted_verification`` (see ``accepted_step_verification``)
+    an ops repair carries that value and the answer's ``verification_command``
+    is never read.  With ``None`` the answer must supply it, as before.
+    """
 
     if isinstance(parsed_data, dict):
         return _debug_repair_normalization_rejected(parsed_data, "unsupported_shape")
@@ -2719,7 +2759,9 @@ def normalize_bounded_debug_repair_payload_detailed(
             ops, authorized_generated_test_paths=authorized_generated_test_paths
         )
     ):
-        if not verification:
+        if accepted_verification is not None:
+            verification = accepted_verification
+        elif not verification:
             return _debug_repair_normalization_rejected(
                 parsed_data, "missing_verification_command"
             )

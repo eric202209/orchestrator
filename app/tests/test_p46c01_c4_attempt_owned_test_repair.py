@@ -138,6 +138,7 @@ def attempt(
             seen.append(
                 SimpleNamespace(
                     tool=decode_tool_invocation(request.code)[0],
+                    args=decode_tool_invocation(request.code)[1],
                     exit=result.exit_code,
                     files={str(path): data.decode() for path, data in files},
                 )

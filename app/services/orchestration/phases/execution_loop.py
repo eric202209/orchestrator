@@ -182,6 +182,7 @@ from app.services.orchestration.phases.execution_debug_repair import (
     _bounded_debug_repair_source_edit_context,
     _bounded_debug_repair_stale_replace_issues,
     _build_bounded_debug_repair_stale_replace_correction_prompt,
+    accepted_step_verification,
     bounded_debug_repair_correction_guard_paths,
     bounded_debug_repair_correction_runtime_refusal,
     bounded_debug_repair_target_guard_failures,
@@ -2588,6 +2589,20 @@ def execute_step_loop(
             else {}
         )
         repairable_test_paths = (*generated_test_paths, *appended_tests)
+        # P46C-05A: the check a source or test repair reruns belongs to the
+        # accepted Plan of this attempt, not to the repair answer.
+        accepted_step = (
+            accepted_plan_snapshot[step_index]
+            if plan_revision_count == 0 and step_index < len(accepted_plan_snapshot)
+            else accepted_step_snapshot
+        )
+        accepted_verification = accepted_step_verification(
+            accepted_step,
+            debug_feedback_envelope,
+            is_verification=lambda command: _is_simple_verification_command(
+                command, project_dir=Path(orchestration_state.project_dir)
+            ),
+        )
         debug_source_api_contract_metadata: dict[str, Any] = {
             "source_api_contract_available": False,
             "source_api_contract_included": False,
@@ -2784,6 +2799,7 @@ def execute_step_loop(
                         prior_source_paths=prior_source_paths,
                         accepted_operations=accepted_operations,
                         source_context_metadata=source_context_metadata,
+                        step_owns_verification=accepted_verification is not None,
                     )
                     debug_source_api_contract_metadata.update(
                         {
@@ -2819,6 +2835,7 @@ def execute_step_loop(
                     accepted_operations=_bounded_debug_repair_accepted_operations(
                         orchestration_state, step_index
                     ),
+                    step_owns_verification=accepted_verification is not None,
                 )
                 debug_prompt = debug_prompt_result.prompt
                 debug_source_api_contract_metadata = dict(
@@ -3274,6 +3291,7 @@ def execute_step_loop(
                     envelope=debug_feedback_envelope,
                     source_edit_context=source_edit_context,
                     authorized_generated_test_paths=repairable_test_paths,
+                    accepted_verification=accepted_verification,
                 )
                 success = normalization_result.payload is not None
                 debug_data = normalization_result.payload
@@ -3428,6 +3446,8 @@ def execute_step_loop(
                 )
                 if not success:
                     raise ValueError(f"Failed to parse debug result: {strategy_info}")
+                if debug_data.get("fix_type") == "ops_fix" and accepted_verification:
+                    debug_data["verification"] = accepted_verification
 
             fix_type = debug_data.get("fix_type", "code_fix")
             logger.info("[DEBUG-PARSE] Using strategy: %s", strategy_info)
@@ -3592,6 +3612,7 @@ def execute_step_loop(
                         _build_bounded_debug_repair_stale_replace_correction_prompt(
                             debug_data=debug_data,
                             stale_issues=stale_replace_issues,
+                            step_owns_verification=accepted_verification is not None,
                         )
                     )
                     emit_live(
@@ -3690,6 +3711,7 @@ def execute_step_loop(
                             envelope=debug_feedback_envelope,
                             source_edit_context=True,
                             authorized_generated_test_paths=repairable_test_paths,
+                            accepted_verification=accepted_verification,
                         )
                         if correction_success
                         else None
@@ -4296,6 +4318,7 @@ def execute_step_loop(
                                         envelope=debug_feedback_envelope,
                                         source_edit_context=_e54_retry_src_ctx,
                                         authorized_generated_test_paths=repairable_test_paths,
+                                        accepted_verification=accepted_verification,
                                     )
                                     if _e54_retry_ok
                                     else None
@@ -4533,6 +4556,22 @@ def execute_step_loop(
                         step_updated = True
                 if isinstance(debug_data.get("expected_files"), list):
                     step["expected_files"] = debug_data.get("expected_files", [])
+                    step_updated = True
+                if (
+                    bounded_debug_repair_allowed
+                    and fix_type == "ops_fix"
+                    and accepted_verification == ""
+                ):
+                    # The expected files are this step's only check: keep them,
+                    # next to the files the repair writes.
+                    step["expected_files"] = list(
+                        dict.fromkeys(
+                            [
+                                *(accepted_step.get("expected_files") or []),
+                                *(op.get("path") for op in debug_data.get("ops") or []),
+                            ]
+                        )
+                    )
                     step_updated = True
                 if isinstance(debug_data.get("verification"), str):
                     verification_fix = debug_data.get("verification", "")
