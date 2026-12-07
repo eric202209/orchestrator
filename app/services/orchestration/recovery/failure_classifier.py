@@ -96,8 +96,9 @@ class FailureClassifier:
             )
 
         # P46C-01-C3: an open Planning circuit breaker refuses provider work; a
-        # reflection request would spend the one it exists to prevent.
-        if "planning_circuit_breaker_opened_persisted_attempts" in exc_str:
+        # reflection request would spend the one it exists to prevent.  C6: this
+        # also covers a breaker opened by this run's failures alone.
+        if "planning_circuit_breaker_opened" in exc_str:
             return make_failure_event(
                 failure_class="planning_circuit_open",
                 source="planning",

@@ -120,6 +120,7 @@ from app.services.orchestration.phases.planning_phase_persistence import (
 from app.services.orchestration.phases.planning_support import (
     BLOCKING_IMMEDIATE_REPAIR_ISSUE_KEYS,
     MAX_PLANNING_RETRIES,
+    PROVIDER_OUTPUT_LENGTH_LIMITED,
     TRUNCATED_PLAN_REPAIR_REJECTION_REASON,
     _PlanningRetryState,
     _ground_post_plan_sources_or_abort_missing,
@@ -152,6 +153,7 @@ from app.services.orchestration.phases.planning_support import (
     _record_repair_target,
     _record_repair_root_cause,
     _repair_root_cause_from_plan_verdict,
+    _refuse_discarded_planning_requests,
     _repair_planning_output as __repair_planning_output,
     _retry_with_minimal_prompt as __retry_with_minimal_prompt,
     select_minimal_prompt_first_strategy as __select_minimal_prompt_first_strategy,
@@ -166,6 +168,7 @@ from app.services.orchestration.phases.planning_support import (
     _usable_knowledge_context,
     _provider_prompt_observability,
     record_planning_parse_result,
+    reject_length_limited_plan,
     _validate_planning_plan,
 )
 
@@ -611,6 +614,13 @@ def execute_planning_phase(
             "reason": "planning_validation_failed_after_repair",
         }
 
+    repair_planning_output = _refuse_discarded_planning_requests(
+        ctx, retry_state, __repair_planning_output
+    )
+    retry_with_minimal_prompt = _refuse_discarded_planning_requests(
+        ctx, retry_state, __retry_with_minimal_prompt
+    )
+
     try:
         while True:
             # Circuit breaker: abort after too many consecutive validation failures.
@@ -647,6 +657,10 @@ def execute_planning_phase(
                     "normalized_structure_sha256": None,
                     "parser_strategy": strategy_info or "strict_json",
                 }
+            length_limited = reject_length_limited_plan(planning_result, parse_metadata)
+            if length_limited:
+                success, plan_data = False, None
+                strategy_info = PROVIDER_OUTPUT_LENGTH_LIMITED
             record_planning_parse_result(
                 ctx=ctx,
                 planning_result=planning_result,
@@ -674,7 +688,7 @@ def execute_planning_phase(
                     project_dir=ctx.orchestration_state.project_dir,
                     logger=ctx.logger,
                 )
-                if workspace_plan is not None:
+                if workspace_plan is not None and not length_limited:
                     success = True
                     plan_data = workspace_plan
                     strategy_info = "Recovered plan from workspace plan.json"
@@ -720,7 +734,7 @@ def execute_planning_phase(
                 ctx.logger.info(
                     "[ORCHESTRATION] JSON parse failed, switching to minimal prompt"
                 )
-                planning_result = __retry_with_minimal_prompt(
+                planning_result = retry_with_minimal_prompt(
                     ctx=ctx,
                     planning_timeout_seconds=planning_timeout_seconds,
                     reason=f"json_parse_failed: {output_text[:240]}",
@@ -770,11 +784,16 @@ def execute_planning_phase(
                 retry_state.last_repair_reason = (
                     f"json_parse_failed_after_minimal: {strategy_info}"
                 )
-                planning_result = __repair_planning_output(
+                planning_result = repair_planning_output(
                     ctx=ctx,
                     planning_timeout_seconds=planning_timeout_seconds,
                     malformed_output=output_text,
                     reason=f"json_parse_failed_after_minimal: {strategy_info}",
+                    rejection_reasons=(
+                        [TRUNCATED_PLAN_REPAIR_REJECTION_REASON]
+                        if length_limited
+                        else None
+                    ),
                     prompt_profile=prompt_profile,
                 )
                 retry_state.repair_prompt_used = True
@@ -841,7 +860,7 @@ def execute_planning_phase(
                 ctx.logger.info(
                     "[ORCHESTRATION] Plan extraction failed, switching to minimal prompt"
                 )
-                planning_result = __retry_with_minimal_prompt(
+                planning_result = retry_with_minimal_prompt(
                     ctx=ctx,
                     planning_timeout_seconds=planning_timeout_seconds,
                     reason=f"unexpected_plan_shape: {str(plan_data)[:240]}",
@@ -876,7 +895,7 @@ def execute_planning_phase(
                     "[ORCHESTRATION] Plan extraction failed, calling repair"
                 )
                 retry_state.last_repair_reason = "unexpected_plan_shape_after_minimal"
-                planning_result = __repair_planning_output(
+                planning_result = repair_planning_output(
                     ctx=ctx,
                     planning_timeout_seconds=planning_timeout_seconds,
                     malformed_output=output_text,
@@ -953,7 +972,7 @@ def execute_planning_phase(
                         strategy_info="single_step_full_lifecycle_plan",
                     )
                     retry_state.last_repair_reason = "single_step_full_lifecycle_plan"
-                    planning_result = __repair_planning_output(
+                    planning_result = repair_planning_output(
                         ctx=ctx,
                         planning_timeout_seconds=planning_timeout_seconds,
                         malformed_output=output_text,
@@ -981,8 +1000,8 @@ def execute_planning_phase(
                     looks_like_truncated_multistep_plan=(
                         looks_like_truncated_multistep_plan
                     ),
-                    repair_planning_output=__repair_planning_output,
-                    retry_with_minimal_prompt=__retry_with_minimal_prompt,
+                    repair_planning_output=repair_planning_output,
+                    retry_with_minimal_prompt=retry_with_minimal_prompt,
                 )
             )
             if truncated_plan_handled:
@@ -1000,7 +1019,7 @@ def execute_planning_phase(
                     looks_like_truncated_multistep_plan=(
                         looks_like_truncated_multistep_plan
                     ),
-                    repair_planning_output=__repair_planning_output,
+                    repair_planning_output=repair_planning_output,
                 )
             )
             if truncated_plan_handled:
@@ -1322,7 +1341,7 @@ def execute_planning_phase(
                         output_text=output_text,
                         strategy_info="workspace_guard_malformed_shell_quoting",
                     )
-                    planning_result = __repair_planning_output(
+                    planning_result = repair_planning_output(
                         ctx=ctx,
                         planning_timeout_seconds=planning_timeout_seconds,
                         malformed_output=output_text,
@@ -1352,7 +1371,7 @@ def execute_planning_phase(
                 output_text=output_text,
                 planning_timeout_seconds=planning_timeout_seconds,
                 prompt_profile=prompt_profile,
-                repair_planning_output=__repair_planning_output,
+                repair_planning_output=repair_planning_output,
             )
             if materialization_result and (
                 materialization_result.get("action") == "continue"
@@ -1378,7 +1397,7 @@ def execute_planning_phase(
                     output_text=output_text,
                     planning_timeout_seconds=planning_timeout_seconds,
                     prompt_profile=prompt_profile,
-                    repair_planning_output=__repair_planning_output,
+                    repair_planning_output=repair_planning_output,
                 )
                 if arbitration_control.get("action") == "continue":
                     planning_result = arbitration_control.get("planning_result")
@@ -1479,7 +1498,7 @@ def execute_planning_phase(
                     output_text=output_text,
                     strategy_info="plan_contains_immediate_repair_issues",
                 )
-                planning_result = __repair_planning_output(
+                planning_result = repair_planning_output(
                     ctx=ctx,
                     retry_state=retry_state,
                     planning_timeout_seconds=planning_timeout_seconds,
@@ -1595,7 +1614,7 @@ def execute_planning_phase(
                         reason=second_repair_reason,
                         details=blocking_plan_verdict.details,
                     )
-                    planning_result = __repair_planning_output(
+                    planning_result = repair_planning_output(
                         ctx=ctx,
                         retry_state=retry_state,
                         planning_timeout_seconds=planning_timeout_seconds,
@@ -1672,7 +1691,7 @@ def execute_planning_phase(
                 output_text=output_text,
                 planning_timeout_seconds=planning_timeout_seconds,
                 prompt_profile=prompt_profile,
-                repair_fn=__repair_planning_output,
+                repair_fn=repair_planning_output,
                 emit_diagnostics_fn=_emit_planning_diagnostics_contract_violation,
             )
             if _p2b is not None:
@@ -1914,7 +1933,7 @@ def execute_planning_phase(
                     codes=semantic_violation_codes,
                     details=plan_verdict.details,
                 )
-                planning_result = __repair_planning_output(
+                planning_result = repair_planning_output(
                     ctx=ctx,
                     retry_state=retry_state,
                     planning_timeout_seconds=planning_timeout_seconds,
@@ -2056,7 +2075,7 @@ def execute_planning_phase(
                         reason=second_repair_reason,
                         details=plan_verdict.details,
                     )
-                    planning_result = __repair_planning_output(
+                    planning_result = repair_planning_output(
                         ctx=ctx,
                         retry_state=retry_state,
                         planning_timeout_seconds=planning_timeout_seconds,

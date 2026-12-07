@@ -277,7 +277,9 @@ def test_open_breaker_is_refused_before_any_provider_request(product):
     for _ in range(MAX_PLANNING_RETRIES):
         attempt = product.attempt("no_plan")
         assert attempt.status == TaskStatus.FAILED
-        assert not _refused(attempt)
+        # Admitted: each spent its Planning request.  (C6: the third ends at the
+        # breaker instead of sending a repair that could not be used.)
+        assert "planner_or_execution_reasoning" in attempt.calls
 
     refused = product.attempt()
 

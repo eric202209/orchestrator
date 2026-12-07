@@ -24,6 +24,7 @@ from app.services.orchestration.planning.source_materialization import (
     SOURCE_STATUS_EXISTING,
     SOURCE_STATUS_NEW,
     TARGET_HINT_ABSENT,
+    TARGET_REGION_IDENTIFIER_LOCATOR,
     PlannerSourceMaterialization,
     acceptance_implementation_imports,
     replacement_target_hints,
@@ -56,6 +57,7 @@ MAX_FILE_LINES = 200
 MAX_SNIPPET_CHARS = 240
 MAX_ORIENTATION_BLOCK_BYTES = 4096
 DISCOVERY_PROVIDER_TIMEOUT_SECONDS = 120
+DISCOVERY_MAX_OUTPUT_TOKENS = 2048
 
 DISCOVERY_ADMISSION_SKIPPED = "SKIPPED_SUFFICIENT_GROUNDING"
 DISCOVERY_ADMISSION_REQUIRED = "REQUIRED_MISSING_GROUNDING"
@@ -267,7 +269,13 @@ def assess_discovery_admission(
             if (
                 getattr(item, "target_match_count", 0) != 1
                 or not bool(getattr(item, "target_included", False))
-                or getattr(item, "relative_path", None) not in eligible_paths
+                or (
+                    getattr(item, "relative_path", None) not in eligible_paths
+                    # A uniquely located name is grounded; it is only not an
+                    # edit target.
+                    and getattr(item, "target_region_eligibility_reason", None)
+                    != TARGET_REGION_IDENTIFIER_LOCATOR
+                )
             ):
                 return DiscoveryAdmission(
                     DISCOVERY_ADMISSION_REQUIRED, "semantic_target_is_not_unique"
@@ -547,9 +555,9 @@ def run_discovery_stage(
             response_schema=DISCOVERY_ACTION_SCHEMA,
         )
     # P42-V17-G: Discovery shares the Planning role's bounded generation
-    # contract (PHASE34-PGR1) on backends that declare one. Only the
-    # generation bounds are reused; the Planning response schema and Planning
-    # evidence target stay with the Plan invocation.
+    # contract (PHASE34-PGR1) on backends that declare one, with its own output
+    # budget: one Discovery action is not a Plan. The Planning response schema
+    # and Planning evidence target stay with the Plan invocation.
     from app.services.orchestration.planning.planner import PlannerService
 
     generation_contract = PlannerService.planning_generation_invocation_options(
@@ -559,7 +567,7 @@ def run_discovery_stage(
         discovery_invocation_options = replace(
             discovery_invocation_options or RuntimeInvocationOptions(),
             reasoning_enabled=generation_contract.reasoning_enabled,
-            max_output_tokens=generation_contract.max_output_tokens,
+            max_output_tokens=DISCOVERY_MAX_OUTPUT_TOKENS,
         )
     if discovery_invocation_options is not None:
         discovery_runtime_options["invocation_options"] = discovery_invocation_options

@@ -52,8 +52,9 @@ _DETERMINISTIC_PLANNING_CONTRACT_MARKERS = (
     "provider_mixed_old_target_id",
     "provider_selector_internals_forbidden",
     "semantic_target_construction_",
-    # P46C-01-C3: the durable failure count is unchanged by a retry.
-    "planning_circuit_breaker_opened_persisted_attempts",
+    # P46C-01-C3/C6: an open breaker is final, whether persisted or in-run
+    # failures opened it; this marker matches both terminal reasons.
+    "planning_circuit_breaker_opened",
 )
 
 

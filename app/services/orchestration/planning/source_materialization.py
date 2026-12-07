@@ -102,6 +102,9 @@ HINT_TYPE_EXACT_CALL = "exact_call"
 HINT_TYPE_QUOTED_SNIPPET = "quoted_snippet"
 HINT_TYPE_SYMBOL = "symbol"
 
+# A quoted bare name locates source; like a symbol hint it has no replaceable body.
+TARGET_REGION_IDENTIFIER_LOCATOR = "identifier_locator"
+
 _EXACT_HINT_TYPES = (HINT_TYPE_EXACT_CALL, HINT_TYPE_QUOTED_SNIPPET)
 
 HINT_AUTHORITY_TASK_DESCRIPTION = "task_description"
@@ -828,14 +831,17 @@ def _python_docstring_spans(
 def _python_target_region_eligibility_reason(
     text: str, start: int, end: int
 ) -> str | None:
-    """Reject selected Python comments/docstrings without rejecting strings."""
+    """Reject comments, docstrings and bare code names; keep string values."""
 
     starts = _line_start_bytes(text)
+    region = text.encode("utf-8")[start:end].decode("utf-8")
     try:
         tokens = tokenize.generate_tokens(io.StringIO(text).readline)
         token_spans: list[tuple[int, int, int]] = []
         for token in tokens:
-            if token.type not in {tokenize.COMMENT, tokenize.STRING}:
+            if token.type not in {tokenize.COMMENT, tokenize.STRING} and not (
+                token.type == tokenize.NAME and region in token.string
+            ):
                 continue
             token_start = _text_position_byte_offset(text, starts, token.start)
             token_end = _text_position_byte_offset(text, starts, token.end)
@@ -848,6 +854,8 @@ def _python_target_region_eligibility_reason(
         if token_start <= start and end <= token_end:
             if token_type == tokenize.COMMENT:
                 return "python_comment"
+            if token_type == tokenize.NAME:
+                return TARGET_REGION_IDENTIFIER_LOCATOR
     try:
         docstring_spans = _python_docstring_spans(text, starts)
     except (IndentationError, SyntaxError, ValueError):
@@ -874,9 +882,21 @@ def _target_region_eligibility_reason(
 ) -> str | None:
     suffix = Path(relative_path).suffix.lower()
     if suffix == ".py":
-        return _python_target_region_eligibility_reason(text, start, end)
+        reason = _python_target_region_eligibility_reason(text, start, end)
+        # A symbol hint is already refused by type and keeps its own admission.
+        if (
+            reason == TARGET_REGION_IDENTIFIER_LOCATOR
+            and hint_type != HINT_TYPE_QUOTED_SNIPPET
+        ):
+            return None
+        return reason
     if suffix in {".md", ".markdown"} and hint_type == HINT_TYPE_EXACT_CALL:
         return "documentation_prose_materialization"
+    if (
+        hint_type == HINT_TYPE_QUOTED_SNIPPET
+        and text.encode("utf-8")[start:end].decode("utf-8").isidentifier()
+    ):
+        return TARGET_REGION_IDENTIFIER_LOCATOR
     return None
 
 

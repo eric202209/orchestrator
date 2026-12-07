@@ -37,6 +37,7 @@ from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.read_only_discovery import (
     DiscoveryContractError,
     build_discovery_prompt,
+    DISCOVERY_MAX_OUTPUT_TOKENS,
     run_discovery_stage,
 )
 from app.services.orchestration.planning.repository_orientation import (
@@ -50,11 +51,8 @@ PROJECT_CONTEXT = "A tiny deterministic Python fixture."
 
 
 def _expected_budget() -> int:
-    options = PlannerService.planning_generation_invocation_options(
-        _FakeRuntimeService("openai_chat_completions")
-    )
-    assert options is not None
-    return int(options.max_output_tokens)
+    # P46C-01-C6: Discovery keeps its budget when Planning's grows.
+    return DISCOVERY_MAX_OUTPUT_TOKENS
 
 
 class _FakeRuntimeService:

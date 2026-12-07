@@ -134,8 +134,8 @@ def test_planning_declares_bounded_no_reasoning_contract_for_chat_completions():
     assert options is not None
     assert options.reasoning_enabled is False
     assert options.max_output_tokens == PLANNING_GENERATION_MAX_OUTPUT_TOKENS
-    # The budget is the one the direct no-thinking planning route already uses.
-    assert PLANNING_GENERATION_MAX_OUTPUT_TOKENS == 2048
+    # P46C-01-C6: the operator-approved fixed budget for a complete Plan.
+    assert PLANNING_GENERATION_MAX_OUTPUT_TOKENS == 4096
     # Generation bounds only: nothing here changes the Plan contract itself.
     assert options.response_schema is None
     assert options.extra_provider_options is None
@@ -203,8 +203,9 @@ def test_canonical_planning_calls_pass_explicit_invocation_options():
     assert len(planner_calls) == 2
     assert all(_declares_generation_contract(call) for call in planner_calls)
 
-    # P42-V17-G: Discovery now reuses Planning's generation bounds (merged
-    # with its own C4/C5 schema options) rather than running unbounded.
+    # P42-V17-G: Discovery now reuses Planning's generation contract (merged
+    # with its own C4/C5 schema options and output budget) rather than running
+    # unbounded.
     discovery_path = (
         REPO_ROOT / "app/services/orchestration/planning/read_only_discovery.py"
     )
@@ -216,11 +217,12 @@ def test_canonical_planning_calls_pass_explicit_invocation_options():
 def test_discovery_receives_bounded_contract_for_chat_completions(
     tmp_path, monkeypatch
 ):
-    """P42-V17-G: Discovery carries the canonical Planning generation bounds."""
+    """P42-V17-G: Discovery is bounded; C6: by its own output budget."""
 
     from types import SimpleNamespace
 
     from app.services.orchestration.planning.read_only_discovery import (
+        DISCOVERY_MAX_OUTPUT_TOKENS,
         run_discovery_stage,
     )
 
@@ -255,7 +257,7 @@ def test_discovery_receives_bounded_contract_for_chat_completions(
 
     options = captured["invocation_options"]
     assert options.reasoning_enabled is False
-    assert options.max_output_tokens == PLANNING_GENERATION_MAX_OUTPUT_TOKENS
+    assert options.max_output_tokens == DISCOVERY_MAX_OUTPUT_TOKENS == 2048
     assert options.response_schema is None
     assert options.extra_provider_options is None
 

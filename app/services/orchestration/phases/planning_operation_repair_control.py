@@ -87,6 +87,8 @@ def attempt_operation_level_repair(
             repair_prompt=operation_prompt,
             timeout_seconds=planning_timeout_seconds,
         )
+        if PlannerService.response_was_length_limited(operation_provider_result):
+            raise OperationRepairError("response reached the provider output limit")
         operation_merge_result = merge_and_validate_operation_repairs(
             original_plan=ctx.orchestration_state.plan,
             rejected_findings=operation_findings,

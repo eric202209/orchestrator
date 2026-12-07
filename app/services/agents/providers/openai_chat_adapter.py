@@ -44,6 +44,7 @@ from app.services.orchestration.planning.discovery_contract_capture import (
 )
 from app.services.observability.planning_provider_evidence import (
     PlanningRepairResponseEvidence,
+    inspect_chat_completion_response,
 )
 
 
@@ -721,6 +722,9 @@ class OpenAIChatCompletionsRuntime:
                             str(body.get("id") or "") if isinstance(body, dict) else ""
                         ),
                         "provider_response_model": response_model or None,
+                        "finish_reason": inspect_chat_completion_response(body)[
+                            "finish_reason"
+                        ],
                         "provider_response_sha256": hashlib.sha256(
                             response_body
                         ).hexdigest(),

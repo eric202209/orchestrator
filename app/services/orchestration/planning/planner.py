@@ -107,10 +107,9 @@ MINIMAL_PLANNING_PROMPT_TOKEN_DIAGNOSTIC_THRESHOLD = 6000
 DIRECT_PLANNING_PROMPT_CHAR_CAP = 12000
 # Planning's own generation contract (PHASE34-PGR1).  Planning is a structured
 # transformation task: it must spend its completion budget emitting the Plan
-# rather than hidden reasoning.  The budget matches the direct no-thinking
-# planning route (``_invoke_direct_no_thinking_planning``), the existing
-# Planning-owned bounded contract on this repository.
-PLANNING_GENERATION_MAX_OUTPUT_TOKENS = 2048
+# rather than hidden reasoning.  P46C-01-C6: 4096 is the operator-approved fixed
+# budget for a complete Plan; Discovery and every repair role own their own.
+PLANNING_GENERATION_MAX_OUTPUT_TOKENS = 4096
 PLANNING_GENERATION_CONTRACT_BACKENDS = frozenset({"openai_chat_completions"})
 OPENCLAW_SESSION_LOCK_MARKERS = (
     "session file locked",
@@ -672,6 +671,21 @@ class PlannerService:
             return None
         path = str(evidence.get("path") or "").strip()
         return path or None
+
+    @staticmethod
+    def response_was_length_limited(result: Any) -> bool:
+        """Whether the provider reported that its output limit ended the response."""
+
+        if not isinstance(result, dict):
+            return False
+        return any(
+            isinstance(diagnostics, dict)
+            and diagnostics.get("finish_reason") == "length"
+            for diagnostics in (
+                result.get("diagnostics"),
+                result.get("runtime_diagnostics"),
+            )
+        )
 
     @classmethod
     def record_planning_parse_evidence(
@@ -3308,8 +3322,11 @@ class PlannerService:
             repair_output_token_estimate = max(0, (repair_output_chars + 3) // 4)
             repair_truncated = "...<truncated" in repair_output_text.lower()
             parser_validation_seconds = time.monotonic() - parser_started_at
-            normalized_repair_output_text = cls._normalize_repair_json_array_output(
-                repair_output_text
+            length_limited = cls.response_was_length_limited(result)
+            normalized_repair_output_text = (
+                None
+                if length_limited
+                else cls._normalize_repair_json_array_output(repair_output_text)
             )
             if normalized_repair_output_text is None:
                 is_fenced = repair_output_text.lstrip().startswith("```")
@@ -3318,6 +3335,11 @@ class PlannerService:
                     if is_fenced
                     else "repair returned prose; expected bare JSON array"
                 )
+                if length_limited:
+                    contract_reason = (
+                        "repair response reached the provider output limit; "
+                        "expected a complete JSON array"
+                    )
                 cls._record_repair_provider_evidence_contract(
                     provider_response_evidence_path,
                     status="rejected",

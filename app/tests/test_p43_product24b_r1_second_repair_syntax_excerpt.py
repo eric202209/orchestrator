@@ -7,6 +7,9 @@ line-numbered candidate excerpt that shows exactly that line, but the repair
 prompt cut every rejection reason to 180 characters, so the provider saw only
 "... Candidate source excerpt" and no excerpt.
 
+P46C-01-C6 no longer offers a bare identifier as a target, so the same wrong
+edit is made here through exact ``old`` text.
+
 Only the provider transport, the DB and external writes are stubbed here; the
 semantic target inventory, Validator, Bootstrap Contract, repair arbitration
 and repair prompt builder are the production components.
@@ -110,14 +113,14 @@ def _seed(tmp_path):
     (tmp_path / "tests" / "test_ledger.py").write_text(EXISTING_TEST)
 
 
-def _misused_target_plan(target_id: str) -> str:
+def _misused_identifier_plan(issued) -> str:
     fix = {
         "description": "Fix parse_amount",
         "ops": [
             {
                 "op": "replace_in_file",
                 "path": "ledgerlite/parsing.py",
-                "target_id": target_id,
+                "old": "parse_amount",
                 "new": WHOLE_FUNCTION,
             }
         ],
@@ -215,19 +218,18 @@ def _validation_block(prompt: str) -> str:
 
 
 def test_second_syntax_repair_prompt_shows_the_def_def_line(tmp_path, monkeypatch):
-    misused = lambda issued: _misused_target_plan(issued["id"])  # noqa: E731
     result, prompts, issued = _run_planning(
         tmp_path,
         monkeypatch,
         [
             lambda issued: '{"action":"read_file","path":"ledgerlite/parsing.py"}',
-            misused,
-            misused,
-            misused,
+            _misused_identifier_plan,
+            _misused_identifier_plan,
+            _misused_identifier_plan,
         ],
     )
 
-    assert issued.get("id"), "production inventory issued no target handle"
+    assert "id" not in issued, "a bare identifier is not a replacement target"
     # Discovery, first-pass Planning, repair 1, targeted syntax second repair.
     assert len(prompts) == 4
     block = _validation_block(prompts[3])

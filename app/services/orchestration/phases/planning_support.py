@@ -64,6 +64,7 @@ TRUNCATED_PLAN_REPAIR_REJECTION_REASON = (
     "Output was cut off mid-stream. Ignore the broken output above. "
     "Produce a complete new JSON array from scratch."
 )
+PROVIDER_OUTPUT_LENGTH_LIMITED = "provider_output_length_limited"
 
 
 def _provider_prompt_observability(
@@ -101,6 +102,23 @@ def _provider_prompt_observability(
         )
         if key in diagnostics
     }
+
+
+def reject_length_limited_plan(
+    planning_result: Dict[str, Any], parse_metadata: Dict[str, Any]
+) -> bool:
+    """Mark a response cut by the provider output limit as a rejected parse."""
+
+    if not PlannerService.response_was_length_limited(planning_result):
+        return False
+    parse_metadata.update(
+        status="rejected",
+        failure_category=PROVIDER_OUTPUT_LENGTH_LIMITED,
+        normalized_structure_type=None,
+        normalized_structure_sha256=None,
+        parser_strategy="rejected",
+    )
+    return True
 
 
 def record_planning_parse_result(
@@ -2441,6 +2459,39 @@ class _PlanningRetryState:
         return (
             self.consecutive_failures + self.persisted_failures >= MAX_PLANNING_RETRIES
         )
+
+    @property
+    def next_failure_opens_circuit(self) -> bool:
+        return (
+            self.consecutive_failures + 1 + self.persisted_failures
+            >= MAX_PLANNING_RETRIES
+        )
+
+
+def _refuse_discarded_planning_requests(
+    ctx: OrchestrationRunContext,
+    retry_state: _PlanningRetryState,
+    send: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Do not send an in-run request whose response the breaker would discard.
+
+    Every in-run caller counts the failure that caused its request before the
+    next response is read.  When that count opens the breaker the request is
+    not sent; the caller counts as before and the loop ends at the breaker.
+    """
+
+    def request(**kwargs: Any) -> Any:
+        if not retry_state.next_failure_opens_circuit:
+            return send(**kwargs)
+        ctx.logger.warning(
+            "[ORCHESTRATION] Planning request not sent: this failure opens the "
+            "circuit breaker (persisted=%d in_run=%d)",
+            retry_state.persisted_failures,
+            retry_state.consecutive_failures + 1,
+        )
+        return {"output": kwargs.get("malformed_output") or kwargs["reason"]}
+
+    return request
 
 
 @dataclass(frozen=True)
