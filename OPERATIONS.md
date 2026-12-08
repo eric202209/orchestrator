@@ -240,10 +240,15 @@ Store backups outside the checkout, with restricted access.
 | `orchestrator.db` | SQLite Online Backup API, or a cold copy |
 | `RUNTIME_ROOT/control/` | Copy. It holds the files of pending Change Sets, and event journals |
 | `candidate-content/` (`CANDIDATE_CONTENT_DIR`) | Copy |
+| `checkpoints/` (`CHECKPOINT_DIR`) | Copy, if you need to resume paused sessions |
 | Project workspaces | Copy, or use each project's own version control |
 | Qdrant | Snapshots, or ingest the knowledge files again |
 | `knowledge/` | Copy any files that are not in version control |
 | `.env` | Encrypted copy. It contains secrets |
+
+`RUNTIME_ROOT` is `runtime/` in the checkout by default; a value saved in the
+dashboard's Settings wins. `RUNTIME_ROOT/tasks/` holds working copies and is not
+needed for Change Sets that wait for review.
 
 Do not include the Planner Relay browser profile in routine backups. It contains a
 logged-in session, so treat it as a credential.
@@ -269,8 +274,10 @@ it.
 
 `dogfood_backup.py` makes an online copy of the database. It also archives event
 journals from the old location in each project (`.agent/events/`). **It does not
-back up** `RUNTIME_ROOT/control/`, candidate content, project files, Qdrant,
-`knowledge/` or `.env`.
+back up** `RUNTIME_ROOT/control/`, candidate content, checkpoints, project files,
+Qdrant, `knowledge/` or `.env`. With its output alone, a pending Change Set is
+still listed after a restore but cannot be accepted. Copy the rest of the table
+too.
 
 ```bash
 PYTHONPATH=. venv/bin/python scripts/maintenance/dogfood_backup.py \
@@ -310,13 +317,15 @@ or the next minor version in its [snapshot guide](https://qdrant.tech/documentat
 
 ## Restore
 
-**No complete restore procedure has been verified.** The helper above tests only
-the database and old journals. Practice a restore on a separate installation
+**No complete restore procedure has been verified.** An automated test restores
+the database, `RUNTIME_ROOT/control/` and the project to their original paths and
+then accepts a pending Change Set. Restoring to other paths, Qdrant, or a whole
+installation is not verified. Practice a restore on a separate installation
 before you depend on it, and keep a copy of the current state.
 
 1. Stop the installation. Never restore into a running database or Qdrant.
-2. Restore the database, `RUNTIME_ROOT/control/`, candidate content and project
-   workspaces from the same point in time. Keep a cold database copy together with
+2. Restore the database, `RUNTIME_ROOT/control/`, candidate content, checkpoints
+   and project workspaces from the same point in time, to the same paths. Keep a cold database copy together with
    its `-wal` and `-shm` files.
 3. Restore `.env` and `knowledge/`. Restore Qdrant snapshots, or ingest the
    knowledge files again.
@@ -330,7 +339,7 @@ before you depend on it, and keep a copy of the current state.
 |---|---|
 | `SECRET_KEY is unset` | Set it in `.env` |
 | `unable to parse string as an integer` at startup | Remove blank `*_CONTEXT_TOKENS=` lines from `.env` |
-| `Python runtime is not installed` or `Frontend runtime is not installed` | [Install the dependencies](SETUP.md#1-clone-and-install-dependencies) |
+| `Python dependencies are not installed` or `Frontend dependencies are not installed` | [Install the dependencies](SETUP.md#1-clone-and-install-dependencies) |
 | `no verified effective context capacity` | Set the role's `*_CONTEXT_TOKENS` to the server's real size, at least 16000 |
 | Tasks do not start | Check Redis and `logs/worker.log` |
 | Dashboard cannot reach the API | Check `VITE_API_URL` and `logs/backend.log` |
