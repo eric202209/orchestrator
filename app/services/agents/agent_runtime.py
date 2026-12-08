@@ -710,6 +710,46 @@ def validate_runtime_provider_contract(
     return result
 
 
+def _require_role_invocation_support(
+    configuration: RoleRuntimeConfiguration,
+) -> None:
+    """Report a refusal that the role's own invocation would raise.
+
+    Readiness only. Dispatch keeps its existing owners: the adapters refuse
+    these calls themselves, and Planning Repair may then use its option-free
+    registry fallback, which must stay available.
+    """
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        SandboxLocalExecutionRefused,
+        require_protected_provider_execution,
+    )
+
+    if _is_test_runtime_backend(configuration.backend_name):
+        return
+    descriptor = require_backend_descriptor(configuration.backend_name)
+    role = configuration.role
+    try:
+        require_protected_provider_execution(
+            backend_name=descriptor.name,
+            backend_role=role.value,
+            supports_tool_execution=descriptor.capabilities.supports_tool_execution,
+        )
+    except SandboxLocalExecutionRefused as exc:
+        raise RuntimeCapabilityError(
+            str(exc), code="provider_endpoint_incompatible"
+        ) from exc
+    if (
+        role in {BackendRole.REPAIR, BackendRole.DEBUG_REPAIR}
+        and not descriptor.capabilities.supports_invocation_options
+    ):
+        raise RuntimeCapabilityError(
+            f"Runtime backend '{descriptor.name}' does not support the "
+            f"{role.value} role (requires supports_invocation_options).",
+            code="provider_endpoint_incompatible",
+        )
+
+
 def runtime_provider_role_matrix(db: Session) -> dict[str, dict[str, Any]]:
     """Return fail-closed readiness for the configured runtime role matrix."""
 
@@ -722,7 +762,11 @@ def runtime_provider_role_matrix(db: Session) -> dict[str, dict[str, Any]]:
         BackendRole.COMPLETION_REPAIR,
     ):
         try:
-            matrix[role.value] = validate_runtime_provider_contract(db, role)
+            configuration = resolve_runtime_configuration(db, role)
+            _require_role_invocation_support(configuration)
+            matrix[role.value] = validate_runtime_provider_contract(
+                db, role, runtime_configuration=configuration
+            )
         except Exception as exc:
             matrix[role.value] = {
                 "role": role.value,

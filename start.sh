@@ -767,11 +767,11 @@ ensure_frontend_deps() {
 
 require_runtime_dependencies() {
     if [ ! -x "${VENV_DIR}/bin/python3" ]; then
-        echo -e "${RED}❌ Python runtime is not installed; run the existing deployment installer before startup.${NC}" >&2
+        echo -e "${RED}❌ Python dependencies are not installed. Run: python3 -m venv venv && venv/bin/pip install -r requirements.txt${NC}" >&2
         return 1
     fi
     if [ ! -x "${FRONTEND_DIR}/node_modules/.bin/vite" ]; then
-        echo -e "${RED}❌ Frontend runtime is not installed; run the existing deployment installer before startup.${NC}" >&2
+        echo -e "${RED}❌ Frontend dependencies are not installed. Run: (cd frontend && pnpm install)${NC}" >&2
         return 1
     fi
 }
@@ -1653,9 +1653,8 @@ main() {
         return 1
     fi
 
-    # Installation and virtual-environment repair belong to the existing
-    # deployment installer; routine startup only admits an already prepared
-    # runtime and never mutates dependency state.
+    # The operator installs dependencies (see SETUP.md). Routine startup only
+    # admits an already prepared runtime and never mutates dependency state.
     if ! require_runtime_dependencies; then
         startup_failure_cleanup
         return 1
@@ -1736,7 +1735,9 @@ startup_usage() {
     echo "Usage: ./start.sh [start_worker_only <service>]"
     echo "  Canonical API/frontend startup uses the checkout database and runtime."
     echo "  ./start.sh dev is retired; no disposable development runtime is created."
-    echo "  ./start.sh without arguments starts the execution-disabled control plane by default."
+    echo "  ./start.sh without arguments starts the API, Worker, Beat and dashboard."
+    echo "  EXECUTION_ENABLED=false in .env starts only the API and dashboard."
+    echo "  Dependencies are not installed by this script; see SETUP.md."
 }
 
 dispatch_startup() {

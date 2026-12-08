@@ -9,10 +9,30 @@ import os
 import sys
 from typing import Any
 from urllib import error, request
+from urllib.parse import urlsplit
+
+_OFFICIAL_OPENAI_HOSTNAME = "api.openai.com"
 
 
 def _env(name: str) -> str:
     return (os.environ.get(name) or "").strip()
+
+
+def _resolve_api_key(base_url: str, explicit_key: str | None) -> str:
+    """Select the key as the ``openai_chat_completions`` runtime does.
+
+    The public OPENAI_API_KEY belongs to the official OpenAI host only. Another
+    server without its own key is checked without authentication.
+    """
+
+    if explicit_key is not None:
+        return explicit_key.strip()
+    endpoint_key = _env("OPENAI_CHAT_COMPLETIONS_API_KEY")
+    if endpoint_key:
+        return endpoint_key
+    if urlsplit(base_url).hostname == _OFFICIAL_OPENAI_HOSTNAME:
+        return _env("OPENAI_API_KEY")
+    return ""
 
 
 def _post_json(
@@ -24,9 +44,10 @@ def _post_json(
 ) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     req = request.Request(url, data=body, headers=headers, method="POST")
+    if api_key:
+        # A redirect target must not receive the key.
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
     with request.urlopen(req, timeout=timeout_seconds) as response:
         raw = response.read().decode("utf-8", errors="replace")
     decoded = json.loads(raw)
@@ -137,12 +158,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--api-key",
-        default=(
-            _env("OPENAI_CHAT_COMPLETIONS_API_KEY")
-            or _env("OPENAI_API_KEY")
-            or "dummy"
+        default=None,
+        help=(
+            "Bearer token for this endpoint. Default: "
+            "OPENAI_CHAT_COMPLETIONS_API_KEY; OPENAI_API_KEY only for "
+            "api.openai.com; otherwise no authentication."
         ),
-        help="Bearer token. Use dummy for local endpoints that ignore auth.",
     )
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument(
@@ -156,6 +177,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     base_url = str(args.base_url).rstrip("/")
+    api_key = _resolve_api_key(base_url, args.api_key)
     summary: dict[str, Any] = {
         "base_url": base_url,
         "model": args.model,
@@ -166,15 +188,13 @@ def main() -> int:
     try:
         summary["chat_completions"] = {
             "ok": True,
-            "sample": _check_chat(base_url, args.model, args.api_key, args.timeout),
+            "sample": _check_chat(base_url, args.model, api_key, args.timeout),
         }
         if args.check_responses:
             summary["responses"] = {
                 "checked": True,
                 "ok": True,
-                "sample": _check_responses(
-                    base_url, args.model, args.api_key, args.timeout
-                ),
+                "sample": _check_responses(base_url, args.model, api_key, args.timeout),
             }
     except (error.URLError, TimeoutError, RuntimeError, ValueError) as exc:
         summary["error"] = f"{type(exc).__name__}: {exc}"

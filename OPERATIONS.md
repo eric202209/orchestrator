@@ -96,8 +96,8 @@ the backend and model for each role, or why a role is refused. Check it after
 each model configuration change.
 
 `provider_ready` means that the configuration is valid. It does not contact the
-model. It can also be true for `local_openclaw` repair roles, which are refused
-when used. To test the server itself, use the
+model. A backend that the role cannot use is reported as not ready. To test the
+server itself, use the
 [endpoint check](SETUP.md#recommended-one-openai-compatible-server).
 
 ### Generated-code execution

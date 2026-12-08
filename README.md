@@ -26,7 +26,7 @@ Orchestrator is a FastAPI + React control plane for AI-driven development work. 
 |---|---|---|---|
 | `openai_chat_completions` | Yes | Structured | Yes |
 | `direct_ollama` | Yes | Structured | Planning and completion repair; no debug repair |
-| `openai_responses_api` | Yes | No | No |
+| `openai_responses_api` | Yes | No | Completion repair only |
 | `local_openclaw` (application default) | Yes | Refused | Refused |
 | `remote_openclaw_gateway` | Not implemented | Not implemented | Not implemented |
 

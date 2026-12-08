@@ -78,6 +78,10 @@ class BackendCapabilities:
     # Orchestrator's own workspace-contained mechanics.
     supports_step_reasoning: bool = False
     supports_agent_workspace_binding: bool = False
+    # supports_invocation_options: the adapter accepts the generation controls
+    # (output limit, temperature, reasoning) that Planning Repair and Debug
+    # Repair always send. False means that their calls are refused.
+    supports_invocation_options: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -555,6 +559,7 @@ _BACKEND_REGISTRY: Dict[str, _BackendRegistration] = {
                 # timeout; no native tools and no workspace of its own.
                 supports_step_reasoning=True,
                 supports_agent_workspace_binding=False,
+                supports_invocation_options=True,
             ),
             lane_traits=BackendLaneTraits(
                 structured_output_reliability="variable",
@@ -606,6 +611,7 @@ _BACKEND_REGISTRY: Dict[str, _BackendRegistration] = {
                 # timeout; no native tools and no workspace of its own.
                 supports_step_reasoning=True,
                 supports_agent_workspace_binding=False,
+                supports_invocation_options=True,
             ),
             lane_traits=BackendLaneTraits(
                 structured_output_reliability="variable",

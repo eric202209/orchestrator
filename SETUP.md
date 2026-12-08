@@ -38,23 +38,20 @@ venv/bin/pip install -r requirements.txt
 
 ```bash
 cp .env.example .env
-sed -i -E '/^[A-Z_]+_CONTEXT_TOKENS=$/d' .env
 python3 -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-The `sed` command removes three blank number settings that prevent startup. The
-last command prints a value for `SECRET_KEY`. Edit these lines in `.env`:
+The last command prints a value for `SECRET_KEY`. Open `.env` and fill in:
 
-```ini
-SECRET_KEY=<generated-value>
-ADMIN_EMAILS=you@example.com
-WORKSPACE_ROOT=/home/yourname/projects
-MOBILE_GATEWAY_API_KEY=<another-random-value>
-```
+1. **Required:** `SECRET_KEY`, `ADMIN_EMAILS` and `WORKSPACE_ROOT`.
+2. **Your model server:** the URL, model name and context size. See the
+   [recommended configuration](#recommended-one-openai-compatible-server).
 
-Then add the [recommended model configuration](#recommended-one-openai-compatible-server).
+The rest is optional. Settings that are not in the file use their defaults; all
+of them are listed in `config/env.reference.example`.
 
-- Edit an existing line instead of adding a second one.
+- Edit an existing line instead of adding a second one. Remove the `#` from a
+  commented setting only when you give it a value.
 - Write values without quotes or trailing comments. `start.sh` reads them literally.
 - For almost all settings, `start.sh` uses `.env` even if the variable is exported in your shell.
 
@@ -107,7 +104,7 @@ should use `resolved_workspace_path`.
 |---|---|---|---|---|---|
 | `openai_chat_completions` | Yes | Yes | Yes | Yes | Yes |
 | `direct_ollama` | Yes | Yes | Yes | No | Yes |
-| `openai_responses_api` | Yes | No | No | No | No |
+| `openai_responses_api` | Yes | No | No | No | Yes |
 | `local_openclaw` | Yes | Refused | Refused | Refused | Refused |
 
 The Chat Completions and Responses APIs are different. A server that offers
@@ -118,7 +115,7 @@ needs.
 
 | Role | Backend, in order | Model |
 |---|---|---|
-| Planning | `PLANNING_BACKEND`, `AGENT_BACKEND` | `PLANNER_MODEL` |
+| Planning | `PLANNING_BACKEND`, `AGENT_BACKEND` | `PLANNER_MODEL`, `AGENT_MODEL` |
 | Execution | `EXECUTION_BACKEND`, `AGENT_BACKEND` | `EXECUTION_MODEL` (required) |
 | Planning repair | `REPAIR_BACKEND`, `AGENT_BACKEND` | `PLANNING_REPAIR_MODEL` |
 | Debug repair | `DEBUG_REPAIR_BACKEND`, `REPAIR_BACKEND`, `AGENT_BACKEND` | `DEBUG_REPAIR_MODEL`, `PLANNING_REPAIR_MODEL` |
@@ -128,15 +125,16 @@ Values can come from three places:
 
 - **Application defaults** apply when a setting is missing. `AGENT_BACKEND`
   defaults to `local_openclaw`, and `REPAIR_BACKEND` to `openai_chat_completions`.
-- **`.env.example`** sets `REPAIR_BACKEND` to blank, which turns that default off.
+- **`.env.example`** selects `openai_chat_completions` for every role. A blank
+  `REPAIR_BACKEND=` turns the repair default off.
 - **The dashboard's Settings** can override `AGENT_BACKEND`, `AGENT_MODEL`,
   `PLANNER_MODEL` and the review policy. If a change in `.env` has no effect,
   check Settings.
 
 ### Recommended: one OpenAI-compatible server
 
-This is the configuration type used for the live-verified deployment. Replace
-the URL, model name and context size.
+This is the configuration type used for the live-verified deployment, and the
+one in `.env.example`. Replace the URL, model name and context size.
 
 ```ini
 AGENT_BACKEND=openai_chat_completions
@@ -144,7 +142,6 @@ AGENT_MODEL=<model-name>
 
 # Planning
 PLANNING_DIRECT_BASE_URL=http://127.0.0.1:8001/v1
-PLANNER_MODEL=<model-name>
 
 # Execution
 OPENAI_CHAT_COMPLETIONS_BASE_URL=http://127.0.0.1:8001/v1
@@ -178,12 +175,12 @@ environment as the worker:
 
 ```bash
 venv/bin/python scripts/maintenance/check_openai_compatible_endpoint.py \
-  --base-url http://127.0.0.1:8001/v1 --model <model-name> --api-key dummy
+  --base-url http://127.0.0.1:8001/v1 --model <model-name>
 ```
 
-Keep `--api-key` in the command. Without it, the script can send an
-`OPENAI_API_KEY` that is exported in your shell. Add `--check-responses` to test
-the Responses API too.
+If the server needs a key, add `--api-key <key>`. The script does not read `.env`.
+It sends an exported `OPENAI_API_KEY` only to `api.openai.com`. Add
+`--check-responses` to test the Responses API too.
 
 ### API keys
 
@@ -553,7 +550,7 @@ command, so that the files go into the containers' database.
 
 ## Environment Variables
 
-This table lists common settings. `.env.example` has more. "Default" is the
+This table lists common settings. `config/env.reference.example` has all of them. "Default" is the
 application default when a setting is missing. See
 [Role routing](#role-routing), [API keys](#api-keys) and
 [Contained Execution](#contained-execution-optional) for how those settings work
@@ -571,7 +568,7 @@ together.
 | `RUNTIME_PROFILE` | `standard`; `medium` in WSL Compose | `standard`, `medium`, `low_resource` or `compact_local`. |
 | `WORKSPACE_REVIEW_POLICY` | `hold_nontrivial` | `auto_publish_all`, `hold_nontrivial` or `hold_all`. |
 | `LANGFUSE_ENABLED` | `false` | Langfuse tracing. |
-| `MOBILE_GATEWAY_API_KEY` | — | Shared key for `/api/v1/mobile/*`. Replace the example value. |
+| `MOBILE_GATEWAY_API_KEY` | — | Shared key for `/api/v1/mobile/*`. Use a random value. |
 | `MOBILE_BASE_URL` | `http://localhost:8080/api/v1` | Address used in mobile links. |
 
 ### Paths
