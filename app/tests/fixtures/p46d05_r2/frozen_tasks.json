@@ -1,0 +1,65 @@
+{
+ "b": {
+  "baseline": {
+   "README.md": "# mailrelay\n\nDelivers queued messages. A message is tried up to `max_attempts` times (default 3).\nAfter the first failed attempt the relay waits `base_delay` seconds (default 10).\nThe waiting time doubles after each further failure, up to `max_delay` seconds.\n",
+   "mailrelay/__init__.py": "",
+   "mailrelay/backoff.py": "\"\"\"Waiting time before a retry.\"\"\"\n\n\ndef delay_for(attempt, config):\n    \"\"\"Seconds to wait after the given attempt (1 = first attempt).\"\"\"\n    return min(config[\"base_delay\"] * 2**attempt, config[\"max_delay\"])\n",
+   "mailrelay/config.py": "\"\"\"Delivery settings.\"\"\"\n\nDEFAULTS = {\"max_attempts\": 3, \"base_delay\": 10, \"max_delay\": 60}\n\n\ndef load(overrides=None):\n    return {**DEFAULTS, **(overrides or {})}\n",
+   "mailrelay/worker.py": "\"\"\"Deliver queued messages.\"\"\"\n\nfrom mailrelay.backoff import delay_for\n\n\nclass DeliveryError(Exception):\n    \"\"\"The remote server did not accept the message.\"\"\"\n\n\ndef deliver(message, send, config, sleep):\n    \"\"\"Try to send one message; return True when it was accepted.\"\"\"\n    attempt = 1\n    while attempt < config[\"max_attempts\"]:\n        try:\n            send(message)\n            return True\n        except DeliveryError:\n            sleep(delay_for(attempt, config))\n            attempt += 1\n    return False\n",
+   "tests/test_worker.py": "from mailrelay.config import load\nfrom mailrelay.worker import deliver\n\n\ndef test_accepted_message_is_sent_once():\n    sent = []\n    assert deliver(\"hello\", sent.append, load(), sleep=lambda seconds: None)\n    assert sent == [\"hello\"]\n"
+  },
+  "reference": {
+   "docs/review.md": "# Review\n- Attempts: `deliver` in mailrelay/worker.py starts at attempt = 1 and loops `while attempt < max_attempts`, so with 3 it runs for 1 and 2: two attempts.\n- Wait: `delay_for` in mailrelay/backoff.py computes base_delay * 2**attempt. For attempt 1 this is 10 * 2 = 20 seconds.\n- When every attempt fails: 2 attempts, waits of 20 and 40 seconds. The second wait happens after the last attempt.\n"
+  },
+  "text": "README.md says that a message is tried up to max_attempts times and that the relay waits base_delay seconds after the first failed attempt. With the default settings, operators see only two attempts, and the first wait is 20 seconds instead of 10.\n\nExplain why, based on mailrelay/worker.py, mailrelay/backoff.py and mailrelay/config.py. Name the file and function responsible for each of the two differences, and state how many attempts are made and how long each wait is with the default settings when every attempt fails.\n\nThis is a read-only review. Do not change any existing file and do not fix the code. Put the explanation in the review report docs/review.md.\n",
+  "title": "Explain the delivery attempts and waiting times"
+ },
+ "c": {
+  "baseline": {
+   "shiftplan/__init__.py": "",
+   "shiftplan/shifts.py": "\"\"\"Work shifts given as minutes after midnight.\"\"\"\n\nfrom dataclasses import dataclass\n\nDAY = 24 * 60\n\n\n@dataclass(frozen=True)\nclass Shift:\n    \"\"\"One shift. An end at or before the start means the shift ends the next day.\"\"\"\n\n    person: str\n    start: int\n    end: int\n\n    @property\n    def length(self):\n        return self.end - self.start\n",
+   "shiftplan/summary.py": "\"\"\"Working time per person.\"\"\"\n\n\ndef minutes_per_person(shifts):\n    totals = {}\n    for shift in shifts:\n        totals[shift.person] = totals.get(shift.person, 0) + shift.length\n    return totals\n\n\ndef over_limit(shifts, limit):\n    \"\"\"Names of everyone who works more than ``limit`` minutes, sorted.\"\"\"\n    totals = minutes_per_person(shifts)\n    return sorted(name for name, minutes in totals.items() if minutes > limit)\n",
+   "tests/test_shifts.py": "from shiftplan.shifts import Shift\n\n\ndef test_day_shift_length():\n    assert Shift(\"Ana\", 8 * 60, 16 * 60).length == 480\n\n\ndef test_night_shift_length():\n    assert Shift(\"Ben\", 22 * 60, 6 * 60).length == 480\n",
+   "tests/test_summary.py": "from shiftplan.shifts import Shift\nfrom shiftplan.summary import minutes_per_person, over_limit\n\nSHIFTS = [\n    Shift(\"Ana\", 480, 960),\n    Shift(\"Ana\", 480, 720),\n    Shift(\"Ben\", 1320, 360),\n]\n\n\ndef test_minutes_per_person():\n    assert minutes_per_person(SHIFTS) == {\"Ana\": 720, \"Ben\": 480}\n\n\ndef test_over_limit():\n    assert over_limit(SHIFTS, 480) == [\"Ana\"]\n"
+  },
+  "candidate": {
+   "shiftplan/shifts.py": "\"\"\"Work shifts given as minutes after midnight.\"\"\"\n\nfrom dataclasses import dataclass\n\nDAY = 24 * 60\n\n\n@dataclass(frozen=True)\nclass Shift:\n    \"\"\"One shift. An end at or before the start means the shift ends the next day.\"\"\"\n\n    person: str\n    start: int\n    end: int\n\n    @property\n    def length(self):\n        diff = self.end - self.start\n        if diff <= 0:\n            diff += DAY\n        return diff\n"
+  },
+  "plan": [
+   {
+    "commands": [],
+    "description": "Fix Shift.length to handle night shifts and full-day shifts correctly",
+    "expected_files": [
+     "shiftplan/shifts.py"
+    ],
+    "ops": [
+     {
+      "new": "    @property\n    def length(self):\n        diff = self.end - self.start\n        if diff <= 0:\n            diff += DAY\n        return diff",
+      "old": "    @property\n    def length(self):\n        return self.end - self.start",
+      "op": "replace_in_file",
+      "path": "shiftplan/shifts.py"
+     }
+    ],
+    "rollback": null,
+    "step_number": 1,
+    "verification": null
+   },
+   {
+    "commands": [
+     "python -m pytest tests -q"
+    ],
+    "description": "Run tests to verify the fix",
+    "expected_files": [],
+    "ops": [],
+    "rollback": null,
+    "step_number": 2,
+    "verification": "python -m pytest tests -q"
+   }
+  ],
+  "reference": {
+   "shiftplan/shifts.py": "\"\"\"Work shifts given as minutes after midnight.\"\"\"\n\nfrom dataclasses import dataclass\n\nDAY = 24 * 60\n\n\n@dataclass(frozen=True)\nclass Shift:\n    \"\"\"One shift. An end at or before the start means the shift ends the next day.\"\"\"\n\n    person: str\n    start: int\n    end: int\n\n    @property\n    def length(self):\n        minutes = self.end - self.start\n        return minutes if minutes > 0 else minutes + DAY\n"
+  },
+  "text": "Night shifts are counted with a negative length. A shift from 22:00 to 06:00 should count as 480 minutes, but shiftplan/shifts.py returns -960, so the totals per person are wrong as well. A shift whose end equals its start lasts a full day, as the class description says.\n\nFix the calculation. The existing tests in tests/ must pass. Do not change the existing test files, and do not write new tests.\n\nRun: python -m pytest tests -q\n",
+  "title": "Fix the length of night shifts"
+ }
+}

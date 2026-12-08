@@ -1131,6 +1131,13 @@ _RESTORATIVE_MUTATION_INTENT_RE = re.compile(
     r"(?:(?:restore|re-?enable|reinstate|prevent)\b"
     r"|make\s+(?!sure\b|certain\b)[^.!?;:\n]*\bagain\b)"
 )
+# A Task that names pytest or asks to run tests or checks wants that evidence.
+_REQUESTED_CHECK_RE = re.compile(
+    r"\b(?:pytest|unittest)\b|(?<!not )(?<!n't )"
+    r"\b(?:re-?run|run|execute|verify|confirm)\b[^.\n]*"
+    r"\b(?:tests?|suite|checks?|verification)\b",
+    re.IGNORECASE,
+)
 READ_ONLY_WORKFLOW_STAGES = {
     "diagnose",
     "plan",
@@ -3709,8 +3716,31 @@ class ValidatorService:
             and required_bootstrap_files.issubset(added_files)
             and best_command_quality == "regression_test"
         )
+        # P46D-05-R2: "do not fix the code" is not repair work.  The captured
+        # Candidate decides: a review that delivers only its report has no
+        # behavior to verify, unless the Task asks for a check to be run.
+        report_only_review = (
+            isinstance(change_set, dict)
+            and not change_set.get("deleted_files")
+            and bool(observed_scope)
+            and (
+                workflow_stage
+                or ("review" if execution_profile == "review_only" else None)
+            )
+            == "review"
+            and all(
+                _read_only_stage_allows_report_write("review", "write_file", path)
+                for path in observed_scope
+            )
+            and not any(
+                _REQUESTED_CHECK_RE.search(str(text or ""))
+                for text in (task_prompt, title, description)
+            )
+        )
         requires_independent_evidence = bool(
-            repair_keyword_match and not fresh_bootstrap_generated_test_evidence
+            repair_keyword_match
+            and not fresh_bootstrap_generated_test_evidence
+            and not report_only_review
         )
         # PHASE36-MAINT-VSA: the Candidate's own changed paths (the Change Set
         # when present, otherwise the reported files) decide whether a
@@ -3769,6 +3799,7 @@ class ValidatorService:
             "fresh_bootstrap_generated_test_evidence": (
                 fresh_bootstrap_generated_test_evidence
             ),
+            "report_only_review": report_only_review,
             "requires_independent_evidence": requires_independent_evidence,
             "candidate_source_mutation": candidate_source_mutation,
             "source_mutation_paths": source_mutation_paths[:20],

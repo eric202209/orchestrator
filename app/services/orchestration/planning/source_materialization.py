@@ -447,6 +447,16 @@ _DIRECT_FILE_OBJECT = re.compile(
     re.IGNORECASE,
 )
 _DOCUMENT_SUFFIXES = (".md", ".rst", ".txt")
+# "Put the explanation in the review report docs/review.md": the Task asks for
+# written findings in this document.  Placing anything else ("a link") in a
+# file presumes the file exists.
+_PLACED_FINDINGS = re.compile(
+    r"(?:^\W*|\b(?:and|then|please)\s+|,\s*)(?:put|place|record|save)"
+    r"\s+(?:[\w-]+\s+){0,3}(?:analysis|explanation|findings|report|summary)"
+    r"\s+(?:in|into|to)\s+(?:(?:an?|the)\s+)?(?:[\w-]+\s+){0,2}"
+    r"[`'\"]?(?P<path>[\w./-]+\.[A-Za-z0-9]+)",
+    re.IGNORECASE,
+)
 
 
 def _hint_is_usable(text: str) -> bool:
@@ -1395,7 +1405,24 @@ def _prioritized_source_paths(
     return {relative_path: priority for _, relative_path, priority in ranked}
 
 
+def _findings_placed_in_document(task_description: str, relative_path: str) -> bool:
+    """Whether the Task directs its written findings into this document."""
+
+    if not relative_path.endswith(_DOCUMENT_SUFFIXES):
+        return False
+    for sentence in _SENTENCE_BOUNDARY.split(str(task_description or "")):
+        directive = _NEGATED_CHANGE_CLAUSE.sub(" ", sentence)
+        for placed in _PLACED_FINDINGS.finditer(directive):
+            if placed.group("path") == relative_path and not re.search(
+                r"\bexamples?\b", directive[: placed.start()], re.IGNORECASE
+            ):
+                return True
+    return False
+
+
 def _creation_authorized_for_path(task_description: str, relative_path: str) -> bool:
+    if _findings_placed_in_document(task_description, relative_path):
+        return True
     text = str(task_description or "")
     lowered = text.lower()
     path_lower = relative_path.lower()

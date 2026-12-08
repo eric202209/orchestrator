@@ -79,40 +79,73 @@ _COMMON_WORDS = frozenset(
 )
 
 
+# A declaration in code form.  ``class`` is also an English word, so it counts
+# only as a whole source line or inside a code span.
+_DECLARATION_RE = re.compile(
+    r"\bdef\s+(?P<function>[A-Za-z_]\w*)\s*\("
+    r"|^[ \t]*class\s+(?P<line>[A-Za-z_]\w*)\s*(?:\([^()\n]*\))?:[ \t]*$"
+    r"|`(?:def|class)\s+(?P<span>[A-Za-z_]\w*)[^`\n]*`",
+    re.MULTILINE,
+)
+# ``NAME(param: Type, ...)`` with a real parameter list, not parenthesized prose.
+_TYPED_SIGNATURE_RE = re.compile(
+    r"\b([a-z_]\w*)\((?:[^()]*,)?\s*\*{0,2}[A-Za-z_]\w*\s*:\s*[A-Za-z]"
+)
+# At most one free word: "an abstract class X", but not "a test for class X".
+_DETERMINERS = (
+    r"(?:(?:an?|the)\s+(?:(?:new|existing)\s+)?(?:[\w-]+\s+)?|(?:new|existing)\s+)?"
+)
+# An unquoted class name must be shaped like one: "add class documentation" and
+# "add class API notes" name no class.  ``def`` is never prose after a directive.
+_NAMED_SYMBOL = (
+    rf"{_DETERMINERS}(?:class\s+(?:(?:named|called)\s+)?"
+    r"(?:`[A-Za-z_]\w*`|(?=\w*[a-z])(?=\w*[A-Z_0-9])[A-Za-z_]\w*)|def\s+[A-Za-z_]\w*)"
+)
+_SYMBOL_DIRECTIVE_RE = re.compile(
+    r"\b(?i:add|create|define|implement|introduce|write|keep|preserve|retain)\s+"
+    rf"(?P<symbols>{_NAMED_SYMBOL}(?:(?:,\s*(?:and\s+)?|\s+and\s+){_NAMED_SYMBOL})*)"
+)
+_SYMBOL_NAME_RE = re.compile(
+    r"\b(?:def|class)\s+(?:(?:named|called)\s+)?`?([A-Za-z_]\w*)"
+)
+_NEGATED_DIRECTIVE_RE = re.compile(
+    r"\b(?:not|never|without|don['’]t)\s+(?:\w+\s+){0,2}$", re.IGNORECASE
+)
+
+
 def extract_required_symbols(text: str) -> List[str]:
-    """Extract specific Python function/class names from a task description.
+    """Extract Python function/class names a task explicitly requires.
 
-    Captures names that appear:
-    - As explicit ``def NAME`` or ``class NAME`` declarations.
-    - As function calls with typed parameters: ``NAME(param: Type, ...)``.
+    Only explicit evidence makes a name mandatory:
+    - a declaration in code form: ``def NAME(``, a ``class NAME...:`` line, or
+      either keyword with a name in a code span;
+    - a signature with typed parameters: ``NAME(param: Type, ...)``;
+    - a directive to introduce or keep it: "Add class NAME", "Keep the class
+      named NAME".
 
-    Common Python keywords and short generic words are excluded.
+    Prose that merely mentions a class or function requires nothing.
     Returns an empty list when no specific named artifacts are found.
     """
     text = str(text or "")
-    found: List[str] = []
-    seen: set = set()
-
-    # Pattern 1: explicit def/class NAME
-    for m in re.finditer(r"\b(?:def|class)\s+([a-zA-Z_][a-zA-Z0-9_]*)\b", text):
-        name = m.group(1)
-        if name not in _PYTHON_KEYWORDS and name not in seen:
-            found.append(name)
-            seen.add(name)
-
-    # Pattern 2: FUNCNAME(param: Type ...) — typed signature in task description
-    for m in re.finditer(r"\b([a-z_][a-zA-Z0-9_]*)\s*\([^)]*:\s*[a-zA-Z]", text):
-        name = m.group(1)
-        if (
-            name not in _PYTHON_KEYWORDS
-            and name not in _COMMON_WORDS
-            and name not in seen
-            and len(name) > 3
-        ):
-            found.append(name)
-            seen.add(name)
-
-    return found
+    found = [
+        (m.start(), m.group("function") or m.group("line") or m.group("span"))
+        for m in _DECLARATION_RE.finditer(text)
+    ]
+    for directive in _SYMBOL_DIRECTIVE_RE.finditer(text):
+        if _NEGATED_DIRECTIVE_RE.search(text[: directive.start()]):
+            continue
+        found.extend(
+            (directive.start("symbols") + m.start(), m.group(1))
+            for m in _SYMBOL_NAME_RE.finditer(directive.group("symbols"))
+        )
+    found.extend(
+        (m.start(), m.group(1))
+        for m in _TYPED_SIGNATURE_RE.finditer(text)
+        if m.group(1) not in _COMMON_WORDS and len(m.group(1)) > 3
+    )
+    return list(
+        dict.fromkeys(name for _, name in sorted(found) if name not in _PYTHON_KEYWORDS)
+    )
 
 
 def extract_required_file_paths(text: str) -> List[str]:
