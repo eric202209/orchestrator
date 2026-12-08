@@ -25,6 +25,7 @@ from app.services.orchestration.planning.source_materialization import (
     HINT_AUTHORITY_DISCOVERY_OBSERVATION,
     HINT_AUTHORITY_PLANNER_CONTRACT,
     HINT_AUTHORITY_TASK_DESCRIPTION,
+    IMPLEMENTATION_SOURCE_EXTENSIONS,
     SOURCE_STATUS_EXISTING,
     SOURCE_STATUS_NEW,
     TARGET_HINT_ABSENT,
@@ -82,6 +83,13 @@ _DISCOVERY_JSON_FENCE_RE = re.compile(
 _DISCOVERY_POSIX_ABSOLUTE_PATH_RE = re.compile(r"(?<![\w:\\])/(?:[^\s\"'`<>]+)")
 _DISCOVERY_WINDOWS_ABSOLUTE_PATH_RE = re.compile(
     r"(?<![\w])[A-Za-z]:[\\/](?:[^\s\"'`<>]+)"
+)
+_CREATION_REQUEST_RE = re.compile(
+    r"\b(?:add|author|create|generate|introduce|new|scaffold|write)\b",
+    re.IGNORECASE,
+)
+_IMPLEMENTATION_FILE_TOKEN_RE = re.compile(
+    r"\b[\w./-]+\.(?:py|js|jsx|ts|tsx|css|html)\b", re.IGNORECASE
 )
 
 
@@ -195,6 +203,26 @@ def _observation_query_hints(
             for hint in extract_source_target_hints("", observation_text=query)
         )
     return tuple(hints)
+
+
+def _task_declares_new_implementation_file(prompt: str) -> bool:
+    text = str(prompt or "")
+    for match in _IMPLEMENTATION_FILE_TOKEN_RE.finditer(text):
+        path = match.group(0)
+        if is_test_path(path):
+            continue
+        window = text[max(0, match.start() - 160) : match.end() + 160]
+        if _CREATION_REQUEST_RE.search(window):
+            return True
+    return False
+
+
+def _observation_is_support_only(observation: DiscoveryObservation) -> bool:
+    paths = observation.materialization_paths()
+    return bool(paths) and all(
+        is_test_path(path) or Path(path).suffix.lower() in {".md", ".rst", ".txt"}
+        for path in paths
+    )
 
 
 class DiscoveryTurnGuard:
@@ -427,6 +455,37 @@ def assess_discovery_recovery_admission(
             and not is_test_path(str(getattr(item, "relative_path", "")))
         )
     )
+    expected = tuple(
+        item for item in materialization.files if bool(getattr(item, "expected", False))
+    )
+    authorized_new_implementation = any(
+        getattr(item, "status", None) == SOURCE_STATUS_NEW
+        and bool(getattr(item, "creation_authorized", False))
+        and Path(str(getattr(item, "relative_path", ""))).suffix.lower()
+        in IMPLEMENTATION_SOURCE_EXTENSIONS
+        and not is_test_path(str(getattr(item, "relative_path", "")))
+        for item in expected
+    )
+    existing_expected_implementation = any(
+        getattr(item, "status", None) == SOURCE_STATUS_EXISTING
+        and Path(str(getattr(item, "relative_path", ""))).suffix.lower()
+        in IMPLEMENTATION_SOURCE_EXTENSIONS
+        and not is_test_path(str(getattr(item, "relative_path", "")))
+        for item in expected
+    )
+    if authorized_new_implementation and not existing_expected_implementation:
+        return DiscoveryAdmission(
+            DISCOVERY_ADMISSION_SKIPPED, "authorized_creation_path_is_grounded"
+        )
+    if (
+        _task_declares_new_implementation_file(prompt)
+        and not existing_expected_implementation
+        and _observation_is_support_only(observation)
+    ):
+        return DiscoveryAdmission(
+            DISCOVERY_ADMISSION_SKIPPED,
+            "new_implementation_creation_does_not_need_source_recovery",
+        )
     if (
         any(
             item.action == "read_file" and bool(item.content)
