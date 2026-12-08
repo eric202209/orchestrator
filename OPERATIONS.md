@@ -1,167 +1,285 @@
 # Operations Guide
 
-Operator-facing runbook: startup, shutdown, backup, restore, health checks,
-and the WF-B browser-session workflow. For installation, see `SETUP.md`.
+How to run an existing installation. For installation and configuration, see the
+[Setup Guide](SETUP.md). Commands run from the checkout unless stated otherwise.
+Admin endpoints need `Authorization: Bearer $ADMIN_TOKEN`.
 
-## Startup
+## Startup and Shutdown
 
-Run native services from the development checkout:
+### Native Linux
 
 ```bash
 ./start.sh
-```
-
-The native launcher starts Redis, local Qdrant when `qdrant/bin/qdrant` is
-present, FastAPI, one Celery worker, Celery Beat, and Vite. Without the local
-Qdrant executable, the app can start with knowledge retrieval degraded. The
-launcher checks its own saved process identities first. If verified processes
-from this checkout are running, an interactive terminal offers to stop and
-restart them. Declining cancels startup. A non-interactive start refuses to
-replace a running topology and prints `./stop_all.sh` as the next step.
-
-A saved identity that cannot be verified causes startup to refuse rather than
-offer a restart. A process without a matching record, or one owned by another
-checkout, is never adopted or signaled by this launcher. An occupied service
-port causes startup to fail without signaling its owner. Celery Worker and
-Beat do not reserve service ports, so confirm their owner through the owning
-checkout or service supervisor before starting another topology; the current
-checkout cannot safely restart an unverified process.
-
-WSL2 profiles run the API, Worker, Redis, and Qdrant through Compose:
-
-```bash
-./wsl-start.sh --ollama --backend-only  # Windows-host Ollama
-./wsl-start.sh --backend-only           # Windows llama.cpp
-```
-
-Both helpers also accept `--check` for validation without starting services.
-The llama.cpp helper starts its configured Windows `llama-server.exe` when it
-cannot reach the server. The Ollama helper checks the Windows Ollama endpoint.
-
-## Native Process Identity and Shutdown
-
-Use the checkout's own stop helper:
-
-```bash
 ./stop_all.sh
 ```
 
-It stops only services with identity records under this checkout's `run/`
-directory. Before sending SIGTERM, the helper checks the recorded PID start
-time, executable, full argument list, working directory, and canonical source
-root. It rechecks identity after opening a Linux pidfd, which protects against
-PID reuse. It waits up to 30 seconds by default and does not escalate to
-SIGKILL. `PROJECT_PROCESS_STOP_TIMEOUT` changes the wait limit.
+`start.sh` starts the API, one Celery worker, Celery Beat, the dashboard, and
+Qdrant if it is installed. It uses a Redis that already responds, or starts one.
+Startup succeeds only when the worker answers and Beat is running. If it fails,
+only the processes from that attempt are stopped. Logs are in `logs/`.
 
-Services without identity records are skipped; legacy PID files without a
-matching identity record cause a fail-closed error. A record that points to a
-live process with invalid, stale, unreadable, or foreign-checkout identity is
-also rejected without signaling. A record for a process that is confirmed gone
-is retired without a signal. A process that does not exit after SIGTERM causes
-a failure; there is no forced-kill fallback. The sweep may already have
-stopped earlier verified services before it encounters an identity error. Do
-not remove identity records or signal a PID by command-line pattern as a
-workaround.
+If this checkout is already running, an interactive start offers a restart. A
+non-interactive start refuses.
 
-For read-only inspection of one service identity, run this from the checkout:
+With `EXECUTION_ENABLED=false`, only the API and dashboard start, and the
+database must already exist. You can read data, sign in, and edit projects and
+tasks. Other writes return `503`.
+
+### Process ownership
+
+`start.sh` records the identity of each process in `run/`. `stop_all.sh` stops
+only processes that match these records. It leaves alone a Redis that was already
+running.
+
+- It sends SIGTERM, waits 30 seconds, and never force-kills. For long-running
+  work, use `PROJECT_PROCESS_STOP_TIMEOUT=600 ./stop_all.sh`.
+- If an identity cannot be verified, it returns an error and does not signal that
+  process. Services that it checked earlier may already be stopped.
+- Records of processes that no longer exist are removed automatically.
+
+When ownership is unclear, inspect before you act:
 
 ```bash
-python3 scripts/maintenance/project_process.py status \
-  --root "$PWD" --service worker
+python3 scripts/maintenance/project_process.py status --root "$PWD" --service worker
+ss -ltnp
 ```
 
-Use `backend`, `worker`, `beat`, `frontend`, `qdrant`, or `redis` as the
-service. A process from another checkout is not owned by this checkout's
-helper. If a separate development checkout owns it, use that checkout's own
-procedure; production has its own approved lifecycle.
+Services are `backend`, `worker`, `beat`, `frontend`, `qdrant` and `redis`. The
+default ports are 8080 (API), 3000 (dashboard), 6379 (Redis) and 6333 (Qdrant).
+Stop a process from another checkout with that checkout's own `stop_all.sh`.
 
-The native launcher also checks its service ports and does not signal a
-process merely because it occupies one. Defaults are Redis `6379`, Qdrant
-`6333`, API `8080` (`BACKEND_PORT` can change it), and Vite `3000`. Inspect a
-conflict read-only with `ss -ltnp`; determine its checkout or supervisor
-before deciding what to do. An unverified owner remains untouched.
+**Do not** delete identity records, kill by process name, or use
+`scripts/developer_utilities/kill-all.sh`, which force-kills by port and name
+without checking the owner.
 
-## WSL2 and Docker Lifecycle
-
-Run Compose commands from the intended checkout and use the matching file:
+### WSL2 and Docker
 
 ```bash
+./wsl-start.sh --ollama --backend-only   # Ollama profile
+./wsl-start.sh --backend-only            # llama.cpp profile
 docker compose -f docker-compose.windows.yml ps
 docker compose -f docker-compose.windows.yml logs --tail=100
 docker compose -f docker-compose.windows.yml down
 ```
 
-`down` stops this Compose project and preserves its host-bound SQLite database
-and named Qdrant volume. Adding `-v` deletes the Qdrant volume. Compose does
-not stop the Windows Ollama or llama.cpp process, nor a Vite server running in
-WSL. For predictable frontend shutdown, start Orchestrator with
-`--backend-only`/`--no-frontend` and run Vite in a foreground terminal; stop
-that terminal with Ctrl+C. The WSL helpers' optional detached Vite process is
-not recorded with the native checkout identity format, so do not signal a PID
-based only on `/tmp/frontend.pid` or `logs/frontend.pid`.
+- `down` keeps the database, the mounted directories and the Qdrant volume.
+  `down -v` deletes the Qdrant volume.
+- **`down` also deletes data that is stored only inside the containers.** This
+  includes pending Change Sets, unless `RUNTIME_ROOT` and `CANDIDATE_CONTENT_DIR`
+  point to `/app/data` as in the [Setup Guide](SETUP.md#3-create-env).
+- Compose does not stop Ollama, llama.cpp or the dashboard. Stop each in its own
+  window.
+- **There is no Celery Beat service.** Recovery of orphaned or stranded work and
+  log cleanup are not scheduled.
+- `wsl --shutdown` stops every WSL distribution. Do not use it as the normal
+  shutdown.
 
-A Docker port conflict causes Compose startup to fail; it does not terminate
-the host process holding the port. Published ports are `8080`, `6379`, and
-`6333`; optional Vite uses `3000`. The model services use Windows-host ports
-`11434` (Ollama) and `8001` (llama.cpp). `wsl --shutdown` stops every running
-WSL distribution and can interrupt other projects; it is not the normal
-Orchestrator shutdown command.
+## Health and Readiness
 
-## Development and Production Separation
+Check three things separately: the services, the model roles, and the ability to
+run generated code.
 
-Use this checkout for development. The existing GX10 production checkout is
-`/root/.openclaw/workspace/vault/orchestrator-production`, with its separate
-runtime root at `/root/.openclaw/workspace/vault/orchestrator-production-runtime`.
-These paths describe the existing deployment only; new installations choose
-their own layout. Do not run development startup or shutdown commands against
-production, and do not infer a universal production deployment procedure from
-these development helpers.
+### Services
 
-`scripts/maintenance/dogfood_deploy.sh` is a specialized native dogfood
-routine. It refuses the exact production checkout, requires a clean committed
-worktree, stops only verified processes from its own checkout, starts the
-native stack non-interactively, and runs its admission check. It is not a
-production release workflow and does not apply to the WSL Docker profiles.
+```bash
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/api/v1/ops/health
+```
 
-The process manager's OS identity records say which local process belongs to a
-checkout; they are not the protected Worker execution attestation. The
-one-shot execution gate defaults to disabled. The real isolated OCI
-Executor is not implemented or production-ready. For the existing GX10
-runtime, Worker identity remains `IDENTITY_INCONCLUSIVE / PIN_ABSENT` and
-one-shot execution remains disabled.
+`/health` returns `200` or `503`, depending on the database and Redis.
+`/api/v1/ops/health` adds Qdrant, Celery and maintenance.
 
-## Backup Surface and Consistency
+### Model roles
 
-Choose a backup destination outside the live checkout and runtime, preferably
-on a separate device or backup service. Keep `.env` and any workspace data
-that must be recoverable in access-controlled storage. Do not commit secrets.
+`/api/v1/ops/backends/health` (admin) contains `provider_role_matrix`. It shows
+the backend and model for each role, or why a role is refused. Check it after
+each model configuration change.
 
-| Data | Recommended capture |
+`provider_ready` means that the configuration is valid. It does not contact the
+model. It can also be true for `local_openclaw` repair roles, which are refused
+when used. To test the server itself, use the
+[endpoint check](SETUP.md#recommended-one-openai-compatible-server).
+
+### Generated-code execution
+
+In `/health`, read `details.capabilities.generated_code_execution.status`:
+
+| Status | Meaning |
 |---|---|
-| `orchestrator.db` | SQLite Online Backup API while running, or a cold copy after all writers are stopped |
-| Qdrant collections | Create and download Qdrant snapshots; keep the snapshot files outside live Qdrant storage |
-| `knowledge/` | Copy source documents if they are not otherwise versioned |
-| `.env` | Encrypted or otherwise access-controlled copy; never place it in a public backup |
-| Project workspaces | Back up separately when they contain user work that must be recovered |
-| `.agent/events/` journals | Include only when the deployment's evidence-retention policy requires them |
+| `disabled` | Execution is turned off |
+| `unavailable` | No sandbox route; steps that run generated code fail |
+| `configured` | Settings are complete, but the Launcher was not tested |
 
-Do not include the Planner Relay browser-session profile in routine application
-backups. It contains a logged-in browser session and must be handled as
-credential material if an operator explicitly needs to migrate it.
+`live_verified` is always `false` here. To confirm a `configured` route, run
+`scripts/maintenance/p43_sandbox_bridge_host.sh verify` on the
+[supported Host layout](SETUP.md#host-requirements). Then run one small Task that
+uses `pytest`.
 
-Do not copy only `orchestrator.db` while the API or Worker is writing in WAL
-mode. Use SQLite's Online Backup API for a live database. For a cold file copy,
-stop native services with this checkout's `./stop_all.sh`, or stop only the
-matching WSL Compose project with `docker compose -f docker-compose.windows.yml down`;
-use the production deployment's own approved lifecycle for production. Capture
-the cold copy only after shutdown completes cleanly, including any present
-`-wal` and `-shm` sidecars as one set. Never delete live sidecars to make a
-copy appear clean. Verify every captured database with `PRAGMA integrity_check`
-(`ok`) and an empty `PRAGMA foreign_key_check` result.
+These refusals are intentional and are not retried. Fix the configuration or the
+Launcher; there is no local fallback.
 
-SQLite and Qdrant do not share an atomic snapshot boundary. If the backup must
-represent one consistent application point, quiesce ingestion and other writes
-while capturing both systems and record the capture times.
+| Error | Cause |
+|---|---|
+| `generated_code_containment_unavailable` | No sandbox route is configured |
+| `generated_code_containment_required` | The backend would use its own tools outside the sandbox, as OpenClaw does |
+
+## Runtime Identity and Upgrades
+
+A `git pull` does not change running processes. New source becomes active only
+after a restart (native) or a rebuild (Docker).
+
+### 1. Prepare
+
+[Back up](#backup) first. The API applies database migrations at startup, and
+there is no downgrade. Use a clean worktree, then record the source version:
+
+```bash
+export ORCHESTRATOR_GIT_SHA="$(git rev-parse HEAD)"
+export ORCHESTRATOR_REPO_GIT_SHA="$ORCHESTRATOR_GIT_SHA"
+export ORCHESTRATOR_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+```
+
+### 2. Restart or rebuild
+
+Native Linux:
+
+```bash
+./stop_all.sh
+venv/bin/pip install -r requirements.txt
+(cd frontend && pnpm install)
+./start.sh
+```
+
+WSL2, Ollama profile:
+
+```bash
+./wsl-start.sh --ollama --build --force-recreate --backend-only
+```
+
+WSL2, llama.cpp profile:
+
+```bash
+docker compose -f docker-compose.windows.yml build
+docker compose -f docker-compose.windows.yml up -d --force-recreate
+```
+
+Recreating containers deletes the same container-only data as `down`.
+
+### 3. Verify
+
+Repeat the checks in [Health and Readiness](#health-and-readiness). Then read
+`/api/v1/ops/build-identity` (admin):
+
+- **Native:** `git_sha` should be the exported value. If you did not export it, the
+  endpoint shows the checkout's current commit, which does not prove what the
+  process loaded.
+- **Docker:** `stale_container_check` should be `ok`. `unknown` means that the
+  identity values are missing, and `stale` means that you must rebuild.
+
+## Review and Promotion
+
+A completed Task can be held for review as a Change Set. Project files change only
+when it is promoted.
+
+- `hold_nontrivial` (default) can promote a change automatically when it raises no
+  warnings. Use `hold_all` to review everything.
+- A policy saved in Settings overrides `.env`, and a workflow template can require
+  a hold.
+- **Accepting promotes immediately.** It copies the files into the project but does
+  not create a Git commit. The pre-run snapshot is then deleted, so commit or back
+  up the project first.
+
+Before copying anything, the Orchestrator compares the files that the Change Set
+adds, modifies or deletes with the state on which the Task was planned. Changes to
+other project files do not cause a conflict. They can still affect the result, so
+test the project after promotion.
+
+Acceptance returns `409` in these cases:
+
+| Reason | Action |
+|---|---|
+| The execution did not complete, or a newer Change Set exists | Review the latest completed attempt |
+| `publication_baseline_conflict` | An affected file was changed, removed or created in the project. Inspect it, then reconcile it or rerun the Task |
+| `publication_baseline_evidence_missing` | The original state of an affected file was not recorded. Rerun the Task |
+
+Do not copy files by hand to bypass a conflict.
+
+## Stop, Retry and Recovery
+
+**Stop.** After a successful Stop, the Session stays stopped and later results are
+discarded. A sandbox check that is already running is not killed; it finishes or
+reaches its time limit.
+
+**If Stop returns an error,** do not assume that the Session is still running or
+that it stopped. The worker's job may already be cancelled although the database
+change was rolled back.
+
+1. Read the Session's current status in the dashboard.
+2. If it is not stopped, wait a moment and use Stop again. A busy database is a
+   common temporary cause.
+3. If it fails again, check `logs/backend.log` and `logs/worker.log`.
+
+`POST /api/v1/sessions/{id}/stop?force=true` skips the request that stops the
+backend's own session, so that session may continue. Use it only when the logs
+show that this request is what fails.
+
+**Automatic retry.** Temporary failures are retried in the same TaskExecution. A
+`failed` execution is not final while its Session is `retry_pending` or
+`recovering`. Wait, or stop the Session, before you start another attempt.
+`backend_capacity_limit` means that the backend is busy, and it is also retried.
+
+**Debug repair** is experimental. If it fails, read the failing check, then clarify
+the Task or fix the code yourself.
+
+## Backup
+
+Store backups outside the checkout, with restricted access.
+
+| Data | How to capture it |
+|---|---|
+| `orchestrator.db` | SQLite Online Backup API, or a cold copy |
+| `RUNTIME_ROOT/control/` | Copy. It holds the files of pending Change Sets, and event journals |
+| `candidate-content/` (`CANDIDATE_CONTENT_DIR`) | Copy |
+| Project workspaces | Copy, or use each project's own version control |
+| Qdrant | Snapshots, or ingest the knowledge files again |
+| `knowledge/` | Copy any files that are not in version control |
+| `.env` | Encrypted copy. It contains secrets |
+
+Do not include the Planner Relay browser profile in routine backups. It contains a
+logged-in session, so treat it as a credential.
+
+### Consistency
+
+**The database alone is not a complete backup.** It refers to Change Set and
+candidate files on disk. If the database and these files come from different
+times, a pending Change Set may not be usable. SQLite and Qdrant do not share a
+snapshot either.
+
+For one consistent point, let active work finish, stop the installation, and copy
+everything in the table. In WSL2, copy container-only data before `down` deletes
+it.
+
+- **Cold copy:** include `orchestrator.db-wal` and `orchestrator.db-shm` if they
+  exist. Never delete them.
+- **Running database:** use the Online Backup API, not a file copy.
+- **Check each copy:** `PRAGMA integrity_check` must return `ok`, and
+  `PRAGMA foreign_key_check` must return nothing.
+
+### Database backup helper
+
+`dogfood_backup.py` makes an online copy of the database. It also archives event
+journals from the old location in each project (`.agent/events/`). **It does not
+back up** `RUNTIME_ROOT/control/`, candidate content, project files, Qdrant,
+`knowledge/` or `.env`.
+
+```bash
+PYTHONPATH=. venv/bin/python scripts/maintenance/dogfood_backup.py \
+  --db /path/to/orchestrator.db --backup-root /path/to/backup-root --retention-days 14
+```
+
+Always set `--backup-root`. The helper deletes runs in it that are older than the
+retention period. `dogfood_restore.py` restores such a run into a scratch
+`--target-dir` to test it. Never point it at a live installation.
 
 ### Qdrant Snapshots
 
@@ -190,343 +308,160 @@ aliases. Test restoration in a separate Qdrant instance before relying on a
 snapshot; Qdrant documents restore compatibility for the same minor version
 or the next minor version in its [snapshot guide](https://qdrant.tech/documentation/operations/snapshots/).
 
-### Existing Dogfood Backup Helper
+## Restore
 
-`scripts/maintenance/dogfood_backup.py` is a manual dogfood helper, not a
-scheduled or general-purpose deployment backup. It uses SQLite's online
-backup API and archives the registered project event journals; it does not
-capture Qdrant, `.env`, or whole project workspaces. Its default backup root
-is `/root/.openclaw/workspace/vault/backups/orchestrator`, a deployment-specific
-path. The supported `--db`, `--backup-root`, and `--retention-days` options
-allow explicit paths, and its retention step prunes older runs. Review those
-values before using it for an existing dogfood deployment.
+**No complete restore procedure has been verified.** The helper above tests only
+the database and old journals. Practice a restore on a separate installation
+before you depend on it, and keep a copy of the current state.
 
-```bash
-PYTHONPATH=. venv/bin/python scripts/maintenance/dogfood_backup.py \
-  --db /path/to/orchestrator.db \
-  --backup-root /path/to/backup-root \
-  --retention-days 14
-```
+1. Stop the installation. Never restore into a running database or Qdrant.
+2. Restore the database, `RUNTIME_ROOT/control/`, candidate content and project
+   workspaces from the same point in time. Keep a cold database copy together with
+   its `-wal` and `-shm` files.
+3. Restore `.env` and `knowledge/`. Restore Qdrant snapshots, or ingest the
+   knowledge files again.
+4. Run the two `PRAGMA` checks, then start the installation.
+5. Repeat the checks in [Health and Readiness](#health-and-readiness). Open some
+   projects, and inspect each pending Change Set before you accept it.
 
-The matching `dogfood_restore.py` helper restores into a required scratch
-`--target-dir` and verifies SQLite integrity and journal archive completeness.
-It is a drill tool; never point it at the live runtime. Set `--backup-root`
-explicitly when the run is not under the helper's default path.
+## Runtime Troubleshooting
 
-### A2 Backup Preflight and GX10 Defaults
+| Symptom | Action |
+|---|---|
+| `SECRET_KEY is unset` | Set it in `.env` |
+| `unable to parse string as an integer` at startup | Remove blank `*_CONTEXT_TOKENS=` lines from `.env` |
+| `Python runtime is not installed` or `Frontend runtime is not installed` | [Install the dependencies](SETUP.md#1-clone-and-install-dependencies) |
+| `no verified effective context capacity` | Set the role's `*_CONTEXT_TOKENS` to the server's real size, at least 16000 |
+| Tasks do not start | Check Redis and `logs/worker.log` |
+| Dashboard cannot reach the API | Check `VITE_API_URL` and `logs/backend.log` |
+| OpenClaw requests fail | Check `OPENCLAW_GATEWAY_URL`; the default port is 8000 |
+| Mobile status is empty | Set `MOBILE_GATEWAY_API_KEY` |
+| Files appear inside the Orchestrator checkout | Use `resolved_workspace_path` in scripts, not `workspace_path` |
+| A port is already in use | See [Process ownership](#process-ownership) |
 
-`scripts/maintenance/backup_preflight.py` is a read-only dry-run. It measures
-candidate paths and can probe SQLite/Redis state; it never copies data or
-performs a restore. For the existing GX10 deployment, its default production
-root is `/root/.openclaw/workspace/vault/orchestrator-production` and its
-default runtime root is
-`/root/.openclaw/workspace/vault/orchestrator-production-runtime`. Those are
-not required paths for new deployments.
+### SQLite locking
 
-The verified explicit options are `--production-root`,
-`--production-runtime-root`, `--destination`, `--restore-target`, and
-`--probe`. For a different deployment, supply both roots explicitly:
+SQLite allows one writer at a time. Writers wait up to 30 seconds. If requests are
+slow or report `database is locked`:
 
-```bash
-venv/bin/python scripts/maintenance/backup_preflight.py \
-  --production-root /path/to/production-checkout \
-  --production-runtime-root /path/to/production-runtime \
-  --destination /path/to/new-backup \
-  --restore-target /path/to/empty-restore-drill \
-  --probe
-```
+1. Check `details.database_pool` in `/health`. It covers only the API process.
+2. Check the API, worker and Beat logs.
+3. Lower `CELERY_WORKER_CONCURRENCY` (default 4 on native Linux). Do not raise it.
+4. If needed, let active work finish and restart.
 
-Review its path, size, device, SQLite, and queue findings before any separately
-authorized capture or restore procedure. The preflight itself is not that
-procedure.
+Never delete the `-wal` or `-shm` files to clear a lock.
 
-## Restore and Restore Verification
+## Evidence and Diagnostics
 
-Treat restore as a deployment-specific maintenance operation with a selected
-root, downtime window, verified backup, and rollback copy. Do not restore into
-a running database or Qdrant store, and do not use the development checkout as
-an ambiguous restore target.
+These admin endpoints are read-only:
 
-Restore a SQLite Online Backup API output as the database file only after all
-connections to the target have stopped. If using a cold copy instead, preserve
-the database and sidecars from that same capture together. Restore Qdrant
-snapshots into a separate instance first, using a compatible Qdrant version;
-verify collection names, point counts, payload/vector access, and any required
-aliases before planning a live replacement. Restore `knowledge/`, workspace
-content, and `.env` from their own verified copies as needed.
-
-Before considering the restore usable, run `PRAGMA integrity_check`, require
-an empty `PRAGMA foreign_key_check`, confirm migrations on startup, check
-`/health` and authenticated `/api/v1/ops/health`, then verify representative
-application records and Qdrant collections. A2 only checks proposed paths; it
-does not automate these steps or authorize a production restore.
-
-## Post-Install Smoke Check
-
-The unauthenticated endpoint gives a quick API check:
+| Endpoint under `/api/v1/ops` | Content |
+|---|---|
+| `/audit-events` | Structured log events. Filters: `event_type`, `session_id`, `task_id`, `project_id`, `level`, `since`, `until`, `limit`, `offset`, `order` |
+| `/queue-latency?days=7` | Time that Tasks waited in the queue |
+| `/runtime-queues` | Current queue state |
+| `/metrics/summary` | Outcome summary |
 
 ```bash
-curl -fsS http://127.0.0.1:8080/health
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "http://127.0.0.1:8080/api/v1/ops/audit-events?session_id=<id>&limit=50"
 ```
 
-`/api/v1/ops/health` and `/api/v1/ops/build-identity` require an admin bearer
-token. `/api/v1/ops/health` reports database, Redis, Qdrant, Celery, and
-maintenance status; public `/health` reports API, database, Redis, and backend
-checks plus this API process's database-pool details. Check the matching native
-logs under `logs/`; for WSL use `docker compose -f docker-compose.windows.yml logs`.
+Event journals contain detailed validation and recovery decisions. They are
+diagnostic; the database is authoritative. Read them directly, and copy any that
+you need before you clean up:
 
-For mobile connectivity, use the dashboard session cookie to check
-`/api/v1/mobile-admin/connection-info`; `api_key_configured` must be `true`
-for mobile REST endpoints to be available.
+```text
+<RUNTIME_ROOT>/control/projects/<project_id>/events/session_<id>_task_<id>.jsonl
+```
 
-## Post-Upgrade Checks
-
-First identify the checkout and its intended runtime. For native Linux,
-`start.sh` uses source from that checkout but only creates a missing virtual
-environment or frontend dependency directory; it does not reinstall updated
-dependencies. If manifests changed, update them explicitly, then stop and
-restart the same checkout with `./stop_all.sh` and `./start.sh`.
-
-For WSL Docker, rebuild and recreate only the selected Compose project. The
-Ollama launcher supports:
+To collect the database records of one execution:
 
 ```bash
-./wsl-start.sh --ollama --build --force-recreate --no-frontend
+PYTHONPATH=. venv/bin/python scripts/session_and_replay/capture_task_evidence_bundle.py \
+  --db orchestrator.db --session-id <id> --task-id <id> --task-execution-id <id> \
+  --output-dir /path/to/output
 ```
 
-The default llama.cpp launcher does not accept `--build`; use Compose from the
-intended WSL checkout:
+This script, like the other journal scripts in `scripts/session_and_replay/`, looks
+for journals only in the old `.agent/events/` location. It can report a missing
+journal for current Tasks.
 
-```bash
-docker compose -f docker-compose.windows.yml build
-docker compose -f docker-compose.windows.yml up -d --force-recreate
-```
+Review evidence before you share it. It can contain source code and prompts.
 
-Check `/health`, authenticated `/api/v1/ops/health`, and build identity after
-startup. Review the release's focused validation results before relying on
-new behavior. If Python source changed in Docker, verify that the rebuilt
-containers use the expected commit; if `stale_container_check` is `unknown`,
-the image lacks enough metadata to prove freshness. Schema changes use the
-application's startup migration runner; Alembic is not used by this repo.
+## Planner Relay
 
-## Browser-Session / WF-B / WF-C / WF-D
+The Planner Relay is optional and separate from the Orchestrator runtime. It
+copies `HANDOFF_DRAFT.md` into a ChatGPT conversation in a persistent browser and
+saves the answer as `NEXT_PROMPT.md`. Both files are in `docs/roadmap/workflow/`,
+unless you set `WORKFLOW_DIR`.
 
-The Planner Relay browser-session container provides a persistent, logged-in
-Chromium instance that the Planner Relay script pastes prompts into and
-reads responses from. It is separate infrastructure from the Orchestrator
-runtime — if the relay script crashes, the browser and login session
-survive.
+### Security
 
-```bash
-docker compose -f docker-compose.browser-session.yml up -d
-```
-
-Health checks:
-
-```bash
-curl http://127.0.0.1:9222/json/version   # Chrome DevTools Protocol; must return JSON
-```
-
-`http://localhost:6080` must display the container desktop (noVNC). First
-login to ChatGPT is manual, once, via noVNC — never automate it. If Chrome
-reports a locked profile after an unclean restart, remove the
-`SingletonLock`/`SingletonSocket`/`SingletonCookie` files from the persistent
-profile volume before restarting the container.
-
-**Security (WF-C hardened):** noVNC (6080) and the host CDP port (9222) bind
-to `127.0.0.1` by default via `NOVNC_BIND_HOST` / `CDP_BIND_HOST` in `.env`
-(see `.env.example`). Compose maps host 9222 to the container relay on 9223;
-that relay forwards to Chrome's container port 9222. Both bind hosts default
-to `127.0.0.1`.
-Neither port has its own authentication (the VNC server still runs without a
-password; CDP has none by design), so both are equivalent to full control of
-the authenticated ChatGPT session — loopback binding is the actual security
-boundary. To reach them from another machine, use an SSH tunnel:
+**Ports 6080 (noVNC) and 9222 (browser control) have no password. Anyone who can
+reach them controls your logged-in ChatGPT session.** They listen on `127.0.0.1`
+by default. Keep `NOVNC_BIND_HOST` and `CDP_BIND_HOST` that way, and use an SSH
+tunnel for remote access:
 
 ```bash
 ssh -L 6080:localhost:6080 -L 9222:localhost:9222 user@host
 ```
 
-Only widen `NOVNC_BIND_HOST`/`CDP_BIND_HOST` to `0.0.0.0` if you understand
-and accept exposing full session control to that interface, and never on a
-machine reachable from an untrusted network.
+### Run
 
-**Conversation pinning (WF-C):** set `RELAY_EXPECTED_CONVERSATION_URL` in
-`.env` to the exact ChatGPT conversation URL the relay should send into. If
-set, the relay verifies the browser's current tab matches before pasting or
-sending, and aborts with a clear message on any mismatch — it never switches
-tabs itself. Leave it blank only when deliberately bootstrapping a new
-conversation.
-
-**Preflight (WF-C):** `scripts/relay/check_relay.sh` checks the container,
-noVNC, CDP, expected conversation, login state, relay directories, selectors
-file, and file writability, printing PASS/FAIL with diagnostics.
-`run_planner_relay.sh` runs it automatically and refuses to start the relay
-on FAIL; run it standalone any time to diagnose without sending anything.
-
-**Metrics (WF-C):** every relay run appends one JSON line per event to
-`relay/metrics.jsonl` (start, completion with elapsed time and outcome —
-success, selector failure, URL mismatch, login expired, browser unavailable,
-operator/relay cancelled, or unexpected error). Append-only, no database;
-inspect with `tail -f relay/metrics.jsonl` or `jq`.
-
-Run the relay:
+Create the relay's own Python environment once:
 
 ```bash
+python3 -m venv .relay-venv
+.relay-venv/bin/pip install playwright pyyaml
+```
+
+```bash
+docker compose -f docker-compose.browser-session.yml up -d
+export RELAY_EXPECTED_CONVERSATION_URL='https://chatgpt.com/c/<conversation-id>'
+scripts/relay/check_relay.sh
 scripts/relay/run_planner_relay.sh
 ```
 
-Always confirm `Send? [y/N]` manually — this gate is permanent by design,
-not a temporary limitation.
+1. Open `http://localhost:6080` and log in to ChatGPT yourself, once. Do not
+   automate the login.
+2. Open the conversation that you want to use.
+3. Export its URL as shown. The relay then refuses to send to any other
+   conversation, and it never switches tabs. **The scripts do not read this value
+   from `.env`.** Without the export, there is no conversation check.
+4. Run the preflight check. It sends nothing.
+5. Run the relay and review the prompt. It sends only after you confirm
+   `Send? [y/N]`.
 
-**Workflow Recovery (WF-D):** the relay is still stateless with respect to
-Orchestrator and remains outside `app/`, but it now writes minimal browser-run
-metadata under `relay/` so an operator can recover from interruption without
-manual archaeology:
+### Recover
 
-- `relay/state.json` records the current relay phase (`waiting_send`,
-  `waiting_response`, or `extracting_response`) plus timestamp and URL.
-- `relay/session_snapshot.json` records the conversation URL, title, assistant
-  message count, and timestamp before Send and after response extraction.
-- `relay/relay.lock` prevents concurrent relay executions.
+| Situation | Action |
+|---|---|
+| The relay was interrupted | Run `run_planner_relay.sh --resume`. It never sends without confirmation; after a send, it only continues to wait for the answer |
+| `relay/relay.lock` exists | Run the relay again; it removes a stale lock. Delete the file only if its recorded PID is not an active relay |
+| The browser profile is locked after a crash | Stop the container, then remove `SingletonLock`, `SingletonSocket` and `SingletonCookie` from its profile volume |
+| A failure needs investigation | Read `failure_reason` in `relay/metrics.jsonl` and `relay/relay.log`, or run with `--verbose` |
+| You need a bug report | `run_planner_relay.sh --bundle` writes a local archive to `relay/replay/`. It contains your prompt and the answer |
 
-Resume procedure:
-
-```bash
-scripts/relay/run_planner_relay.sh --resume
-```
-
-Resume never sends automatically. If the saved phase is `waiting_send`, the
-operator still gets the normal `Send? [y/N]` gate. If the saved phase is
-`waiting_response` or `extracting_response`, the relay asks only whether to
-continue waiting/extracting the current assistant response; it does not click
-Send.
-
-**Replay Package:** create a deterministic local bundle for bug reports,
-workflow debugging, or future regression tests:
+If relay files are no longer writable, another user probably created them. Give
+them back to the group that runs the relay. You may need administrator rights for
+this step, but do not run the relay itself as root or make the files
+world-writable.
 
 ```bash
-scripts/relay/run_planner_relay.sh --bundle
-```
-
-The archive is written to `relay/replay/replay-YYYYMMDD-HHMMSS.zip` and
-contains `input.md`, `output.md`, `relay.log`, `metrics.jsonl`,
-`session_snapshot.json`, and `state.json` when present. There is no cloud
-upload.
-
-**Lock Recovery:** a second relay instance refuses to run and prints the PID
-and timestamp from `relay/relay.lock`. Normal exits and `SIGINT`/`SIGTERM`
-remove the lock automatically. If a machine crash leaves a lock behind, rerun
-the relay normally; it removes stale locks when the PID no longer exists or
-when the lock is older than `RELAY_LOCK_STALE_AFTER_S` (default 21600 seconds).
-Only delete `relay/relay.lock` manually after confirming the recorded PID is
-not an active relay process.
-
-**Relay Permission Recovery:** if `relay/metrics.jsonl` (or another relay
-runtime file) stops being writable — typically after a run as a different
-user (e.g. root) leaves files owned outside the operator's group — fix it by
-restoring the group-writable/setgid pattern rather than loosening
-permissions to world-writable:
-
-```bash
-chgrp -R ubuntu relay/
+RELAY_GROUP='<group-that-runs-the-relay>'
+chgrp -R "$RELAY_GROUP" relay/
 chmod 2775 relay/
-chmod 664 relay/metrics.jsonl relay/relay.log relay/output.md \
-  relay/session_snapshot.json 2>/dev/null
+find relay -maxdepth 1 -type f -exec chmod 664 {} +
 ```
 
-`chmod 2775` sets the setgid bit on `relay/` so new files created by any
-future run automatically inherit group `ubuntu`, preventing the ownership
-drift from recurring. Confirm with `stat -c "%A %U:%G %n" relay relay/*` —
-`relay/` should show `drwxrwsr-x` and runtime files should show
-`rw-rw-r--`, both owned or grouped `ubuntu`. Never leave relay runtime files
-group- or world-unwritable, and never resolve this by running the relay as
-root.
+## Maintenance Notes
 
-**Failure Classification:** relay failures are standardized in both
-`relay/relay.log` and `relay/metrics.jsonl` with `failure_reason` /
-`failure_category`:
-
-- `browser_unavailable`
-- `login_expired`
-- `url_mismatch`
-- `selector_failure`
-- `operator_cancelled`
-- `relay_cancelled`
-- `response_timeout`
-- `browser_reload`
-- `conversation_changed`
-- `unexpected_error`
-
-Selector failures print a concise diagnostic block for the input selector,
-send button, streaming indicator, and assistant response. Stack traces are
-suppressed by default; pass `--verbose` to include expanded exception details.
-
-## Database Concurrency / SQLite Locking
-
-SQLite runs in WAL mode with a 30-second busy timeout. WAL allows readers to
-continue while a writer commits, but SQLite still serializes writers. The API
-process and each Celery worker process have separate SQLAlchemy pools; defaults
-are `DB_POOL_SIZE=10` and `DB_MAX_OVERFLOW=20`. The native launcher starts the
-Worker with concurrency 4 by default (`CELERY_WORKER_CONCURRENCY` can lower or
-raise that value). The WSL Compose Worker is fixed at concurrency 1.
-
-If requests slow down or database operations time out:
-
-1. Check `http://127.0.0.1:8080/health`. Its `details.database_pool` values
-   describe only the API process that answered; each Worker has its own pool.
-   The authenticated `/api/v1/ops/health` reports component availability but
-   does not report pool counters.
-2. Inspect `logs/backend.log`, `logs/worker.log`, and `logs/beat.log` for native
-   startup or task errors. For WSL, inspect service logs and state with
-   `docker compose -f docker-compose.windows.yml logs` and
-   `docker compose -f docker-compose.windows.yml ps`.
-3. Avoid increasing task concurrency as a first response. For native installs,
-   lower `CELERY_WORKER_CONCURRENCY` in `.env` if the host or SQLite file cannot
-   sustain the current level. The Compose Worker remains at 1 unless the
-   deployment's Compose configuration is deliberately changed.
-4. If a native restart is needed, first allow active work to finish where
-   possible, then run `./stop_all.sh` from that checkout. If a task needs a
-   longer graceful shutdown window, set
-   `PROJECT_PROCESS_STOP_TIMEOUT=600 ./stop_all.sh`. The helper uses SIGTERM
-   and never sends SIGKILL; a timeout leaves the process identity available for
-   inspection and returns an error.
-5. If process identity validation fails, stop and preserve the error details.
-   Do not use process-name-wide termination, forced killing, or a PID copied
-   from `ps` as a workaround.
-   Inspect the checkout root, saved identity, start time, executable, argv, and
-   working directory; if ownership remains ambiguous, leave the process
-   untouched and use its actual service supervisor or operator.
-6. For WSL, use Compose from the matching checkout. `docker compose ... down`
-   performs the container lifecycle for that Compose project; it does not
-   signal host services or another checkout. Never remove live SQLite WAL or
-   SHM sidecars to clear a lock.
-
-This is operational guidance, not a guarantee that any level of concurrent
-SQLite writes will succeed. Quiesce writes and use a verified backup before a
-restore or database repair.
-
-## Evidence Collection
-
-Validator and recovery telemetry evidence is written per-project-workspace
-under `.agent/events/session_{session_id}_task_{task_id}.jsonl`. This is
-diagnostic evidence, not control state — the database remains authoritative
-for orchestration behavior — but it is the only record of fine-grained
-validator/recovery decisions, and nothing currently enforces its retention.
-To collect and summarize retained evidence:
-
-```bash
-PYTHONPATH=. venv/bin/python scripts/session_and_replay/phase18e_collect_real_session_validator_evidence.py --db orchestrator.db
-```
-
-Run this after every evidence-gated validation batch (Candidate Recovery,
-Slot Merge) before the source project workspace is archived or cleaned, and
-keep a copy of any journal files a validation report cites — once a task
-workspace is cleaned up, an unretained journal is gone.
-
-## Repository Directory Hygiene
-
-The working directory contains live runtime state that must never be
-committed: `qdrant/`, `logs/`, `checkpoints/`, `run/`, `graphify-out/`,
-`frontend/test-results/`, `.pytest_cache/`. These are gitignored; verify with
-`git status` before any bulk `git add`.
+- Never commit runtime data: `.env`, databases, `data/`, `runtime/`,
+  `candidate-content/`, `qdrant/`, `logs/`, `checkpoints/`, `run/` or `relay/`. Not
+  every path is ignored by Git, so check `git status` before you add files.
+- `scripts/maintenance/dogfood_deploy.sh` works only for one maintainer checkout.
+  It is not a general deployment tool.
+- `./start.sh dev` and `scripts/maintenance/backup_preflight.py` are retired.
+- The protected Worker deployment is suspended. Do not use it as an operating
+  procedure.

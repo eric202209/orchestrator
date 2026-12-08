@@ -1,862 +1,428 @@
 # Orchestrator Setup Guide
 
-Three paths depending on your machine:
+This guide covers installation and configuration. To run an existing
+installation, see the [Operations Guide](OPERATIONS.md).
 
-- [Linux / Ubuntu (with OpenClaw)](#linux--ubuntu-with-openclaw) — native processes, `start.sh`
-- [Windows WSL2 (Ollama, no OpenClaw)](#windows-nvidia-gpu--ollama-no-openclaw) — `./wsl-start.sh --ollama`
-- [Windows WSL2 (llama.cpp, no OpenClaw)](#windows-llamacpp-no-openclaw) — `./wsl-start.sh`
+| Path | Use it for | Status |
+|---|---|---|
+| [Linux](#linux) | Native processes; recommended for coding Tasks | Live-verified on one arm64 deployment |
+| [Windows WSL2](#windows-wsl2) | Docker backend with Ollama or llama.cpp on Windows | Not re-verified for this version |
 
----
+Both paths install the API, worker, planning and review. Running generated code
+also needs a sandbox, which is a separate, optional
+[Host setup](#contained-execution-optional).
 
-## Linux / Ubuntu (with OpenClaw)
+## Linux
 
 ### Prerequisites
 
 - Python 3.12
-- Node.js 20.19+ (20.x), 22.12+ (22.x), or 24+ and `pnpm`
-- Redis tools (`sudo apt install redis-server`); `start.sh` starts its own Redis process, so port `6379` must be free
-- OpenClaw installed and reachable (default port `8000`)
-- A Linux Qdrant executable at `qdrant/bin/qdrant` if you want local vector retrieval; `start.sh` starts this executable itself
+- Node.js 20.19+ (20.x), 22.12+ (22.x) or 24+, and `pnpm`
+- Redis (`sudo apt install redis-server`)
+- A model server: an OpenAI-compatible server (recommended), Ollama, or OpenClaw for planning only
+- Optional: Qdrant, for [knowledge retrieval](#knowledge-layer-optional)
 
-### Steps
-
-**1. Clone and enter the repo**
+### 1. Clone and install dependencies
 
 ```bash
 git clone https://github.com/henrycode03/orchestrator.git
 cd orchestrator
+python3 -m venv venv
+venv/bin/pip install -r requirements.txt
+(cd frontend && pnpm install)
 ```
 
-**2. Create your `.env`**
+`start.sh` does not install dependencies and refuses to start without them.
+
+### 2. Create `.env`
 
 ```bash
 cp .env.example .env
-```
-
-Minimum required values:
-
-```bash
+sed -i -E '/^[A-Z_]+_CONTEXT_TOKENS=$/d' .env
 python3 -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-Paste the generated value into `.env`:
+The `sed` command removes three blank number settings that prevent startup. The
+last command prints a value for `SECRET_KEY`. Edit these lines in `.env`:
 
 ```ini
-SECRET_KEY=<paste-generated-value>
-AGENT_BACKEND=local_openclaw
-OPENCLAW_GATEWAY_URL=http://127.0.0.1:8000
-CELERY_BROKER_URL=redis://localhost:6379/0
-CELERY_RESULT_BACKEND=redis://localhost:6379/1
+SECRET_KEY=<generated-value>
 ADMIN_EMAILS=you@example.com
+WORKSPACE_ROOT=/home/yourname/projects
+MOBILE_GATEWAY_API_KEY=<another-random-value>
 ```
 
-**3. Install the optional local Qdrant executable**
+Then add the [recommended model configuration](#recommended-one-openai-compatible-server).
 
-Download the Linux release for your architecture from [Qdrant releases](https://github.com/qdrant/qdrant/releases), extract the executable, and place it at `qdrant/bin/qdrant`:
+- Edit an existing line instead of adding a second one.
+- Write values without quotes or trailing comments. `start.sh` reads them literally.
+- For almost all settings, `start.sh` uses `.env` even if the variable is exported in your shell.
 
-```bash
-mkdir -p qdrant/bin
-install -m 0755 /path/to/extracted/qdrant qdrant/bin/qdrant
-```
+### 3. Check Redis
 
-Replace `/path/to/extracted/qdrant` with the executable from the release archive.
-The native launcher owns port `6333`; do not start the Linux Qdrant Docker
-compose service at the same time. If the executable is absent, startup can
-continue with knowledge retrieval degraded. Keep port `6333` free for the
-launcher even when Qdrant is not installed.
+`start.sh` uses the Redis at `CELERY_BROKER_URL` if it responds. Otherwise it
+starts one on port `6379`. Do not share the same Redis databases and queue with
+another Orchestrator installation.
 
-The Debian Redis package may also start a system service on port `6379`. Check
-the port owner before startup; only stop that service if it is dedicated to
-this installation and has no other consumers. `start.sh` does not adopt an
-external Redis process.
+Do not put credentials in the Redis URLs. Use `CELERY_BROKER_PASSWORD`, which is
+required for a Redis that is not on loopback.
 
-**4. Start the full stack**
+### 4. Start and verify
 
 ```bash
 ./start.sh
+curl -fsS http://127.0.0.1:8080/health
 ```
-
-`start.sh` creates missing Python and frontend environments, initializes the
-database, then starts Redis, Qdrant (if installed), FastAPI, a Celery worker,
-Celery Beat, and Vite. It does not reinstall packages in an existing
-environment when dependency manifests change; see [advanced upgrade checks](#rebuilding-after-python-source-changes).
-
-**5. Open the dashboard**
 
 | Service | URL |
 |---|---|
 | Dashboard | http://localhost:3000 |
-| API | http://localhost:8080 |
-| API docs | http://localhost:8080/docs |
-| Health | http://localhost:8080/health |
+| API documentation | http://localhost:8080/docs |
 
-**6. Register a user**
+Open the dashboard and register with the address from `ADMIN_EMAILS`. Then check
+the model roles and code execution in
+[Health and Readiness](OPERATIONS.md#health-and-readiness).
 
-Open the dashboard, go to the register page, and create your account.
+To stop, run `./stop_all.sh`.
 
 ### Workspace paths
 
-The Settings `workspace_root` value must be the path visible to the running
-backend and worker.
+| Setting | Purpose |
+|---|---|
+| `WORKSPACE_ROOT` | Your projects. The path must be visible to the API and worker. |
+| `RUNTIME_ROOT` | Runtime workspaces, pending Change Sets and event journals. Default: `runtime/` in the checkout. |
 
-- For native Linux, use the actual Linux projects directory, such as
-  `/home/yourname/projects`. A path under an OpenClaw workspace is only valid
-  when that directory is visible to the Orchestrator worker.
-- Set `WORKSPACE_ROOT` in `.env` to that host-visible directory. This applies
-  to OpenClaw, Ollama, and llama.cpp deployments:
+The two directories must not overlap, and the database must be outside both. A
+workspace root saved in the dashboard's Settings must also be a path that the
+API and worker can see.
 
-```text
-WORKSPACE_ROOT=/home/yourname/projects
-```
+In API responses, `workspace_path` is relative to the workspace root. Scripts
+should use `resolved_workspace_path`.
 
-Project API responses store `workspace_path` as a project-root-relative slug
-and also return `resolved_workspace_path` for scripts that need filesystem
-access. On Linux native/OpenClaw, `resolved_workspace_path` should already be a
-host-visible path. On Docker/WSL, map Docker `/app/projects/...` back to the
-configured host projects root when seeding files outside Docker. Do not resolve
-the relative slug against the orchestrator repo checkout.
+## Model Configuration
 
-### Model selection
+### Backends
 
-In Linux / Ubuntu mode, choose the real model in the **OpenClaw dashboard**. Orchestrator sends work to OpenClaw, and OpenClaw runs the model selected there.
+| Backend | Planning | Execution | Planning repair | Debug repair | Completion repair |
+|---|---|---|---|---|---|
+| `openai_chat_completions` | Yes | Yes | Yes | Yes | Yes |
+| `direct_ollama` | Yes | Yes | Yes | No | Yes |
+| `openai_responses_api` | Yes | No | No | No | No |
+| `local_openclaw` | Yes | Refused | Refused | Refused | Refused |
 
-Recommended Orchestrator settings:
+The Chat Completions and Responses APIs are different. A server that offers
+`/chat/completions` may not offer `/responses`, which `openai_responses_api`
+needs.
 
-```text
-Agent Backend: Local OpenClaw
-Model Family: local
-Adaptation Profile: OpenClaw Default
-```
+### Role routing
 
-Orchestrator can also use a separate planning-repair endpoint. Configure a URL
-reachable from the native Linux process; `ai-gateway` is a Docker-network
-hostname and is not a general native-Linux default. If no repair endpoint is
-available, set `PLANNING_REPAIR_ENABLED=false`:
+| Role | Backend, in order | Model |
+|---|---|---|
+| Planning | `PLANNING_BACKEND`, `AGENT_BACKEND` | `PLANNER_MODEL` |
+| Execution | `EXECUTION_BACKEND`, `AGENT_BACKEND` | `EXECUTION_MODEL` (required) |
+| Planning repair | `REPAIR_BACKEND`, `AGENT_BACKEND` | `PLANNING_REPAIR_MODEL` |
+| Debug repair | `DEBUG_REPAIR_BACKEND`, `REPAIR_BACKEND`, `AGENT_BACKEND` | `DEBUG_REPAIR_MODEL`, `PLANNING_REPAIR_MODEL` |
+| Completion repair | `COMPLETION_REPAIR_BACKEND`, `REPAIR_BACKEND`, `EXECUTION_BACKEND`, `AGENT_BACKEND` | `COMPLETION_REPAIR_MODEL`; `PLANNING_REPAIR_MODEL` only if `COMPLETION_REPAIR_BACKEND` is blank |
+
+Values can come from three places:
+
+- **Application defaults** apply when a setting is missing. `AGENT_BACKEND`
+  defaults to `local_openclaw`, and `REPAIR_BACKEND` to `openai_chat_completions`.
+- **`.env.example`** sets `REPAIR_BACKEND` to blank, which turns that default off.
+- **The dashboard's Settings** can override `AGENT_BACKEND`, `AGENT_MODEL`,
+  `PLANNER_MODEL` and the review policy. If a change in `.env` has no effect,
+  check Settings.
+
+### Recommended: one OpenAI-compatible server
+
+This is the configuration type used for the live-verified deployment. Replace
+the URL, model name and context size.
 
 ```ini
-# Optional: enable only when you have a reachable planning-repair endpoint.
+AGENT_BACKEND=openai_chat_completions
+AGENT_MODEL=<model-name>
+
+# Planning
+PLANNING_DIRECT_BASE_URL=http://127.0.0.1:8001/v1
+PLANNER_MODEL=<model-name>
+
+# Execution
+OPENAI_CHAT_COMPLETIONS_BASE_URL=http://127.0.0.1:8001/v1
+EXECUTION_MODEL=<model-name>
+EXECUTION_CONTEXT_TOKENS=32768
+
+# All repair roles
+REPAIR_BACKEND=openai_chat_completions
+PLANNING_REPAIR_BASE_URL=http://127.0.0.1:8001/v1
+PLANNING_REPAIR_MODEL=<model-name>
+PLANNING_REPAIR_CONTEXT_TOKENS=32768
+```
+
+**Overrides.** Role settings win over these values. For a single server, leave
+these blank or absent, as in `.env.example`: `PLANNING_BACKEND`,
+`EXECUTION_BACKEND`, and every `DEBUG_REPAIR_` and `COMPLETION_REPAIR_` setting
+for a backend, model, URL or key. Keep `LOW_RESOURCE_SINGLE_MODEL=False`.
+
+**Addresses.** Use URLs that the API and worker can reach. `127.0.0.1` is correct
+only if the model server runs in the same environment. Inside a container it
+means the container itself, so use a Host address such as
+`host.docker.internal`, if your container setup provides it. Give the base URL
+only, without `/chat/completions`.
+
+**Context.** Execution and repair need at least 16,000 tokens. The
+`*_CONTEXT_TOKENS` settings declare what the server already provides; they do not
+change the server.
+
+**Test.** This sends one small request to the model. Run it in the same
+environment as the worker:
+
+```bash
+venv/bin/python scripts/maintenance/check_openai_compatible_endpoint.py \
+  --base-url http://127.0.0.1:8001/v1 --model <model-name> --api-key dummy
+```
+
+Keep `--api-key` in the command. Without it, the script can send an
+`OPENAI_API_KEY` that is exported in your shell. Add `--check-responses` to test
+the Responses API too.
+
+### API keys
+
+A server without authentication needs no key. Otherwise,
+`openai_chat_completions` uses the first key that is set:
+
+| Role | Keys, in order |
+|---|---|
+| Planning | `PLANNING_DIRECT_API_KEY` |
+| Execution | `OPENAI_CHAT_COMPLETIONS_API_KEY` |
+| Planning and completion repair | `PLANNING_REPAIR_API_KEY`, `OPENAI_CHAT_COMPLETIONS_API_KEY` |
+| Debug repair | `DEBUG_REPAIR_API_KEY`, `PLANNING_REPAIR_API_KEY`, `OPENAI_CHAT_COMPLETIONS_API_KEY` |
+
+For execution and repair, `OPENAI_API_KEY` is the last choice, and only when the
+host is exactly `api.openai.com`.
+
+`openai_responses_api` always needs `OPENAI_API_KEY` and sends it to
+`OPENAI_BASE_URL`. Use a dummy value with a local server.
+
+### Other configurations
+
+**OpenClaw for planning.** Choose the model in the OpenClaw dashboard, and route
+execution and repair to another backend as above.
+
+```ini
+PLANNING_BACKEND=local_openclaw
+OPENCLAW_GATEWAY_URL=http://127.0.0.1:8000
 PLANNING_REPAIR_ENABLED=false
 ```
 
-Set `AGENT_BACKEND=openai_responses_api` to route planning and repair directly
-through OpenAI. This backend does not provide full step-by-step shell/tool
-execution; use `local_openclaw` for that runtime behavior.
+**Ollama.** Use `AGENT_BACKEND=direct_ollama`, `OLLAMA_BASE_URL` and
+`OLLAMA_AGENT_MODEL`. For execution and repair, also set `EXECUTION_MODEL`, the
+`PLANNING_REPAIR_*` values with Ollama's `/v1` URL, and the context sizes. Use
+`REPAIR_BACKEND=openai_chat_completions` so that debug repair works. Set the
+context size in Ollama itself and confirm it with `ollama ps`; do not rely on
+`OLLAMA_NUM_CTX` alone.
 
-### Provider and lane routing
-
-`AGENT_BACKEND` is the default runtime. The current implemented backend ids are:
-
-| Backend | Supported use |
-|---|---|
-| `local_openclaw` | Full local OpenClaw planning, execution, and debug repair |
-| `direct_ollama` | Direct Ollama planning and structured file-operation generation; no native shell/tool execution |
-| `openai_responses_api` | OpenAI Responses planning/repair prompts; no full step-by-step tool execution |
-
-Optional lane overrides can route specific phases differently:
-
-```ini
-PLANNING_BACKEND=openai_responses_api
-EXECUTION_BACKEND=local_openclaw
-DEBUG_REPAIR_BACKEND=openai_responses_api
-REPAIR_BACKEND=
-```
-
-Fallbacks:
-
-- Blank `PLANNING_BACKEND` and `EXECUTION_BACKEND` use `AGENT_BACKEND`.
-- Blank `DEBUG_REPAIR_BACKEND` uses `REPAIR_BACKEND`, then `AGENT_BACKEND`.
-- `PLANNER_MODEL`, `EXECUTION_MODEL`, and `DEBUG_REPAIR_MODEL` override the
-  model for their lanes when the selected runtime supports role-specific model
-  selection.
-
-Direct planning repair is separate from lane backend routing. It uses these
-settings and does not have a `PLANNING_REPAIR_BACKEND` variable:
-
-```ini
-PLANNING_REPAIR_ENABLED=true
-PLANNING_REPAIR_BASE_URL=http://127.0.0.1:11434/v1
-PLANNING_REPAIR_MODEL=qwen3:8b-q4_K_M
-PLANNING_REPAIR_API_KEY=
-PLANNING_REPAIR_DISABLE_THINKING=true
-```
-
-**`local_openclaw` timeout tuning:** `PLANNING_DIRECT_LOCAL_OPENCLAW_TIMEOUT_SECONDS`
-defaults to `240` seconds and applies when the effective planning backend is
-`local_openclaw`. Set it to `0` to disable this override and fall back to
-`PLANNING_REPAIR_TIMEOUT_SECONDS` (default `90`). Other planning backends do not
-use this local OpenClaw override.
-
-> **Important:** This value is read from `.env` only if the variable is **not**
-> already exported in the shell that starts the Celery worker. If you change it
-> after startup, stop and restart the processes owned by this checkout:
->
-> ```bash
-> ./stop_all.sh
-> ./start.sh
-> ```
-
-`stop_all.sh` signals only processes whose saved identity matches this
-checkout. If it refuses because identity cannot be verified, follow the
-read-only process troubleshooting in `OPERATIONS.md`; do not signal a process
-by command-line pattern.
-
-Bounded debug repair can use its own direct endpoint. Lane-specific values are
-optional; blank values fall back to the planning-repair endpoint/model/key:
-
-```ini
-DEBUG_REPAIR_DIRECT_ENABLED=true
-DEBUG_REPAIR_BACKEND=openai_responses_api
-DEBUG_REPAIR_BASE_URL=https://api.openai.com/v1
-DEBUG_REPAIR_MODEL=gpt-5
-DEBUG_REPAIR_API_KEY=<your OpenAI API key>
-DEBUG_REPAIR_DISABLE_THINKING=true
-```
-
-For OpenAI Responses as a planning lane:
+**OpenAI Responses API for planning.**
 
 ```ini
 PLANNING_BACKEND=openai_responses_api
 OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_API_KEY=<your OpenAI API key>
-PLANNER_MODEL=gpt-5
+OPENAI_API_KEY=<your-key>
+PLANNER_MODEL=<model-name>
 ```
 
-For local Qwen through Ollama:
+**Separate debug-repair server.** Set `DEBUG_REPAIR_BASE_URL`,
+`DEBUG_REPAIR_MODEL`, `DEBUG_REPAIR_CONTEXT_TOKENS` and, if needed,
+`DEBUG_REPAIR_API_KEY`.
 
-```ini
-AGENT_BACKEND=direct_ollama
-OLLAMA_BASE_URL=http://127.0.0.1:11434
-OLLAMA_AGENT_MODEL=qwen3:8b-q4_K_M
-OLLAMA_NUM_CTX=4096
-```
+**Direct planning request.** When planning uses `local_openclaw` or
+`direct_ollama`, `PLANNING_REPAIR_ENABLED=true` (the default) first sends
+suitable prompts straight to `PLANNING_REPAIR_BASE_URL`. Set a reachable URL or
+use `false`. Despite its name, this setting does not turn off planning repair.
 
-For llama.cpp or LM Studio as an OpenAI-compatible endpoint:
+## Windows WSL2
 
-```ini
-AGENT_BACKEND=openai_responses_api
-AGENT_MODEL=local
-OPENAI_BASE_URL=http://127.0.0.1:8001/v1
-OPENAI_API_KEY=dummy
-```
+The API, worker, Redis and Qdrant run in Docker. The model server runs on Windows
+for GPU access, and the dashboard is optional.
 
-### Stopping
+| Profile | Choose it for | Start command |
+|---|---|---|
+| **Ollama** | NVIDIA GPUs, and the simplest setup | `./wsl-start.sh --ollama` |
+| **llama.cpp** | GGUF models with Vulkan, for example on AMD GPUs | `./wsl-start.sh` |
+
+Limitations of both profiles:
+
+- **Planning first.** The settings below cover planning. Execution and repair need
+  a model server with at least 16,000 tokens of context and the role settings from
+  [Model Configuration](#model-configuration).
+- **No contained execution.** Steps that run generated code or tests fail.
+- **No Celery Beat.** [Periodic recovery and cleanup](OPERATIONS.md#wsl2-and-docker) do not run.
+
+### 1. Prepare Windows and WSL2
+
+- Install [Docker Desktop](https://docs.docker.com/desktop/install/windows-install/)
+  and turn on WSL integration for your Ubuntu distribution.
+- Install Node.js and `pnpm` in WSL2 if you want the dashboard. The versions are
+  the same as for [Linux](#prerequisites).
+
+Clone inside the WSL2 filesystem, not under `/mnt/c`. Windows paths cause
+permission, file-watching and Git problems.
 
 ```bash
-./stop_all.sh
+git clone https://github.com/henrycode03/orchestrator.git ~/orchestrator
+cd ~/orchestrator
+git config core.autocrlf false
+git config core.filemode false
+mkdir -p data logs checkpoints knowledge ~/projects
+touch orchestrator.db orchestrator.db-wal orchestrator.db-shm
 ```
 
-This stops only services recorded as belonging to this checkout. It sends
-SIGTERM and does not escalate to SIGKILL if a process cannot be verified or
-does not exit before the timeout.
+### 2. Start the model server
 
-### Knowledge Layer (optional)
+The containers must be able to reach the model server, so it listens on
+`0.0.0.0`. **Use Windows Firewall to limit its port to the local and WSL networks.
+Never expose it to an untrusted network.**
 
-```ini
-EMBEDDING_PROVIDER=ollama
-OLLAMA_BASE_URL=http://localhost:11434
-OLLAMA_EMBEDDING_MODEL=nomic-embed-text
-QDRANT_URL=http://localhost:6333
+#### Ollama
+
+Install [Ollama for Windows](https://ollama.com/download/windows) and a current
+NVIDIA driver. Run this in PowerShell as Administrator, then restart Ollama:
+
+```powershell
+[System.Environment]::SetEnvironmentVariable("OLLAMA_HOST", "0.0.0.0", "Machine")
 ```
 
-```bash
+```powershell
+ollama pull qwen3:8b-q4_K_M
 ollama pull nomic-embed-text
+curl http://localhost:11434/api/tags
 ```
 
-If Ollama is not installed, set `EMBEDDING_PROVIDER=openai` and provide `OPENAI_API_KEY`.
-
-For Linux native/OpenClaw installs, ingest `knowledge/` into the same local
-SQLite/Qdrant runtime started by `start.sh`:
-
-```bash
-venv/bin/python scripts/planning_and_knowledge/ingest_knowledge.py --source-dir . --qdrant-url http://localhost:6333
-```
-
-For Docker/WSL installs, use the Docker-specific startup flags below instead
-so ingest targets the active container runtime rather than a host-side database:
-
-```bash
-./wsl-start.sh --ollama --ingest-knowledge   # compact Ollama laptop
-./wsl-start.sh --ingest-knowledge            # llama.cpp Windows device
-```
-
-## Windows (Nvidia GPU + Ollama, no OpenClaw)
-
-Uses `docker-compose.windows.yml` for the backend stack from WSL2. Ollama runs natively on Windows for GPU access.
-
-> **Note:** This path is tested on NVIDIA GPU with CUDA. For GGUF/llama.cpp endpoints, see the [Windows llama.cpp](#windows-llamacpp-no-openclaw) path below.
-> For users with less than 8 GB VRAM, start here. Ollama/direct_ollama is the
-> easier supported path for constrained NVIDIA machines; use `RUNTIME_PROFILE=compact_local`
-> and `OLLAMA_NUM_CTX=4096`.
-
-Windows process layout:
-
-```text
-Windows host
-├── Ollama native app              http://localhost:11434
-├── Frontend dev server (optional) http://localhost:3000
-└── Docker Desktop (WSL2 backend)
-    ├── FastAPI backend            http://localhost:8080
-    ├── Celery worker
-    ├── Redis
-    └── Qdrant
-```
-
-### Prerequisites
-
-- [Docker Desktop for Windows](https://docs.docker.com/desktop/install/windows-install/) (WSL2 backend)
-- [Ollama for Windows](https://ollama.com/download/windows) with NVIDIA GPU support
-  - Install a current NVIDIA driver with CUDA support; confirm acceleration with `ollama ps`
-  - Verify the model is available: `ollama run qwen3:8b-q4_K_M`
-- Node.js 20.19+ (20.x), 22.12+ (22.x), or 24+ and `pnpm` (optional, for dashboard)
-
-### Hardware recommendations
-
-| VRAM | Recommended model | `OLLAMA_NUM_CTX` |
+| VRAM | Model | `OLLAMA_NUM_CTX` |
 |---|---|---|
 | 6 GB | `qwen3:8b-q4_K_M` | 4096 |
 | 8 GB | `qwen3:8b-q4_K_M` | 4096 or 8192 |
 | 12 GB+ | `qwen3:14b-q4_K_M` | 8192 |
 
-### Steps
+#### llama.cpp
 
-**1. Clone the repo (in WSL2 Ubuntu)**
+Download the `llama-<version>-bin-win-vulkan-x64.zip` build from the
+[llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases) and extract
+it. Download a GGUF model that fits your GPU:
 
-```bash
-git clone https://github.com/henrycode03/orchestrator.git
-cd orchestrator
-```
-
-**2. Expose Ollama to Docker containers**
-
-```powershell
-# Run in PowerShell as Administrator
-[System.Environment]::SetEnvironmentVariable("OLLAMA_HOST", "0.0.0.0", "Machine")
-```
-
-Restart Ollama after setting this. Verify:
-
-```powershell
-curl http://localhost:11434/api/tags
-```
-
-`OLLAMA_HOST=0.0.0.0` allows Docker Desktop to reach the Windows service. Use
-Windows Firewall to limit port `11434` to the local/WSL network; do not expose
-it to untrusted networks.
-
-**3. Pull the required models**
-
-```powershell
-ollama pull qwen3:8b-q4_K_M
-ollama pull nomic-embed-text
-```
-
-**3.5. Pre-create bind-mount paths (in WSL2)**
-
-```bash
-mkdir -p data logs checkpoints knowledge
-touch orchestrator.db
-touch orchestrator.db-wal orchestrator.db-shm
-```
-
-**4. Create `.env`**
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env` and set the values for this profile:
-
-Generate a distinct signing key in WSL and paste it into `.env`:
-
-```bash
-python3 -c "import secrets; print(secrets.token_hex(32))"
-```
-
-```ini
-SECRET_KEY=<paste-generated-value>
-DATABASE_URL=sqlite:////app/orchestrator.db
-ADMIN_EMAILS=you@example.com
-
-AGENT_BACKEND=direct_ollama
-AGENT_MODEL=qwen3:8b-q4_K_M
-
-OLLAMA_BASE_URL=http://host.docker.internal:11434
-OLLAMA_AGENT_MODEL=qwen3:8b-q4_K_M
-OLLAMA_NUM_CTX=4096
-OLLAMA_EMBEDDING_MODEL=nomic-embed-text
-EMBEDDING_PROVIDER=ollama
-EMBEDDING_DIM=0
-
-PLANNING_REPAIR_ENABLED=true
-PLANNING_REPAIR_BASE_URL=http://host.docker.internal:11434/v1
-PLANNING_REPAIR_MODEL=qwen3:8b-q4_K_M
-PLANNING_REPAIR_API_KEY=
-PLANNING_REPAIR_DISABLE_THINKING=true
-
-CELERY_BROKER_URL=redis://redis:6379/0
-CELERY_RESULT_BACKEND=redis://redis:6379/1
-QDRANT_URL=http://qdrant:6333
-
-OPENCLAW_API_KEY=
-OPENAI_API_KEY=
-WORKSPACE_REVIEW_POLICY=hold_nontrivial
-
-WORKSPACE_ROOT=/home/yourname/projects
-```
-
-**5. Build and start**
-
-Set the runtime profile in your private `.env`, not in
-`docker-compose.windows.yml`. The compose file passes `RUNTIME_PROFILE` through
-to the containers and falls back to `medium` only if it is unset:
-
-```ini
-RUNTIME_PROFILE=compact_local
-```
-
-```bash
-./wsl-start.sh --ollama --check
-export ORCHESTRATOR_GIT_SHA=$(git rev-parse HEAD)
-export ORCHESTRATOR_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-export ORCHESTRATOR_IMAGE_TAG=orchestrator:$(git rev-parse --short HEAD)
-./wsl-start.sh --ollama --build --no-frontend
-```
-
-For validation records, capture authenticated `/api/v1/ops/build-identity`
-after startup and require `stale_container_check` to be `ok` when commit
-freshness matters.
-This command intentionally leaves the frontend off; start it in the foreground
-in step 7 if you want the dashboard.
-
-To ingest local `knowledge/` into the active Docker runtime during startup,
-use:
-
-```bash
-./wsl-start.sh --ollama --ingest-knowledge
-```
-
-**6. Open the API**
-
-| Service | URL |
-|---|---|
-| API docs | http://localhost:8080/docs |
-| Health | http://localhost:8080/health |
-
-**7. Optional: run the dashboard (in WSL2)**
-
-Run it in a foreground terminal so `Ctrl+C` stops this Vite process:
-
-```bash
-cd frontend
-pnpm install
-VITE_API_URL=http://localhost:8080/api/v1 pnpm dev
-```
-
-Open `http://localhost:3000` in your browser.
-
-**8. Register a user**
-
-Open the dashboard register page, or via API:
-
-```bash
-curl -s -X POST http://localhost:8080/api/v1/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"email":"you@example.com","password":"yourpassword","full_name":"Your Name"}'
-```
-
-**9. Configure workspace**
-
-In Settings, set `workspace_root` to `/app/projects` (the container path, not the host path).
-API responses include both the stored relative `workspace_path` and the runtime
-`resolved_workspace_path` under `/app/projects/...`.
-
-### Stopping
-
-```bash
-docker compose -f docker-compose.windows.yml down
-```
-
-This stops the containers and preserves the host database and Qdrant volume.
-Do not add `-v` unless you intentionally want to delete the Qdrant data volume.
-The Windows Ollama app remains running; stop the optional foreground dashboard
-with `Ctrl+C` in its terminal.
-
-### Troubleshooting (Windows Ollama)
-
-| Symptom | Fix |
-|---|---|
-| Ollama not reachable from containers | Confirm `OLLAMA_HOST=0.0.0.0` is set; restart Ollama |
-| Model runs on CPU | Install a current NVIDIA driver with CUDA support, restart Ollama, then check `ollama ps` |
-| OOM during generation | Lower `OLLAMA_NUM_CTX=4096` in `.env` |
-| `host.docker.internal` not resolving | Already in `docker-compose.windows.yml` via `extra_hosts`; verify Docker Desktop WSL2 integration is enabled |
-
----
-
-## Windows (llama.cpp, no OpenClaw)
-
-Uses `docker-compose.windows.yml` for the backend stack. llama.cpp runs natively on Windows with the Vulkan backend for AMD GPU access. Ollama is optional for embeddings; without it, knowledge retrieval is degraded.
-
-> **This path does not use Ollama for LLM inference.** llama.cpp exposes an OpenAI-compatible endpoint that the orchestrator treats as its agent backend.
-> This is a compatibility/stability path for GGUF/Vulkan users, not the default
-> recommendation for low-VRAM NVIDIA users. If Ollama supports your GPU and model,
-> the Ollama path above is simpler.
-
-Windows process layout:
-
-```text
-Windows host
-├── llama-server.exe (Vulkan)      http://localhost:8001/v1
-├── Ollama native app (embed only) http://localhost:11434
-├── Frontend dev server (optional) http://localhost:3000
-└── Docker Desktop (WSL2 backend)
-    ├── FastAPI backend            http://localhost:8080
-    ├── Celery worker
-    ├── Redis
-    └── Qdrant
-```
-
-### Hardware requirements
-
-| Component | Minimum | Tested |
+| VRAM | Model | Context |
 |---|---|---|
-| GPU | Any AMD RDNA2+ with Vulkan | 16 GB VRAM AMD GPU class |
-| RAM | 16 GB | 48 GB |
-| OS | Windows 10/11 | Windows 11 |
+| 8 GB | Qwen2.5-Coder 7B Q5_K_M | 4096 |
+| 12–16 GB | Qwen2.5-Coder 14B Q5_K_M | 6144 |
 
-### Constraints for GPU stability tests
-
-These limits apply to the optional stability tests below, not to normal setup.
-
-- Do not mount workspace from Windows NTFS into Docker (use WSL2 ext4)
-- Do not set context > 8192 during stability testing
-- Do not run the frontend dev server during stability testing
-- Do not update AMD drivers between test stages
-- Do not mix ROCm and Vulkan builds of llama.cpp
-- Do not run Discord overlay, Steam overlay, MSI Afterburner OSD, or OBS during Vulkan inference
-
-### Step 1 — Get llama.cpp (pre-built Vulkan binary)
-
-> Do not compile llama.cpp yourself. Use the pre-built binary to eliminate build toolchain variables.
-
-Download from: **https://github.com/ggml-org/llama.cpp/releases**
-
-Asset name:
-```
-llama-<version>-bin-win-vulkan-x64.zip
-```
-
-Extract to a stable location, e.g. `D:\llama.cpp\`. Do not rename the inner versioned folder.
-
-Verify GPU is detected:
+Check that your GPU is listed, then start the server:
 
 ```powershell
 D:\llama.cpp\<version-folder>\llama-server.exe --list-devices
-```
-
-Expected output lists your AMD GPU as a Vulkan device. Do not proceed until this passes.
-
----
-
-### Step 2 — Download a model
-
-> Start with a smaller model for stability validation before moving to larger ones.
-
-Recommended progression:
-
-| Phase | Model | VRAM | Context |
-|---|---|---|---|
-| 1 (stability) | Qwen3 4B Q4_K_M | ~3 GB | 4096 |
-| 2 (8 GB VRAM) | Qwen2.5-Coder 7B Q5_K_M | ~5.5 GB | 4096 |
-| 3 (12-16 GB VRAM) | Qwen2.5-Coder 14B Q5_K_M | ~10-12 GB | 6144 |
-
-Download GGUF files from HuggingFace and place in a stable folder, e.g. `D:\models\`.
-
----
-
-### Step 3 — Start llama-server
-
-```powershell
 D:\llama.cpp\<version-folder>\llama-server.exe `
-  -m "D:\models\qwen3-4b-q4_k_m.gguf" `
-  --host 0.0.0.0 `
-  --port 8001 `
-  -ngl 99 `
-  -c 4096 `
-  --jinja
+  -m "D:\models\<model>.gguf" --host 0.0.0.0 --port 8001 -ngl 99 -c 4096 --jinja
 ```
 
-| Flag | Purpose |
-|---|---|
-| `-ngl 99` | Offload all layers to GPU |
-| `-c 4096` | Context window — expand only after stability confirmed |
-| `--host 0.0.0.0` | Required for WSL2 container access |
-| `--jinja` | Chat template rendering for instruction-tuned models |
-
-Binding to `0.0.0.0` allows WSL2 containers to reach the Windows model
-server. Restrict Windows Firewall access to the local/WSL network; do not
-expose port `8001` to untrusted networks.
-
-Profile guidance:
-
-| Hardware tier | Recommended backend/profile | Context |
-|---|---|---|
-| < 8 GB VRAM | Ollama / `direct_ollama`, `RUNTIME_PROFILE=low_resource` | 4096 |
-| 8 GB VRAM llama.cpp compatibility | `openai_responses_api`, `RUNTIME_PROFILE=low_resource` | 4096 |
-| 12-16 GB VRAM llama.cpp validated locally | `openai_responses_api`, `RUNTIME_PROFILE=medium` | 6144 |
-
-Verify:
-
-```powershell
-curl http://localhost:8001/v1/models
-```
-
----
-
-### Step 4 — Confirm the model endpoint
-
-```powershell
-curl http://localhost:8001/v1/models
-```
-
-Confirm the selected model is listed before continuing. Optional soak and
-compatibility checks are in [Advanced Operations and Verification](#advanced-operations-and-verification).
-
----
-
-### Step 5 — Set up Ollama for embeddings only
-
-Ollama is used only for `nomic-embed-text` embeddings, not for LLM inference.
-Skip this step if you do not use Ollama for embeddings. In that path,
-keep `EMBEDDING_PROVIDER=ollama` so `OPENAI_API_KEY=dummy` is not treated as an
-OpenAI embeddings signal; the backend should warn/degrade rather than exit.
-
-```powershell
-ollama pull nomic-embed-text
-```
-
-Expose Ollama to Docker containers:
-
-```powershell
-# Run as Administrator
-[System.Environment]::SetEnvironmentVariable("OLLAMA_HOST", "0.0.0.0", "Machine")
-```
-
-Restart Ollama (Quit from system tray, reopen). Verify:
-
-```powershell
-curl http://localhost:11434/api/tags
-```
-
-Find the Windows host IP reachable from WSL2:
+In another window, run `curl http://localhost:8001/v1/models`. The planning
+settings below also need the Responses API, so test it from WSL2. Use the gateway
+address from `ip route | grep default`:
 
 ```bash
-# In WSL2
-ip route | grep default
-# Use the gateway IP shown, e.g. 172.x.x.1
+python3 scripts/maintenance/check_openai_compatible_endpoint.py \
+  --base-url http://<windows-host-ip>:8001/v1 --model local --api-key dummy \
+  --check-responses
 ```
 
-Verify from WSL2:
+For knowledge retrieval, also install Ollama as above and pull only
+`nomic-embed-text`. Without it, knowledge retrieval is degraded.
 
-```bash
-curl http://<windows-host-ip>:11434/api/tags
-```
+### 3. Create `.env`
 
----
-
-### Step 6 — Set up WSL2 + Docker Desktop
-
-**Enable Docker Desktop WSL2 integration:**
-
-```
-Docker Desktop → Settings → Resources → WSL Integration
-→ Enable integration with Ubuntu
-→ Apply & Restart
-```
-
-**Create workspace inside WSL2 ext4 (not Windows NTFS):**
-
-```bash
-# In WSL2
-git clone https://github.com/henrycode03/orchestrator.git ~/orchestrator
-cd ~/orchestrator
-mkdir -p data logs checkpoints knowledge ~/projects
-touch orchestrator.db
-touch orchestrator.db-wal orchestrator.db-shm
-```
-
-> Keep all working files inside WSL2's ext4 filesystem. Do not bind-mount from Windows paths. The NTFS↔WSL boundary causes file watcher failures, chmod issues, and git corruption in long sessions.
-
-Fix line-ending detection (prevents false git diffs on shell scripts):
-
-```bash
-git config core.autocrlf false
-git config core.filemode false
-```
-
-These settings apply to this checkout. Do not reset the index or working tree
-to fix line endings; reclone into a clean WSL2 ext4 directory if the initial
-checkout has line-ending damage.
-
----
-
-### Step 7 — Create `.env`
-
-```bash
-cd ~/orchestrator
-cp .env.example .env
-python3 -c "import secrets; print(secrets.token_hex(32))"  # use output as SECRET_KEY
-nano .env
-```
-
-Replace contents with:
+Create the file and the secret as in [Linux step 2](#2-create-env). Then set
+these values for **both** profiles:
 
 ```ini
-PROJECT_NAME=AI Dev Agent Orchestrator
-VERSION=0.1.0
-HOST=0.0.0.0
-PORT=8080
+SECRET_KEY=<generated-value>
+ADMIN_EMAILS=you@example.com
+MOBILE_GATEWAY_API_KEY=<another-random-value>
+WORKSPACE_ROOT=/home/yourname/projects
+RUNTIME_ROOT=/app/data/runtime
+CANDIDATE_CONTENT_DIR=/app/data/candidate-content
+OLLAMA_BASE_URL=http://host.docker.internal:11434
+EMBEDDING_PROVIDER=ollama
+```
 
-SECRET_KEY=<your-generated-key>
-ACCESS_TOKEN_EXPIRE_MINUTES=15
-AUTH_RATE_LIMIT_WINDOW_SECONDS=60
-AUTH_RATE_LIMIT_MAX_ATTEMPTS=5
+`RUNTIME_ROOT` and `CANDIDATE_CONTENT_DIR` are important. By default, this data
+stays inside each container: the API cannot read the worker's pending Change
+Sets, and removing the containers deletes them. The `data/` directory is shared
+by both containers and kept. This setting follows from the Compose file and has
+not been live-tested.
 
-DATABASE_URL=sqlite:////app/orchestrator.db
+Add the values for **Ollama**:
 
-# Agent backend — llama.cpp as OpenAI-compatible endpoint
+```ini
+RUNTIME_PROFILE=compact_local
+AGENT_BACKEND=direct_ollama
+AGENT_MODEL=qwen3:8b-q4_K_M
+OLLAMA_AGENT_MODEL=qwen3:8b-q4_K_M
+OLLAMA_NUM_CTX=4096
+REPAIR_BACKEND=openai_chat_completions
+PLANNING_REPAIR_BASE_URL=http://host.docker.internal:11434/v1
+PLANNING_REPAIR_MODEL=qwen3:8b-q4_K_M
+```
+
+Or the values for **llama.cpp**:
+
+```ini
+RUNTIME_PROFILE=low_resource
 AGENT_BACKEND=openai_responses_api
 AGENT_MODEL=local
 OPENAI_API_KEY=dummy
 OPENAI_BASE_URL=http://host.docker.internal:8001/v1
-
-# Planning repair — same llama.cpp endpoint
-PLANNING_REPAIR_ENABLED=True
+REPAIR_BACKEND=openai_chat_completions
 PLANNING_REPAIR_BASE_URL=http://host.docker.internal:8001/v1
 PLANNING_REPAIR_MODEL=local
-PLANNING_REPAIR_API_KEY=dummy
-PLANNING_REPAIR_DISABLE_THINKING=True
-PLANNING_REPAIR_TIMEOUT_SECONDS=45
-PLANNING_SYNTHESIS_TIMEOUT_SECONDS=90
-REPLAN_SYNTHESIS_TIMEOUT_SECONDS=30
-
-# Internal Docker network
-CELERY_BROKER_URL=redis://redis:6379/0
-CELERY_RESULT_BACKEND=redis://redis:6379/1
-QDRANT_URL=http://qdrant:6333
-
-# Embeddings are unavailable when Ollama is not installed.
-# Keep provider=ollama so OPENAI_API_KEY=dummy is not treated as OpenAI embeddings.
-EMBEDDING_PROVIDER=ollama
-OLLAMA_BASE_URL=http://host.docker.internal:11434
-OLLAMA_EMBEDDING_MODEL=nomic-embed-text
-EMBEDDING_DIM=0
-
-# Runtime
-RUNTIME_PROFILE=low_resource
-WORKSPACE_REVIEW_POLICY=hold_nontrivial
-DEMO_MODE=False
-INLINE_PLANNING=False
-
-# Projects path (WSL2 ext4 path, not Windows path)
-WORKSPACE_ROOT=/home/yourname/projects
-
-# Not used in this setup
-OPENCLAW_GATEWAY_URL=
-OPENCLAW_API_KEY=
-LANGFUSE_ENABLED=False
-MOBILE_GATEWAY_API_KEY=
-MOBILE_BASE_URL=http://127.0.0.1:8080/api/v1
-ADMIN_EMAILS=you@example.com
-GITHUB_TOKEN=
-GITHUB_USERNAME=
-GITHUB_WEBHOOK_SECRET=
-VITE_API_URL=/api/v1
-VITE_API_WS_HOST=
-LOCALHOST=127.0.0.1
 ```
 
----
+Keep `AGENT_BACKEND` as shown for llama.cpp, because `./wsl-start.sh --check`
+expects it. Use the role settings to choose another backend. For a 6144 context,
+use `RUNTIME_PROFILE=medium`.
 
-### Step 8 — Build and start (backend only)
+### 4. Start
 
-> Do not run the frontend during stability testing.
-
-Run the preflight check first. It validates host tools, `.env`, WSL2 project
-path shape, llama-server inputs, and Docker Compose config without starting
-services.
+**Ollama:**
 
 ```bash
-cd ~/orchestrator
-LLAMA_CTX=4096 \
-LLAMA_MODEL_PATH="D:\\models\\qwen3-4b-q4_k_m.gguf" \
-LLAMA_EXE="D:\\llama.cpp\\<version-folder>\\llama-server.exe" \
-LLAMA_EXE_WIN="/mnt/d/llama.cpp/<version-folder>/llama-server.exe" \
+./wsl-start.sh --ollama --check
+./wsl-start.sh --ollama --build --backend-only
+```
+
+**llama.cpp.** The script starts `llama-server.exe` if it is not running, so it
+needs your paths:
+
+```bash
+export LLAMA_CTX=4096
+export LLAMA_MODEL_PATH='D:\models\<model>.gguf'
+export LLAMA_EXE='D:\llama.cpp\<version-folder>\llama-server.exe'
+export LLAMA_EXE_WIN='/mnt/d/llama.cpp/<version-folder>/llama-server.exe'
 ./wsl-start.sh --check --backend-only
-```
-
-`--check` reads `RUNTIME_PROFILE` and `LLAMA_CTX` from private `.env` when
-present. For a previously validated 12-16 GB VRAM llama.cpp machine
-intentionally running `medium`, set `RUNTIME_PROFILE=medium` and
-`LLAMA_CTX=6144` in `.env`, or pass them as command-line overrides.
-The default llama.cpp preflight expects Ollama to be absent. If Ollama is
-intentionally installed on that machine, add
-`EXPECTED_OLLAMA_ABSENT=false`.
-
-Start the backend stack through plain `wsl-start.sh`. `--ollama` is reserved
-for the compact Windows laptop Ollama path:
-
-```bash
-export ORCHESTRATOR_GIT_SHA=$(git rev-parse HEAD)
-export ORCHESTRATOR_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-export ORCHESTRATOR_IMAGE_TAG=orchestrator:$(git rev-parse --short HEAD)
-LLAMA_CTX=4096 \
-LLAMA_MODEL_PATH="D:\\models\\qwen3-4b-q4_k_m.gguf" \
-LLAMA_EXE="D:\\llama.cpp\\<version-folder>\\llama-server.exe" \
-LLAMA_EXE_WIN="/mnt/d/llama.cpp/<version-folder>/llama-server.exe" \
 ./wsl-start.sh --backend-only
 ```
 
-For validation records, capture authenticated `/api/v1/ops/build-identity`
-after startup. If `stale_container_check` is `unknown`, the running container
-lacks enough metadata to prove freshness. If it is `stale`, rebuild before
-relying on the running service.
+If Ollama is installed for embeddings, also set `EXPECTED_OLLAMA_ABSENT=false`
+for the check.
 
-To ingest `knowledge/` into the active Docker runtime while starting, run:
-
-```bash
-./wsl-start.sh --ingest-knowledge --backend-only
-```
-
-First build takes several minutes. Verify all containers are up:
+The first build takes several minutes. Then verify:
 
 ```bash
 docker compose -f docker-compose.windows.yml ps
-curl http://localhost:8080/health
-# Replace ADMIN_TOKEN with an admin bearer token held in your shell.
-curl -H "Authorization: Bearer $ADMIN_TOKEN" \
-  http://localhost:8080/api/v1/ops/build-identity
+curl -fsS http://localhost:8080/health
 ```
 
-Expected health response:
-```json
-{"status":"healthy","checks":{"api":"ok","database":"ok","redis":"ok","backend":"ok"},"details":{"version":"...","runtime_profile":"...","agent_backend":"...","database_pool":{}}}
-```
+`generated_code_execution` is `unavailable` here, as expected.
 
----
+### 5. Open the dashboard and register
 
-### Step 9 — Register a user
-
-```bash
-curl -s -X POST http://localhost:8080/api/v1/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"email":"you@example.com","password":"yourpassword","full_name":"Your Name"}'
-```
-
-Or use the Swagger UI at `http://localhost:8080/docs`.
-
----
-
-### Step 10 — Optional: run the dashboard
+Run the dashboard in its own WSL2 terminal. Stop it with `Ctrl+C`.
 
 ```bash
 cd ~/orchestrator/frontend
@@ -864,410 +430,209 @@ pnpm install
 VITE_API_URL=http://localhost:8080/api/v1 pnpm dev
 ```
 
-Open `http://localhost:3000` in your browser.
+Open `http://localhost:3000` and register with the address from `ADMIN_EMAILS`.
+In Settings, set `workspace_root` to `/app/projects`. This is the path inside the
+containers for the `WORKSPACE_ROOT` directory in `.env`.
 
----
+Without the dashboard, use `POST /api/v1/auth/register` at
+`http://localhost:8080/docs`.
 
-### Step 11 — Configure workspace in Settings
+To stop the installation, see [WSL2 and Docker](OPERATIONS.md#wsl2-and-docker).
 
-In the dashboard Settings, set `workspace_root` to:
-
-```
-/app/projects
-```
-
-This is the container-internal path. The host path (`~/projects`) is mapped via `WORKSPACE_ROOT` in `.env`.
-API responses include `resolved_workspace_path=/app/projects/...`; map that
-path to `~/projects/...` for host-side setup scripts.
-
----
-
-### Stopping
-
-```bash
-docker compose -f docker-compose.windows.yml down
-```
-
-This preserves the host database and Qdrant volume. Do not add `-v` unless you
-intentionally want to delete the Qdrant data volume. Stop llama-server with
-`Ctrl+C` in the PowerShell window it owns; stop the optional Vite dashboard
-with `Ctrl+C` in its foreground WSL terminal.
-
----
-
-### Troubleshooting (AMD + llama.cpp)
+### Windows troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `--list-devices` shows CPU only | Vulkan runtime missing or driver mismatch; update AMD driver |
-| Crash after driver update | Driver regression; roll back to pinned version |
-| Container can't reach port 8001 | Confirm `--host 0.0.0.0` in llama-server command |
-| `host.docker.internal` not resolving | Already in `docker-compose.windows.yml`; verify Docker Desktop WSL2 integration is enabled |
-| OOM / instability after 30–60 min | VRAM fragmentation; drop `-c` to `2048`, restart server |
-| Git permission errors in container | Workspace on Windows NTFS; move all files to `~/` inside WSL2 |
-| Structured JSON malformed | Verify `--jinja` flag is set; check model tokenizer config |
-| Overnight test fails silently | Sleep/suspend triggered; confirm `powercfg` settings |
-| Inference unstable | Overlay software conflict; disable all overlays before testing |
-| `WORKSPACE_ROOT` error on compose up | Run `export WORKSPACE_ROOT=...` before `docker compose` command |
-| Project files appear inside repo checkout | Use API `resolved_workspace_path`; do not resolve relative `workspace_path` against the current shell directory |
-| Login calls hit `/auth/session/login` | Current backend keeps `/auth/*` as compatibility, but new frontend/API clients should use `/api/v1/auth/*` |
+| Containers cannot reach the model server | Check that it listens on `0.0.0.0`, the firewall rule, and Docker Desktop's WSL integration |
+| Ollama uses the CPU | Update the NVIDIA driver, restart Ollama, then check `ollama ps` |
+| `--list-devices` shows no GPU | Update the GPU driver; the Vulkan runtime is missing or does not match |
+| Out of memory or unstable generation | Use a smaller model or context, and close GPU overlays |
+| Malformed JSON from llama.cpp | Start the server with `--jinja` |
+| `WORKSPACE_ROOT` error from Compose | Set it in `.env` to an absolute WSL2 path |
+| Permission or Git errors | Move the checkout and projects from `/mnt/...` to the WSL2 filesystem |
 
----
+## Contained Execution (Optional)
 
-## Advanced Operations and Verification
+Generated code and tests run in a disposable Docker container. A small service on
+the Linux Host, the Host Launcher, starts it. The worker reaches the Launcher
+through the Sandbox Gateway, with a Unix socket and a shared key.
 
-These procedures are optional follow-up guidance, not steps in the three first-time installation profiles. Run execution and stress checks only against a development or disposable installation.
+The container has no network, runs as a non-root user with a read-only
+filesystem, and receives only a copy of the Task workspace. If any part is
+missing or refuses a request, the step fails. Nothing runs locally instead.
 
-### Optional Windows host settings for extended llama.cpp testing
+**What it protects.** The sandbox contains generated code only. The API, worker,
+database, Redis, model server and Host remain trusted. Anyone who controls the
+worker can use its key. The Launcher has Docker access, which is equivalent to
+root on the Host.
 
-These changes are not required to install Orchestrator. Use them only when
-running long Vulkan stability tests. Record the AMD Adrenalin driver version
-and avoid driver updates during a test run.
+### Host requirements
 
-For an unattended overnight test, disable sleep and display timeout on AC
-power. Run PowerShell as Administrator:
+**There is no portable installer.** The included script,
+`scripts/maintenance/p43_sandbox_bridge_host.sh`, was written for one deployment.
+It requires:
 
-```powershell
-powercfg /change standby-timeout-ac 0
-powercfg /change monitor-timeout-ac 0
+- Linux arm64, systemd 250 or later, and Docker, with root access on the Host
+- the Orchestrator running as root in a container named `ai-agent`, without access
+  to the Docker socket
+- a root-owned copy of the source that this container cannot write
+- two sandbox images with the exact identities pinned in
+  `app/services/sandbox_bridge/docker_executor.py`; one is built locally, so a new
+  build has a different identity and is refused until the pin is reviewed and
+  changed
+
+Read the script before you use it. Its `preflight` command only checks the Host
+and changes nothing.
+
+### Settings
+
+Mount the Launcher's socket and key read-only for the worker. Then add these
+settings and restart:
+
+```ini
+EXECUTION_ENABLED=true
+WORKER_BRIDGE_MODE=c2b-sandbox
+C2_NORMAL_PRODUCT_EXECUTION_ADMISSION=normal-product-gateway-v1
+SANDBOX_BRIDGE_SOCKET=/run/p43-sandbox-bridge/launcher.sock
+SANDBOX_BRIDGE_KEY_FILE=/run/secrets/p43-sandbox-bridge.key
 ```
 
-During GPU stability tests, disable power-saving features and overlays that
-intercept Vulkan rendering, including Discord, Steam, MSI Afterburner/RivaTuner,
-the AMD overlay, and OBS GPU capture hooks.
+Leave `WORKER_ISOLATION_MODE` unset. Its values belong to the separate protected
+Worker and evaluation deployments. The protected deployment is suspended and is
+not a setup option.
 
-### Operational Observability
+### Limits
 
-These endpoints make operational evidence queryable without SQL. They require
-admin authentication (`Authorization: Bearer $ADMIN_TOKEN`).
+| Area | Limit |
+|---|---|
+| Plan and Task checks | `pytest` |
+| Orchestrator's own check | Python syntax check (`compileall`) of changed files |
+| Not supported | Other languages, `black`, `flake8`, and other commands |
+| Time | 10 seconds for each check |
+| Workspace | 256 files, 256 KiB per file, 1 MiB in total |
+| Refused files | Symlinks, and credential-like names such as `.env` or `*.key` |
 
-#### `GET /api/v1/ops/audit-events`
+To confirm that it works, see [Health and Readiness](OPERATIONS.md#health-and-readiness).
 
-Returns structured `LogEntry` rows — permission events, token usage, symbol verification
-failures, and other bracketed log entries.
+## Knowledge Layer (Optional)
+
+Knowledge retrieval needs Qdrant and an embedding model. Without them, the
+Orchestrator still runs, but retrieval is degraded.
+
+**Linux.** Download Qdrant from its
+[releases](https://github.com/qdrant/qdrant/releases) and place the executable
+where `start.sh` expects it:
 
 ```bash
-# Latest 20 events across all sessions
-curl -s -H "Authorization: Bearer $ADMIN_TOKEN" \
-  "http://localhost:8080/api/v1/ops/audit-events?limit=20&order=desc" \
-  | python3 -m json.tool
-
-# Permission events for a specific session
-curl -s -H "Authorization: Bearer $ADMIN_TOKEN" \
-  "http://localhost:8080/api/v1/ops/audit-events?event_type=PERMISSION_APPROVED&session_id=42"
-
-# Symbol verification failures
-curl -s -H "Authorization: Bearer $ADMIN_TOKEN" \
-  "http://localhost:8080/api/v1/ops/audit-events?event_type=COMPLETION_SYMBOL_VERIFICATION_FAILED"
-
-# All events for a project scoped by project_id
-curl -s -H "Authorization: Bearer $ADMIN_TOKEN" \
-  "http://localhost:8080/api/v1/ops/audit-events?project_id=1&order=asc&limit=500"
+mkdir -p qdrant/bin
+install -m 0755 /path/to/extracted/qdrant qdrant/bin/qdrant
+ollama pull nomic-embed-text
 ```
 
-Response shape:
-```json
-{
-  "total": 12,
-  "limit": 20,
-  "offset": 0,
-  "items": [
-    {
-      "id": 88,
-      "event_type": "PERMISSION_APPROVED",
-      "message": "[PERMISSION_APPROVED]",
-      "level": "INFO",
-      "session_id": 42,
-      "task_id": 7,
-      "session_instance_id": "uuid-string",
-      "created_at": "2026-06-18T14:47:00+00:00",
-      "metadata": { "permission_id": 3, "action": "approved" }
-    }
-  ]
-}
+`start.sh` runs Qdrant itself and needs port `6333` to be free, even if Qdrant is
+not installed. Do not also start the Qdrant service in `docker-compose.yml`.
+
+```ini
+EMBEDDING_PROVIDER=ollama
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_EMBEDDING_MODEL=nomic-embed-text
+QDRANT_URL=http://localhost:6333
 ```
 
-Common `event_type` values: `PERMISSION_APPROVED`, `PERMISSION_DENIED`,
-`TOKEN_USAGE_RECORDED`, `COMPLETION_SYMBOL_VERIFICATION_FAILED`, `OPERATOR_GUIDANCE`,
-`CHECKPOINT`, `SECURITY`, `ORCHESTRATION`.
+To use OpenAI embeddings, set `EMBEDDING_PROVIDER=openai` and `OPENAI_API_KEY`.
 
-Query params: `event_type`, `session_id`, `task_id`, `project_id`, `level` (INFO/WARN/ERROR),
-`since` (ISO 8601), `until` (ISO 8601), `limit` (1–500), `offset`, `order` (asc/desc).
-
----
-
-#### `GET /api/v1/ops/queue-latency`
-
-Returns aggregate queue latency statistics from `TaskExecution.queue_latency_seconds`.
-Executions without recorded queue latency (including `local_openclaw` executions
-without dispatch) are excluded from the calculations.
+After startup, load the files in `knowledge/`:
 
 ```bash
-curl -s -H "Authorization: Bearer $ADMIN_TOKEN" \
-  "http://localhost:8080/api/v1/ops/queue-latency?days=7" \
-  | python3 -m json.tool
+venv/bin/python scripts/planning_and_knowledge/ingest_knowledge.py \
+  --source-dir . --qdrant-url http://localhost:6333
 ```
 
-Response shape:
-```json
-{
-  "computed_at": "2026-06-18T15:00:00+00:00",
-  "window_days": 7,
-  "executions_with_latency": 5,
-  "avg_queue_latency_seconds": 1.842,
-  "max_queue_latency_seconds": 8.400,
-  "p95_queue_latency_seconds": null,
-  "p99_queue_latency_seconds": null
-}
-```
+**WSL2.** Qdrant is included. Add `--ingest-knowledge` to your `./wsl-start.sh`
+command, so that the files go into the containers' database.
 
-`avg_queue_latency_seconds` and `max_queue_latency_seconds` are `null` when no executions
-have latency data in the window.
+## Environment Variables
 
----
+This table lists common settings. `.env.example` has more. "Default" is the
+application default when a setting is missing. See
+[Role routing](#role-routing), [API keys](#api-keys) and
+[Contained Execution](#contained-execution-optional) for how those settings work
+together.
 
-#### Token Fields on `TaskExecution`
-
-Each `TaskExecution` may include these nullable token-usage columns:
-
-| Column | Type | Description |
-|---|---|---|
-| `tokens_in` | Integer (nullable) | Input tokens reported by the provider |
-| `tokens_out` | Integer (nullable) | Output tokens reported by the provider |
-| `token_source` | String (nullable) | Source label, e.g. `openai_usage` |
-
-These are populated when the backend reports token usage (OpenAI Responses API and
-compatible endpoints). `local_openclaw` and `direct_ollama` may not report tokens; rows
-for those executions will have NULL token fields.
-
-A `[TOKEN_USAGE_RECORDED]` log entry is written when token data is captured. Query via
-`GET /api/v1/ops/audit-events?event_type=TOKEN_USAGE_RECORDED` to list executions with
-token data; the `metadata` field on each row contains `tokens_in`, `tokens_out`, and
-`token_source`.
-
----
-
-#### Evidence Capture After a Run
-
-Use the host checkout's Python environment with project dependencies installed,
-outside the Docker container, and point it at the host-side `orchestrator.db`
-file. Native `start.sh` creates `venv/`; WSL Compose does not create a host
-Python environment. IDs are shown in the dashboard or returned by the
-sessions/tasks API.
-
-```bash
-# Full evidence bundle (recommended starting point)
-PYTHONPATH=. venv/bin/python scripts/session_and_replay/capture_task_evidence_bundle.py \
-  --db orchestrator.db \
-  --session-id <session_id> \
-  --task-id <task_id> \
-  --task-execution-id <task_execution_id>
-
-# Replay reducer only (no database needed, just the workspace .agent/events/ dir)
-PYTHONPATH=. venv/bin/python scripts/session_and_replay/capture_replay_report.py \
-  --project-dir <workspace_path> \
-  --session-id <session_id> \
-  --task-id <task_id> \
-  --output /path/to/replay-report.json
-```
-
-The evidence bundle lands in `docs/roadmap/reports/evidence-bundles/`. Open
-`run_replay_bundle.txt` for a quick human-readable overview, or
-`run_replay_bundle.json` for the canonical machine-readable manifest.
-
-#### Rebuilding After Python Source Changes
-
-Native `start.sh` uses the checked-out Python source, but it does not refresh
-packages in an existing virtual environment. If dependency manifests changed,
-install those dependencies explicitly before restarting. WSL runs Python from
-Docker images: the Ollama launcher accepts `--build`; the default llama.cpp
-launcher does not.
-
-```bash
-export ORCHESTRATOR_GIT_SHA=$(git rev-parse HEAD)
-export ORCHESTRATOR_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-export ORCHESTRATOR_IMAGE_TAG=orchestrator:$(git rev-parse --short HEAD)
-
-./wsl-start.sh --ollama --build --force-recreate --no-frontend
-```
-
-For the default llama.cpp profile, rebuild and recreate the Compose services
-directly from the intended WSL checkout:
-
-```bash
-docker compose -f docker-compose.windows.yml build
-docker compose -f docker-compose.windows.yml up -d --force-recreate
-```
-
-To refresh native Python and frontend dependencies, then restart the current
-checkout:
-
-```bash
-venv/bin/pip install -r requirements.txt
-(cd frontend && pnpm install)
-./stop_all.sh
-./start.sh
-```
-
-After rebuild, confirm the running image matches the repo commit:
-
-```bash
-curl -fsS \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  http://127.0.0.1:8080/api/v1/ops/build-identity
-# stale_container_check must be "ok"
-```
-
-#### Development Smoke Check
-
-Use this optional check on a development or disposable installation after setup.
-It confirms that the installation runs, reports state, and completes a small
-workflow without manual database cleanup; it is not production certification.
-
-1. Clone the repo and create `.env` from `.env.example`.
-2. Start the real platform entrypoint:
-   - Linux: `./start.sh`
-   - Windows WSL2 / Ollama: `./wsl-start.sh --ollama`
-   - Windows WSL2 / llama.cpp: `./wsl-start.sh --backend-only`
-3. Confirm service health:
-
-```bash
-curl -fsS http://127.0.0.1:8080/health
-```
-
-For Docker/WSL validation, also capture build identity before relying on the
-running service:
-
-```bash
-curl -fsS \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  http://127.0.0.1:8080/api/v1/ops/build-identity
-```
-
-4. On a native checkout with the project virtualenv and test dependencies installed,
-   run the backend tests. WSL Compose does not create a host Python environment:
-
-```bash
-PYTHONPATH=. venv/bin/python -m pytest app/tests -q
-```
-
-5. Run a small smoke:
-   - 1 project
-   - 3 tasks: `docs-update`, `python-bug-fix`, `verification-only`
-6. Confirm:
-   - session and tasks reach terminal states appropriate to the configured review policy
-   - no running `TaskExecution` remains after work has settled
-   - change sets are captured
-   - `/api/v1/ops/backends*` diagnostics are healthy
-   - no manual database cleanup was needed
-
-#### Operational Caveats
-
-- `local_openclaw` defaults to `LOCAL_OPENCLAW_MAX_PARALLEL_SESSIONS=1`.
-- `backend_capacity_limit` may appear during concurrent smoke runs; this is an
-  operational capacity signal and should retry before becoming actionable.
-- If Qdrant is unavailable, confirm the expected degraded knowledge behavior;
-  otherwise verify that indexed knowledge is reachable for the selected profile.
-- Windows paths should be short, local, and plain ASCII. Avoid synced folders,
-  deep paths, and non-ASCII workspace paths for active execution.
-- Local runtime speed depends on GPU availability, backend process health, and
-  gateway responsiveness.
-- Test stubs (`stub_success`, `stub_capacity`) are for automated tests only and
-  require `ENABLE_TEST_RUNTIME_BACKENDS=True`.
-
----
-
-### API compatibility testing phases
-
-`llama-server` is not a complete OpenAI API implementation. Test in phases:
-
-| Phase | What to test | Pass condition |
-|---|---|---|
-| A | `POST /v1/chat/completions` — plain text | Valid JSON, correct structure |
-| B | Structured JSON output | Model returns parseable JSON |
-| C | Tool calling / function schemas | Schema accepted, response matches format |
-| D | Full agent orchestration | Multi-step session completes without dropped context |
-
-Do not move to the next phase until the current one passes.
-
----
-
-### Stability testing progression
-
-| Stage | Duration | Pass conditions |
-|---|---|---|
-| 1 | 30 min | No VRAM growth, no container restart, no dropped completions |
-| 2 | 2 hours | Memory plateau held, no session corruption, `docker stats` flat |
-| 3 | Recovery test | Stop and restart llama-server from its PowerShell window during a disposable session; Orchestrator recovers without workspace corruption |
-| 4 | Overnight | Checkpoint files valid, workspace consistent, no memory growth trend |
-
----
-
-### What to monitor
-
-Focus on memory growth, not GPU utilization percentage.
-
-```powershell
-# Windows: Task Manager > GPU > GPU Memory (Dedicated) and (Shared)
-# Growing Shared GPU memory = VRAM fragmentation
-```
-
-```bash
-# WSL2
-watch -n 5 free -h
-docker stats
-```
-
----
-
-## Environment Variables Reference
+### Core
 
 | Variable | Default | Description |
 |---|---|---|
-| `SECRET_KEY` | — | Required. JWT signing key. |
-| `AGENT_BACKEND` | `local_openclaw` | Default runtime backend: `local_openclaw`, `direct_ollama`, or `openai_responses_api`. |
-| `AGENT_SECONDARY_BACKEND` | — | Optional stronger planning lane selected by the operator for governed escalation. |
-| `PLANNING_BACKEND` | — | Optional planning-lane override. Blank falls back to `AGENT_BACKEND`. |
-| `EXECUTION_BACKEND` | — | Optional execution-lane override. Blank falls back to `AGENT_BACKEND`. |
-| `REPAIR_BACKEND` | — | Optional generic repair-lane override. |
-| `DEBUG_REPAIR_BACKEND` | — | Optional debug-repair lane override. Blank falls back to `REPAIR_BACKEND`, then `AGENT_BACKEND`. |
-| `AGENT_MODEL` | `local` | Default model family. |
-| `PLANNER_MODEL` | — | Optional planning-lane model override. |
-| `EXECUTION_MODEL` | — | Optional execution-lane model override. |
-| `DEBUG_REPAIR_MODEL` | — | Optional debug-repair model override. Also used by direct debug repair when set. |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for `openai_responses_api`; point to OpenAI, llama.cpp, LM Studio, or another compatible endpoint. |
-| `OPENAI_API_KEY` | — | Required for `openai_responses_api`. Set to a dummy value only for local endpoints that do not require auth. |
-| `OPENCLAW_GATEWAY_URL` | `http://127.0.0.1:8000` | OpenClaw gateway (Linux only). |
-| `DATABASE_URL` | Project-local `orchestrator.db` | SQLite database URL; WSL Compose sets the container path to `/app/orchestrator.db`. |
-| `DB_POOL_SIZE` | `10` | SQLAlchemy pool size for each API or Worker process. |
-| `DB_MAX_OVERFLOW` | `20` | Additional SQLAlchemy connections per API or Worker process under load. |
-| `OLLAMA_BASE_URL` | `http://host.docker.internal:11434` | Ollama API base URL for WSL containers; native Linux installs can use `http://127.0.0.1:11434`. |
-| `OLLAMA_AGENT_MODEL` | — | Model used by `direct_ollama`; set this to a model already pulled on the host. |
-| `OLLAMA_NUM_CTX` | `4096` | Context window tokens sent to Ollama. |
-| `OLLAMA_PLANNING_TIMEOUT_SECONDS` | `0` | Optional planning-only Ollama timeout override. |
-| `OLLAMA_EMBEDDING_MODEL` | `nomic-embed-text` | Embedding model for knowledge retrieval. |
-| `EMBEDDING_PROVIDER` | `auto` | `auto` / `ollama` / `openai`. |
-| `EMBEDDING_DIM` | `0` | `0` = auto (768 for Ollama, 1536 for OpenAI). |
-| `QDRANT_URL` | `http://localhost:6333` | Qdrant vector store URL; WSL Compose uses `http://qdrant:6333`. |
-| `CELERY_BROKER_URL` | `redis://localhost:6379/0` | Redis broker for Celery; WSL Compose uses `redis://redis:6379/0`. |
-| `CELERY_RESULT_BACKEND` | `redis://localhost:6379/1` | Celery result backend. WSL Compose uses `redis://redis:6379/1`. |
-| `CELERY_WORKER_CONCURRENCY` | `4` native; `1` in Windows Compose | Native `start.sh` worker concurrency. Compose currently fixes its worker at 1. |
-| `WORKSPACE_ROOT` | Unset; native fallback is `~/.openclaw/workspace/vault/projects/` | Host-visible project workspace root. Set it explicitly for WSL2 Compose bind mounts and when you want a non-default native workspace. |
-| `HOST_WORKSPACE_ROOT` | — | Optional host-only override used when persisted Settings still contain a container path such as `/app/projects`. |
-| `OPENCLAW_WORKSPACE` | — | Legacy fallback for older OpenClaw-oriented installs. Prefer `WORKSPACE_ROOT` for new installs, including Ollama and llama.cpp lanes. |
-| `WORKSPACE_REVIEW_POLICY` | `hold_nontrivial` | `auto_publish_all` / `hold_nontrivial` / `hold_all`. |
-| `PLANNING_REPAIR_ENABLED` | `true` | Enable second-pass plan repair. |
-| `PLANNING_REPAIR_BASE_URL` | `http://ai-gateway:8000/v1` | OpenAI-compatible chat-completions endpoint. The default hostname is for the Docker network; native installs must set a URL reachable from the host or disable planning repair. |
-| `PLANNING_REPAIR_MODEL` | `qwen-local` | Direct planning-repair model name. |
-| `PLANNING_REPAIR_API_KEY` | — | Optional bearer token for the planning-repair endpoint. |
-| `PLANNING_REPAIR_DISABLE_THINKING` | `true` | Sends no-thinking flags to compatible local chat endpoints. |
-| `DEBUG_REPAIR_DIRECT_ENABLED` | `true` | Enables bounded direct debug repair for eligible local OpenClaw debug-repair calls. |
-| `DEBUG_REPAIR_BASE_URL` | — | Optional direct debug-repair endpoint. Blank falls back to `PLANNING_REPAIR_BASE_URL`. |
-| `DEBUG_REPAIR_API_KEY` | — | Optional direct debug-repair key. Blank falls back to `PLANNING_REPAIR_API_KEY`. |
-| `DEBUG_REPAIR_DISABLE_THINKING` | `true` | Sends no-thinking flags to compatible direct debug-repair chat endpoints. |
-| `RUNTIME_PROFILE` | `standard` native; `medium` in Windows Compose if unset | `standard`, `medium`, `low_resource`, or `compact_local`. WSL profiles should set this in `.env` and validate before raising resource limits. |
-| `MOBILE_GATEWAY_API_KEY` | — | Shared key for `/api/v1/mobile/*`. |
-| `MOBILE_BASE_URL` | `http://localhost:8080/api/v1` | Base URL used to construct mobile API links; override it when clients cannot reach the local default. |
-| `ADMIN_EMAILS` | — | Comma-separated email addresses granted admin access; set the operator account address to enable admin-only diagnostics. |
-| `LANGFUSE_ENABLED` | `false` | Enable Langfuse tracing. |
-| `ONE_SHOT_EXECUTION_ENABLED` | `false` | Protected-execution gate. Keep disabled; the real isolated OCI Executor is not implemented. |
+| `SECRET_KEY` | — | Required. Signing key for logins. |
+| `ADMIN_EMAILS` | — | Comma-separated accounts with admin access. |
+| `EXECUTION_ENABLED` | `true` | `false` starts only the API and dashboard. |
+| `DATABASE_URL` | `orchestrator.db` in the checkout | SQLite URL. WSL Compose sets it. |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | `10`, `20` | Database connections for each process. |
+| `RUNTIME_PROFILE` | `standard`; `medium` in WSL Compose | `standard`, `medium`, `low_resource` or `compact_local`. |
+| `WORKSPACE_REVIEW_POLICY` | `hold_nontrivial` | `auto_publish_all`, `hold_nontrivial` or `hold_all`. |
+| `LANGFUSE_ENABLED` | `false` | Langfuse tracing. |
+| `MOBILE_GATEWAY_API_KEY` | — | Shared key for `/api/v1/mobile/*`. Replace the example value. |
+| `MOBILE_BASE_URL` | `http://localhost:8080/api/v1` | Address used in mobile links. |
+
+### Paths
+
+| Variable | Default | Description |
+|---|---|---|
+| `WORKSPACE_ROOT` | A legacy OpenClaw path | Projects directory. Always set it. |
+| `RUNTIME_ROOT` | `runtime/` in the checkout | Runtime workspaces and control data. |
+| `CANDIDATE_CONTENT_DIR` | `candidate-content/` in the checkout | Stored candidate content. |
+| `HOST_WORKSPACE_ROOT` | — | Host path to use when Settings holds a container path. |
+| `OPENCLAW_WORKSPACE` | — | Legacy fallback. Use `WORKSPACE_ROOT`. |
+
+### Redis and worker
+
+| Variable | Default | Description |
+|---|---|---|
+| `CELERY_BROKER_URL` | `redis://localhost:6379/0` | WSL Compose sets it. |
+| `CELERY_RESULT_BACKEND` | `redis://localhost:6379/1` | WSL Compose sets it. |
+| `CELERY_BROKER_PASSWORD` | — | Required when Redis is not on loopback. |
+| `CELERY_QUEUE_NAME` | `celery`; `orchestrator-product` in `start.sh` and `.env.example` | Must be the same for API, worker and Beat. |
+| `CELERY_WORKER_CONCURRENCY` | `4` in `start.sh` | WSL Compose always uses 1. |
+
+### Models
+
+| Variable | Default | Description |
+|---|---|---|
+| `AGENT_BACKEND` | `local_openclaw` | Last fallback for every role. |
+| `AGENT_MODEL` | `local` | Default model name. |
+| `PLANNING_BACKEND`, `EXECUTION_BACKEND`, `DEBUG_REPAIR_BACKEND`, `COMPLETION_REPAIR_BACKEND` | — | Backend for one role. |
+| `REPAIR_BACKEND` | `openai_chat_completions` | Planning repair, and a fallback for the other repair roles. |
+| `PLANNER_MODEL`, `EXECUTION_MODEL`, `DEBUG_REPAIR_MODEL`, `COMPLETION_REPAIR_MODEL` | — | Model for one role. |
+| `PLANNING_REPAIR_MODEL` | `qwen-local` | Model for planning repair, and a fallback for the other repair roles. |
+| `EXECUTION_CONTEXT_TOKENS`, `PLANNING_REPAIR_CONTEXT_TOKENS`, `DEBUG_REPAIR_CONTEXT_TOKENS` | — | Real context size. Must be a number or absent, never blank. Debug repair falls back to the planning-repair value. |
+| `LOW_RESOURCE_SINGLE_MODEL` | `false` | One backend and model for every role. Not for `local_openclaw`. |
+| `AGENT_SECONDARY_BACKEND` | — | Stronger planning backend that an operator can select. |
+
+### Model servers
+
+| Variable | Default | Description |
+|---|---|---|
+| `PLANNING_DIRECT_BASE_URL` | — | Planning. Required with `openai_chat_completions`. |
+| `OPENAI_CHAT_COMPLETIONS_BASE_URL` | — | Execution. Falls back to `OPENAI_BASE_URL`. |
+| `PLANNING_REPAIR_BASE_URL` | `http://ai-gateway:8000/v1` | Repair. The default is a Docker hostname, so set your own. |
+| `DEBUG_REPAIR_BASE_URL` | — | Debug repair. Falls back to `PLANNING_REPAIR_BASE_URL`. |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Responses API. |
+| `OPENCLAW_GATEWAY_URL` | `http://127.0.0.1:8000` | OpenClaw. |
+| `OLLAMA_BASE_URL` | `http://host.docker.internal:11434` | Ollama. On native Linux, use `http://127.0.0.1:11434`. |
+| `OLLAMA_AGENT_MODEL`, `OLLAMA_NUM_CTX` | —, `4096` | Model and requested context for `direct_ollama`. |
+| `PLANNING_REPAIR_ENABLED` | `true` | [Direct planning request](#other-configurations). |
+| `PLANNING_REPAIR_DISABLE_THINKING`, `DEBUG_REPAIR_DISABLE_THINKING` | `true` | Ask compatible servers to turn off reasoning. |
+| `PLANNING_DIRECT_LOCAL_OPENCLAW_TIMEOUT_SECONDS` | `240` | Direct planning timeout with OpenClaw. `0` uses `PLANNING_REPAIR_TIMEOUT_SECONDS` (`90`). |
+| `OLLAMA_PLANNING_TIMEOUT_SECONDS` | `0` | Optional planning timeout for Ollama. |
+
+### Knowledge
+
+| Variable | Default | Description |
+|---|---|---|
+| `EMBEDDING_PROVIDER` | `auto` | `auto`, `ollama` or `openai`. |
+| `OLLAMA_EMBEDDING_MODEL` | `nomic-embed-text` | Embedding model. |
+| `EMBEDDING_DIM` | `0` | `0` selects the size automatically. |
+| `QDRANT_URL` | `http://localhost:6333` | WSL Compose sets it. |
+
+Keep `ONE_SHOT_EXECUTION_ENABLED=false`. It belongs to a separate executor that
+is not ready for use.
