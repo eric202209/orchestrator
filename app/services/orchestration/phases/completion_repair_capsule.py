@@ -9,8 +9,11 @@ import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Mapping
 
+from app.services.orchestration.planning.source_materialization import (
+    current_source_version_identity,
+)
 from app.services.orchestration.prompt_templates import StepResult
 from app.services.workspace.path_display import render_workspace_path_for_prompt
 
@@ -20,6 +23,8 @@ MAX_TASK_PROMPT_EXCERPT_CHARS = 800
 MAX_SOURCE_CONTENT_PER_FILE_CHARS = 2000
 MAX_SOURCE_CONTENT_TOTAL_CHARS = 5000
 _SOURCE_TRUNCATED_MARKER = "... [truncated]"
+_SOURCE_REGION_PREFIX_MARKER = "... [truncated before]\n"
+_SOURCE_REGION_SUFFIX_MARKER = "\n... [truncated after]"
 _PATH_TOKEN_RE = re.compile(
     r"(?<![\w./:-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9_.-]+)(?![\w./:-])"
 )
@@ -85,6 +90,10 @@ def _extract_source_api_contract(source_file_contents: dict[str, str]) -> str:
         if not rel_path.endswith(".py"):
             continue
         parse_content = content
+        if parse_content.startswith(_SOURCE_REGION_PREFIX_MARKER):
+            parse_content = parse_content[len(_SOURCE_REGION_PREFIX_MARKER) :]
+        if parse_content.endswith(_SOURCE_REGION_SUFFIX_MARKER):
+            parse_content = parse_content[: -len(_SOURCE_REGION_SUFFIX_MARKER)]
         if parse_content.endswith(_SOURCE_TRUNCATED_MARKER):
             parse_content = parse_content[: -len(_SOURCE_TRUNCATED_MARKER)]
         try:
@@ -117,6 +126,7 @@ class CompletionRepairCapsule:
     schema_version: int = 1
     source_file_contents: dict[str, str] = field(default_factory=dict)
     repair_objectives: list[dict[str, Any]] = field(default_factory=list)
+    source_file_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _trim(text: Any, max_chars: int) -> str:
@@ -372,16 +382,22 @@ def _workspace_existing_files(project_dir: Path, candidates: list[str]) -> list[
 def _read_bounded_source_contents(
     project_dir: Path,
     rel_paths: list[str],
+    *,
+    line_hints: Mapping[str, Iterable[int]] | None = None,
+    metadata: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Read bounded current content for each relevant file.
 
-    Returns {rel_path: content} preserving rel_paths order.
+    Returns {rel_path: content} preserving rel_paths order. A valid current
+    validation line uses the same fixed budget for a centered finding region;
+    otherwise the historical prefix projection is retained.
     Per-file cap: MAX_SOURCE_CONTENT_PER_FILE_CHARS. Total cap: MAX_SOURCE_CONTENT_TOTAL_CHARS.
     Content exceeding the per-file cap is truncated and suffixed with _SOURCE_TRUNCATED_MARKER.
     """
     contents: dict[str, str] = {}
     total_chars = 0
     root = project_dir.resolve()
+    line_hints = line_hints or {}
     for rel_path in rel_paths:
         if total_chars >= MAX_SOURCE_CONTENT_TOTAL_CHARS:
             break
@@ -394,13 +410,103 @@ def _read_bounded_source_contents(
             continue
         remaining = MAX_SOURCE_CONTENT_TOTAL_CHARS - total_chars
         cap = min(MAX_SOURCE_CONTENT_PER_FILE_CHARS, remaining)
-        if len(text) > cap:
+        selected_lines: tuple[int, int] | None = None
+        hinted_lines = tuple(
+            sorted(
+                {
+                    int(line)
+                    for line in line_hints.get(rel_path, ())
+                    if isinstance(line, int) and line > 0
+                }
+            )
+        )
+        if len(text) > cap and hinted_lines:
+            selected = _select_finding_line_region(text, hinted_lines, cap)
+            if selected is not None:
+                content, selected_lines = selected
+            else:
+                content = text[:cap] + _SOURCE_TRUNCATED_MARKER
+        elif len(text) > cap:
             content = text[:cap] + _SOURCE_TRUNCATED_MARKER
         else:
             content = text
         contents[rel_path] = content
         total_chars += len(content)
+        if metadata is not None:
+            if selected_lines is not None:
+                selection = "finding_line_region"
+                visible_lines = selected_lines
+            elif len(text) > cap:
+                selection = "prefix"
+                visible_lines = (1, text[:cap].count("\n") + 1)
+            else:
+                selection = "complete"
+                visible_lines = (1, text.count("\n") + 1)
+            metadata[rel_path] = {
+                "source_version_identity": current_source_version_identity(abs_path),
+                "source_content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                "source_length_chars": len(text),
+                "visible_chars": len(content),
+                "visible_lines": visible_lines,
+                "selection": selection,
+                "truncated": selection != "complete",
+            }
     return contents
+
+
+def _select_finding_line_region(
+    text: str, line_numbers: tuple[int, ...], cap: int
+) -> tuple[str, tuple[int, int]] | None:
+    """Select a line-aligned finding window within the existing source cap."""
+
+    lines = text.splitlines(keepends=True)
+    marker_chars = len(_SOURCE_REGION_PREFIX_MARKER) + len(_SOURCE_REGION_SUFFIX_MARKER)
+    if not lines or cap <= marker_chars:
+        return None
+    valid = [line for line in line_numbers if line <= len(lines)]
+    if not valid:
+        return None
+    first = min(valid) - 1
+    last = max(valid)
+    available = cap - marker_chars
+    if len("".join(lines[first:last])) > available:
+        return None
+    while True:
+        grew = False
+        if first > 0 and len("".join(lines[first - 1 : last])) <= available:
+            first -= 1
+            grew = True
+        if last < len(lines) and len("".join(lines[first : last + 1])) <= available:
+            last += 1
+            grew = True
+        if not grew:
+            break
+    visible = "".join(lines[first:last]).rstrip("\n")
+    return (
+        _SOURCE_REGION_PREFIX_MARKER + visible + _SOURCE_REGION_SUFFIX_MARKER,
+        (first + 1, last),
+    )
+
+
+def _completion_repair_line_hints(
+    repair_objectives: Iterable[Mapping[str, Any]],
+) -> dict[str, tuple[int, ...]]:
+    """Extract only typed finding paths and positive current line references."""
+
+    hints: dict[str, list[int]] = {}
+    for objective in repair_objectives:
+        evidence = objective.get("evidence") or {}
+        raw_line = evidence.get("line_number", evidence.get("line"))
+        try:
+            line = int(raw_line)
+        except (TypeError, ValueError):
+            continue
+        if line < 1:
+            continue
+        for path in objective.get("candidate_paths") or ():
+            if isinstance(path, str) and path:
+                hints.setdefault(path, []).append(line)
+    return {path: tuple(lines) for path, lines in hints.items()}
 
 
 def source_visibility_label(content: str) -> str:
@@ -411,6 +517,10 @@ def source_visibility_label(content: str) -> str:
     offer exact-anchor operations for nothing else.
     """
 
+    if content.startswith(_SOURCE_REGION_PREFIX_MARKER) and content.endswith(
+        _SOURCE_REGION_SUFFIX_MARKER
+    ):
+        return "[TRUNCATED: bounded finding region only]"
     if content.endswith(_SOURCE_TRUNCATED_MARKER):
         shown = len(content) - len(_SOURCE_TRUNCATED_MARKER)
         return f"[TRUNCATED: only the first {shown} characters are shown]"
@@ -453,6 +563,13 @@ def build_completion_repair_capsule(
 
     project_dir = Path(getattr(orchestration_state, "project_dir"))
     relevant_files = _workspace_existing_files(project_dir, candidates)
+    source_file_metadata: dict[str, dict[str, Any]] = {}
+    source_file_contents = _read_bounded_source_contents(
+        project_dir,
+        relevant_files,
+        line_hints=_completion_repair_line_hints(repair_objectives),
+        metadata=source_file_metadata,
+    )
     return CompletionRepairCapsule(
         validation_reasons=reasons,
         relevant_files=relevant_files,
@@ -460,7 +577,8 @@ def build_completion_repair_capsule(
         workspace_path=str(project_dir),
         task_prompt_excerpt=str(task_prompt or "")[:MAX_TASK_PROMPT_EXCERPT_CHARS],
         verification_failure=verification_failure,
-        source_file_contents=_read_bounded_source_contents(project_dir, relevant_files),
+        source_file_contents=source_file_contents,
+        source_file_metadata=source_file_metadata,
         repair_objectives=repair_objectives,
     )
 
@@ -502,8 +620,29 @@ def build_bounded_completion_repair_prompt(
     if capsule.source_file_contents:
         blocks = []
         for rel_path, content in capsule.source_file_contents.items():
+            source_metadata = capsule.source_file_metadata.get(rel_path, {})
+            provenance = ""
+            # Complete files already expose all current bytes. Keep the
+            # existing prompt size for that common case; provenance is
+            # model-facing where a bounded projection could otherwise be
+            # mistaken for the whole file.
+            if source_metadata and source_metadata.get("selection") != "complete":
+                visible_lines = source_metadata.get("visible_lines") or ()
+                line_text = (
+                    f"{visible_lines[0]}-{visible_lines[1]}"
+                    if len(visible_lines) == 2
+                    else "(none)"
+                )
+                provenance = (
+                    "\n"
+                    f"source_version_identity={source_metadata.get('source_version_identity') or '(none)'}; "
+                    f"source_content_hash={source_metadata.get('source_content_hash') or '(none)'}; "
+                    f"selection={source_metadata.get('selection') or '(none)'}; "
+                    f"visible_lines={line_text}"
+                )
             blocks.append(
-                f"--- {rel_path} --- {source_visibility_label(content)}\n{content}"
+                f"--- {rel_path} --- {source_visibility_label(content)}"
+                f"{provenance}\n{content}"
             )
         source_content_section = "\n\nCURRENT FILE CONTENT:\n" + "\n\n".join(blocks)
 
