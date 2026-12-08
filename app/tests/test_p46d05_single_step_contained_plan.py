@@ -13,6 +13,7 @@ import subprocess
 
 import pytest
 
+from app.config import settings
 from app.models import LogEntry, Task, TaskStatus
 from app.services.orchestration.phases.planning_plan_shape import (
     single_step_plan_is_complete_for_contained_route,
@@ -31,6 +32,13 @@ DOCUMENTATION_TASK = (
     "value. Correct README.md so it matches calculator.py. Documentation only: do "
     "not change any Python file. No tests are required."
 )
+
+
+@pytest.fixture(autouse=True)
+def _declared_repair_context(monkeypatch):
+    """Without a declared context, the 8,000-character fallback skips the repair."""
+
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 200_000)
 
 
 def _documentation_plan(verification=None):
