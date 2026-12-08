@@ -71,6 +71,10 @@ _DISCOVERY_JSON_FENCE_RE = re.compile(
     r"\A```(?P<language>json)?[ \t]*\r?\n" r"(?P<body>.*)\r?\n```[ \t]*\Z",
     re.IGNORECASE | re.DOTALL,
 )
+_DISCOVERY_POSIX_ABSOLUTE_PATH_RE = re.compile(r"(?<![\w:\\])/(?:[^\s\"'`<>]+)")
+_DISCOVERY_WINDOWS_ABSOLUTE_PATH_RE = re.compile(
+    r"(?<![\w])[A-Za-z]:[\\/](?:[^\s\"'`<>]+)"
+)
 
 
 class DiscoveryContractError(ValueError):
@@ -442,6 +446,14 @@ def build_discovery_prompt(
 ) -> str:
     task = _bounded_text(task_description, 1800)
     context = _bounded_text(project_context, 700)
+    # Project context is advisory and may contain absolute runtime/workspace
+    # paths from the workspace-review producer.  Discovery path fields are
+    # strictly workspace-relative; redact those incidental locations at the
+    # prompt boundary so an untrusted model cannot copy them into an action.
+    context = _DISCOVERY_WINDOWS_ABSOLUTE_PATH_RE.sub(
+        "<absolute-path-redacted>", context
+    )
+    context = _DISCOVERY_POSIX_ABSOLUTE_PATH_RE.sub("<absolute-path-redacted>", context)
     # The orientation block carries its own explicit budget so it can never be
     # silently displaced by the 700-char planning-context field.
     orientation_block = _bounded_text(
@@ -458,6 +470,9 @@ def build_discovery_prompt(
         "while read_file requires one "
         "existing regular file. Return no plan, shell "
         "command, mutation, old/new, target ID, selector, offsets, or tests.\n"
+        "Path fields must be relative to the admitted workspace root; never "
+        "copy an absolute, home-directory, runtime, or project-root path from "
+        "context into the action.\n"
         "Choose at most one action; it executes once, then Planning resumes.\n"
         f"TASK:\n{task}\nCURRENT PLANNING CONTEXT:\n{context}"
         + (f"\n{orientation_block}" if orientation_block else "")
