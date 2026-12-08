@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from app.services.orchestration.operations.file_ops_contract import (
     render_supported_file_ops,
@@ -229,7 +230,18 @@ def render_shell_fallback_limits() -> str:
     )
 
 
-def render_test_scaffold_contract() -> str:
+def _is_artifact_only_task(bootstrap_task_type: Any = None) -> bool:
+    return str(bootstrap_task_type or "").upper() == "ARTIFACT_ONLY"
+
+
+def render_test_scaffold_contract(bootstrap_task_type: Any = None) -> str:
+    if _is_artifact_only_task(bootstrap_task_type):
+        return (
+            "ARTIFACT-ONLY Task: do not add source-code tests or a compile step "
+            "solely for this deliverable. Preserve any explicit user-requested "
+            "executable verification; otherwise use a bounded workspace-content "
+            "assertion. Never invent paths."
+        )
     lead = (
         "Tests: inspect tests; compile Python."
         if route_admits_command_inspection()
@@ -278,10 +290,30 @@ def render_required_test_work(task_text: str | None) -> str:
     )
 
 
-def render_verification_contract() -> str:
+def render_verification_contract(bootstrap_task_type: Any = None) -> str:
+    if _is_artifact_only_task(bootstrap_task_type):
+        return (
+            "ARTIFACT-ONLY VERIFICATION CONTRACT: use an applicable workspace-"
+            "content or artifact assertion with a failure signal. A project test, "
+            "build, or compile is not required unless the Task explicitly requests "
+            "it and the resolved execution capability admits it."
+        )
     return (
         "`verification` is separate from the step; alone, it does not make a "
         "step runnable. A non-null value must be a project test, build, "
         "compile, or workspace-content assertion with a failure signal, admitted "
         "by the resolved execution capability contract."
+    )
+
+
+def render_final_verification_rule(bootstrap_task_type: Any = None) -> str:
+    if _is_artifact_only_task(bootstrap_task_type):
+        return (
+            "Include exactly one final meaningful verification step. For an "
+            "artifact-only Task, prefer a bounded workspace-content assertion; "
+            "do not add a project test, build, or compile solely to satisfy this rule."
+        )
+    return (
+        "Include exactly one final meaningful verification/build step such as "
+        f"{render_final_verification_examples()}"
     )

@@ -193,6 +193,28 @@ def _retain_completion_repair_verification_evidence(
     )
 
 
+def _completion_repair_failure_diagnostics(
+    validation: Any, repair_result: Mapping[str, Any]
+) -> tuple[str, str, list[str]]:
+    """Preserve the triggering validation finding beside the repair outcome."""
+
+    repair_reason = str(repair_result.get("reason") or "unknown reason")[:500]
+    validation_reasons = [
+        str(reason or "").strip()[:300]
+        for reason in list(getattr(validation, "reasons", []) or [])[:5]
+        if str(reason or "").strip()
+    ]
+    original_text = "; ".join(validation_reasons)[:1200]
+    if original_text:
+        message = (
+            f"Completion repair failed: {repair_reason}; "
+            f"original validation: {original_text}"
+        )
+    else:
+        message = f"Completion repair failed: {repair_reason}"
+    return message, repair_reason, validation_reasons
+
+
 def _annotate_completion_repair_progress(
     *,
     before_validation: Any,
@@ -866,11 +888,12 @@ class CompletionCoordinator:
                     break
 
             if repair_result.get("status") != "success":
-                completion_error = "Completion repair failed: " + str(
-                    repair_result.get("reason") or "unknown reason"
-                )
-                completion_failure_reason = str(
-                    repair_result.get("reason") or "unknown reason"
+                (
+                    completion_error,
+                    completion_failure_reason,
+                    original_validation_reasons,
+                ) = _completion_repair_failure_diagnostics(
+                    completion_validation, repair_result
                 )
                 orchestration_state.status = OrchestrationStatus.ABORTED
                 orchestration_state.abort_reason = completion_error
@@ -904,6 +927,7 @@ class CompletionCoordinator:
                     metadata={
                         "phase": OrchestrationPhase.COMPLETION_REPAIR,
                         "reason": completion_failure_reason,
+                        "original_validation_reasons": original_validation_reasons,
                     },
                 )
                 save_orchestration_checkpoint_fn(

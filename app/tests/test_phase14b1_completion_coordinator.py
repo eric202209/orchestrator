@@ -22,6 +22,7 @@ from app.services.orchestration.review_policy import decide_change_set_review
 from app.services.workspace.control_state_paths import project_control_state_root
 from app.services.workspace.system_settings import get_effective_runtime_root
 from app.services.orchestration.state.execution_states import TerminalReason
+from app.services.orchestration.run_state.transitions import TaskCompletionRejected
 from app.services.orchestration.types import CandidateFinding, ValidationVerdict
 
 
@@ -755,7 +756,13 @@ def test_complete_task_completion_repair_success(tmp_path, monkeypatch):
     assert call_count[0] == 2
 
 
-def test_complete_task_completion_repair_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "repair_reason",
+    ["completion_repair_timeout", "repair_step_parse_failed"],
+)
+def test_complete_task_completion_repair_failure_preserves_validation_finding(
+    tmp_path, monkeypatch, repair_reason
+):
     """Coordinator aborts with COMPLETION_REPAIR_FAILED when repair fails."""
     ctx = _make_ctx(tmp_path)
     repairable_verdict = ValidationVerdict(
@@ -768,11 +775,12 @@ def test_complete_task_completion_repair_failure(tmp_path, monkeypatch):
     _patch_coordinator_delegates(
         monkeypatch,
         validation_verdict=repairable_verdict,
-        repair_result={"status": "failed", "reason": "repair_step_parse_failed"},
+        repair_result={"status": "failed", "reason": repair_reason},
     )
+    terminal_errors = []
     monkeypatch.setattr(
         "app.services.orchestration.coordinators.completion_coordinator.mark_task_attempt_failed",
-        _NOOP_FN,
+        lambda *args, **kwargs: terminal_errors.append(kwargs["error_message"]),
     )
     monkeypatch.setattr(
         "app.services.orchestration.coordinators.completion_coordinator.mark_session_paused",
@@ -787,6 +795,52 @@ def test_complete_task_completion_repair_failure(tmp_path, monkeypatch):
 
     assert result["status"] == "failed"
     assert result["reason"] == TerminalReason.COMPLETION_REPAIR_FAILED
+    assert terminal_errors == [
+        "Completion repair failed: "
+        + repair_reason
+        + "; original validation: Missing file"
+    ]
+
+
+def test_completion_repair_failure_does_not_overwrite_terminal_attempt_fence(
+    tmp_path, monkeypatch
+):
+    """A stopped or superseded attempt remains fenced before repair failure writes."""
+    ctx = _make_ctx(tmp_path)
+    ctx.task_execution_id = 42
+    repairable_verdict = ValidationVerdict(
+        stage="task_completion",
+        status="repair_required",
+        profile="implementation",
+        reasons=["Missing file"],
+        details={},
+    )
+    _patch_coordinator_delegates(
+        monkeypatch,
+        validation_verdict=repairable_verdict,
+        repair_result={"status": "failed", "reason": "completion_repair_timeout"},
+    )
+    terminal_errors = []
+    monkeypatch.setattr(
+        "app.services.orchestration.coordinators.completion_coordinator.mark_task_attempt_failed",
+        lambda *args, **kwargs: terminal_errors.append(kwargs["error_message"]),
+    )
+
+    def _stopped_attempt(*args, **kwargs):
+        raise TaskCompletionRejected("attempt no longer active")
+
+    monkeypatch.setattr(
+        "app.services.orchestration.coordinators.completion_coordinator.reserve_task_completion",
+        _stopped_attempt,
+    )
+
+    with pytest.raises(TaskCompletionRejected):
+        CompletionCoordinator().complete_task(
+            ctx=ctx,
+            write_project_state_snapshot_fn=_NOOP_FN,
+            save_orchestration_checkpoint_fn=_NOOP_FN,
+        )
+    assert terminal_errors == []
 
 
 def _q6_finding(rule_id: str, path: str) -> CandidateFinding:

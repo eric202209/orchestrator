@@ -632,6 +632,11 @@ def build_planning_repair_prompt_with_metadata(
     guidance_block: str = "",
     workspace_identity: PlannerWorkspaceIdentity | None = None,
 ) -> PlanningRepairPromptBuildResult:
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        planning_bootstrap_task_type,
+    )
+
+    bootstrap_task_type = planning_bootstrap_task_type(task_description)
     if rejection_reasons:
         # Repeated validator feedback adds no repair value and can crowd the
         # bounded prompt. Preserve first-seen order while keeping each reason once.
@@ -1016,14 +1021,18 @@ def build_planning_repair_prompt_with_metadata(
         else ""
     )
     shell_fallback_limits = render_shell_fallback_limits()
-    verification_contract = render_verification_contract()
-    test_scaffold_contract = render_test_scaffold_contract()
+    verification_contract = render_verification_contract(bootstrap_task_type)
+    test_scaffold_contract = render_test_scaffold_contract(bootstrap_task_type)
     required_test_work = render_required_test_work(task_description)
     required_test_rule = f"2e. {required_test_work}\n" if required_test_work else ""
     verification_preference = (
-        "python3 -m pytest -q or python3 -m py_compile <file>"
-        if route_admits_command_inspection()
-        else "python3 -m pytest -q"
+        "a bounded workspace-content assertion"
+        if str(bootstrap_task_type).upper() == "ARTIFACT_ONLY"
+        else (
+            "python3 -m pytest -q or python3 -m py_compile <file>"
+            if route_admits_command_inspection()
+            else "python3 -m pytest -q"
+        )
     )
     json_content_contract = (
         "write_file.content and append_file.content must be JSON strings; "
@@ -1070,6 +1079,7 @@ def build_planning_repair_prompt_with_metadata(
         project_dir=project_dir,
         malformed_output=malformed_output,
         rejection_reasons=rejection_reasons,
+        bootstrap_task_type=bootstrap_task_type,
     )
     nested_workspace_guidance = _build_nested_workspace_repair_guidance(
         rejection_reasons
@@ -1093,9 +1103,13 @@ def build_planning_repair_prompt_with_metadata(
     # bootstrap) asks the repair to test behaviour that only the Task states,
     # so it keeps the objective and names the admissible test target.
     test_deliverable_rejected = _is_test_deliverable_rejection(rejection_reasons)
-    preserve_task_objective = test_deliverable_rejected or any(
-        "python_write_file_drops_referenced_definitions" in str(reason).lower()
-        for reason in (rejection_reasons or ())
+    preserve_task_objective = (
+        test_deliverable_rejected
+        or any(
+            "python_write_file_drops_referenced_definitions" in str(reason).lower()
+            for reason in (rejection_reasons or ())
+        )
+        or str(bootstrap_task_type).upper() == "ARTIFACT_ONLY"
     )
     if test_deliverable_rejected:
         validation_guidance_block = _join_optional_blocks(
@@ -2323,6 +2337,7 @@ def _build_stale_replace_target_preservation_guidance(
     project_dir: Path,
     malformed_output: str,
     rejection_reasons: Optional[list[str]],
+    bootstrap_task_type: Any = None,
 ) -> str:
     if not _is_stale_replace_repair(malformed_output, rejection_reasons):
         return ""
@@ -2371,8 +2386,7 @@ def _build_stale_replace_target_preservation_guidance(
             f"- Existing source targets from the current plan: {_format_paths(existing_source_paths)}.",
             f"- Required source targets from test/source contract: {_format_paths(required_source_paths)}.",
             "- Do not invent unseen test files or add expected_files entries for files not present in workspace evidence.",
-            '- REQUIRED: the final step MUST include a non-empty "verification" field containing a real project test command.',
-            "- Keep simple scalar verification on final pytest/test steps, for example `python3 -m pytest -q`.",
+            _stale_repair_verification_guidance(bootstrap_task_type),
         ]
     )
 
@@ -2499,6 +2513,22 @@ def _is_no_materialization_repair_case(
     return "does not materialize any source changes" in text.lower()
 
 
+def _stale_repair_verification_guidance(bootstrap_task_type: Any) -> str:
+    if str(bootstrap_task_type or "").upper() == "ARTIFACT_ONLY":
+        return (
+            "ARTIFACT-ONLY VERIFICATION CONTRACT: the final step MUST include a "
+            "meaningful verification field. For "
+            "an artifact-only Task, use a bounded workspace-content assertion; a "
+            "project test command is not required unless explicitly requested."
+        )
+    return (
+        '- REQUIRED: the final step MUST include a non-empty "verification" field '
+        "containing a real project test command. A missing, empty, or null "
+        "verification field will cause this repaired plan to be rejected. Use "
+        "`python3 -m pytest -q` or the equivalent project test command."
+    )
+
+
 def build_compact_planning_repair_prompt(
     malformed_output: str,
     rejection_reasons: Optional[list[str]] = None,
@@ -2511,6 +2541,10 @@ def build_compact_planning_repair_prompt(
     source_materialization: Any = None,
     task_description: str = "",
 ) -> str:
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        planning_bootstrap_task_type,
+    )
+
     stale_replace_failure = _is_stale_replace_repair(
         malformed_output, rejection_reasons
     )
@@ -2554,11 +2588,17 @@ def build_compact_planning_repair_prompt(
         legacy_replace_available=legacy_replace_available,
     )
     shell_fallback_limits = render_shell_fallback_limits()
-    verification_contract = render_verification_contract()
-    test_scaffold_contract = render_test_scaffold_contract()
+    bootstrap_task_type = planning_bootstrap_task_type(task_description)
+    verification_contract = render_verification_contract(bootstrap_task_type)
+    test_scaffold_contract = render_test_scaffold_contract(bootstrap_task_type)
     compact_required_test_work = render_required_test_work(task_description)
     compact_required_test_rule = (
         f"- {compact_required_test_work}\n" if compact_required_test_work else ""
+    )
+    compact_verification_preference = (
+        "a bounded workspace-content assertion"
+        if str(bootstrap_task_type).upper() == "ARTIFACT_ONLY"
+        else "python3 -m pytest -q"
     )
     json_content_contract = (
         "write_file.content and append_file.content must be JSON strings; "
@@ -2632,6 +2672,7 @@ def build_compact_planning_repair_prompt(
             "python_write_file_drops_referenced_definitions" in str(reason).lower()
             for reason in (rejection_reasons or ())
         )
+        or str(bootstrap_task_type).upper() == "ARTIFACT_ONLY"
     )
     task_objective_line = (
         f"Task objective (preserve): {task_objective}\n"
@@ -2769,7 +2810,7 @@ Rules:
 {compact_required_test_rule}- verification is a separate check, not runnable step work; ensure each step has an execution channel allowed by the resolved runtime.
 - expected_files must be relative paths only.
 - expected_files steps must write real content; no touch-only, pass, stubs, or placeholder-only implementation; write_file content must be behaviorally complete.
-- no heredocs, multiline shell file bodies, or nested python -c one-liners for file writes; use ops.write_file or ops.replace_in_file instead; prefer python3 -m pytest -q for verification.
+- no heredocs, multiline shell file bodies, or nested python -c one-liners for file writes; use ops.write_file or ops.replace_in_file instead; prefer {compact_verification_preference} for verification.
 - do not remove, comment out, or weaken existing test assertions; test-modifying ops must preserve all original assertions.
 - no nested project folder; run directly in the task workspace and do not `cd` into a new app/backend/frontend root.
 - no duplicated path roots like frontend/src/frontend/src or backend/src/backend/src.
@@ -3160,6 +3201,12 @@ def build_minimum_safe_stale_replace_repair_envelope(
 ) -> RepairPromptEnvelope | None:
     """Build Candidate A: a deduplicated, complete-plan repair envelope."""
 
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        planning_bootstrap_task_type,
+    )
+
+    bootstrap_task_type = planning_bootstrap_task_type(task_description)
+
     try:
         parsed_plan = json.loads(str(malformed_output or ""))
     except (TypeError, ValueError):
@@ -3291,8 +3338,8 @@ def build_minimum_safe_stale_replace_repair_envelope(
                     "- Preserve existing imports, public behavior, and test assertions "
                     "except where the task explicitly changes them. Do not invent unseen "
                     "files or identifiers.\n"
-                    "- Include a real project test command in the final step's non-empty "
-                    "verification field. No heredocs, background processes, servers, "
+                    + _stale_repair_verification_guidance(bootstrap_task_type)
+                    + "\nNo heredocs, background processes, servers, "
                     "parent traversal, absolute paths, or shell-embedded multiline file "
                     "bodies.\n"
                 ),
@@ -3347,6 +3394,21 @@ def build_compact_stale_replace_repair_prompt(
     replace failures need current target-file evidence more than retrieved
     memory, and the evidence must fit under the hard repair prompt cap.
     """
+
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        planning_bootstrap_task_type,
+    )
+
+    bootstrap_task_type = planning_bootstrap_task_type(task_description)
+    stale_verification_guidance = _stale_repair_verification_guidance(
+        bootstrap_task_type
+    )
+    stale_verification_action = (
+        "- Make only the requested artifact change, then verify with the bounded "
+        "workspace-content assertion."
+        if str(bootstrap_task_type).upper() == "ARTIFACT_ONLY"
+        else "- Make only the requested behavior change, then verify with a real project test command."
+    )
 
     target_path = _extract_stale_replace_target_path(
         malformed_output=malformed_output,
@@ -3465,8 +3527,8 @@ Stale replace second-pass target preservation:
 - Only replace the stale operation with a grounded precise edit or a complete rewrite permitted by the current source evidence.
 - Preserve all required source targets named by tests/source context.
 - Do not invent unseen test files or add expected_files entries for files not present in workspace evidence.
-- REQUIRED: the final step MUST include a non-empty "verification" field containing a real project test command. A missing, empty, or null verification field will cause this repaired plan to be rejected. Use `python3 -m pytest -q` or the equivalent project test command.
-- Make only the requested behavior change, then verify with a real project test command.
+{stale_verification_guidance}
+{stale_verification_action}
 - Return the minimum number of steps required; do not assume a fixed number of steps.
 - Preserve every valid source-file materialization operation (write_file, append_file, replace_in_file) from the rejected plan; if the rejected plan modified N source files, the repaired plan must modify those same N source files.
 - Do not simplify a multi-file implementation into a single-file implementation; dropping source-file materialization operations is plan corruption unless the rejection reason explicitly requires it.
@@ -3674,6 +3736,9 @@ Stale replace second-pass target preservation:
         source_materialization=source_materialization,
         visible_source_blocks=(fallback_source_block,),
     )
+    fallback_verification_guidance = _stale_repair_verification_guidance(
+        planning_bootstrap_task_type(task_description)
+    )
     target_line = target_path or "target path from invalid plan"
     prompt = f"""Return ONLY a valid JSON array.
 Repair stale replace_in_file output. Target: {target_line}.
@@ -3682,7 +3747,7 @@ Task objective: {task}
 {fallback_source_block}
 {stale_contract_guidance}
 Correct only the rejected operation, preserve the original task objective and all other valid operations, and keep JSON string content escaped.
-- REQUIRED: the final step MUST include a non-empty "verification" field containing a real project test command.
+{fallback_verification_guidance}
 """
     return _apply_profile(prompt, prompt_profile, apply_prompt_profile)
 

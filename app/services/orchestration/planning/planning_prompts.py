@@ -20,7 +20,7 @@ from app.services.orchestration.planning.prompt_contracts import (
     extract_operator_guidance_block,
     render_operation_choice_contract as _render_operation_choice_contract,
     render_existing_file_mutation_contract as _render_existing_file_mutation_contract,
-    render_final_verification_examples as _render_final_verification_examples,
+    render_final_verification_rule as _render_final_verification_rule,
     render_ops_first_contract as _render_ops_first_contract,
     render_required_test_work as _render_required_test_work,
     render_source_edit_decision_contract as _render_source_edit_decision_contract,
@@ -181,6 +181,13 @@ def build_minimal_planning_prompt(
     apply_prompt_profile: Any = None,
     intent_mode: str = "default",
 ) -> str:
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        planning_bootstrap_task_type,
+    )
+
+    bootstrap_task_type = planning_bootstrap_task_type(
+        task_description, planner_contract
+    )
     # Keep the same bounded task allowance as the full Planning prompt.  The
     # compact source context is expendable; task objectives and path/test
     # constraints must not disappear when a fallback is selected.
@@ -230,8 +237,8 @@ def build_minimal_planning_prompt(
         else ""
     )
     shell_fallback_limits = _render_shell_fallback_limits()
-    verification_contract = _render_verification_contract()
-    test_scaffold_contract = _render_test_scaffold_contract()
+    verification_contract = _render_verification_contract(bootstrap_task_type)
+    test_scaffold_contract = _render_test_scaffold_contract(bootstrap_task_type)
     knowledge_block = _render_knowledge_block(knowledge_context)
     structure_capsule = (
         project_structure_capsule
@@ -299,7 +306,7 @@ Rules:
 17. {verification_contract}
 18. {test_scaffold_contract}
 {required_test_rule}19. Do not create or cd into a nested project folder; run directly from {display_project_dir}. {workspace_prefix_prohibition}
-20. Include exactly one final meaningful verification/build step such as {_render_final_verification_examples()}
+20. {_render_final_verification_rule(bootstrap_task_type)}
 21. Prefer package-manager/editor-friendly commands and one-file-at-a-time edits
 22. Preserve the JSON-only output mode from the first instruction.
 23. If the workspace already has files, {existing_files_rule}
@@ -347,6 +354,13 @@ def build_ultra_minimal_planning_prompt(
     apply_prompt_profile: Any = None,
     intent_mode: str = "default",
 ) -> str:
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        planning_bootstrap_task_type,
+    )
+
+    bootstrap_task_type = planning_bootstrap_task_type(
+        task_description, planner_contract
+    )
     # Keep the same bounded task allowance as the full Planning prompt so the
     # last acceptance or authorization clause is not silently truncated.
     concise_task = " ".join((task_description or "").split())[:1600]
@@ -395,8 +409,8 @@ def build_ultra_minimal_planning_prompt(
         else ""
     )
     shell_fallback_limits = _render_shell_fallback_limits()
-    verification_contract = _render_verification_contract()
-    test_scaffold_contract = _render_test_scaffold_contract()
+    verification_contract = _render_verification_contract(bootstrap_task_type)
+    test_scaffold_contract = _render_test_scaffold_contract(bootstrap_task_type)
     operator_guidance_block = _render_operator_guidance_prompt_block(project_context)
     task_intent_guidance = render_create_only_guidance(intent_mode)
     task_intent_guidance_block = (
@@ -445,7 +459,7 @@ Requirements:
 15. Use only verification forms admitted by the resolved execution capability contract, and prove behavior or content using current workspace evidence. Inline Python must follow the exact limits stated by that contract.
 16. Commands must be runnable shell, not pseudo-commands like `write file: ...`, `create files`, `set up project`, or `implement component`
 17. Do not create or cd into a nested project folder; run directly from {display_project_dir}. {workspace_prefix_prohibition}
-18. Include exactly one final meaningful verification/build step
+18. {_render_final_verification_rule(bootstrap_task_type)}
 19. If a scaffold command is genuinely required, run it in the current workspace and use `ops` for any follow-up source edits.
 
 Invalid outputs:

@@ -27,7 +27,7 @@ from app.services.orchestration.operations.file_ops_contract import (
 from app.services.orchestration.planning.prompt_contracts import (
     C2_PLAN_COMMANDS_RULE,
     C2_VALID_MINIMAL_JSON_EXAMPLE,
-    render_final_verification_examples,
+    render_final_verification_rule,
     render_operator_guidance_precedence,
     render_required_test_work,
     render_operation_choice_contract,
@@ -419,7 +419,7 @@ No prose. No markdown fences. No plan.json. No explanation.
 6. If prior artifacts are mentioned in context, extend them instead of recreating parallel implementations.
 7. For file changes, use `ops` instead of shell file bodies. Select `write_file`, `append_file`, or `replace_in_file` according to the source-edit decision contract and its evidence requirements; do not shell-quote file bodies.
 8. {commands_rule} Never use heredoc syntax. Use `ops` for file bodies and deterministic file mutations.
-9. Include exactly one final meaningful verification/build step such as {final_verification_examples}.
+9. {final_verification_rule}
 10. {verification_contract}
 11. If a scaffold command is genuinely required, run it in the current workspace and use `ops` for any follow-up source edits.
 12. When the task asks you to correct existing product behavior, tests are verification, not the repair. The plan must include an `ops` mutation of the implementation, configuration, or data that actually changes the behavior; a plan whose only mutations are test files does not complete such a task.{required_test_rule}
@@ -1092,6 +1092,13 @@ Examples:
             )
 
         # P44-CORE-02: read from the full Task text, not the compact copy.
+        from app.services.orchestration.planning.task_bootstrap_contract import (
+            planning_bootstrap_task_type,
+        )
+
+        bootstrap_task_type = planning_bootstrap_task_type(
+            task_description, planner_contract
+        )
         required_test_work = render_required_test_work(task_description)
         context = {
             "task_description": compact_task_description,
@@ -1127,8 +1134,10 @@ Examples:
                 if source_materialization is not None
                 else ""
             ),
-            "verification_contract": render_verification_contract(),
-            "final_verification_examples": render_final_verification_examples(),
+            "verification_contract": render_verification_contract(bootstrap_task_type),
+            "final_verification_rule": render_final_verification_rule(
+                bootstrap_task_type
+            ),
             "required_test_rule": (
                 f"\n13. {required_test_work}" if required_test_work else ""
             ),
