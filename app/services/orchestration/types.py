@@ -372,7 +372,9 @@ class OrchestrationRunContext:
     planner_source_materialization: Any = None
     # Request-local advisory evidence; never persisted as planning authority.
     read_only_observation: Any = None
+    read_only_observations: tuple[Any, ...] = ()
     read_only_discovery_completed: bool = False
+    read_only_discovery_turns_used: int = 0
     # PHASE35-PGI3: provider-injected, default-off typed grounding boundary.
     grounding_decision_provider: Any = None
     grounding_max_steps: Optional[int] = None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -121,8 +122,15 @@ def _capture_text(value: Any) -> dict[str, Any]:
 class DiscoveryContractCapture:
     """Persist each discovery boundary as soon as that boundary is reached."""
 
-    def __init__(self, path: str | Path, *, run_id: str | None = None) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        run_id: str | None = None,
+        action_sequence: int = 1,
+    ) -> None:
         self.path = Path(path)
+        self.action_sequence = max(1, int(action_sequence or 1))
         self.document: dict[str, Any] = {
             "schema_version": "phase34c5",
             "run_id": run_id or uuid4().hex,
@@ -133,12 +141,24 @@ class DiscoveryContractCapture:
             "parser": {},
             "action": {},
         }
+        if self.action_sequence > 1 and self.path.exists():
+            try:
+                self.document = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, TypeError, ValueError):
+                pass
+        self._ensure_action_sequence()
 
     @classmethod
-    def load(cls, path: str | Path) -> "DiscoveryContractCapture":
-        capture = cls(path)
+    def load(
+        cls, path: str | Path, *, action_sequence: int = 1
+    ) -> "DiscoveryContractCapture":
+        capture = cls(path, action_sequence=action_sequence)
         if capture.path.exists():
-            capture.document = json.loads(capture.path.read_text(encoding="utf-8"))
+            try:
+                capture.document = json.loads(capture.path.read_text(encoding="utf-8"))
+            except (OSError, TypeError, ValueError):
+                pass
+        capture._ensure_action_sequence()
         return capture
 
     @classmethod
@@ -148,7 +168,56 @@ class DiscoveryContractCapture:
         path = metadata.get("discovery_contract_capture_path")
         if not path:
             return None
-        return cls(path, run_id=str(metadata.get("discovery_contract_run_id") or ""))
+        return cls.load(
+            path,
+            action_sequence=int(metadata.get("discovery_action_sequence") or 1),
+        )
+
+    def _ensure_action_sequence(self) -> None:
+        if self.action_sequence <= 1:
+            return
+        actions = self.document.get("actions")
+        if not isinstance(actions, list):
+            snapshot = {
+                key: copy.deepcopy(self.document.get(key, {}))
+                for key in ("request", "response", "stages", "parser", "action")
+            }
+            actions = [{"sequence": 1, **snapshot}]
+            self.document["actions"] = actions
+        while len(actions) < self.action_sequence:
+            actions.append({"sequence": len(actions) + 1})
+        self.document["discovery_action_sequence"] = self.action_sequence
+
+    def _active_document(self) -> dict[str, Any]:
+        if self.action_sequence <= 1:
+            return self.document
+        self._ensure_action_sequence()
+        return self.document["actions"][self.action_sequence - 1]
+
+    def _set_section(self, section: str, value: Any) -> None:
+        self.document[section] = value
+        if self.action_sequence > 1:
+            self._active_document()[section] = copy.deepcopy(value)
+
+    def _update_section(self, section: str, values: Mapping[str, Any]) -> None:
+        target = self.document.setdefault(section, {})
+        if not isinstance(target, dict):
+            target = {}
+            self.document[section] = target
+        target.update(values)
+        if self.action_sequence > 1:
+            active = self._active_document().setdefault(section, {})
+            if not isinstance(active, dict):
+                active = {}
+                self._active_document()[section] = active
+            active.update(copy.deepcopy(dict(values)))
+
+    def _append_error(self, value: Any) -> None:
+        self.document.setdefault("errors", []).append(value)
+        if self.action_sequence > 1:
+            self._active_document().setdefault("errors", []).append(
+                copy.deepcopy(value)
+            )
 
     def _persist(self) -> None:
         parent = self.path.parent
@@ -189,26 +258,29 @@ class DiscoveryContractCapture:
         timeout_seconds: int | float,
         adaptation_profile: str | None,
     ) -> None:
-        self.document["request"] = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "endpoint": endpoint,
-            "requested_model": model,
-            "backend_role": backend_role,
-            "low_resource_single_model": low_resource_single_model,
-            "diagnostic_label": diagnostic_label,
-            "canonical_user_prompt_sha256": hashlib.sha256(
-                user_prompt.encode("utf-8")
-            ).hexdigest(),
-            "system_message": system_message,
-            "user_message": user_prompt,
-            "outbound_json_body": _json_safe(body),
-            "response_format": _json_safe(body.get("response_format")),
-            "json_schema": _json_safe(body.get("json_schema")),
-            "grammar": _json_safe(body.get("grammar")),
-            "http_headers": _redact_headers(headers),
-            "timeout_seconds": timeout_seconds,
-            "adaptation_profile": adaptation_profile,
-        }
+        self._set_section(
+            "request",
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "endpoint": endpoint,
+                "requested_model": model,
+                "backend_role": backend_role,
+                "low_resource_single_model": low_resource_single_model,
+                "diagnostic_label": diagnostic_label,
+                "canonical_user_prompt_sha256": hashlib.sha256(
+                    user_prompt.encode("utf-8")
+                ).hexdigest(),
+                "system_message": system_message,
+                "user_message": user_prompt,
+                "outbound_json_body": _json_safe(body),
+                "response_format": _json_safe(body.get("response_format")),
+                "json_schema": _json_safe(body.get("json_schema")),
+                "grammar": _json_safe(body.get("grammar")),
+                "http_headers": _redact_headers(headers),
+                "timeout_seconds": timeout_seconds,
+                "adaptation_profile": adaptation_profile,
+            },
+        )
         self._persist()
 
     def record_discovery_request(
@@ -222,15 +294,18 @@ class DiscoveryContractCapture:
     ) -> None:
         """Record the provider-bound request for any discovery transport."""
 
-        self.document["request"] = {
-            "transport": "discovery_runtime",
-            "diagnostic_label": diagnostic_label,
-            "session_id": session_id,
-            "task_id": task_id,
-            "task_execution_id": task_execution_id,
-            "user_prompt": _capture_text(user_prompt),
-            "expected_output_schema": _json_safe(DISCOVERY_ACTION_SCHEMA),
-        }
+        self._set_section(
+            "request",
+            {
+                "transport": "discovery_runtime",
+                "diagnostic_label": diagnostic_label,
+                "session_id": session_id,
+                "task_id": task_id,
+                "task_execution_id": task_execution_id,
+                "user_prompt": _capture_text(user_prompt),
+                "expected_output_schema": _json_safe(DISCOVERY_ACTION_SCHEMA),
+            },
+        )
         self._persist()
 
     def record_http_response(
@@ -240,26 +315,30 @@ class DiscoveryContractCapture:
         raw_body: bytes,
         content_type: str | None,
     ) -> None:
-        self.document["response"] = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "http_status": status_code,
-            "content_type": content_type,
-            "raw_body_text": raw_body.decode("utf-8", errors="replace"),
-            "raw_body_bytes_base64": base64.b64encode(raw_body).decode("ascii"),
-            "raw_body_sha256": hashlib.sha256(raw_body).hexdigest(),
-            "raw_body_byte_length": len(raw_body),
-            "raw_response_captured": True,
-        }
+        self._set_section(
+            "response",
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "http_status": status_code,
+                "content_type": content_type,
+                "raw_body_text": raw_body.decode("utf-8", errors="replace"),
+                "raw_body_bytes_base64": base64.b64encode(raw_body).decode("ascii"),
+                "raw_body_sha256": hashlib.sha256(raw_body).hexdigest(),
+                "raw_body_byte_length": len(raw_body),
+                "raw_response_captured": True,
+            },
+        )
         self._persist()
 
     def record_response_metadata(
         self, *, response_model: Any = None, finish_reason: Any = None
     ) -> None:
-        self.document["response"].update(
+        self._update_section(
+            "response",
             {
                 "response_model": _json_safe(response_model),
                 "finish_stop_reason": _json_safe(finish_reason),
-            }
+            },
         )
         self._persist()
 
@@ -268,38 +347,41 @@ class DiscoveryContractCapture:
     ) -> None:
         """Retain the bounded raw CLI representation before extraction."""
 
-        self.document["response"] = {
-            "transport": "openclaw_cli",
-            "return_code": return_code,
-            "raw_stdout": _capture_text(stdout),
-            "raw_stderr": _capture_text(stderr),
-        }
+        self._set_section(
+            "response",
+            {
+                "transport": "openclaw_cli",
+                "return_code": return_code,
+                "raw_stdout": _capture_text(stdout),
+                "raw_stderr": _capture_text(stderr),
+            },
+        )
         self._persist()
 
     def record_response_decode_failure(self, reason: str) -> None:
-        self.document["response"]["json_decode_error"] = str(reason)[:500]
+        self._update_section("response", {"json_decode_error": str(reason)[:500]})
         self._persist()
 
     def record_message_content(self, value: Any) -> None:
-        self.document["stages"]["message_content"] = _json_safe(value)
+        self._update_section("stages", {"message_content": _json_safe(value)})
         self._persist()
 
     def record_extracted_content(self, value: Any) -> None:
-        self.document["stages"]["extracted_content"] = _json_safe(value)
+        self._update_section("stages", {"extracted_content": _json_safe(value)})
         self._persist()
 
     def record_normalized_content(self, value: Any) -> None:
-        self.document["stages"]["normalized_content"] = _json_safe(value)
+        self._update_section("stages", {"normalized_content": _json_safe(value)})
         self._persist()
 
     def record_runtime_output(self, value: Any) -> None:
         """Retain the runtime result nearest to discovery parsing."""
 
-        self.document["stages"]["runtime_output"] = _capture_text(value)
+        self._update_section("stages", {"runtime_output": _capture_text(value)})
         self._persist()
 
     def record_parser_input(self, value: str) -> None:
-        self.document["stages"]["parser_input"] = value
+        self._update_section("stages", {"parser_input": value})
         self._persist()
 
     def record_parser_result(
@@ -309,11 +391,10 @@ class DiscoveryContractCapture:
         reason: str | None = None,
         action: str | None = None,
     ) -> None:
-        self.document["parser"] = {
-            "success": bool(success),
-            "reason": reason,
-            "action": action,
-        }
+        self._set_section(
+            "parser",
+            {"success": bool(success), "reason": reason, "action": action},
+        )
         self._persist()
 
     def record_action_result(
@@ -324,16 +405,17 @@ class DiscoveryContractCapture:
         action: str,
         reason: str | None,
     ) -> None:
-        self.document["action"] = {
-            "validation_pass": bool(validation_pass),
-            "executable": bool(executable),
-            "action": action,
-            "reason": reason,
-        }
+        self._set_section(
+            "action",
+            {
+                "validation_pass": bool(validation_pass),
+                "executable": bool(executable),
+                "action": action,
+                "reason": reason,
+            },
+        )
         self._persist()
 
     def record_error(self, *, layer: str, reason: str) -> None:
-        self.document.setdefault("errors", []).append(
-            {"layer": layer, "reason": str(reason)[:500]}
-        )
+        self._append_error({"layer": layer, "reason": str(reason)[:500]})
         self._persist()

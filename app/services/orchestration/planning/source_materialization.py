@@ -111,6 +111,10 @@ HINT_AUTHORITY_TASK_DESCRIPTION = "task_description"
 HINT_AUTHORITY_PLANNER_CONTRACT = "planner_contract"
 # Located by a read-only discovery observation (search hit), never operator input.
 HINT_AUTHORITY_DISCOVERY_OBSERVATION = "discovery_observation"
+# A bounded search query is retained separately from a snippet-derived locator.
+# Both are untrusted discovery evidence; the distinction only lets the exact
+# provider-declared query outrank a generic locator copied from an early hit.
+HINT_AUTHORITY_DISCOVERY_QUERY = "discovery_query"
 # Copied from a candidate Plan only as a bounded source locator.  This is not
 # source evidence and never grants mutation authority; post-Plan grounding
 # fences and verifies the resulting record independently.
@@ -121,7 +125,13 @@ _HINT_AUTHORITY_RANK = {
     HINT_AUTHORITY_TASK_DESCRIPTION: 0,
     HINT_AUTHORITY_PLANNER_CONTRACT: 0,
     HINT_AUTHORITY_DISCOVERY_OBSERVATION: 1,
+    HINT_AUTHORITY_DISCOVERY_QUERY: 1,
     HINT_AUTHORITY_PLAN_OPERATION: 0,
+}
+
+_HINT_PROVENANCE_RANK = {
+    HINT_AUTHORITY_DISCOVERY_QUERY: 0,
+    HINT_AUTHORITY_DISCOVERY_OBSERVATION: 1,
 }
 
 # Deterministic hint-type ranking used when several hints match one file.
@@ -1312,7 +1322,7 @@ def _select_hint_for_source(
 
     encoded = text.encode("utf-8")
     ranked: list[
-        tuple[tuple[int, int, int, int, int, int], SourceTargetHint, int, int]
+        tuple[tuple[int, int, int, int, int, int, int], SourceTargetHint, int, int]
     ] = []
     for index, hint in enumerate(hints):
         needle = hint.text.encode("utf-8")
@@ -1333,6 +1343,7 @@ def _select_hint_for_source(
                     _HINT_AUTHORITY_RANK.get(hint.authority, 1),
                     int(hint.preservation_reference),
                     path_rank,
+                    _HINT_PROVENANCE_RANK.get(hint.authority, 1),
                     _HINT_TYPE_RANK.get(hint.hint_type, 3),
                     count,
                     index,

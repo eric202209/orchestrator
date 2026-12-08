@@ -21,12 +21,19 @@ from app.services.orchestration.planning.direct_import_grounding import (
     direct_first_party_imports,
 )
 from app.services.orchestration.planning.source_materialization import (
+    HINT_AUTHORITY_DISCOVERY_QUERY,
+    HINT_AUTHORITY_DISCOVERY_OBSERVATION,
+    HINT_AUTHORITY_PLANNER_CONTRACT,
+    HINT_AUTHORITY_TASK_DESCRIPTION,
     SOURCE_STATUS_EXISTING,
     SOURCE_STATUS_NEW,
     TARGET_HINT_ABSENT,
     TARGET_REGION_IDENTIFIER_LOCATOR,
     PlannerSourceMaterialization,
+    SourceTargetHint,
     acceptance_implementation_imports,
+    extract_source_target_hints,
+    _is_test_path as is_test_path,
     implementation_source_paths,
     replacement_target_hints,
     requests_unnamed_implementation_change,
@@ -60,6 +67,7 @@ MAX_SNIPPET_CHARS = 240
 MAX_ORIENTATION_BLOCK_BYTES = 4096
 DISCOVERY_PROVIDER_TIMEOUT_SECONDS = 120
 DISCOVERY_MAX_OUTPUT_TOKENS = 2048
+MAX_DISCOVERY_ACTIONS = 2
 
 DISCOVERY_ADMISSION_SKIPPED = "SKIPPED_SUFFICIENT_GROUNDING"
 DISCOVERY_ADMISSION_REQUIRED = "REQUIRED_MISSING_GROUNDING"
@@ -108,9 +116,14 @@ class DiscoveryObservation:
     content: str | None = None
     truncated: bool = False
     reason: str | None = None
+    query: str | None = None
+    query_history: tuple[str, ...] = ()
+    history: tuple["DiscoveryObservation", ...] = ()
 
     @property
     def result_count(self) -> int:
+        if self.history:
+            return sum(item.result_count for item in self.history)
         return (
             len(self.hits)
             if self.action == "search_text"
@@ -118,12 +131,70 @@ class DiscoveryObservation:
         )
 
     def materialization_paths(self) -> tuple[str, ...]:
+        if self.history:
+            return tuple(
+                dict.fromkeys(
+                    path
+                    for item in self.history
+                    for path in item.materialization_paths()
+                    if path
+                )
+            )
         values = (
             [hit.path for hit in self.hits]
             if self.action == "search_text"
             else list(self.paths)
         )
         return tuple(dict.fromkeys(value for value in values if value))
+
+
+def merge_discovery_observations(
+    first: DiscoveryObservation, second: DiscoveryObservation
+) -> DiscoveryObservation:
+    """Reconcile two bounded observations without concatenating source bodies."""
+
+    observations = tuple(item for item in (first, second) if item is not None)
+    hits: list[SearchHit] = []
+    seen_hits: set[tuple[str, int, str]] = set()
+    queries: list[str] = []
+    for item in observations:
+        queries.extend(item.query_history or ((item.query,) if item.query else ()))
+        for hit in item.hits:
+            key = (hit.path, hit.line_number, hit.snippet)
+            if key not in seen_hits:
+                seen_hits.add(key)
+                hits.append(hit)
+    return DiscoveryObservation(
+        action="recovery",
+        status=second.status,
+        hits=tuple(hits),
+        truncated=any(item.truncated for item in observations),
+        reason=second.reason,
+        query=second.query,
+        query_history=tuple(dict.fromkeys(queries)),
+        history=observations,
+    )
+
+
+def _observation_items(
+    observation: DiscoveryObservation,
+) -> tuple[DiscoveryObservation, ...]:
+    return observation.history or (observation,)
+
+
+def _observation_query_hints(
+    observation: DiscoveryObservation,
+) -> tuple[SourceTargetHint, ...]:
+    queries = observation.query_history or tuple(
+        item.query for item in _observation_items(observation) if item.query
+    )
+    hints: list[SourceTargetHint] = []
+    for query in reversed(tuple(dict.fromkeys(queries))):
+        hints.extend(
+            replace(hint, authority=HINT_AUTHORITY_DISCOVERY_QUERY)
+            for hint in extract_source_target_hints("", observation_text=query)
+        )
+    return tuple(hints)
 
 
 class DiscoveryTurnGuard:
@@ -314,11 +385,100 @@ def assess_discovery_admission(
     )
 
 
+def assess_discovery_recovery_admission(
+    *,
+    prompt: str,
+    observation: DiscoveryObservation,
+    materialization: PlannerSourceMaterialization,
+    intent_mode: str = TaskIntentMode.DEFAULT.value,
+    deterministic_implementation_paths: tuple[str, ...] = (),
+) -> DiscoveryAdmission:
+    """Admit one recovery action only for a valid, non-empty weak observation.
+
+    This is deliberately narrower than the pre-discovery admission contract:
+    deterministic materialization and import reuse run first, and the recovery
+    action is considered only when the resulting source still lacks a semantic
+    implementation region.  ``target_included`` alone is not sufficient.
+    """
+
+    if normalize_task_intent(intent_mode) == TaskIntentMode.CREATE_ONLY.value:
+        return DiscoveryAdmission(
+            DISCOVERY_ADMISSION_SKIPPED, "typed_create_only_intent"
+        )
+    if (
+        observation.status != "completed"
+        or observation.result_count <= 0
+        or (observation.action == "read_file" and not observation.content)
+    ):
+        return DiscoveryAdmission(
+            DISCOVERY_ADMISSION_SKIPPED, "first_observation_not_recoverable"
+        )
+    if not requests_unnamed_implementation_change(prompt):
+        return DiscoveryAdmission(
+            DISCOVERY_ADMISSION_SKIPPED, "task_does_not_request_implementation_change"
+        )
+
+    records = tuple(
+        item
+        for item in materialization.files
+        if (
+            getattr(item, "status", None) == SOURCE_STATUS_EXISTING
+            and getattr(item, "content", None) is not None
+            and not is_test_path(str(getattr(item, "relative_path", "")))
+        )
+    )
+    if (
+        any(
+            item.action == "read_file" and bool(item.content)
+            for item in _observation_items(observation)
+        )
+        and records
+    ):
+        # A bounded explicit source read is already a legitimate source
+        # visibility route; truncation alone is not a recovery signal.
+        return DiscoveryAdmission(
+            DISCOVERY_ADMISSION_SKIPPED, "explicit_source_observation_visible"
+        )
+
+    semantic_authorities = {
+        HINT_AUTHORITY_TASK_DESCRIPTION,
+        HINT_AUTHORITY_PLANNER_CONTRACT,
+        HINT_AUTHORITY_DISCOVERY_QUERY,
+    }
+    deterministic_paths = set(deterministic_implementation_paths)
+    if any(
+        getattr(item, "relative_path", None) in deterministic_paths
+        and getattr(item, "content", None) is not None
+        for item in records
+    ):
+        return DiscoveryAdmission(
+            DISCOVERY_ADMISSION_SKIPPED, "deterministic_implementation_reused"
+        )
+    grounded = any(
+        bool(getattr(item, "target_hint", None))
+        and int(getattr(item, "target_match_count", 0) or 0) > 0
+        and bool(getattr(item, "target_included", False))
+        and (
+            getattr(item, "target_hint_authority", None) in semantic_authorities
+            or getattr(item, "target_hint_authority", None)
+            == HINT_AUTHORITY_DISCOVERY_OBSERVATION
+        )
+        for item in records
+    )
+    if grounded:
+        return DiscoveryAdmission(
+            DISCOVERY_ADMISSION_SKIPPED, "implementation_region_grounded"
+        )
+    return DiscoveryAdmission(DISCOVERY_ADMISSION_REQUIRED, IMPLEMENTATION_NOT_GROUNDED)
+
+
 def emit_discovery_admission(
     *,
     ctx: Any,
     admission: DiscoveryAdmission,
     emit_phase_event: Callable[..., Any],
+    stage: str = "read_only_discovery_admission",
+    actions_used: int = 0,
 ) -> None:
     """Record admission without implying that a provider action occurred."""
 
@@ -329,13 +489,38 @@ def emit_discovery_admission(
         phase="planning",
         message=f"[ORCHESTRATION] Discovery admission: {admission.status}",
         details={
-            "stage": "read_only_discovery_admission",
+            "stage": stage,
             "discovery_admission": admission.status,
             "reason": admission.reason,
             "max_discovery_turns": 1,
-            "discovery_turns_used": 0,
+            "max_discovery_actions": MAX_DISCOVERY_ACTIONS,
+            "discovery_turns_used": actions_used,
+            "discovery_actions_used": actions_used,
         },
     )
+
+
+def _recovery_prompt_context(
+    observation: DiscoveryObservation, admission: DiscoveryAdmission
+) -> str:
+    paths = tuple(
+        path
+        for path in observation.materialization_paths()
+        if path and not Path(path).is_absolute() and ".." not in Path(path).parts
+    )[:MAX_DISCOVERY_PATHS]
+    lines = [
+        "RECOVERY CONDITION: the first valid Discovery observation did not establish a semantic implementation region.",
+        f"first_action: {observation.action}",
+        f"first_status: {observation.status}",
+        f"first_result_count: {observation.result_count}",
+        f"bounded_reason: {admission.reason}",
+    ]
+    if paths:
+        lines.append("already_observed_relative_paths: " + ", ".join(paths))
+    lines.append(
+        "Use exactly one new bounded read-only action to locate current implementation evidence; do not repeat the same weak observation."
+    )
+    return _bounded_text("\n".join(lines), 1800)
 
 
 def prepare_discovery_context(
@@ -412,6 +597,12 @@ def prepare_discovery_context(
                 and getattr(item, "relative_path", None)
             ),
         )
+        # Older test seams may return an observation without updating the
+        # request-local sequence; retain the evidence at this owner as well.
+        if observation not in tuple(getattr(ctx, "read_only_observations", ())):
+            ctx.read_only_observations = tuple(
+                getattr(ctx, "read_only_observations", ())
+            ) + (observation,)
         materialization = materialize_observation_source_context(
             project_dir=Path(ctx.orchestration_state.project_dir),
             prompt=ctx.prompt,
@@ -425,6 +616,89 @@ def prepare_discovery_context(
                 else ()
             ),
         )
+        deterministic_reuse = ()
+        if any(is_test_path(path) for path in observation.materialization_paths()):
+            try:
+                deterministic_reuse = direct_first_party_imports(
+                    Path(ctx.orchestration_state.project_dir),
+                    observation.materialization_paths(),
+                    include_test_anchors=True,
+                ).resolved
+            except (OSError, TypeError, ValueError):
+                deterministic_reuse = ()
+        recovery_admission = assess_discovery_recovery_admission(
+            prompt=ctx.prompt,
+            observation=observation,
+            materialization=materialization,
+            intent_mode=intent_mode,
+            deterministic_implementation_paths=deterministic_reuse,
+        )
+        if (
+            observation.status == "completed"
+            and observation.result_count > 0
+            and not (observation.action == "read_file" and not observation.content)
+        ):
+            emit_discovery_admission(
+                ctx=ctx,
+                admission=recovery_admission,
+                emit_phase_event=emit_phase_event,
+                stage="read_only_discovery_recovery_admission",
+                actions_used=int(
+                    getattr(ctx, "read_only_discovery_turns_used", 1) or 1
+                ),
+            )
+        if recovery_admission.status == DISCOVERY_ADMISSION_REQUIRED:
+            if (
+                int(getattr(ctx, "read_only_discovery_turns_used", 0) or 0)
+                >= MAX_DISCOVERY_ACTIONS
+            ):
+                raise DiscoveryContractError("discovery_action_limit_exceeded")
+            second = run_discovery_stage(
+                ctx=ctx,
+                planning_timeout_seconds=planning_timeout_seconds,
+                extract_structured_text=extract_structured_text,
+                planner_service=planner_service,
+                emit_phase_event=emit_phase_event,
+                explicit_paths=tuple(
+                    str(getattr(item, "relative_path", ""))
+                    for item in materialization.files
+                    if bool(getattr(item, "expected", False))
+                    and getattr(item, "relative_path", None)
+                ),
+                action_sequence=2,
+                recovery_context=_recovery_prompt_context(
+                    observation, recovery_admission
+                ),
+            )
+            if (
+                second.status != "completed"
+                or second.result_count <= 0
+                or (second.action == "read_file" and not second.content)
+            ):
+                raise DiscoveryContractError("discovery_recovery_insufficient")
+            merged = merge_discovery_observations(observation, second)
+            ctx.read_only_observation = merged
+            ctx.read_only_observations = tuple(
+                getattr(ctx, "read_only_observations", ())
+            )
+            materialization = materialize_observation_source_context(
+                project_dir=Path(ctx.orchestration_state.project_dir),
+                prompt=ctx.prompt,
+                planner_contract=ctx.planner_contract,
+                observation=merged,
+                materialize=materialize,
+                source_cache=source_cache,
+                implementation_paths=implementation.resolved,
+            )
+            final_admission = assess_discovery_recovery_admission(
+                prompt=ctx.prompt,
+                observation=merged,
+                materialization=materialization,
+                intent_mode=intent_mode,
+                deterministic_implementation_paths=deterministic_reuse,
+            )
+            if final_admission.status == DISCOVERY_ADMISSION_REQUIRED:
+                raise DiscoveryContractError("discovery_recovery_insufficient")
         if (
             admission.reason == IMPLEMENTATION_NOT_GROUNDED
             and implementation.resolved
@@ -443,6 +717,9 @@ def build_discovery_prompt(
     task_description: str,
     project_context: str = "",
     orientation: RepositoryOrientation | None = None,
+    *,
+    action_sequence: int = 1,
+    recovery_context: str = "",
 ) -> str:
     task = _bounded_text(task_description, 1800)
     context = _bounded_text(project_context, 700)
@@ -459,6 +736,20 @@ def build_discovery_prompt(
     orientation_block = _bounded_text(
         render_repository_orientation(orientation), MAX_ORIENTATION_BLOCK_BYTES
     )
+    recovery_block = ""
+    if action_sequence > 1 or recovery_context:
+        bounded_recovery = _bounded_text(recovery_context, 1800)
+        bounded_recovery = _DISCOVERY_WINDOWS_ABSOLUTE_PATH_RE.sub(
+            "<absolute-path-redacted>", bounded_recovery
+        )
+        bounded_recovery = _DISCOVERY_POSIX_ABSOLUTE_PATH_RE.sub(
+            "<absolute-path-redacted>", bounded_recovery
+        )
+        recovery_block = (
+            f"\nRECOVERY ACTION {action_sequence} OF {MAX_DISCOVERY_ACTIONS}. "
+            "This is the final bounded Discovery opportunity; no further action follows.\n"
+            f"{bounded_recovery}"
+        )
     return (
         "READ-ONLY DISCOVERY ONLY. Return exactly one JSON object and no prose.\n"
         'Allowed: {"action":"search_text","query":"...","paths":["..."]}, '
@@ -476,6 +767,7 @@ def build_discovery_prompt(
         "Choose at most one action; it executes once, then Planning resumes.\n"
         f"TASK:\n{task}\nCURRENT PLANNING CONTEXT:\n{context}"
         + (f"\n{orientation_block}" if orientation_block else "")
+        + recovery_block
     )
 
 
@@ -572,12 +864,30 @@ def run_discovery_stage(
     emit_phase_event: Callable[..., Any],
     explicit_paths: tuple[str, ...] = (),
     capture_path: str | Path | None = None,
+    action_sequence: int = 1,
+    recovery_context: str = "",
 ) -> DiscoveryObservation:
-    if getattr(ctx, "read_only_discovery_completed", False):
+    used = int(getattr(ctx, "read_only_discovery_turns_used", 0) or 0)
+    if action_sequence > MAX_DISCOVERY_ACTIONS:
+        raise DiscoveryContractError("discovery_action_limit_exceeded")
+    if (
+        action_sequence == 1
+        and getattr(ctx, "read_only_discovery_completed", False)
+        and used == 0
+    ):
         raise DiscoveryContractError("discovery_turn_already_used")
+    if action_sequence != used + 1:
+        raise DiscoveryContractError(
+            "discovery_turn_already_used"
+            if action_sequence <= used
+            else "discovery_action_sequence_invalid"
+        )
+    if action_sequence > 1 and not getattr(ctx, "read_only_discovery_completed", False):
+        raise DiscoveryContractError("discovery_recovery_without_first_action")
     if ctx.runtime_service is None:
         raise DiscoveryContractError("read_only_discovery_runtime_unavailable")
     ctx.read_only_discovery_completed = True
+    ctx.read_only_discovery_turns_used = action_sequence
     orientation = derive_repository_orientation(
         Path(ctx.orchestration_state.project_dir),
         ctx.prompt,
@@ -587,12 +897,18 @@ def run_discovery_stage(
         non_git_workspace_fallback=True,
     )
     prompt = build_discovery_prompt(
-        ctx.prompt, ctx.orchestration_state.project_context or "", orientation
+        ctx.prompt,
+        ctx.orchestration_state.project_context or "",
+        orientation,
+        action_sequence=action_sequence,
+        recovery_context=recovery_context,
     )
     capture_path = capture_path or _default_discovery_capture_path(ctx)
     if capture_path is not None:
         try:
-            DiscoveryContractCapture(capture_path).record_discovery_request(
+            DiscoveryContractCapture(
+                capture_path, action_sequence=action_sequence
+            ).record_discovery_request(
                 user_prompt=prompt,
                 diagnostic_label="PLANNING_DISCOVERY",
                 session_id=ctx.session_id,
@@ -610,6 +926,8 @@ def run_discovery_stage(
         details={
             "stage": "read_only_discovery",
             "max_discovery_turns": 1,
+            "max_discovery_actions": MAX_DISCOVERY_ACTIONS,
+            "discovery_action_sequence": action_sequence,
             "prompt_chars": len(prompt),
             **orientation.as_details(),
         },
@@ -648,6 +966,8 @@ def run_discovery_stage(
         "stage": "read_only_discovery",
         "response_mode": "structured_json",
         "max_discovery_turns": 1,
+        "max_discovery_actions": MAX_DISCOVERY_ACTIONS,
+        "discovery_action_sequence": action_sequence,
     }
     if capture_path is not None:
         diagnostic_metadata["discovery_contract_capture_path"] = str(capture_path)
@@ -680,7 +1000,9 @@ def run_discovery_stage(
     if not isinstance(result, dict) or result.get("status") != "completed":
         if capture_path is not None:
             try:
-                capture = DiscoveryContractCapture.load(capture_path)
+                capture = DiscoveryContractCapture.load(
+                    capture_path, action_sequence=action_sequence
+                )
                 capture.record_runtime_output(result)
             except (OSError, TypeError, ValueError):
                 pass
@@ -703,13 +1025,15 @@ def run_discovery_stage(
                 error.provider_failure_classification = provider_classification
         raise error
     capture = (
-        DiscoveryContractCapture.load(capture_path)
+        DiscoveryContractCapture.load(capture_path, action_sequence=action_sequence)
         if capture_path is not None
         else None
     )
     try:
         if capture_path is not None:
-            capture = DiscoveryContractCapture.load(capture_path)
+            capture = DiscoveryContractCapture.load(
+                capture_path, action_sequence=action_sequence
+            )
             capture.record_runtime_output(result.get("output"))
         parser_input = discovery_output_text(result, extract_structured_text)
         if capture is not None:
@@ -747,6 +1071,9 @@ def run_discovery_stage(
             reason=None,
         )
     ctx.read_only_observation = observation
+    prior = tuple(getattr(ctx, "read_only_observations", ()) or ())
+    if len(prior) < action_sequence:
+        ctx.read_only_observations = (*prior, observation)
     return observation
 
 
@@ -759,6 +1086,7 @@ def fail_closed_discovery(
     emit_phase_event: Callable[..., Any],
     finalize_failure: Callable[..., Any],
 ) -> dict[str, Any]:
+    actions_used = int(getattr(ctx, "read_only_discovery_turns_used", 0) or 0)
     ctx.orchestration_state.status = aborted_status
     ctx.orchestration_state.abort_reason = f"{reason}: {detail}"[:1000]
     emit_phase_event(
@@ -771,6 +1099,8 @@ def fail_closed_discovery(
             "reason": reason,
             "detail": detail[:500],
             "max_discovery_turns": 1,
+            "max_discovery_actions": MAX_DISCOVERY_ACTIONS,
+            "discovery_actions_used": actions_used,
             "discovery_repair_count": 0,
             "discovery_reflection_count": 0,
         },
@@ -783,7 +1113,8 @@ def fail_closed_discovery(
         "reason": reason,
         "failure_category": "discovery_terminal_failure",
         "terminal_failure": True,
-        "discovery_turns_used": 1,
+        "discovery_turns_used": actions_used,
+        "discovery_actions_used": actions_used,
     }
 
 
@@ -797,24 +1128,53 @@ def materialize_observation_source_context(
     source_cache: dict[str, str] | None = None,
     implementation_paths: tuple[str, ...] = (),
 ) -> Any:
-    # Observed files first; both share the existing source budgets.
-    paths = (*observation.materialization_paths(), *implementation_paths)
+    query_hints = _observation_query_hints(observation)
+    observed_paths = observation.materialization_paths()
+    imported_paths: tuple[str, ...] = ()
+    if any(
+        item.action == "search_text" and item.status == "completed"
+        for item in _observation_items(observation)
+    ):
+        # A valid bounded search can expose tests or a truncated implementation
+        # projection while the existing one-hop import owner already knows the
+        # first-party source that those files exercise.  Reuse those facts before
+        # spending another provider request.  The expansion remains advisory,
+        # capped by direct_first_party_imports, and is materialized as supporting
+        # evidence only; it never becomes an expected or mutation-authorized path.
+        test_anchor_seen = any(is_test_path(path) for path in observed_paths)
+        if test_anchor_seen or observation.truncated:
+            try:
+                imported_paths = direct_first_party_imports(
+                    project_dir,
+                    observed_paths,
+                    include_test_anchors=test_anchor_seen,
+                ).resolved
+            except (OSError, TypeError, ValueError):
+                imported_paths = ()
+
+    # Higher-confidence existing implementation/import evidence is supplied
+    # before lower-priority observed support files.  All paths still share the
+    # materializer's existing file and byte budgets.
+    paths = (*implementation_paths, *imported_paths, *observed_paths)
     # Only search hits locate a region; a read_file body is unselected source
     # whose literals trivially match that same file. Observed text stays out of
     # the task description so it gains no task, path, or creation authority.
-    hints = (
-        "\n".join(hit.snippet for hit in observation.hits)[:2000]
-        if observation.action == "search_text"
-        else ""
-    )
-    return materialize(
-        project_dir,
-        task_description=prompt,
-        planner_contract=planner_contract,
-        supporting_paths=paths,
-        source_cache=source_cache,
-        observation_hint_text=hints,
-    )
+    hints = "\n".join(
+        hit.snippet
+        for item in _observation_items(observation)
+        if item.action == "search_text"
+        for hit in item.hits
+    )[:2000]
+    materialize_kwargs: dict[str, Any] = {
+        "task_description": prompt,
+        "planner_contract": planner_contract,
+        "supporting_paths": paths,
+        "source_cache": source_cache,
+        "observation_hint_text": hints,
+    }
+    if query_hints:
+        materialize_kwargs["additional_target_hints"] = query_hints
+    return materialize(project_dir, **materialize_kwargs)
 
 
 def render_discovery_observation(observation: DiscoveryObservation | None) -> str:
@@ -827,6 +1187,29 @@ def render_discovery_observation(observation: DiscoveryObservation | None) -> st
         f"action: {observation.action}",
         f"status: {observation.status}",
     ]
+    if observation.history:
+        lines.append(f"action_count: {len(observation.history)}")
+        lines.append(
+            "The following bounded observations are reconciled evidence; source materialization remains authoritative."
+        )
+        for sequence, item in enumerate(observation.history, start=1):
+            lines.append(f"## DISCOVERY ACTION {sequence}")
+            lines.append(f"action: {item.action}")
+            lines.append(f"status: {item.status}")
+            if item.reason:
+                lines.append(f"reason: {item.reason}")
+            if item.action == "search_text":
+                lines.append(f"result_count: {item.result_count}")
+                for hit in item.hits:
+                    lines.append(f"- {hit.path}:{hit.line_number}: {hit.snippet}")
+            elif item.action == "read_file":
+                for path in item.paths:
+                    lines.append(f"path: {path}")
+                lines.append("content:")
+                lines.append(item.content or "(empty)")
+            if item.truncated:
+                lines.append("truncated: true")
+        return _bounded_text("\n".join(lines), MAX_OBSERVATION_BYTES)
     if observation.reason:
         lines.append(f"reason: {observation.reason}")
     if observation.action == "search_text":
@@ -995,6 +1378,7 @@ def _execute_search(root: Path, request: DiscoveryRequest) -> DiscoveryObservati
         hits=tuple(hits),
         truncated=truncated,
         reason="no_matches" if not hits else None,
+        query=request.query,
     )
 
 
