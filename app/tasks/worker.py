@@ -2482,9 +2482,25 @@ def execute_orchestration_task(
                     target_dir=orchestration_state.project_dir,
                 )
                 if snapshot_source_dir is None:
-                    raise RuntimeError(
-                        "authoritative pre-run baseline unavailable for reused workspace"
+                    # A second attempt can legitimately arrive before the
+                    # first attempt ever materialized a workspace (for
+                    # example, a durable recovery was admitted before any
+                    # provider work).  There is no candidate content to
+                    # attribute in an absent/empty workspace, so preserve the
+                    # normal empty pre-run snapshot behavior.  If materialized
+                    # files exist, the original baseline is required; taking
+                    # the current workspace as a new baseline would silently
+                    # trust interrupted candidate content.
+                    workspace_review = task_service.review_existing_workspace(
+                        project=project,
+                        current_task=task,
+                        target_dir=orchestration_state.project_dir,
                     )
+                    if workspace_review.get("has_existing_files"):
+                        raise RuntimeError(
+                            "authoritative pre-run baseline unavailable for reused workspace"
+                        )
+                    snapshot_source_dir = orchestration_state.project_dir
             workspace_snapshot_result = _snapshot_workspace_before_run(
                 task_service,
                 project,
