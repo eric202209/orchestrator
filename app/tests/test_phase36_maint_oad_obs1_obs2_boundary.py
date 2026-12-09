@@ -211,7 +211,10 @@ def _ground(root: Path, materialization, path: str):
     )
 
 
-def test_budget_omitted_target_fails_closed_without_repair_routing(tmp_path):
+def test_budget_omitted_target_is_grounded_from_the_hidden_bound(tmp_path):
+    # P47-CORE-14 (defects 1-2): a target omitted only for the visible budget
+    # is grounded like a missing one, charged to the separate hidden
+    # verification bound; it never counts as seen source.
     root, materialization = _budget_exhausted(tmp_path)
     record = materialization.file_map()["app/zz_target.py"]
     assert record.status == SOURCE_STATUS_OMITTED
@@ -219,12 +222,17 @@ def test_budget_omitted_target_fails_closed_without_repair_routing(tmp_path):
 
     result = _ground(root, materialization, "app/zz_target.py")
 
-    assert result.failure_code == POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE
-    assert result.failure_class is None
-    assert result.grounded_paths == ()
+    assert result.ok, result.to_dict()
+    assert result.grounded_paths == ("app/zz_target.py",)
+    merged = result.materialization
+    grounded = merged.file_map()["app/zz_target.py"]
+    assert grounded.planning_visible is False
+    assert [item.relative_path for item in merged.files].count("app/zz_target.py") == 1
+    assert merged.materialized_source_bytes == materialization.materialized_source_bytes
+    assert 0 < merged.hidden_verification_source_bytes <= 5000
 
 
-def test_omitted_as_missing_would_not_reach_pgra_under_the_same_budget(tmp_path):
+def test_missing_target_under_a_full_visible_budget_uses_the_hidden_bound(tmp_path):
     root, materialization = _budget_exhausted(tmp_path)
     without_record = dataclasses.replace(
         materialization,
@@ -237,8 +245,6 @@ def test_omitted_as_missing_would_not_reach_pgra_under_the_same_budget(tmp_path)
 
     result = _ground(root, without_record, "app/zz_target.py")
 
-    assert result.failure_code == POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE
-    assert result.failure_detail == (
-        "grounding would exceed the existing total source-byte bound"
-    )
-    assert result.grounded_paths == ()
+    assert result.ok, result.to_dict()
+    assert result.grounded_paths == ("app/zz_target.py",)
+    assert result.materialization.materialized_source_bytes <= 5000

@@ -358,20 +358,23 @@ def test_r4_to_r8_rejection_enters_one_bounded_repair_then_terminates(
     # The rejection is exposed, not solved: no target or edit is suggested.
     assert not any("router.py" in reason for reason in reasons)
 
-    # R6: GR12 continuity — the repair sees the advisory observation and its
-    # permission include/prefix region, plus the rejected Plan.
+    # R6: GR12 continuity — the repair keeps the observation and sees the
+    # permission include/prefix region, plus the rejected Plan.  P47-CORE-14:
+    # the region the read selected is canonical source, rendered once.
     prompt = calls.repair_prompts[0]
-    assert DEFECT in _section(prompt, OBSERVATION_HEADER)
+    assert OBSERVATION_HEADER in prompt
+    assert DEFECT in _section(prompt, SOURCE_HEADER)
+    assert DEFECT not in _section(prompt, OBSERVATION_HEADER)
     assert reasons[0][:100] in prompt
     assert "/pending" in prompt
 
-    # R7: canonical/advisory authority is unchanged.  The canonical record is
-    # the same truncated router head; permissions.py never became evidence.
+    # R7: authority is unchanged.  The canonical record is the truncated
+    # router read region; permissions.py never became evidence (a whole-file
+    # write is not a narrow target the refinement may show).
     assert kwargs["read_only_observation"] is ctx.read_only_observation
     canonical = kwargs["source_materialization"]
     assert sorted(canonical.file_map()) == [TARGET]
     assert canonical.file_map()[TARGET].truncated
-    assert DEFECT not in _section(prompt, SOURCE_HEADER)
     assert PERM not in ctx.planner_source_materialization.file_map()
 
     # R11: nothing executed or mutated.

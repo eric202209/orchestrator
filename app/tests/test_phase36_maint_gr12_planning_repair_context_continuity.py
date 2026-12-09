@@ -137,8 +137,11 @@ def test_r1_initial_planning_receives_advisory_observation(tmp_path):
         read_only_observation=observation,
     )
 
-    assert DEFECT in _section(prompt, OBSERVATION_HEADER)
-    assert DEFECT not in _section(prompt, SOURCE_HEADER)
+    # P47-CORE-14: the read region is canonical source, shown once; the
+    # observation keeps the action and points at it.
+    assert DEFECT in _section(prompt, SOURCE_HEADER)
+    assert DEFECT not in _section(prompt, OBSERVATION_HEADER)
+    assert prompt.count(DEFECT) == 1
 
 
 def test_r2_gr2_rejects_initial_whole_file_rewrite(tmp_path):
@@ -172,17 +175,17 @@ def test_r3_r4_both_repairs_retain_the_observation(tmp_path, captured):
     assert len(captured) == 2
     for prompt in captured:
         block = _section(prompt, OBSERVATION_HEADER)
-        assert block == render_discovery_observation(observation)
-        assert PERMISSION_BLOCK.strip() in block
+        assert block == render_discovery_observation(observation, materialization)
+        assert PERMISSION_BLOCK.strip() in _section(prompt, SOURCE_HEADER)
 
 
-def test_entering_shape_without_observation_has_no_defect_region(tmp_path, captured):
+def test_repair_without_observation_still_carries_the_read_region(tmp_path, captured):
     root, _, materialization, rejected, verdict = _fixture(tmp_path)
 
     _repair(root, materialization, rejected, list(verdict.reasons))
 
     assert OBSERVATION_HEADER not in captured[0]
-    assert DEFECT not in captured[0]
+    assert DEFECT in _section(captured[0], SOURCE_HEADER)
 
 
 # --- R5-R9: provenance, separation, retained context ----------------------
@@ -209,11 +212,11 @@ def test_r5_r6_observation_stays_advisory_and_separate_from_canonical_source(
     )
     canonical = _section(prompt, SOURCE_HEADER)
     assert "truncated: true" in canonical
-    assert DEFECT not in canonical
+    assert DEFECT in canonical
+    assert DEFECT not in observation_block
     assert "Never reconstruct a whole file from a partial excerpt." in canonical
-    # The observation is not merged into the task text or the canonical record.
+    # The observation is not merged into the task text.
     assert DEFECT not in TASK
-    assert DEFECT not in materialization.file_map()[TARGET].content
 
 
 def test_r7_r8_rejection_reason_and_rejected_plan_retained_not_as_source(
@@ -294,12 +297,15 @@ def test_r10_over_budget_observation_is_omitted_not_fatal(
     tmp_path, captured, monkeypatch
 ):
     root, observation, materialization, rejected, verdict = _fixture(tmp_path)
-    # Match CI's fail-safe builder budget.  The local .env may declare a large
-    # repair context, which otherwise hides compaction of the observation path.
+    # Pin the declared production repair context (32768 tokens) so the local
+    # .env cannot change the builder budget.  P47-CORE-14: the read region is
+    # canonical source now, so under the 8,000-character floor the builder
+    # would already compact the entering prompt; this case is about omitting
+    # the observation, not about that floor.
     monkeypatch.setattr(
         planner_module.repair_prompts.settings,
         "PLANNING_REPAIR_CONTEXT_TOKENS",
-        None,
+        32768,
     )
     _repair(root, materialization, rejected, list(verdict.reasons))
     entering_prompt = captured.pop()
@@ -490,7 +496,7 @@ def test_r16_gr5_narrow_replace_from_observation_is_verified_system_side(
 # --- REENTRY-5 counterfactual prompt replay ---------------------------------
 
 
-def test_reentry5_counterfactual_repair_prompt_exposes_defect_as_advisory(
+def test_reentry5_counterfactual_repair_prompt_shows_defect_once_as_source(
     tmp_path, captured
 ):
     root, observation, materialization, rejected, verdict = _fixture(tmp_path)
@@ -512,11 +518,12 @@ def test_reentry5_counterfactual_repair_prompt_exposes_defect_as_advisory(
 
     for prompt in captured:
         block = _section(prompt, OBSERVATION_HEADER)
-        assert "permissions.router," in block
-        assert DEFECT in block
-        assert "dependencies=[Depends(get_current_active_user)]" in block
+        source = _section(prompt, SOURCE_HEADER)
+        assert "permissions.router," in source
+        assert DEFECT in source
+        assert "dependencies=[Depends(get_current_active_user)]" in source
         assert "advisory context only" in block
-        assert DEFECT not in _section(prompt, SOURCE_HEADER)
+        assert DEFECT not in block
 
 
 def test_r10_observation_that_breaks_repair_projection_is_omitted(

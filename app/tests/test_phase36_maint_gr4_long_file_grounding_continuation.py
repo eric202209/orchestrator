@@ -37,9 +37,7 @@ from app.services.orchestration.planning.read_only_discovery import (
 )
 from app.services.orchestration.planning.source_materialization import (
     HINT_AUTHORITY_TASK_DESCRIPTION,
-    SELECTION_FULL_FILE,
-    SELECTION_HEAD_FALLBACK,
-    SELECTION_TARGET_EXACT,
+    SELECTION_SELECTED_REGIONS,
     SELECTION_TARGET_WITH_STRUCTURAL_HEAD,
     extract_source_target_hints,
     materialize_planner_source_context,
@@ -177,7 +175,7 @@ def test_fixture_matches_reentry4_shape():
     assert extract_source_target_hints(TASK) == ()
 
 
-def test_r1_g0_head_window_misses_region_and_claims_no_target(tmp_path):
+def test_r1_read_region_reaches_planning_and_claims_no_target(tmp_path):
     root = _workspace(tmp_path)
     initial = materialize_planner_source_context(
         root, task_description=TASK, supporting_paths=()
@@ -189,11 +187,13 @@ def test_r1_g0_head_window_misses_region_and_claims_no_target(tmp_path):
 
     record = _record(_observed(root, _read_observation(root)))
 
-    assert record.selection_strategy == SELECTION_HEAD_FALLBACK
+    # P47-CORE-14: the bounded read_file region is the model's selection; the
+    # shared projection shows it instead of a 2,000-byte head window.
+    assert record.selection_strategy == SELECTION_SELECTED_REGIONS
     assert (record.start_byte, record.truncated) == (0, True)
-    assert record.end_byte < sm.MAX_SOURCE_CONTENT_PER_FILE_CHARS
+    assert record.included_source_bytes <= sm.MAX_SOURCE_CONTENT_TOTAL_CHARS
     assert record.target_hint is None and record.target_included is False
-    assert "permissions.router" not in (record.content or "")
+    assert "permissions.router" in (record.content or "")
 
 
 def test_g0_read_file_observation_is_planning_visible_advisory_evidence(tmp_path):
@@ -211,13 +211,15 @@ def test_g0_read_file_observation_is_planning_visible_advisory_evidence(tmp_path
 
     assert observation.truncated is True
     assert len(observation.content.encode("utf-8")) <= MAX_FILE_BYTES
-    assert "permissions.router" not in materialization.to_prompt_block(
-        provider_safe=True
-    )
-    assert "permissions.router" in render_discovery_observation(observation)
+    # P47-CORE-14: the read body is rendered once, as materialized source; the
+    # observation keeps the action and points at it.
+    assert "permissions.router" in materialization.to_prompt_block(provider_safe=True)
+    rendered = render_discovery_observation(observation, materialization)
+    assert "permissions.router" not in rendered
+    assert "shown under CURRENT SOURCE MATERIALIZATION" in rendered
     assert "## READ-ONLY OBSERVATION" in prompt
     assert "truncated: true" in prompt
-    assert PERMISSION_BLOCK.strip() in prompt
+    assert prompt.count(PERMISSION_BLOCK.strip()) == 1
 
 
 def test_g1_legacy_discovery_has_exactly_one_turn():
@@ -243,8 +245,7 @@ def test_r3_r8_task_term_search_hits_gain_no_target_authority(tmp_path):
 
     assert len(observation.hits) > 1
     assert block_line in {hit.line_number for hit in observation.hits}
-    assert record.selection_strategy == SELECTION_HEAD_FALLBACK
-    assert record.target_hint is None
+    assert record.selection_strategy == SELECTION_SELECTED_REGIONS
     assert record.target_hint_authority != HINT_AUTHORITY_TASK_DESCRIPTION
     assert "permissions.router" in render_discovery_observation(observation)
 
@@ -258,7 +259,10 @@ def test_r4_budgets_are_unchanged(tmp_path):
     assert (sm.MAX_RELEVANT_FILES, sm.MAX_SOURCE_CONTENT_PER_FILE_CHARS) == (25, 2000)
     assert sm.MAX_SOURCE_CONTENT_TOTAL_CHARS == 5000
     assert MAX_FILE_BYTES == 4096
-    assert record.included_source_bytes <= sm.MAX_SOURCE_CONTENT_PER_FILE_CHARS + 32
+    assert record.included_source_bytes <= sm.MAX_SOURCE_CONTENT_TOTAL_CHARS
+    assert (
+        materialization.materialized_source_bytes <= sm.MAX_SOURCE_CONTENT_TOTAL_CHARS
+    )
     assert len(record.spans) == 1
 
 
@@ -293,8 +297,9 @@ def test_r6_short_file_is_fully_materialized_once(tmp_path):
 
     record = _record(_observed(root, _read_observation(root)))
 
-    assert record.selection_strategy == SELECTION_FULL_FILE
+    assert record.selection_strategy == SELECTION_SELECTED_REGIONS
     assert record.truncated is False and len(record.spans) == 1
+    assert record.content == short
 
 
 def test_r7_explicit_task_target_still_centers_the_window(tmp_path):
@@ -303,7 +308,7 @@ def test_r7_explicit_task_target_still_centers_the_window(tmp_path):
 
     record = _record(_observed(root, _read_observation(root), task=task))
 
-    assert record.selection_strategy == SELECTION_TARGET_EXACT
+    assert record.selection_strategy == SELECTION_SELECTED_REGIONS
     assert record.target_hint_authority == HINT_AUTHORITY_TASK_DESCRIPTION
     assert record.target_included is True
     assert "permissions.router" in record.content

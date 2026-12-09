@@ -24,6 +24,7 @@ from app.services.orchestration.phases import planning_repair_arbitration_contro
 from app.services.orchestration.phases.planning_support import _PlanningRetryState
 from app.services.orchestration.planning.read_only_discovery import (
     DISCOVERY_ADMISSION_REQUIRED,
+    MAX_FILE_BYTES,
 )
 from app.services.orchestration.planning.source_materialization import (
     SOURCE_STATUS_EXISTING,
@@ -170,7 +171,11 @@ def test_a_retained_fenced_discovery_supplies_source_context_to_planning(tmp_pat
     assert len(result.calls) == 1
     assert result.files[README].status == SOURCE_STATUS_EXISTING
     assert result.files[README].content.startswith(TASKS["a"]["files"][README][:1800])
-    assert result.files[README].truncated is True
+    # P47-CORE-14: the whole bounded read region is shown through the shared
+    # projection; it is truncated only where the file exceeds the read.
+    assert result.files[README].truncated is (
+        len(TASKS["a"]["files"][README].encode("utf-8")) > MAX_FILE_BYTES
+    )
     assert result.files[README].version_identity
     assert result.files[README].content_hash
 

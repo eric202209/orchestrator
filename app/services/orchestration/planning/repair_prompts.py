@@ -35,6 +35,7 @@ from app.services.orchestration.planning.source_api_contract import (
     build_source_api_contract_capsule,
 )
 from app.services.orchestration.planning.source_materialization import (
+    PlannerSourceMaterialization,
     SOURCE_STATUS_EXISTING,
     SOURCE_MATERIALIZATION_REPAIR_MARKERS,
     _independent_acceptance_file_paths,
@@ -631,6 +632,7 @@ def build_planning_repair_prompt_with_metadata(
     project_structure_capsule: str | None = None,
     guidance_block: str = "",
     workspace_identity: PlannerWorkspaceIdentity | None = None,
+    source_materialization: PlannerSourceMaterialization | None = None,
 ) -> PlanningRepairPromptBuildResult:
     from app.services.orchestration.planning.task_bootstrap_contract import (
         planning_bootstrap_task_type,
@@ -671,10 +673,17 @@ def build_planning_repair_prompt_with_metadata(
         full_block=source_api_contract_block,
         compact_block=source_api_contract_compact_block,
     )
-    planner_source_materialization = materialize_planner_source_context(
-        project_dir,
-        task_description=task_description,
-        expected_paths=plan_target_paths(malformed_output),
+    # P47-CORE-14: the Planning attempt's canonical materialization (including
+    # Plan-target evidence) is the repair's source.  Only a caller without one
+    # (no Planning attempt) gets the bounded builder materialization.
+    planner_source_materialization = (
+        source_materialization
+        if isinstance(source_materialization, PlannerSourceMaterialization)
+        else materialize_planner_source_context(
+            project_dir,
+            task_description=task_description,
+            expected_paths=plan_target_paths(malformed_output),
+        )
     )
     source_api_metadata["planner_source_materialization"] = (
         planner_source_materialization.to_metadata()
@@ -704,11 +713,17 @@ def build_planning_repair_prompt_with_metadata(
         else ""
     )
     repair_guidance_block = guidance_block
-    if not source_materialization_required:
+    canonical_supplied = isinstance(
+        source_materialization, PlannerSourceMaterialization
+    )
+    if not source_materialization_required and not canonical_supplied:
         builder_not_rendered_reason: str | None = "repair_builder_block_not_required"
-    elif "## CURRENT SOURCE MATERIALIZATION" in guidance_block:
+    elif (
+        "## CURRENT SOURCE MATERIALIZATION" in guidance_block and not canonical_supplied
+    ):
         builder_not_rendered_reason = "entering_source_block_already_supplied"
     else:
+        # The canonical records are labelled by what the prompt really shows.
         builder_not_rendered_reason = None
 
     def _with_builder_visibility(
@@ -723,7 +738,11 @@ def build_planning_repair_prompt_with_metadata(
             not_rendered_reason=builder_not_rendered_reason,
         )
         builder_metadata = planner_source_materialization.to_metadata()
-        builder_metadata["role"] = "repair_builder_materialization"
+        builder_metadata["role"] = (
+            "planning_attempt_materialization"
+            if canonical_supplied
+            else "repair_builder_materialization"
+        )
         builder_metadata["provider_visible_file_count"] = sum(
             1 for record in records if record["provider_visible"]
         )

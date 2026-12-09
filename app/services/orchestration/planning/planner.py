@@ -180,6 +180,9 @@ def _repair_source_evidence(
     builder_files = (
         list(builder_metadata.get("files") or [])
         if isinstance(builder_metadata, dict)
+        # P47-CORE-14: a builder given the attempt's canonical materialization
+        # has no separate records; the entering records above are the source.
+        and builder_metadata.get("role") != "planning_attempt_materialization"
         else []
     )
     builder = [
@@ -1745,7 +1748,9 @@ class PlannerService:
                 provider_safe=True,
                 additional_candidate_paths=candidate_paths,
             )
-        discovery_block = render_discovery_observation(read_only_observation)
+        discovery_block = render_discovery_observation(
+            read_only_observation, source_materialization
+        )
         if discovery_block:
             prompt += "\n\n" + discovery_block
         return prompt
@@ -1788,7 +1793,9 @@ class PlannerService:
                 provider_safe=True,
                 additional_candidate_paths=candidate_paths,
             )
-        discovery_block = render_discovery_observation(read_only_observation)
+        discovery_block = render_discovery_observation(
+            read_only_observation, source_materialization
+        )
         if discovery_block:
             prompt += "\n\n" + discovery_block
         return prompt
@@ -2547,6 +2554,7 @@ class PlannerService:
         guidance_block: str = "",
         workspace_identity: PlannerWorkspaceIdentity | None = None,
         planner_contract: Optional[Dict[str, Any]] = None,
+        source_materialization: Any = None,
     ):
         del workflow_profile, workflow_phases, workspace_has_existing_files
         grounding_block = render_planner_repair_contract_context(planner_contract)
@@ -2554,6 +2562,7 @@ class PlannerService:
             block for block in (grounding_block, guidance_block) if block
         )
         return _build_planning_repair_prompt_with_metadata(
+            source_materialization=source_materialization,
             task_description=task_description,
             malformed_output=malformed_output,
             project_dir=project_dir,
@@ -3018,6 +3027,7 @@ class PlannerService:
                 workspace_identity=workspace_identity,
                 guidance_block=current_guidance_block,
                 planner_contract=planner_contract,
+                source_materialization=source_materialization,
             )
             prompt = built.prompt
             if needs_execution_contract:
@@ -3033,7 +3043,9 @@ class PlannerService:
         # same advisory label (never source or mutation authority).  It is
         # dropped, not allowed to fail the repair, when it would exceed the
         # existing repair prompt budget.
-        observation_block = render_discovery_observation(read_only_observation)
+        observation_block = render_discovery_observation(
+            read_only_observation, source_materialization
+        )
         observation_omitted_reason = None
         if observation_block and "## READ-ONLY OBSERVATION" not in guidance_block:
             entering_prompt, entering_prompt_metadata = _build_repair_prompt(

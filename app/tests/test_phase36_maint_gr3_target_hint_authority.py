@@ -26,7 +26,7 @@ from app.services.orchestration.planning.source_materialization import (
     HINT_AUTHORITY_DISCOVERY_OBSERVATION,
     HINT_AUTHORITY_PLANNER_CONTRACT,
     HINT_AUTHORITY_TASK_DESCRIPTION,
-    SELECTION_HEAD_FALLBACK,
+    SELECTION_SELECTED_REGIONS,
     SELECTION_TARGET_EXACT,
     extract_source_target_hints,
     materialize_planner_source_context,
@@ -142,7 +142,9 @@ def test_r2_explicit_task_symbol_keeps_task_authority(tmp_path):
 
     assert record.target_hint == "APIRouter()"
     assert record.target_hint_authority == HINT_AUTHORITY_TASK_DESCRIPTION
-    assert record.selection_strategy == SELECTION_TARGET_EXACT
+    # P47-CORE-14: the read region goes through the shared projection; the Task
+    # target keeps its authority and stays inside a visible region.
+    assert record.selection_strategy == SELECTION_SELECTED_REGIONS
     assert record.target_included is True
 
 
@@ -203,7 +205,8 @@ def test_r6_planner_contract_hint_keeps_contract_authority(tmp_path):
 
     assert record.target_hint == "APIRouter()"
     assert record.target_hint_authority == HINT_AUTHORITY_PLANNER_CONTRACT
-    assert record.selection_strategy == SELECTION_TARGET_EXACT
+    assert record.selection_strategy == SELECTION_SELECTED_REGIONS
+    assert record.target_included is True
 
 
 def test_r7_materialization_limits_are_unchanged(tmp_path):
@@ -215,16 +218,17 @@ def test_r7_materialization_limits_are_unchanged(tmp_path):
     assert (sm.MAX_RELEVANT_FILES, sm.MAX_SOURCE_CONTENT_PER_FILE_CHARS) == (25, 2000)
     assert sm.MAX_SOURCE_CONTENT_TOTAL_CHARS == 5000
     assert record.truncated is True
-    assert record.included_source_bytes <= sm.MAX_SOURCE_CONTENT_PER_FILE_CHARS + 32
+    # P47-CORE-14: a selected region shares the total instead of 2,000 bytes.
+    assert record.included_source_bytes <= sm.MAX_SOURCE_CONTENT_TOTAL_CHARS
     assert materialization.materialized_source_bytes <= 5000
 
 
-def test_r8_no_task_hint_uses_head_fallback(tmp_path):
+def test_r8_no_task_hint_shows_the_read_region_without_a_target(tmp_path):
     root = _workspace(tmp_path)
 
     record = _record(_observed(root, _read_observation(root)))
 
-    assert record.selection_strategy == SELECTION_HEAD_FALLBACK
+    assert record.selection_strategy == SELECTION_SELECTED_REGIONS
     assert record.target_hint is None
     assert record.target_hint_authority is None
     assert record.start_byte == 0
@@ -247,7 +251,18 @@ def test_r9_reentry4_window_no_longer_centers_on_false_task_target(tmp_path):
 
 def test_search_hit_orientation_still_centers_with_observation_authority(tmp_path):
     root = _workspace(tmp_path)
-    observation = _search_observation("    dependencies=permission_guards(),")
+    line = ROUTER.splitlines().index("    dependencies=permission_guards(),") + 1
+    observation = DiscoveryObservation(
+        action="search_text",
+        status="completed",
+        hits=(
+            SearchHit(
+                path=TARGET,
+                line_number=line,
+                snippet="    dependencies=permission_guards(),",
+            ),
+        ),
+    )
 
     record = _record(_observed(root, observation))
 

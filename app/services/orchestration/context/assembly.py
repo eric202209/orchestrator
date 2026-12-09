@@ -936,7 +936,7 @@ def assemble_planning_prompt(
     if source_stub_context:
         raw_prompt = raw_prompt + "\n\n" + source_stub_context
     read_only_observation_context = render_discovery_observation(
-        getattr(ctx, "read_only_observation", None)
+        getattr(ctx, "read_only_observation", None), planner_source_materialization
     )
     if read_only_observation_context:
         raw_prompt = raw_prompt + "\n\n" + read_only_observation_context

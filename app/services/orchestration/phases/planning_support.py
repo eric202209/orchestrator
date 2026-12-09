@@ -1443,6 +1443,17 @@ def _ground_post_plan_sources_or_abort_missing(
             _record_repair_target(
                 retry_state, codes=[failure_type], details=grounding.to_dict()
             )
+            # P47-CORE-14: show the rejected Plan's targets to the repair.
+            from app.services.orchestration.phases.plan_target_refinement import (
+                refine_plan_target_evidence,
+            )
+
+            refine_plan_target_evidence(
+                ctx=ctx,
+                retry_state=retry_state,
+                planning_timeout_seconds=planning_timeout_seconds,
+                emit_phase_event=emit_phase_event,
+            )
             planning_result = repair_planning_output(
                 ctx=ctx,
                 retry_state=retry_state,
@@ -2430,6 +2441,9 @@ class _PlanningRetryState:
         self.persisted_failures = persisted_failures
         self.minimal_prompt_used = False
         self.repair_prompt_used = False
+        # P47-CORE-14: one bounded Plan-target selection per Planning
+        # invocation; never renewed by repair or automatic recovery.
+        self.plan_target_selection_used = False
         self.hg_repair_prompt_used = False
         self.post_repair_blocking_second_repair_used = False
         self.post_repair_stale_replace_second_repair_used = False

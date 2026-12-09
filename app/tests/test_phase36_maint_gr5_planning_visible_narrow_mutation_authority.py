@@ -130,12 +130,15 @@ def test_r1_canonical_visible_narrow_edit_is_accepted(tmp_path):
     assert _visibility(root, materialization, old) == SOURCE_EVIDENCE_VISIBLE_IN_SPAN
 
 
-def test_r2_advisory_only_edit_is_verified_not_reported_model_grounded(tmp_path):
-    root = _workspace(tmp_path)
+def test_r2_unseen_edit_is_verified_not_reported_model_grounded(tmp_path):
+    # P47-CORE-14: the read region is canonical source now, so the unseen case
+    # is a target beyond every visible region (the bounded read included).
+    root = _workspace(tmp_path, DEEP_ROUTER)
     observation = _read_observation(root)
     materialization = _observed(root, observation)
     record = materialization.file_map()[TARGET]
-    assert NARROW_OLD in observation.content and NARROW_OLD not in record.content
+    assert NARROW_OLD not in observation.content
+    assert NARROW_OLD not in record.content
 
     assert _validate(root, _plan(_replace()), materialization).accepted
     assert (
@@ -267,7 +270,10 @@ def test_r9_new_file_creation_is_unaffected(tmp_path):
     assert _validate(root, plan, materialization).accepted, "new file rejected"
 
 
-def test_r10_search_snippet_edit_is_verified_not_model_grounded(tmp_path):
+def test_r10_search_hit_region_edit_is_visible_and_verified(tmp_path):
+    # P47-CORE-14: the region around a search hit is projected as canonical
+    # source, so an edit copied from it is visible in a span (and still
+    # verified against the version-fenced file).
     root = _workspace(tmp_path)
     observation = _search_observation(root, '"permissions"')
     snippet = observation.hits[0].snippet
@@ -275,8 +281,7 @@ def test_r10_search_snippet_edit_is_verified_not_model_grounded(tmp_path):
 
     assert _validate(root, _plan(_replace(snippet, snippet)), materialization).accepted
     assert (
-        _visibility(root, materialization, snippet)
-        == SOURCE_EVIDENCE_FULL_FILE_SAME_VERSION
+        _visibility(root, materialization, snippet) == SOURCE_EVIDENCE_VISIBLE_IN_SPAN
     )
 
 

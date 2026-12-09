@@ -9,6 +9,7 @@ fail-closed.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -348,7 +349,10 @@ def test_multiple_targets_over_acquisition_budget_fail_closed(tmp_path):
     assert result.failure_code == POST_PLAN_GROUNDING_CAPACITY_EXCEEDED
 
 
-def test_target_acquisition_byte_budget_exhaustion_fails_closed(tmp_path):
+def test_target_acquisition_hidden_budget_exhaustion_fails_closed(tmp_path):
+    # P47-CORE-14: hidden verification records have their own bound; an
+    # exhausted visible budget no longer blocks them, an exhausted hidden
+    # bound still fails closed in the Plan-target class.
     root = _workspace(tmp_path)
     initial = materialize_planner_source_context(
         root,
@@ -356,11 +360,19 @@ def test_target_acquisition_byte_budget_exhaustion_fails_closed(tmp_path):
         supporting_paths=(),
         maximum_total_source_bytes=8,
     )
-    result = ground_post_plan_source_materialization(
+    assert ground_post_plan_source_materialization(
         _replace_plan(), project_dir=root, source_materialization=initial
+    ).ok
+    result = ground_post_plan_source_materialization(
+        _replace_plan(),
+        project_dir=root,
+        source_materialization=dataclasses.replace(
+            initial, maximum_hidden_verification_source_bytes=8
+        ),
     )
     assert not result.ok
     assert result.failure_code == POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE
+    assert result.failure_class == FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE
 
 
 @pytest.mark.parametrize("old", [OLD, OLD + "\n\n"])

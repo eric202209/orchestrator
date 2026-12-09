@@ -26,14 +26,21 @@ from app.services.orchestration.planning.source_materialization import (
     HINT_AUTHORITY_PLANNER_CONTRACT,
     HINT_AUTHORITY_TASK_DESCRIPTION,
     IMPLEMENTATION_SOURCE_EXTENSIONS,
+    REGION_ORIGIN_READ_FILE,
+    REGION_ORIGIN_SEARCH_HIT,
+    SELECTION_SELECTED_REGIONS,
     SOURCE_STATUS_EXISTING,
     SOURCE_STATUS_NEW,
     TARGET_HINT_ABSENT,
     TARGET_REGION_IDENTIFIER_LOCATOR,
     PlannerSourceMaterialization,
+    SourceRegionPick,
     SourceTargetHint,
+    _read_source_text,
+    _source_line_table,
     acceptance_implementation_imports,
     extract_source_target_hints,
+    python_symbol_definitions,
     _is_test_path as is_test_path,
     implementation_source_paths,
     replacement_target_hints,
@@ -604,6 +611,15 @@ def assess_discovery_recovery_admission(
             getattr(item, "target_hint_authority", None) in semantic_authorities
             or getattr(item, "target_hint_authority", None)
             == HINT_AUTHORITY_DISCOVERY_OBSERVATION
+        )
+        for item in records
+    ) or any(
+        # P47-CORE-14: a visible search-hit region from the shared projection
+        # carries the same observation authority as a matched target window.
+        getattr(item, "selection_strategy", None) == SELECTION_SELECTED_REGIONS
+        and any(
+            getattr(span, "origin", None) == REGION_ORIGIN_SEARCH_HIT
+            for span in getattr(item, "spans", ()) or ()
         )
         for item in records
     )
@@ -1352,6 +1368,140 @@ def _observation_imports(
         return ()
 
 
+HIT_MARGIN_LINES = 20
+
+
+def _support_only_path(path: str) -> bool:
+    return (
+        is_test_path(path)
+        or Path(path).suffix.lower() not in IMPLEMENTATION_SOURCE_EXTENSIONS
+    )
+
+
+def observation_region_picks(
+    project_dir: Path,
+    observation: DiscoveryObservation | None,
+    *,
+    source_cache: dict[str, str] | None = None,
+) -> tuple[SourceRegionPick, ...]:
+    """Turn completed observations into model-selected regions (P47-CORE-14).
+
+    Later actions come first.  A search gives one region per enclosing
+    function or class (lines around the hit when it is outside any), ordered
+    by hits on a definition line, then hits inside a symbol, then other hits,
+    then hit count.  Test and non-source hits count only if nothing else hit.
+    A read_file gives the lines its bounded body actually covered.
+    """
+
+    if observation is None:
+        return ()
+    root = Path(project_dir).resolve()
+    cache = source_cache if source_cache is not None else {}
+    tables: dict[str, tuple[bytes, ...] | None] = {}
+    definitions: dict[str, dict[str, list[Any]]] = {}
+
+    def table_for(path: str) -> tuple[bytes, ...] | None:
+        if path not in tables:
+            full = (root / path).resolve()
+            try:
+                full.relative_to(root)
+                text = _read_source_text(full, path, cache) if full.is_file() else None
+            except (OSError, ValueError):
+                text = None
+            tables[path] = _source_line_table(text) if text is not None else None
+            definitions[path] = (
+                python_symbol_definitions(path, b"".join(tables[path]))
+                if tables[path] is not None
+                else {}
+            )
+        return tables[path]
+
+    picks: list[SourceRegionPick] = []
+    for item in reversed(_observation_items(observation)):
+        if item.status == OBSERVATION_FAILED:
+            continue
+        if item.action == "read_file" and item.content and item.paths:
+            path = item.paths[0]
+            table = table_for(path)
+            if not table:
+                continue
+            remaining, count = len(item.content.encode("utf-8")), 0
+            for line in table:
+                remaining -= len(line)
+                if remaining < 0:
+                    break
+                count += 1
+            if count:
+                picks.append(
+                    SourceRegionPick(
+                        path=path,
+                        label="read_file",
+                        origin=REGION_ORIGIN_READ_FILE,
+                        lines=tuple(range(1, count + 1)),
+                        support=_support_only_path(path),
+                    )
+                )
+            continue
+        if item.action != "search_text" or not item.hits:
+            continue
+        hits = [hit for hit in item.hits if not _support_only_path(hit.path)] or list(
+            item.hits
+        )
+        groups: dict[tuple[str, str, int], dict[str, Any]] = {}
+        for hit in hits:
+            table = table_for(hit.path)
+            if not table:
+                continue
+            inner = [
+                (region.end_byte - region.start_byte, qualified, region)
+                for qualified, regions in definitions[hit.path].items()
+                for region in regions
+                if region.start_line <= hit.line_number <= region.end_line
+            ]
+            _, qualified, region = (
+                min(inner, key=lambda value: value[0]) if inner else (0, "", None)
+            )
+            key = (hit.path, qualified, region.start_line if region else 0)
+            group = groups.setdefault(
+                key, {"region": region, "lines": [], "rank": 1 if region else 2}
+            )
+            group["lines"].append(hit.line_number)
+            if region is not None and re.match(
+                rf"\s*(?:async\s+def|def|class)\s+{re.escape(region.name)}\b",
+                hit.snippet,
+            ):
+                group["rank"] = 0
+        for (path, qualified, _), group in sorted(
+            groups.items(), key=lambda kv: (kv[1]["rank"], -len(kv[1]["lines"]))
+        ):
+            last = len(tables[path] or ())
+            hit_lines = group["lines"]
+
+            def distance(number: int, hit_lines=hit_lines) -> int:
+                return min(abs(number - hit) for hit in hit_lines)
+
+            region = group["region"]
+            lines = (
+                range(region.start_line, region.end_line + 1)
+                if region is not None
+                else [
+                    number
+                    for number in range(1, last + 1)
+                    if distance(number) <= HIT_MARGIN_LINES
+                ]
+            )
+            picks.append(
+                SourceRegionPick(
+                    path=path,
+                    label=qualified or f"lines around {min(hit_lines)}",
+                    origin=REGION_ORIGIN_SEARCH_HIT,
+                    lines=tuple(sorted(lines, key=lambda n: (distance(n), n))),
+                    support=_support_only_path(path),
+                )
+            )
+    return tuple(dict.fromkeys(picks))
+
+
 def materialize_observation_source_context(
     *,
     project_dir: Path,
@@ -1399,10 +1549,87 @@ def materialize_observation_source_context(
     }
     if query_hints:
         materialize_kwargs["additional_target_hints"] = query_hints
+    region_picks = observation_region_picks(
+        project_dir, observation, source_cache=source_cache
+    )
+    if region_picks:
+        materialize_kwargs["region_picks"] = region_picks
     return materialize(project_dir, **materialize_kwargs)
 
 
-def render_discovery_observation(observation: DiscoveryObservation | None) -> str:
+def _visible_line_ranges(
+    source_materialization: Any, path: str
+) -> tuple[tuple[int, int], ...]:
+    for item in getattr(source_materialization, "files", ()) or ():
+        if (
+            getattr(item, "relative_path", None) != path
+            or getattr(item, "status", None) != SOURCE_STATUS_EXISTING
+            or getattr(item, "content", None) is None
+        ):
+            continue
+        spans = tuple(getattr(item, "spans", ()) or ())
+        if spans:
+            return tuple((span.start_line, span.end_line) for span in spans)
+        if getattr(item, "start_line", None) is not None:
+            return ((item.start_line, item.end_line),)
+    return ()
+
+
+def _observation_item_lines(
+    item: DiscoveryObservation, source_materialization: Any
+) -> list[str]:
+    """Render one action.  With the canonical projection, no source bytes.
+
+    P47-CORE-14: source an observation found is shown once, inside CURRENT
+    SOURCE MATERIALIZATION, under the visible budget.  The observation keeps
+    the action, status, paths, hit locations and whether each is visible.
+    """
+
+    lines: list[str] = []
+    if item.action == "search_text":
+        lines.append(f"result_count: {item.result_count}")
+        for hit in item.hits:
+            if source_materialization is None:
+                lines.append(f"- {hit.path}:{hit.line_number}: {hit.snippet}")
+                continue
+            visible = any(
+                start <= hit.line_number <= end
+                for start, end in _visible_line_ranges(source_materialization, hit.path)
+            )
+            lines.append(
+                f"- {hit.path}:{hit.line_number}"
+                + (
+                    " (shown under CURRENT SOURCE MATERIALIZATION)"
+                    if visible
+                    else " (source not shown: outside the visible source budget)"
+                )
+            )
+    elif item.action == "read_file" and item.status != OBSERVATION_FAILED:
+        for path in item.paths:
+            lines.append(f"path: {path}")
+        if source_materialization is None:
+            lines.append("content:")
+            lines.append(item.content or "(empty)")
+        else:
+            ranges = [
+                range_
+                for path in item.paths
+                for range_ in _visible_line_ranges(source_materialization, path)
+            ]
+            lines.append(
+                "content: shown under CURRENT SOURCE MATERIALIZATION ("
+                + ", ".join(f"lines {start}-{end}" for start, end in ranges)
+                + ")"
+                if ranges
+                else "content: not shown (outside the visible source budget)"
+            )
+    return lines
+
+
+def render_discovery_observation(
+    observation: DiscoveryObservation | None,
+    source_materialization: Any = None,
+) -> str:
     if observation is None:
         return ""
     lines = [
@@ -1423,29 +1650,13 @@ def render_discovery_observation(observation: DiscoveryObservation | None) -> st
             lines.append(f"status: {item.status}")
             if item.reason:
                 lines.append(f"reason: {item.reason}")
-            if item.action == "search_text":
-                lines.append(f"result_count: {item.result_count}")
-                for hit in item.hits:
-                    lines.append(f"- {hit.path}:{hit.line_number}: {hit.snippet}")
-            elif item.action == "read_file" and item.status != OBSERVATION_FAILED:
-                for path in item.paths:
-                    lines.append(f"path: {path}")
-                lines.append("content:")
-                lines.append(item.content or "(empty)")
+            lines.extend(_observation_item_lines(item, source_materialization))
             if item.truncated:
                 lines.append("truncated: true")
         return _bounded_text("\n".join(lines), MAX_OBSERVATION_BYTES)
     if observation.reason:
         lines.append(f"reason: {observation.reason}")
-    if observation.action == "search_text":
-        lines.append(f"result_count: {observation.result_count}")
-        for hit in observation.hits:
-            lines.append(f"- {hit.path}:{hit.line_number}: {hit.snippet}")
-    elif observation.action == "read_file" and observation.status != OBSERVATION_FAILED:
-        for path in observation.paths:
-            lines.append(f"path: {path}")
-        lines.append("content:")
-        lines.append(observation.content or "(empty)")
+    lines.extend(_observation_item_lines(observation, source_materialization))
     if observation.truncated:
         lines.append("truncated: true")
     return _bounded_text("\n".join(lines), MAX_OBSERVATION_BYTES)

@@ -47,7 +47,7 @@ from app.services.orchestration.planning.source_materialization import (
     provider_planning_contract_capabilities,
 )
 from app.services.orchestration.planning.source_operation_verification import (
-    SOURCE_EVIDENCE_FULL_FILE_SAME_VERSION,
+    SOURCE_EVIDENCE_VISIBLE_IN_SPAN,
     verify_replace_in_file,
 )
 from app.services.orchestration.validation.accepted_path_authority import (
@@ -155,10 +155,11 @@ def test_reentry7_shape_offers_narrow_replace_and_admits_it(tmp_path):
     root = _workspace(tmp_path)
     observation, materialization = _reentry7(root)
     record = materialization.file_map()[TARGET]
-    # GR3/GR4: still advisory-only evidence for the defect region.
+    # P47-CORE-14: the read region is canonical source; it still grants no
+    # target, expectation or creation authority.
     assert record.expected is False and record.truncated is True
     assert record.target_hint is None and record.creation_authorized is False
-    assert NARROW_OLD in observation.content and NARROW_OLD not in record.content
+    assert NARROW_OLD in observation.content and NARROW_OLD in record.content
 
     candidates = observed_candidate_paths(observation)
     assert provider_planning_contract_capabilities(
@@ -174,7 +175,8 @@ def test_reentry7_shape_offers_narrow_replace_and_admits_it(tmp_path):
     assert grounding.ok and verdict.accepted, verdict.reasons
     # GR5: authority comes from system-side verification, never from visibility.
     check = verify_replace_in_file(materialization, TARGET, NARROW_OLD, root)
-    assert check.visibility == SOURCE_EVIDENCE_FULL_FILE_SAME_VERSION
+    assert check.verified
+    assert check.visibility == SOURCE_EVIDENCE_VISIBLE_IN_SPAN
     result = ExecutorService.execute_file_ops(
         root,
         plan[0]["ops"],
@@ -276,8 +278,12 @@ def test_stale_missing_and_ambiguous_old_fail_closed(tmp_path):
     _, materialization = _reentry7(root)
     missing = NARROW_OLD.replace("/permissions", "/permission")
     grounding, verdict = _admit(root, _plan(_replace(old=missing)), materialization)
-    assert grounding.ok and not verdict.accepted
-    assert any("stale_replace" in str(reason) for reason in verdict.reasons)
+    # P47-CORE-14: an ``old`` absent from a target whose complete source was
+    # not shown is the GR13 Plan-target class at grounding (one repair with
+    # the target's source, then terminal); it is never admitted.
+    assert not grounding.ok and verdict is None
+    assert grounding.failure_code == POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE
+    assert grounding.failure_class == FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE
 
     duplicate = "    dependencies=[Depends(get_current_active_user)],\n"
     assert ROUTER.count(duplicate) > 1

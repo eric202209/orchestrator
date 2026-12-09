@@ -8,7 +8,7 @@ import io
 import json
 import re
 import tokenize
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Collection, Iterable, Mapping
 
@@ -26,6 +26,10 @@ from app.services.orchestration.planning.repair_faithfulness import (
 MAX_RELEVANT_FILES = 25
 MAX_SOURCE_CONTENT_PER_FILE_CHARS = 2000
 MAX_SOURCE_CONTENT_TOTAL_CHARS = 5000
+# P47-CORE-14: Engine-only evidence that verifies a Plan's mutation target but
+# was never shown to the Plan's author has its own bound.  It never consumes
+# the model-visible budget above and never counts as seen source.
+MAX_HIDDEN_VERIFICATION_SOURCE_BYTES = 5000
 _SOURCE_TRUNCATED_MARKER = "... [truncated]"
 
 
@@ -79,10 +83,20 @@ SELECTION_HEAD_FALLBACK = "head_fallback_no_target"
 SELECTION_OMITTED_TOTAL_BUDGET = "omitted_total_budget"
 SELECTION_NEW_FILE = "new_file_no_source"
 SELECTION_TARGET_WITH_STRUCTURAL_HEAD = "target_centered_with_structural_head"
+# P47-CORE-14: one or more whole regions the model selected (search-hit
+# symbols, a read_file body, or Plan-named target symbols), allocated from the
+# shared visible budget by ``project_source_regions``.
+SELECTION_SELECTED_REGIONS = "selected_regions"
 
 SPAN_PRIMARY_TARGET = "primary_target_region"
 SPAN_STRUCTURAL_HEAD = "structural_head_region"
 SPAN_TARGET_MATCH = "target_match_region"
+SPAN_SELECTED_REGION = "selected_region"
+
+REGION_ORIGIN_SEARCH_HIT = "discovery_search_hit"
+REGION_ORIGIN_READ_FILE = "discovery_read_file"
+REGION_ORIGIN_PLAN_TARGET = "plan_target_selection"
+REGION_ORIGIN_PLAN_OLD_TEXT = "plan_operation_old_text"
 
 # A second span never adds budget: it is carved out of the same per-file
 # allocation, and only enough of it to carry a module head/import region.
@@ -162,6 +176,10 @@ class MaterializedSourceSpan:
     start_line: int
     end_line: int
     included_source_bytes: int
+    # P47-CORE-14: identity of a selected region (symbol or hit label) and the
+    # selection that produced it.  Absent for target-centred legacy spans.
+    label: str | None = None
+    origin: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -228,6 +246,12 @@ class PlannerSourceMaterialization:
     maximum_total_source_bytes: int = MAX_SOURCE_CONTENT_TOTAL_CHARS
     materialized_source_bytes: int = 0
     unavailable_reasons: tuple[str, ...] = field(default_factory=tuple)
+    # P47-CORE-14: hidden (Engine-only) verification bytes are accounted
+    # separately; ``region_report`` is the truthful per-selection outcome of
+    # the shared projection (complete, truncated, omitted, displaced).
+    hidden_verification_source_bytes: int = 0
+    maximum_hidden_verification_source_bytes: int = MAX_HIDDEN_VERIFICATION_SOURCE_BYTES
+    region_report: tuple[Mapping[str, Any], ...] = field(default_factory=tuple)
 
     @property
     def available(self) -> bool:
@@ -243,6 +267,11 @@ class PlannerSourceMaterialization:
             "maximum_bytes_per_file": self.maximum_bytes_per_file,
             "maximum_total_source_bytes": self.maximum_total_source_bytes,
             "materialized_source_bytes": self.materialized_source_bytes,
+            "hidden_verification_source_bytes": self.hidden_verification_source_bytes,
+            "maximum_hidden_verification_source_bytes": (
+                self.maximum_hidden_verification_source_bytes
+            ),
+            "region_report": [dict(item) for item in self.region_report],
             "file_count": len(self.files),
             "expected_file_count": sum(1 for item in self.files if item.expected),
             "materialized_file_count": sum(
@@ -1393,6 +1422,560 @@ def _select_hint_for_source(
     return hint, start, start + len(hint.text.encode("utf-8")), count
 
 
+# ---------------------------------------------------------------------------
+# P47-CORE-14: the one selection-preserving source projection.
+#
+# A pick is one region the model selected: the symbol around a search hit, the
+# body a read_file returned, or a symbol it named for a Plan target.  Picks
+# share one visible budget.  Pass 1 gives every pick an equal share; pass 2
+# hands out what is left in pick order, so a short region frees budget and the
+# first region cannot starve the others.  A region is never swapped for other
+# source (no head fallback): what does not fit is reported as truncated or
+# omitted.  Whole lines only; lines two picks share are paid once.
+# ---------------------------------------------------------------------------
+
+MAX_SELECTED_REGIONS = MAX_SOURCE_CONTENT_TOTAL_CHARS // _STRUCTURAL_HEAD_BUDGET_BYTES
+_PREFIX_MARKER_BYTES = len(_TRUNCATED_PREFIX_MARKER.encode("utf-8"))
+_SUFFIX_MARKER_BYTES = len(_TRUNCATED_SUFFIX_MARKER.encode("utf-8"))
+_SOURCE_LINE_RE = re.compile(rb"[^\n]*\n|[^\n]+$")
+_OVERLOAD_DECORATOR_RE = re.compile(rb"\s*@(?:[A-Za-z_]\w*\.)?overload\b")
+
+
+@dataclass(frozen=True)
+class SourceRegionPick:
+    """One model-selected source region; carries no source or mutation authority."""
+
+    path: str
+    label: str
+    origin: str
+    lines: tuple[int, ...]
+    support: bool = False
+
+
+def _source_line_table(text: str) -> tuple[bytes, ...]:
+    return tuple(_SOURCE_LINE_RE.findall(text.encode("utf-8")))
+
+
+def _line_runs(lines: Iterable[int]) -> list[list[int]]:
+    runs: list[list[int]] = []
+    for number in sorted(lines):
+        if runs and runs[-1][1] == number - 1:
+            runs[-1][1] = number
+        else:
+            runs.append([number, number])
+    return runs
+
+
+def _projection_cost(
+    shown: Mapping[str, set[int]], tables: Mapping[str, tuple[bytes, ...]]
+) -> int:
+    """Exact rendered bytes of ``_compose_span_content`` for the shown lines."""
+
+    total = 0
+    for path, visible in shown.items():
+        if not visible:
+            continue
+        table = tables[path]
+        runs = _line_runs(visible)
+        total += sum(len(table[number - 1]) for number in visible)
+        total += _PREFIX_MARKER_BYTES * (len(runs) - 1)
+        total += sum(1 for _, end in runs[:-1] if not table[end - 1].endswith(b"\n"))
+        total += _PREFIX_MARKER_BYTES * (runs[0][0] > 1)
+        total += _SUFFIX_MARKER_BYTES * (runs[-1][1] < len(table))
+    return total
+
+
+REGION_ORIGIN_TASK_HINT = "task_target_hint"
+_AUTHORITATIVE_HINT_MARGIN_LINES = 20
+
+
+def _with_authoritative_hint_picks(
+    root: Path,
+    picks: tuple[SourceRegionPick, ...],
+    target_hints: Iterable[SourceTargetHint],
+    source_cache: dict[str, str] | None,
+) -> tuple[SourceRegionPick, ...]:
+    """Keep a Task- or contract-named target visible in a model-selected file.
+
+    Before P47-CORE-14 such a hint centred the file's window.  The projection
+    keeps that guarantee: the enclosing symbol (or lines around the match) is
+    placed ahead of the file's own selections.
+    """
+
+    hints = tuple(
+        hint
+        for hint in target_hints or ()
+        if _HINT_AUTHORITY_RANK.get(hint.authority, 1) == 0
+    )
+    if not hints:
+        return picks
+    cache = source_cache if source_cache is not None else {}
+    result: list[SourceRegionPick] = []
+    seen: set[str] = set()
+    for pick in picks:
+        if pick.path not in seen:
+            seen.add(pick.path)
+            path = (root / pick.path).resolve()
+            text = _read_source_text(path, pick.path, cache) if path.is_file() else None
+            selection = (
+                _select_hint_for_source(hints, pick.path, text) if text else None
+            )
+            if selection is not None:
+                hint, start, end, _ = selection
+                encoded = text.encode("utf-8")
+                first = encoded.count(b"\n", 0, start) + 1
+                last = encoded.count(b"\n", 0, max(start, end - 1)) + 1
+                enclosing = [
+                    (region.end_line - region.start_line, region)
+                    for regions in python_symbol_definitions(
+                        pick.path, encoded
+                    ).values()
+                    for region in regions
+                    if region.start_line <= first and last <= region.end_line
+                ]
+                if enclosing:
+                    region = min(enclosing, key=lambda item: item[0])[1]
+                    lines = range(region.start_line, region.end_line + 1)
+                else:
+                    lines = range(
+                        max(1, first - _AUTHORITATIVE_HINT_MARGIN_LINES),
+                        last + _AUTHORITATIVE_HINT_MARGIN_LINES + 1,
+                    )
+                result.append(
+                    SourceRegionPick(
+                        path=pick.path,
+                        label=hint.text[:80],
+                        origin=REGION_ORIGIN_TASK_HINT,
+                        lines=tuple(sorted(lines, key=lambda n: (abs(n - first), n))),
+                        support=pick.support,
+                    )
+                )
+        result.append(pick)
+    return tuple(dict.fromkeys(result))
+
+
+def python_symbol_definitions(relative_path: str, raw: bytes) -> dict[str, list[Any]]:
+    """Qualified name -> every definition region (typing overloads excluded).
+
+    Reuses the pure ``grounding.structure.symbol_regions`` helper; it is
+    imported lazily because the grounding package imports this module.
+    """
+
+    if not str(relative_path).endswith(".py"):
+        return {}
+    from app.services.orchestration.planning.grounding.structure import (
+        PythonStructureError,
+        symbol_regions,
+    )
+
+    try:
+        regions = symbol_regions(relative_path, raw)
+    except (PythonStructureError, RecursionError, SyntaxError, ValueError):
+        return {}
+    definitions: dict[str, list[Any]] = {}
+    stack: list[tuple[str, Any]] = []
+    for region in sorted(regions, key=lambda item: (item.start_byte, -item.end_byte)):
+        while stack and stack[-1][1].end_byte <= region.start_byte:
+            stack.pop()
+        qualified = ".".join([name for name, _ in stack] + [region.name])
+        stack.append((region.name, region))
+        if not _OVERLOAD_DECORATOR_RE.match(raw, region.start_byte):
+            definitions.setdefault(qualified, []).append(region)
+    return definitions
+
+
+def resolve_python_symbol(
+    relative_path: str, raw: bytes, symbol: str
+) -> tuple[str, tuple[int, ...]]:
+    """Resolve ``symbol`` in one current Python file to ``(qualified, lines)``.
+
+    Exact qualified names win; a bare name must match exactly one definition;
+    ``Class.method`` may resolve through base classes defined in the same file
+    when every base on the path is one.  Nothing is executed or imported.
+    Raises ``ValueError`` with a stable reason otherwise.
+    """
+
+    name = str(symbol or "").strip()
+    if not name or len(name) > 200:
+        raise ValueError("symbol_invalid")
+    if not str(relative_path).endswith(".py"):
+        raise ValueError("structural_selection_unsupported")
+    definitions = python_symbol_definitions(relative_path, raw)
+    if not definitions:
+        raise ValueError("structural_selection_unsupported")
+
+    def lines_of(qualified: str) -> tuple[str, tuple[int, ...]]:
+        return qualified, tuple(
+            number
+            for region in definitions[qualified]
+            for number in range(region.start_line, region.end_line + 1)
+        )
+
+    if name in definitions:
+        return lines_of(name)
+    if "." not in name:
+        matches = [
+            qualified
+            for qualified in definitions
+            if qualified.rsplit(".", 1)[-1] == name
+        ]
+        if len(matches) == 1:
+            return lines_of(matches[0])
+        raise ValueError("symbol_ambiguous" if matches else "symbol_unknown")
+    owner, _, member = name.rpartition(".")
+    if owner not in definitions:
+        raise ValueError("symbol_unknown")
+    try:
+        tree = ast.parse(raw)
+    except (SyntaxError, ValueError, RecursionError):
+        raise ValueError("structural_selection_unsupported")
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    if owner not in classes:
+        raise ValueError("symbol_unknown")
+    seen: set[str] = set()
+
+    def walk(class_name: str) -> tuple[str, tuple[int, ...]] | None:
+        if class_name in seen or len(seen) > 16:
+            raise ValueError("symbol_inheritance_unresolved")
+        seen.add(class_name)
+        for base in classes[class_name].bases:
+            base_name = base.id if isinstance(base, ast.Name) else None
+            if base_name in {"object", "Generic", "Protocol", "ABC"}:
+                continue
+            if base_name is None or base_name not in classes:
+                raise ValueError("symbol_inheritance_unresolved")
+            candidate = f"{base_name}.{member}"
+            if candidate in definitions:
+                return lines_of(candidate)
+            found = walk(base_name)
+            if found is not None:
+                return found
+        return None
+
+    found = walk(owner)
+    if found is None:
+        raise ValueError("symbol_unknown")
+    return found
+
+
+def _projected_record(
+    root: Path,
+    relative_path: str,
+    text: str,
+    table: tuple[bytes, ...],
+    visible: set[int],
+    *,
+    identity: str,
+    expected: bool,
+    picks: tuple[SourceRegionPick, ...],
+    omission_reason: str | None,
+    target_hints: tuple[SourceTargetHint, ...] = (),
+) -> MaterializedSourceFile:
+    path = root / relative_path
+    starts = [0]
+    for line in table:
+        starts.append(starts[-1] + len(line))
+    runs = _line_runs(visible)
+    regions = tuple(
+        _SelectedRegion(
+            start_byte=starts[first - 1],
+            end_byte=starts[last],
+            start_line=first,
+            end_line=last,
+            truncated_before=first > 1,
+            truncated_after=last < len(table),
+            content="",
+        )
+        for first, last in runs
+    )
+    content = _compose_span_content(text, regions) if regions else None
+    # The existing target-hint ranking runs on the full file.  A match that a
+    # visible region contains makes that region the record's primary target
+    # span, exactly as a target-centred record would carry it.
+    selection = (
+        _select_hint_for_source(target_hints, relative_path, text)
+        if target_hints and regions
+        else None
+    )
+    hint = match_span = None
+    match_count, eligibility, hint_status = 0, None, TARGET_HINT_ABSENT
+    if selection is not None:
+        hint, match_start, match_end, match_count = selection
+        match_span = (match_start, match_end)
+        hint_status = TARGET_HINT_MATCHED
+        eligibility = _target_region_eligibility_reason(
+            relative_path, text, match_start, match_end, hint.hint_type
+        )
+        if eligibility is None and hint.preservation_reference:
+            eligibility = "preservation_reference"
+    elif target_hints:
+        hint_status = TARGET_HINT_NOT_FOUND
+    primary = next(
+        (
+            index
+            for index, region in enumerate(regions)
+            if match_span is not None
+            and region.start_byte <= match_span[0]
+            and match_span[1] <= region.end_byte
+        ),
+        None,
+    )
+    spans = []
+    for index, region in enumerate(regions):
+        owners = [
+            pick
+            for pick in picks
+            if any(region.start_line <= n <= region.end_line for n in pick.lines)
+        ]
+        spans.append(
+            MaterializedSourceSpan(
+                kind=SPAN_PRIMARY_TARGET if index == primary else SPAN_SELECTED_REGION,
+                start_byte=region.start_byte,
+                end_byte=region.end_byte,
+                start_line=region.start_line,
+                end_line=region.end_line,
+                included_source_bytes=region.end_byte - region.start_byte,
+                label=", ".join(dict.fromkeys(p.label for p in owners if p.label))
+                or None,
+                origin=owners[0].origin if owners else None,
+            )
+        )
+    encoded_size = len(content.encode("utf-8")) if content is not None else 0
+    anchor = primary if primary is not None else 0
+    return MaterializedSourceFile(
+        relative_path=relative_path,
+        workspace_identity=identity,
+        content=content,
+        content_hash=(
+            hashlib.sha256(content.encode("utf-8")).hexdigest()
+            if content is not None
+            else None
+        ),
+        version_identity=current_source_version_identity(path),
+        status=SOURCE_STATUS_EXISTING if content is not None else SOURCE_STATUS_OMITTED,
+        truncated=content is not None and len(visible) < len(table),
+        source_length=path.stat().st_size,
+        source_length_chars=len(text),
+        included_prompt_length=len(content or ""),
+        expected=expected,
+        creation_authorized=False,
+        omission_reason=None if content is not None else omission_reason,
+        priority="P0" if expected else "P2",
+        selection_strategy=(
+            SELECTION_SELECTED_REGIONS
+            if content is not None
+            else SELECTION_OMITTED_TOTAL_BUDGET
+        ),
+        full_source_bytes=sum(len(line) for line in table),
+        included_source_bytes=encoded_size,
+        start_byte=regions[anchor].start_byte if regions else None,
+        end_byte=regions[anchor].end_byte if regions else None,
+        start_line=regions[anchor].start_line if regions else None,
+        end_line=regions[anchor].end_line if regions else None,
+        truncated_before=bool(regions and regions[0].truncated_before),
+        truncated_after=bool(regions and regions[-1].truncated_after),
+        target_hint=hint.text if hint else None,
+        target_hint_type=hint.hint_type if hint else None,
+        target_hint_authority=hint.authority if hint else None,
+        target_hint_status=hint_status,
+        target_match_count=match_count,
+        target_match_start=match_span[0] if match_span else None,
+        target_match_end=match_span[1] if match_span else None,
+        target_region_eligibility_reason=eligibility,
+        target_included=primary is not None,
+        spans=tuple(spans),
+    )
+
+
+def project_source_regions(
+    project_dir: Path,
+    picks: Iterable[SourceRegionPick],
+    *,
+    workspace_identity: str,
+    budget_bytes: int,
+    maximum_regions: int = MAX_SELECTED_REGIONS,
+    source_cache: dict[str, str] | None = None,
+    expected_paths: Collection[str] = (),
+    maximum_files: int | None = None,
+    existing_paths: Collection[str] = (),
+    priority_picks: int = 0,
+    target_hints: Iterable[SourceTargetHint] = (),
+) -> tuple[tuple[MaterializedSourceFile, ...], tuple[dict[str, Any], ...]]:
+    """Allocate model-selected regions from one visible budget.
+
+    Returns one record per selected path (in first-selection order) and one
+    truthful report entry per pick.  ``existing_paths`` already have a record
+    and are never projected twice.  The first ``priority_picks`` picks (Plan
+    targets) are allocated in full before the others share what remains.
+    """
+
+    root = Path(project_dir).resolve()
+    cache = source_cache if source_cache is not None else {}
+    budget = max(0, int(budget_bytes))
+    picks = tuple(picks)
+    hints = tuple(target_hints or ())
+    report: list[dict[str, Any]] = []
+    texts: dict[str, str] = {}
+    tables: dict[str, tuple[bytes, ...]] = {}
+    usable: list[SourceRegionPick] = []
+
+    order = {id(pick): index for index, pick in enumerate(picks)}
+
+    def entry(pick: SourceRegionPick, status: str, reason: str | None, **extra):
+        lines = tuple(pick.lines)
+        report.append(
+            {
+                "_order": order.get(id(pick), len(order)),
+                "path": pick.path,
+                "label": pick.label,
+                "origin": pick.origin,
+                "region_lines": [min(lines), max(lines)] if lines else None,
+                "status": status,
+                "reason": reason,
+                **extra,
+            }
+        )
+
+    for pick in picks:
+        relative_path = _safe_relative_path(pick.path)
+        reason = None
+        if not relative_path:
+            reason = "unsafe_path"
+        elif relative_path in existing_paths:
+            reason = "path_already_materialized"
+        else:
+            path = (root / relative_path).resolve()
+            try:
+                path.relative_to(root)
+            except ValueError:
+                reason = "unsafe_path"
+            else:
+                if not path.is_file():
+                    reason = "expected_path_missing"
+                elif _binary_or_unreadable(path):
+                    reason = "unreadable_or_binary_file"
+                elif relative_path not in texts:
+                    text = _read_source_text(path, relative_path, cache)
+                    if text is None:
+                        reason = "source_reader_omitted"
+                    else:
+                        texts[relative_path] = text
+                        tables[relative_path] = _source_line_table(text)
+        if reason is None:
+            table = tables[relative_path]
+            lines = tuple(
+                number
+                for number in dict.fromkeys(pick.lines)
+                if isinstance(number, int) and 1 <= number <= len(table)
+            )
+            if not lines:
+                reason = "empty_region"
+            else:
+                normalized = replace(pick, path=relative_path, lines=lines)
+                order[id(normalized)] = order[id(pick)]
+                usable.append(normalized)
+                continue
+        entry(pick, "omitted", reason, region_bytes=0, shown_bytes=0)
+
+    file_order = list(dict.fromkeys(pick.path for pick in usable))
+    if maximum_files is not None:
+        admitted_files = set(file_order[: max(0, maximum_files)])
+    else:
+        admitted_files = set(file_order)
+    admitted = [pick for pick in usable if pick.path in admitted_files]
+    active = admitted[: max(0, maximum_regions)]
+    active_ids = {id(pick) for pick in active}
+    extra = [pick for pick in usable if id(pick) not in active_ids]
+    shown: dict[str, set[int]] = {pick.path: set() for pick in active}
+    used = [0] * len(active)
+    position = [0] * len(active)
+
+    def grow(index: int, limit: int) -> str | None:
+        pick = active[index]
+        table = tables[pick.path]
+        while position[index] < len(pick.lines):
+            number = pick.lines[position[index]]
+            size = len(table[number - 1])
+            if used[index] + size > budget:
+                return "maximum_total_source_bytes"
+            if number not in shown[pick.path]:
+                shown[pick.path].add(number)
+                if _projection_cost(shown, tables) > limit:
+                    shown[pick.path].discard(number)
+                    return "maximum_total_source_bytes"
+            used[index] += size
+            position[index] += 1
+        return None
+
+    first = min(max(0, priority_picks), len(active))
+    reasons: list[str | None] = [grow(index, budget) for index in range(first)]
+    if len(active) > first:
+        share = (budget - _projection_cost(shown, tables)) // (len(active) - first)
+        for index in range(first, len(active)):
+            grow(index, _projection_cost(shown, tables) + share)
+    reasons += [grow(index, budget) for index in range(first, len(active))]
+    if _projection_cost(shown, tables) > budget:  # pragma: no cover - invariant
+        raise ValueError("source_projection_exceeded_visible_budget")
+
+    for index, pick in enumerate(active):
+        table = tables[pick.path]
+        region_bytes = sum(len(table[n - 1]) for n in pick.lines)
+        shown_bytes = sum(
+            len(table[n - 1]) for n in pick.lines if n in shown[pick.path]
+        )
+        status = (
+            "complete"
+            if shown_bytes == region_bytes
+            else "truncated" if shown_bytes else "omitted"
+        )
+        entry(
+            pick,
+            status,
+            None if status == "complete" else reasons[index],
+            region_bytes=region_bytes,
+            shown_bytes=shown_bytes,
+        )
+    for pick in extra:
+        table = tables[pick.path]
+        entry(
+            pick,
+            "omitted",
+            "maximum_files" if pick.path not in admitted_files else "maximum_regions",
+            region_bytes=sum(len(table[n - 1]) for n in pick.lines),
+            shown_bytes=0,
+        )
+
+    records: list[MaterializedSourceFile] = []
+    for relative_path in file_order:
+        if relative_path not in admitted_files:
+            continue
+        path_picks = tuple(pick for pick in active if pick.path == relative_path)
+        if not path_picks:
+            path_picks = tuple(pick for pick in usable if pick.path == relative_path)
+        records.append(
+            _projected_record(
+                root,
+                relative_path,
+                texts[relative_path],
+                tables[relative_path],
+                shown.get(relative_path, set()),
+                identity=workspace_identity,
+                expected=relative_path in expected_paths,
+                picks=path_picks,
+                omission_reason=(
+                    "maximum_regions"
+                    if relative_path not in shown
+                    else "maximum_total_source_bytes"
+                ),
+                target_hints=hints,
+            )
+        )
+    report.sort(key=lambda item: item["_order"])
+    for item in report:
+        del item["_order"]
+    return tuple(records), tuple(report)
+
+
 def _is_test_path(relative_path: str) -> bool:
     path = Path(relative_path)
     if path.parts and path.parts[0] in {"test", "tests"}:
@@ -1545,8 +2128,13 @@ def materialize_planner_source_context(
     source_cache: dict[str, str] | None = None,
     observation_hint_text: str = "",
     additional_target_hints: Iterable[SourceTargetHint] = (),
+    region_picks: Iterable["SourceRegionPick"] = (),
 ) -> PlannerSourceMaterialization:
     """Materialize only named paths through the existing bounded source reader.
+
+    ``region_picks`` are model-selected regions (P47-CORE-14).  They are
+    allocated by ``project_source_regions`` from the same visible budget, so a
+    selected region keeps its own lines instead of a first-match window.
 
     ``observation_hint_text`` may locate target regions but never contributes
     expected paths, creation authority, or task-authority hints.
@@ -1556,6 +2144,7 @@ def materialize_planner_source_context(
 
     root = Path(project_dir).resolve()
     identity = _workspace_identity_text(root, workspace_identity)
+    region_picks = tuple(region_picks or ())
     declared_expected_paths = [
         *planner_contract_source_paths(planner_contract),
         *planner_contract_test_paths(planner_contract),
@@ -1638,9 +2227,11 @@ def materialize_planner_source_context(
         f"{relative_path}:unsafe_path" for relative_path in unsafe_expected
     ]
     unresolved_mentions: list[str] = []
+    region_report: list[dict[str, Any]] = []
     total_bytes = 0
 
-    for index, relative_path in enumerate(selected):
+    def _materialize_one(index: int, relative_path: str) -> None:
+        nonlocal total_bytes
         is_expected = relative_path in expected_set
         priority = priorities[relative_path]
         creation_authorized = is_expected and (
@@ -1671,7 +2262,7 @@ def materialize_planner_source_context(
             )
             if is_expected:
                 unavailable.append(f"{relative_path}:{reason}")
-            continue
+            return
 
         path = (root / relative_path).resolve()
         try:
@@ -1704,7 +2295,7 @@ def materialize_planner_source_context(
             )
             if is_expected:
                 unavailable.append(f"{relative_path}:{reason}")
-            continue
+            return
 
         if not path.is_file():
             status = SOURCE_STATUS_NEW if creation_authorized else SOURCE_STATUS_MISSING
@@ -1738,7 +2329,7 @@ def materialize_planner_source_context(
                 (unavailable if required else unresolved_mentions).append(
                     f"{relative_path}:{reason}"
                 )
-            continue
+            return
 
         binary_reason = _binary_or_unreadable(path)
         if binary_reason:
@@ -1762,7 +2353,7 @@ def materialize_planner_source_context(
             )
             if is_expected:
                 unavailable.append(f"{relative_path}:{binary_reason}")
-            continue
+            return
 
         text = _read_source_text(path, relative_path, source_cache)
         full_bytes = len(text.encode("utf-8")) if text is not None else None
@@ -1923,6 +2514,60 @@ def materialize_planner_source_context(
             )
         )
 
+    if not region_picks:
+        for index, relative_path in enumerate(selected):
+            _materialize_one(index, relative_path)
+    else:
+        # P47-CORE-14 staged allocation, one visible budget: Task-declared
+        # files first, then model-selected regions (search-hit symbols and
+        # read_file bodies) through the shared projection, then the remaining
+        # deterministic support (imports, other observed paths), then
+        # selections that fell only on tests or documentation.
+        picks = _with_authoritative_hint_picks(
+            root,
+            tuple(pick for pick in region_picks if _safe_relative_path(pick.path)),
+            target_hints,
+            source_cache,
+        )
+        pick_paths = set(_ordered_unique_paths(pick.path for pick in picks))
+        declared = [path for path in selected if path in expected_set]
+        others = [path for path in selected if path not in expected_set]
+        stages: list[tuple[str, Any]] = [
+            ("paths", [path for path in declared if path not in pick_paths]),
+            ("picks", tuple(pick for pick in picks if not pick.support)),
+            ("paths", [path for path in others if path not in pick_paths]),
+            ("picks", tuple(pick for pick in picks if pick.support)),
+        ]
+        position = 0
+        for kind, items in stages:
+            if kind == "paths":
+                for relative_path in items:
+                    _materialize_one(position, relative_path)
+                    position += 1
+                continue
+            if not items:
+                continue
+            projected, report = project_source_regions(
+                root,
+                items,
+                workspace_identity=identity,
+                budget_bytes=max(0, maximum_total_source_bytes - total_bytes),
+                source_cache=source_cache,
+                expected_paths=expected_set,
+                maximum_files=max(0, maximum_files - position),
+                existing_paths={item.relative_path for item in records},
+                target_hints=target_hints,
+            )
+            for record in projected:
+                records.append(record)
+                total_bytes += record.included_source_bytes
+                position += 1
+                if record.status == SOURCE_STATUS_OMITTED and record.expected:
+                    unavailable.append(
+                        f"{record.relative_path}:{record.omission_reason or 'source_omitted'}"
+                    )
+            region_report.extend(report)
+
     # A mention that resolves to no file is tolerated only beside source that
     # does ground the Task.  Its record stays ``missing``: no write authority.
     if not any(
@@ -1942,6 +2587,7 @@ def materialize_planner_source_context(
             if item.content is not None
         ),
         unavailable_reasons=tuple(dict.fromkeys(unavailable)),
+        region_report=tuple(region_report),
     )
 
 
@@ -1975,9 +2621,59 @@ def materialized_source_content(
     return record.content
 
 
+def _selected_region_lines(item: MaterializedSourceFile) -> list[str]:
+    """Name each selected region and its exact visible lines (P47-CORE-14)."""
+
+    if item.selection_strategy != SELECTION_SELECTED_REGIONS:
+        return []
+    regions = list(item.spans)
+    if not regions:
+        return []
+    return [
+        "visible_regions: "
+        + "; ".join(
+            f"{span.label or 'region'} lines {span.start_line}-{span.end_line}"
+            + (f" ({span.origin})" if span.origin else "")
+            for span in regions
+        ),
+        "Elision markers between regions are not source text.",
+    ]
+
+
+def _selected_regions_bound_note(materialization: PlannerSourceMaterialization) -> str:
+    if any(
+        item.selection_strategy == SELECTION_SELECTED_REGIONS
+        for item in materialization.files
+    ):
+        return " (selected regions share the total instead)"
+    return ""
+
+
+def _region_report_lines(materialization: PlannerSourceMaterialization) -> list[str]:
+    """Truthfully list selected regions that were cut, omitted or displaced."""
+
+    lines = []
+    for entry in materialization.region_report:
+        status = entry.get("status")
+        if status == "complete":
+            continue
+        span = entry.get("region_lines") or []
+        where = f" lines {span[0]}-{span[1]}" if len(span) == 2 else ""
+        label = entry.get("label") or "region"
+        lines.append(
+            f"- {entry.get('path')}: {label}{where}: {status}"
+            + (f" ({entry.get('reason')})" if entry.get("reason") else "")
+        )
+    if not lines:
+        return []
+    return ["selected_regions_not_fully_shown:", *lines[:16]]
+
+
 def _visible_span_lines(item: MaterializedSourceFile) -> list[str]:
     """Identify every visible range when more than one span is supplied."""
 
+    if item.selection_strategy == SELECTION_SELECTED_REGIONS:
+        return _selected_region_lines(item)
     if len(item.spans) < 2:
         return []
     return [
@@ -2017,7 +2713,9 @@ def render_planner_source_materialization(
         (
             "Bounds: "
             f"maximum files={materialization.maximum_files}, "
-            f"maximum bytes per file={materialization.maximum_bytes_per_file}, "
+            f"maximum bytes per file={materialization.maximum_bytes_per_file}"
+            + _selected_regions_bound_note(materialization)
+            + ", "
             f"maximum total source bytes={materialization.maximum_total_source_bytes}."
         ),
         "workspace_identity: current isolated task workspace",
@@ -2051,6 +2749,7 @@ def render_planner_source_materialization(
             lines.extend(["content:", item.content])
         else:
             lines.append("content: (not supplied)")
+    lines.extend(_region_report_lines(materialization))
     if materialization.unavailable_reasons:
         lines.append(
             "planning_source_materialization_unavailable: "
@@ -2087,7 +2786,11 @@ def _legacy_replace_source_available(
             continue
     return any(
         item.status == SOURCE_STATUS_EXISTING
-        and (item.expected or item.relative_path in observed)
+        and (
+            item.expected
+            or item.relative_path in observed
+            or item.selection_strategy == SELECTION_SELECTED_REGIONS
+        )
         and item.content is not None
         and int(item.included_source_bytes or 0) > 0
         for item in materialization.files
@@ -2173,7 +2876,9 @@ def _render_provider_planner_source_materialization(
         (
             "Bounds: "
             f"maximum files={materialization.maximum_files}, "
-            f"maximum bytes per file={materialization.maximum_bytes_per_file}, "
+            f"maximum bytes per file={materialization.maximum_bytes_per_file}"
+            + _selected_regions_bound_note(materialization)
+            + ", "
             f"maximum total source bytes={materialization.maximum_total_source_bytes}."
         ),
     ]
@@ -2210,11 +2915,13 @@ def _render_provider_planner_source_materialization(
         ]
         if handle is not None:
             record_lines.extend(handle.provider_disclosure_lines())
+        record_lines.extend(_selected_region_lines(item))
         lines.extend(record_lines)
         if item.content is not None:
             lines.extend(["content:", item.content])
         else:
             lines.append("content: (not supplied)")
+    lines.extend(_region_report_lines(materialization))
     if materialization.unavailable_reasons:
         lines.append(
             "planning_source_materialization_unavailable: "

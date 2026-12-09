@@ -14,6 +14,8 @@ from app.services.orchestration.planning.source_materialization import (
     HINT_TYPE_QUOTED_SNIPPET,
     SOURCE_STATUS_EXISTING,
     SOURCE_STATUS_NEW,
+    SOURCE_STATUS_OMITTED,
+    SELECTION_SELECTED_REGIONS,
     MaterializedSourceFile,
     PlannerSourceMaterialization,
     SourceTargetHint,
@@ -352,26 +354,37 @@ def _replacement_target_hints(
     )
 
 
+def _content_bytes(item: MaterializedSourceFile) -> int:
+    return len(item.content.encode("utf-8")) if item.content is not None else 0
+
+
 def _merge_materialization(
     materialization: PlannerSourceMaterialization,
     additions: tuple[MaterializedSourceFile, ...],
 ) -> PlannerSourceMaterialization:
     # The candidate Plan was produced before these records existed, so they
     # are authority for fenced verification but not Planning-visible evidence.
+    # P47-CORE-14: they are charged to the separate hidden verification bound,
+    # never to the model-visible source budget, and they replace a record that
+    # was only omitted for budget instead of duplicating its path.
     additions = tuple(replace(item, planning_visible=False) for item in additions)
-    return PlannerSourceMaterialization(
-        workspace_identity=materialization.workspace_identity,
-        files=(*materialization.files, *additions),
-        maximum_files=materialization.maximum_files,
-        maximum_bytes_per_file=materialization.maximum_bytes_per_file,
-        maximum_total_source_bytes=materialization.maximum_total_source_bytes,
-        materialized_source_bytes=materialization.materialized_source_bytes
-        + sum(
-            len(item.content.encode("utf-8"))
-            for item in additions
-            if item.content is not None
+    replaced = {item.relative_path for item in additions}
+    kept = tuple(
+        item
+        for item in materialization.files
+        if not (item.relative_path in replaced and item.status == SOURCE_STATUS_OMITTED)
+    )
+    return replace(
+        materialization,
+        files=(*kept, *additions),
+        materialized_source_bytes=sum(
+            _content_bytes(item) for item in kept if item.planning_visible
         ),
-        unavailable_reasons=materialization.unavailable_reasons,
+        hidden_verification_source_bytes=sum(
+            _content_bytes(item)
+            for item in (*kept, *additions)
+            if not item.planning_visible
+        ),
     )
 
 
@@ -424,6 +437,33 @@ def _preflight_existing_mutations(
                 detail=resolved.failure_code,
                 grounded_paths=grounded_paths,
                 preflighted_paths=preflighted,
+            )
+        # P47-CORE-14: an ``old`` absent from a Plan-named target whose
+        # complete source the author was not shown is the same Plan-target
+        # evidence failure as an unseen target, whether it was partly visible
+        # or not.  One route: the single repair with the target's source, then
+        # terminal.  Task-declared targets keep the Phase 32N-3 anchored
+        # operation-repair lane.
+        if (
+            record is not None
+            and not record.expected
+            and (record.truncated or not record.planning_visible)
+            and resolved.full_content is not None
+            and any(
+                old not in resolved.full_content for old in target.replace_old_texts
+            )
+        ):
+            return _failure(
+                materialization,
+                POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
+                path=target.path.value,
+                detail=(
+                    "replace_in_file old text is absent from the current source "
+                    "of a target whose complete source was not shown"
+                ),
+                grounded_paths=grounded_paths,
+                preflighted_paths=preflighted,
+                failure_class=FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE,
             )
     return PostPlanSourceGroundingResult(
         materialization=materialization,
@@ -497,7 +537,9 @@ def ground_post_plan_source_materialization(
             )
         if not requires_existing:
             continue
-        if record is None:
+        if record is None or record.status == SOURCE_STATUS_OMITTED:
+            # P47-CORE-14: a target omitted only for budget is as unseen as a
+            # target Discovery never found; both are grounded the same way.
             missing_targets.append((target, observation))
             continue
         if record.status != SOURCE_STATUS_EXISTING:
@@ -510,14 +552,20 @@ def ground_post_plan_source_materialization(
                 detail="existing mutation target has a non-authoritative materialization record",
             )
 
+    new_paths = sum(
+        1
+        for target, _ in missing_targets
+        if target.path.value not in source_materialization.file_map()
+    )
     if (
-        len(source_materialization.files) + len(missing_targets)
+        len(source_materialization.files) + new_paths
         > source_materialization.maximum_files
     ):
         return _failure(
             source_materialization,
             POST_PLAN_GROUNDING_CAPACITY_EXCEEDED,
             detail="grounding would exceed the existing total source-record bound",
+            failure_class=FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE,
         )
 
     additions: list[MaterializedSourceFile] = []
@@ -531,7 +579,9 @@ def ground_post_plan_source_materialization(
             workspace_identity=runtime_identity,
             maximum_files=source_materialization.maximum_files,
             maximum_bytes_per_file=source_materialization.maximum_bytes_per_file,
-            maximum_total_source_bytes=source_materialization.maximum_total_source_bytes,
+            maximum_total_source_bytes=(
+                source_materialization.maximum_hidden_verification_source_bytes
+            ),
             source_cache={},
             additional_target_hints=tuple(
                 hint
@@ -572,7 +622,14 @@ def ground_post_plan_source_materialization(
     # could exceed its own declared cap unnoticed.  Both declared caps are now
     # verified against the evidence actually carried.
     for item in merged.files:
-        if item.included_source_bytes > merged.maximum_bytes_per_file:
+        # Selected regions (P47-CORE-14) share the total instead of the
+        # per-file bound; every other record keeps its declared per-file cap.
+        per_record_bound = (
+            merged.maximum_total_source_bytes
+            if item.selection_strategy == SELECTION_SELECTED_REGIONS
+            else merged.maximum_bytes_per_file
+        )
+        if item.included_source_bytes > per_record_bound:
             return _failure(
                 source_materialization,
                 POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
@@ -584,6 +641,16 @@ def ground_post_plan_source_materialization(
             source_materialization,
             POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
             detail="grounding would exceed the existing total source-byte bound",
+        )
+    if (
+        merged.hidden_verification_source_bytes
+        > merged.maximum_hidden_verification_source_bytes
+    ):
+        return _failure(
+            source_materialization,
+            POST_PLAN_GROUNDING_CAPACITY_EXCEEDED,
+            detail="grounding would exceed the hidden verification source bound",
+            failure_class=FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE,
         )
     return _preflight_existing_mutations(
         plan,

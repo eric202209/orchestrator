@@ -204,16 +204,12 @@ def test_g1_t5_reentry13_shape_never_reports_router_as_provider_visible(
     assert "permissions.router,\n" not in prompt
     assert prompt.count(SOURCE_HEADER) == 1 and f"### {PERM}" in prompt
 
-    # The builder still materialized router.py internally; it is labelled.
+    # P47-CORE-14: the builder no longer materializes router.py on its own;
+    # it uses the attempt's canonical materialization, labelled as such.
     builder = metadata["planner_source_materialization"]
-    assert builder["role"] == "repair_builder_materialization"
-    router = _builder_file(metadata, ROUTER)
-    assert router["status"] == "existing_file_with_materialized_source"
-    assert router["start_line"] == 1 and router["provider_visible"] is False
-    assert router["provider_suppression_reason"] == (
-        "entering_source_block_already_supplied"
-    )
-    assert builder["provider_visible_file_count"] == 0
+    assert builder["role"] == "planning_attempt_materialization"
+    assert ROUTER not in {item["relative_path"] for item in builder["files"]}
+    assert _builder_file(metadata, PERM)["provider_visible"] is True
 
     evidence = metadata["repair_source_evidence"]
     assert evidence["provider_visible_source_paths"] == [PERM]
@@ -221,11 +217,7 @@ def test_g1_t5_reentry13_shape_never_reports_router_as_provider_visible(
         record["origin"] == "entering_planning_materialization"
         for record in evidence["provider_visible_source"]
     )
-    assert [
-        (record["relative_path"], record["provider_visible"])
-        for record in evidence["builder_materialization"]
-        if record["relative_path"] == ROUTER
-    ] == [(ROUTER, False)]
+    assert evidence["builder_materialization"] == []
 
     # G1-T3: the entering canonical record is provider-visible, and the
     # metadata reconstructs the exact rendered source section.
@@ -359,13 +351,19 @@ def test_g2_t1_t3_gr13_repair_keeps_initial_affordance_without_router_evidence(
     assert f"### {ROUTER}" not in prompt
 
 
-def test_g2_t5_without_observation_both_prompts_stay_unavailable(tmp_path, monkeypatch):
+def test_g2_t5_selected_region_keeps_affordance_without_observation(
+    tmp_path, monkeypatch
+):
+    # P47-CORE-14: a selected-region record is source the model selected, so
+    # the exact-replace affordance follows the record itself, not whether the
+    # observation object was also forwarded.  Validation still verifies every
+    # ``old`` against the version-fenced complete file (GR5).
     root = _workspace(tmp_path)
     prompt, metadata, _, entering = _gr13_repair(root, monkeypatch, observe=False)
     initial = entering.to_prompt_block(provider_safe=True)
 
     for text in (initial, prompt):
-        assert UNAVAILABLE in text and LEGACY_OFFERED not in text
+        assert LEGACY_OFFERED in text and UNAVAILABLE not in text
     assert OBSERVATION_HEADER not in prompt
     assert (
         metadata["repair_source_evidence"]["provider_visible_advisory_observation"]

@@ -141,6 +141,8 @@ def test_valid_search_hit_reaches_bounded_target_materialization(tmp_path: Path)
     record = materialization.file_map()["src/module.py"]
     assert record.target_hint == "target_symbol"
     assert record.target_included is True
-    assert record.selection_strategy == "target_centered_symbol_match"
+    # P47-CORE-14: the hit's region reaches Planning through the shared
+    # projection, still carrying the target identity.
+    assert record.selection_strategy == "selected_regions"
     assert record.start_line is not None and record.start_line > 1
     assert "target_symbol" in (record.content or "")

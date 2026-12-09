@@ -137,9 +137,11 @@ def test_observation_is_injected_into_existing_final_planning_prompt(tmp_path):
     prompt = assemble_planning_prompt(ctx, {"file_count": 1, "source_file_count": 1})
 
     assert "## READ-ONLY OBSERVATION" in prompt
-    assert "maintenance.py:1: def scheduled_task_execution()" in prompt
+    # P47-CORE-14: the hit location stays in the observation; its source is
+    # shown once, under the materialization.
+    assert "maintenance.py:1 (shown under CURRENT SOURCE MATERIALIZATION)" in prompt
     assert "CURRENT SOURCE MATERIALIZATION" in prompt
-    assert "def scheduled_task_execution" in prompt
+    assert prompt.count("def scheduled_task_execution") == 1
 
 
 @pytest.mark.parametrize(
