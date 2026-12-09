@@ -39,8 +39,10 @@ from .workspace_checks import (
     NESTED_PROJECT_STRUCTURAL_DIRS,
     SOURCE_EXTENSIONS,
     assess_plan_workspace_compatibility as _assess_plan_workspace_compatibility,
+    candidate_introduced_lines,
     core_expected_files as _core_expected_files,
     detect_placeholder_content as _detect_placeholder_content,
+    detect_placeholder_text,
     find_nested_expected_file_matches as _find_nested_expected_file_matches,
     iter_candidate_files as _iter_candidate_files,
     split_content_issue_severity as _split_content_issue_severity,
@@ -114,6 +116,8 @@ from app.services.orchestration.planning.workspace_identity import (
 )
 from app.services.workspace.workspace_paths import is_hydration_excluded_path
 from .rules.contract_placeholders import (
+    PLAN_STRUCTURAL_PLACEHOLDER_MARKER_PATTERN,
+    PLAN_TODO_FIXME_MARKER_PATTERN,
     _command_write_targets,
     _plan_contains_placeholder_intent,
     _plan_fake_verification_artifact_steps,
@@ -1849,6 +1853,85 @@ class ValidatorService:
             return None, False
 
     @classmethod
+    def _candidate_placeholder_issues(
+        cls,
+        candidate_files: List[Path],
+        project_dir: Path,
+        change_set: Optional[Dict[str, Any]],
+        details: Dict[str, Any],
+    ) -> tuple[List[str], List[str]]:
+        """Completeness findings of Step and Completion Validation.
+
+        Both stages compare against the same baseline, the pre-run snapshot of
+        the TaskExecution. A marker may only become a repair objective when that
+        comparison proves the candidate wrote it. Without a baseline the finding
+        still fails the gate, but it is rejected as unattributable.
+        """
+
+        repairable: List[str] = []
+        rejected: List[str] = []
+        reasons: List[str] = []
+        unattributable: set[str] = set()
+        for candidate in candidate_files:
+            baseline_text, delta_available = cls._placeholder_delta_baseline(
+                candidate, project_dir, change_set
+            )
+            file_reasons = cls._detect_placeholder_content(
+                candidate, baseline_text=baseline_text
+            )
+            reasons.extend(file_reasons)
+            file_repairable, file_rejected = cls._split_content_issue_severity(
+                file_reasons
+            )
+            rejected.extend(file_rejected)
+            if delta_available:
+                repairable.extend(file_repairable)
+            else:
+                rejected.extend(file_repairable)
+                unattributable.update(
+                    reason for reason in file_reasons if "still contains" in reason
+                )
+        if reasons:
+            details["placeholder_reasons"] = reasons[:20]
+        if unattributable:
+            details["unattributable_placeholder_reasons"] = sorted(unattributable)[:20]
+        return repairable, rejected
+
+    @classmethod
+    def _repair_write_has_placeholder(
+        cls, path_text: str, content: str, project_dir: Path, change_set: Dict[str, Any]
+    ) -> bool:
+        """Whether a Debug Repair ``write_file`` introduces a placeholder.
+
+        A full rewrite of an existing file repeats the baseline's own markers;
+        only what differs from the baseline is the repair's responsibility.
+        """
+
+        if not cls._write_file_content_has_placeholder_implementation(
+            path_text, content
+        ):
+            return False
+        try:
+            baseline_text, _ = cls._placeholder_delta_baseline(
+                project_dir / path_text, project_dir, change_set
+            )
+        except ValueError:
+            baseline_text = None
+        if not baseline_text:
+            return True
+        introduced = candidate_introduced_lines(baseline_text, content).values()
+        return bool(
+            any(
+                PLAN_STRUCTURAL_PLACEHOLDER_MARKER_PATTERN.search(line)
+                or PLAN_TODO_FIXME_MARKER_PATTERN.search(line)
+                for line in introduced
+            )
+            or detect_placeholder_text(
+                Path(path_text), content, baseline_text=baseline_text
+            )
+        )
+
+    @classmethod
     def _mutation_completion_evidence(
         cls,
         *,
@@ -3225,6 +3308,7 @@ class ValidatorService:
         reported_changed_files: Optional[List[str]] = None,
         relaxed_mode: bool = False,
         validation_severity: str = "standard",
+        change_set: Optional[Dict[str, Any]] = None,
     ) -> ValidationVerdict:
         warnings: List[str] = []
         repairable: List[str] = []
@@ -3294,16 +3378,14 @@ class ValidatorService:
                 details["materialized_files"] = materialized_files[:20]
                 if delete_targets:
                     details["delete_targets"] = sorted(delete_targets)[:20]
-        placeholder_reasons: List[str] = []
-        for candidate in candidate_files:
-            placeholder_reasons.extend(cls._detect_placeholder_content(candidate))
-        if placeholder_reasons and validation_profile == "implementation":
-            repairable_placeholder_reasons, rejected_placeholder_reasons = (
-                cls._split_content_issue_severity(placeholder_reasons)
+        if validation_profile == "implementation":
+            placeholder_repairable, placeholder_rejected = (
+                cls._candidate_placeholder_issues(
+                    candidate_files, project_dir, change_set, details
+                )
             )
-            repairable.extend(repairable_placeholder_reasons[:6])
-            rejected.extend(rejected_placeholder_reasons[:6])
-            details["placeholder_reasons"] = placeholder_reasons[:20]
+            repairable.extend(placeholder_repairable[:6])
+            rejected.extend(placeholder_rejected[:6])
 
         integrity_findings = scan_test_file_changes(materialized_files, project_dir)
         if integrity_findings:
@@ -3928,56 +4010,14 @@ class ValidatorService:
                         f"`{dominant_root}/` instead of the task workspace root"
                     )
 
-        placeholder_reasons: List[str] = []
-        unattributable_placeholder_reasons: List[str] = []
-        for candidate in candidate_files:
-            baseline_text, delta_available = cls._placeholder_delta_baseline(
-                candidate, project_dir, change_set
-            )
-            file_reasons = cls._detect_placeholder_content(
-                candidate, baseline_text=baseline_text
-            )
-            placeholder_reasons.extend(file_reasons)
-            if not delta_available:
-                # Only the TODO/placeholder marker rule is delta-scoped; the
-                # remaining rules are whole-file by construction and already
-                # fail closed as rejections.
-                unattributable_placeholder_reasons.extend(
-                    reason
-                    for reason in file_reasons
-                    if "todo or placeholder markers" in reason.lower()
+        if profile == "implementation":
+            placeholder_repairable, placeholder_rejected = (
+                cls._candidate_placeholder_issues(
+                    candidate_files, project_dir, change_set, details
                 )
-        if placeholder_reasons and profile == "implementation":
-            repairable_placeholder_reasons, rejected_placeholder_reasons = (
-                cls._split_content_issue_severity(placeholder_reasons)
             )
-            # A placeholder marker may only become a candidate repair objective
-            # when the candidate delta proves the candidate wrote it. Without
-            # that evidence the reason still fails the gate, but it is rejected
-            # rather than offered to Candidate Repair as candidate-introduced.
-            unattributable = set(unattributable_placeholder_reasons)
-            repairable.extend(
-                [
-                    reason
-                    for reason in repairable_placeholder_reasons
-                    if reason not in unattributable
-                ][:10]
-            )
-            rejected.extend(
-                (
-                    rejected_placeholder_reasons
-                    + [
-                        reason
-                        for reason in repairable_placeholder_reasons
-                        if reason in unattributable
-                    ]
-                )[:10]
-            )
-            details["placeholder_reasons"] = placeholder_reasons[:20]
-            if unattributable:
-                details["unattributable_placeholder_reasons"] = sorted(unattributable)[
-                    :20
-                ]
+            repairable.extend(placeholder_repairable[:10])
+            rejected.extend(placeholder_rejected[:10])
 
         if (
             profile == "implementation"

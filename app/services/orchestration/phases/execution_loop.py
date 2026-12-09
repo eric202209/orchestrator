@@ -73,6 +73,7 @@ from app.services.orchestration.execution.execution_flow import (
     determine_step_timeout,
     repeated_tool_path_failure_decision,
 )
+from app.services.orchestration.execution.runtime import pre_run_baseline
 from app.services.orchestration.execution.step_assessment import (
     _is_terminal_verification_only_failure,
     _persist_terminal_execution_failure,
@@ -1545,6 +1546,7 @@ def execute_step_loop(
             sandbox_context=_sandbox_execution_context(
                 db, ctx, session, session_id, task_id
             ),
+            task_execution_id=ctx.task_execution_id,
         )
         step_output = assessment.step_output
         step_status = assessment.step_status
@@ -2412,7 +2414,11 @@ def execute_step_loop(
                 )
 
                 return post_recovery_step_validation(
-                    _patch_path, orchestration_state.project_dir
+                    _patch_path,
+                    orchestration_state.project_dir,
+                    pre_run_baseline(
+                        orchestration_state.project_dir, task_id, ctx.task_execution_id
+                    ),
                 )
 
             _step_recovery_evidence = build_step_recovery_evidence(
@@ -3750,7 +3756,13 @@ def execute_step_loop(
                     elif corrected_debug_data.get("fix_type") != "ops_fix":
                         correction_rejection_reason = "non_ops_fix_correction"
                     elif _debug_ops_have_placeholder_content(
-                        corrected_debug_data.get("ops")
+                        corrected_debug_data.get("ops"),
+                        project_dir=orchestration_state.project_dir,
+                        change_set=pre_run_baseline(
+                            orchestration_state.project_dir,
+                            task_id,
+                            ctx.task_execution_id,
+                        ),
                     ):
                         correction_rejection_reason = "placeholder_debug_ops_rejected"
                     elif corrected_stale_issues:
@@ -4130,7 +4142,11 @@ def execute_step_loop(
                     debug_files_changed if isinstance(debug_files_changed, list) else []
                 )
                 if fix_type == "ops_fix" and _debug_ops_have_placeholder_content(
-                    debug_data.get("ops")
+                    debug_data.get("ops"),
+                    project_dir=orchestration_state.project_dir,
+                    change_set=pre_run_baseline(
+                        orchestration_state.project_dir, task_id, ctx.task_execution_id
+                    ),
                 ):
                     reason = "placeholder_debug_ops_rejected"
                     logger.warning(

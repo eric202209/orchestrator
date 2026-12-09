@@ -10,7 +10,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.services.orchestration.recovery.execution_recovery_evidence import (
     ExecutionRecoveryEvidence,
@@ -466,6 +466,7 @@ def _noop() -> None:
 def post_recovery_step_validation(
     patch_path: str,
     project_dir: Path,
+    change_set: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """Run ValidatorService.validate_step_success scoped to the recovery-patched file.
 
@@ -486,6 +487,7 @@ def post_recovery_step_validation(
             reported_changed_files=[patch_path],
             relaxed_mode=True,
             validation_severity="standard",
+            change_set=change_set,
         )
     except Exception as exc:
         return False, f"validator_exception:{exc}"

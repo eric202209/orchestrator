@@ -114,7 +114,12 @@ def _is_read_only_inspection_command(command: str) -> bool:
     return "|" not in normalized
 
 
-def _debug_ops_have_placeholder_content(ops: Any) -> bool:
+def _debug_ops_have_placeholder_content(
+    ops: Any,
+    *,
+    project_dir: Path | None = None,
+    change_set: dict[str, Any] | None = None,
+) -> bool:
     if not isinstance(ops, list):
         return False
     for operation in ops:
@@ -125,11 +130,18 @@ def _debug_ops_have_placeholder_content(ops: Any) -> bool:
             continue
         path = str(operation.get("path") or "").strip()
         content = operation.get("content")
-        has_placeholder_content = isinstance(
-            content, str
-        ) and ValidatorService._write_file_content_has_placeholder_implementation(
-            path, content
-        )
+        if not isinstance(content, str):
+            continue
+        if op_name == "write_file" and project_dir is not None and change_set:
+            has_placeholder_content = ValidatorService._repair_write_has_placeholder(
+                path, content, Path(project_dir), change_set
+            )
+        else:
+            has_placeholder_content = (
+                ValidatorService._write_file_content_has_placeholder_implementation(
+                    path, content
+                )
+            )
         if has_placeholder_content:
             return True
     return False

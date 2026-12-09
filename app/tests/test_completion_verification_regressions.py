@@ -1064,7 +1064,8 @@ def test_placeholder_detection_flags_candidate_added_marker(tmp_path):
     )
 
     assert verdict.details.get("placeholder_reasons") == [
-        "context_service.py still contains TODO or placeholder markers"
+        "context_service.py still contains TODO or placeholder markers "
+        "(introduced by this Task in `helper`)"
     ]
 
 
@@ -1096,7 +1097,8 @@ def test_placeholder_detection_flags_candidate_modified_marker(tmp_path):
     )
 
     assert verdict.details.get("placeholder_reasons") == [
-        "context_service.py still contains TODO or placeholder markers"
+        "context_service.py still contains TODO or placeholder markers "
+        "(introduced by this Task in `export`)"
     ]
 
 

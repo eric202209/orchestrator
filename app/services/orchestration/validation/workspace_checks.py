@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import re
 import shlex
+from collections import Counter
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -72,21 +73,95 @@ def _path_allows_todo_fixme_literals(path: Path) -> bool:
     return "todo" in lowered_name or "fixme" in lowered_name
 
 
-def _python_has_stub_pass(content: str) -> bool:
-    try:
-        tree = ast.parse(content)
-    except SyntaxError:
-        return True
+class _PythonStructure:
+    """Scopes and stub declarations of one parsed Python source.
 
-    for node in ast.walk(tree):
-        body = getattr(node, "body", None)
-        if not isinstance(body, list) or len(body) != 1:
-            continue
-        if isinstance(body[0], ast.Pass) and isinstance(
-            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    Scope names give a placeholder an identity that does not depend on its line
+    number or on how often the same marker text occurs in the file.
+    """
+
+    def __init__(self, tree: ast.Module) -> None:
+        self.scopes: set[str] = set()
+        self._scope_by_line: Dict[int, str] = {}
+        self.pass_stubs: Counter[str] = Counter()
+        self.raise_stubs: Counter[str] = Counter()
+        # Lines whose NotImplemented text is a complete language construct.
+        self.protocol_lines: set[int] = set()
+        pending: List[tuple[ast.AST, str, ast.AST]] = [(tree, "", tree)]
+        while pending:
+            node, scope, owner = pending.pop()
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                scope = f"{scope}.{node.name}" if scope else node.name
+                owner = node
+                self.scopes.add(scope)
+                # A parent is visited first, so the innermost scope remains.
+                for line in range(node.lineno, node.end_lineno + 1):
+                    self._scope_by_line[line] = scope
+            if node is owner:
+                self._record_stub(node, scope)
+            self._record_protocol_use(node, owner)
+            pending.extend(
+                (child, scope, owner) for child in ast.iter_child_nodes(node)
+            )
+
+    @classmethod
+    def parse(cls, content: str) -> Optional["_PythonStructure"]:
+        try:
+            return cls(ast.parse(content))
+        except (SyntaxError, ValueError):
+            return None
+
+    def scope_at(self, line: int) -> str:
+        return self._scope_by_line.get(line, "")
+
+    def _record_protocol_use(self, node: ast.AST, owner: ast.AST) -> None:
+        if _is_abstract(owner) and _raises_not_implemented(node):
+            self.protocol_lines.update(range(node.lineno, node.end_lineno + 1))
+        if (
+            isinstance(node, ast.Return)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "NotImplemented"
+            and re.fullmatch(r"__\w+__", getattr(owner, "name", ""))
         ):
-            return True
-    return False
+            self.protocol_lines.add(node.lineno)
+
+    def _record_stub(self, node: Any, scope: str) -> None:
+        if _is_abstract(node) or _is_exception_declaration(node):
+            return
+        body = node.body
+        if len(body) == 1 and isinstance(body[0], ast.Pass):
+            self.pass_stubs[scope] += 1
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if ast.get_docstring(node) is not None:
+                body = body[1:]
+            if len(body) == 1 and _raises_not_implemented(body[0]):
+                self.raise_stubs[scope] += 1
+
+
+def _last_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _is_abstract(node: ast.AST) -> bool:
+    return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+        _last_name(decorator) == "abstractmethod" for decorator in node.decorator_list
+    )
+
+
+def _is_exception_declaration(node: ast.AST) -> bool:
+    return isinstance(node, ast.ClassDef) and any(
+        _last_name(base).endswith(("Error", "Exception", "Warning"))
+        for base in node.bases
+    )
+
+
+def _raises_not_implemented(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Raise) or node.exc is None:
+        return False
+    raised = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+    return _last_name(raised) == "NotImplementedError"
 
 
 def uses_brittle_python_inline_command(command: str) -> bool:
@@ -184,25 +259,66 @@ def find_nested_expected_file_matches(
     return nested_matches
 
 
-def _added_or_changed_text(baseline_text: str, current_text: str) -> str:
-    """Lines present in ``current_text`` that ``baseline_text`` does not already contain.
+def _source_lines(text: str) -> List[str]:
+    # Same line numbering as ``ast``; ``str.splitlines`` also splits on form feeds.
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
-    Used to scope placeholder/TODO detection to candidate-owned content: lines
-    the candidate's diff added or rewrote, excluding lines that are byte-identical
-    to the pre-existing baseline (context or untouched lines).
+
+def _moved_to_other_implementation(
+    old: str, new: str, baseline: _PythonStructure, current: _PythonStructure
+) -> bool:
+    """Whether an equal line now belongs to a different implementation."""
+
+    if old == new or (old and old not in current.scopes):
+        return False  # Same scope, or the scope was renamed around the line.
+    # A comment at the edge of a block can change between the block and its
+    # parent when a neighbouring statement changes; that is not a move.
+    nested = f"{new}.".startswith(f"{old}." if old else "") or f"{old}.".startswith(
+        f"{new}." if new else ""
+    )
+    return not nested or bool(new and new not in baseline.scopes)
+
+
+def candidate_introduced_lines(
+    baseline_text: str,
+    current_text: str,
+    *,
+    baseline: Optional[_PythonStructure] = None,
+    current: Optional[_PythonStructure] = None,
+) -> Dict[int, str]:
+    """Lines of ``current_text`` the candidate added or rewrote, by line number.
+
+    An unchanged line belongs to the baseline. With both Python structures, an
+    equal line that moved into another scope while its old scope still exists is
+    also introduced: the old placeholder was removed and a different
+    implementation now carries the same text.
     """
 
+    current_lines = _source_lines(current_text)
     matcher = SequenceMatcher(
-        a=baseline_text.splitlines(),
-        b=current_text.splitlines(),
-        autojunk=False,
+        a=_source_lines(baseline_text), b=current_lines, autojunk=False
     )
-    current_lines = current_text.splitlines()
-    changed: List[str] = []
-    for tag, _, _, j1, j2 in matcher.get_opcodes():
-        if tag in ("replace", "insert"):
-            changed.extend(current_lines[j1:j2])
-    return "\n".join(changed)
+    introduced: Dict[int, str] = {}
+    for tag, i1, _, j1, j2 in matcher.get_opcodes():
+        for index in range(j1, j2):
+            if tag == "equal":
+                if baseline is None or current is None:
+                    continue
+                if not _moved_to_other_implementation(
+                    baseline.scope_at(i1 + index - j1 + 1),
+                    current.scope_at(index + 1),
+                    baseline,
+                    current,
+                ):
+                    continue
+            introduced[index + 1] = current_lines[index]
+    return introduced
+
+
+def _has_broken_main_check(content: str) -> bool:
+    return "__main__" in content and not re.search(
+        r"if\s+__name__\s*==\s*(['\"])__main__\1\s*:", content
+    )
 
 
 def detect_placeholder_content(
@@ -210,56 +326,125 @@ def detect_placeholder_content(
     *,
     baseline_text: Optional[str] = None,
 ) -> List[str]:
-    """Scan ``path`` for placeholder/TODO/stub markers.
-
-    ``baseline_text`` is the pre-candidate content of the same file, when
-    known (e.g. from a change-set snapshot). When supplied, the TODO/FIXME/
-    placeholder substring rule is scoped to lines the candidate added or
-    changed, so pre-existing baseline debt the candidate never touched does
-    not block validation. All other checks remain whole-file, matching prior
-    behavior.
-    """
+    """Scan the file at ``path``; see :func:`detect_placeholder_text`."""
 
     try:
         content = path.read_text(encoding="utf-8")
     except Exception:
         return []
+    return detect_placeholder_text(path, content, baseline_text=baseline_text)
+
+
+def detect_placeholder_text(
+    path: Path,
+    content: str,
+    *,
+    baseline_text: Optional[str] = None,
+) -> List[str]:
+    """Report incomplete implementation in ``content``.
+
+    ``baseline_text`` is the pre-candidate content of the same file (``""`` for
+    a file the candidate created). When supplied, only incompleteness the
+    candidate introduced is reported. ``None`` means the baseline is unknown:
+    the whole file is scanned, because absence of evidence does not prove that a
+    marker already existed.
+
+    A stub declaration is identified by its scope, so a new stub is found even
+    when an identical stub was removed elsewhere, and so is an implementation
+    the candidate reduced to a stub. Syntax errors always cover the whole file.
+    """
+
+    is_python = path.suffix == ".py"
+    current = _PythonStructure.parse(content) if is_python else None
+    baseline = (
+        _PythonStructure.parse(baseline_text)
+        if is_python and baseline_text is not None
+        else None
+    )
+    if baseline_text is None:
+        scanned = dict(enumerate(_source_lines(content), start=1))
+    elif re.search(
+        r"todo|fixme|placeholder|notimplemented|__main__|^\s*pass\s*$",
+        content,
+        flags=re.IGNORECASE | re.MULTILINE,
+    ):
+        scanned = candidate_introduced_lines(
+            baseline_text, content, baseline=baseline, current=current
+        )
+    else:
+        scanned = {}
+
+    def report(finding: str, scopes: Iterable[str]) -> str:
+        reason = f"{path.name} {finding}"
+        if baseline_text is None:
+            return reason
+        names = sorted({scope for scope in scopes if scope})[:3]
+        where = f" in {', '.join(f'`{name}`' for name in names)}" if names else ""
+        return f"{reason} (introduced by this Task{where})"
+
+    def scopes_of(lines: Iterable[int]) -> List[str]:
+        return [current.scope_at(line) for line in lines] if current else []
+
+    def introduced_stubs(kind: str) -> List[str]:
+        if current is None:
+            return []
+        stubs = getattr(current, kind)
+        if baseline is not None:
+            return list(stubs - getattr(baseline, kind))
+        # No baseline structure: unknown, or a baseline that did not parse.
+        touched = {current.scope_at(line) for line in scanned}
+        return [scope for scope in stubs if scope in touched]
 
     reasons: List[str] = []
-    lowered = content.lower()
-    fixture_placeholder_content = _path_allows_fixture_placeholder_content(path)
-    todo_fixme_literals = _path_allows_todo_fixme_literals(path)
-    if re.search(r"^\s*pass\s*$", content, flags=re.MULTILINE) and (
-        path.suffix != ".py" or _python_has_stub_pass(content)
-    ):
-        reasons.append(f"{path.name} still contains `pass` placeholders")
-    todo_scan_text = content
-    if baseline_text is not None:
-        todo_scan_text = _added_or_changed_text(baseline_text, content)
-    todo_scan_lowered = todo_scan_text.lower()
-    if (
-        (
-            "todo" in todo_scan_lowered
-            and not fixture_placeholder_content
-            and not todo_fixme_literals
+
+    has_pass_line = re.search(r"^\s*pass\s*$", content, flags=re.MULTILINE)
+    pass_stubs = introduced_stubs("pass_stubs")
+    if current is not None:
+        has_pass = bool(has_pass_line and pass_stubs)
+    elif is_python:
+        has_pass = bool(has_pass_line)
+    else:
+        has_pass = any(line.strip() == "pass" for line in scanned.values())
+    if has_pass:
+        reasons.append(report("still contains `pass` placeholders", pass_stubs))
+
+    markers: tuple[str, ...] = ("todo", "fixme", "placeholder")
+    if _path_allows_fixture_placeholder_content(path):
+        markers = ()
+    elif _path_allows_todo_fixme_literals(path):
+        markers = ("placeholder",)
+    marked = [
+        number
+        for number, line in scanned.items()
+        if any(marker in line.lower() for marker in markers)
+    ]
+    if marked:
+        reasons.append(
+            report("still contains TODO or placeholder markers", scopes_of(marked))
         )
-        or (
-            "fixme" in todo_scan_lowered
-            and not fixture_placeholder_content
-            and not todo_fixme_literals
+
+    unimplemented = [
+        number
+        for number, line in scanned.items()
+        if "notimplemented" in line.lower()
+        and not (current and number in current.protocol_lines)
+    ]
+    raise_stubs = introduced_stubs("raise_stubs")
+    if unimplemented or raise_stubs:
+        reasons.append(
+            report(
+                "still contains not-implemented markers",
+                [*scopes_of(unimplemented), *raise_stubs],
+            )
         )
-        or ("placeholder" in todo_scan_lowered and not fixture_placeholder_content)
+
+    if _has_broken_main_check(content) and not (
+        baseline_text is not None
+        and _has_broken_main_check(baseline_text)
+        and not any("__main__" in line for line in scanned.values())
     ):
-        reasons.append(f"{path.name} still contains TODO or placeholder markers")
-    if "notimplemented" in lowered or "raise notimplementederror" in lowered:
-        reasons.append(f"{path.name} still contains not-implemented markers")
-    has_main_guard = re.search(
-        r"if\s+__name__\s*==\s*(['\"])__main__\1\s*:",
-        content,
-    )
-    if "__main__" in content and not has_main_guard:
         reasons.append(f"{path.name} has a broken Python __main__ entrypoint check")
-    if path.suffix == ".py":
+    if is_python:
         try:
             ast.parse(content)
         except SyntaxError as exc:

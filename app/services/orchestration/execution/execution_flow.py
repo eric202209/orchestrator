@@ -26,7 +26,7 @@ from app.services.orchestration.diagnostics.outcome_observability import (
 
 from .python_resolution import ProjectPythonResolutionError, resolve_project_python
 from .executor import ExecutorService
-from .runtime import build_workspace_discovery_step
+from .runtime import build_workspace_discovery_step, pre_run_baseline
 from ..types import ValidationVerdict
 from ..validation.workspace_guard import (
     TaskWorkspaceViolationError,
@@ -1160,6 +1160,7 @@ def assess_step_execution(
     relaxed_mode: bool = False,
     execution_topology: ExecutionTopology | None = None,
     sandbox_context: Any = None,
+    task_execution_id: Optional[int] = None,
 ) -> StepExecutionAssessment:
     step_output = str(step_result.get("output", ""))
     raw_status = str(step_result.get("status") or "").strip().lower()
@@ -1294,6 +1295,7 @@ def assess_step_execution(
             reported_changed_files=step_result.get("files_changed", []),
             validation_severity=validation_severity,
             relaxed_mode=relaxed_mode,
+            change_set=pre_run_baseline(project_dir, task_id, task_execution_id),
         )
         if not validation_verdict.accepted:
             step_status = "failed"

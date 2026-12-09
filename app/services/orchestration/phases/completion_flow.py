@@ -1237,6 +1237,7 @@ def _attempt_completion_repair(
             validation_severity=ctx.validation_severity,
             relaxed_mode=orchestration_state.relaxed_mode,
             execution_topology=execution_topology,
+            task_execution_id=ctx.task_execution_id,
         )
     if assessment.validation_verdict:
         record_validation_verdict(

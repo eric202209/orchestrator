@@ -21,6 +21,7 @@ from app.services.workspace.control_state_paths import (
     project_control_state_location,
 )
 from app.services.workspace.permissions import ensure_shared_permissions
+from app.services.workspace.workspace_paths import AUTO_SNAPSHOT_ROOT
 from app.services.tasks.service import TaskService
 from app.services.workspace.task_sandbox_allocator import (
     TaskSandbox,
@@ -179,6 +180,22 @@ def workspace_snapshot_key(
     if task_execution_id is not None:
         return f"task-{task_id}-execution-{task_execution_id}-pre-run"
     return f"task-{task_id}-pre-run"
+
+
+def pre_run_baseline(
+    project_dir: Path, task_id: int, task_execution_id: Optional[int]
+) -> Optional[Dict[str, Any]]:
+    """Baseline evidence of a running TaskExecution, in change-set form.
+
+    Names the snapshot :func:`snapshot_workspace_before_run` wrote, which is also
+    the baseline of the Task's change set. The snapshot may be absent; readers
+    then treat the baseline as unavailable.
+    """
+
+    if task_execution_id is None:
+        return None
+    key = workspace_snapshot_key(task_id, task_execution_id)
+    return {"snapshot_path": str(Path(project_dir) / AUTO_SNAPSHOT_ROOT / key)}
 
 
 def snapshot_workspace_before_run(
