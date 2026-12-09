@@ -1013,7 +1013,7 @@ def build_discovery_prompt(
         "existing regular file. Return no plan, shell "
         "command, mutation, old/new, target ID, selector, offsets, or tests.\n"
         "Path fields must be relative to the admitted workspace root; never "
-        "copy an absolute, home-directory, runtime, or absolute project-root path from "
+        "copy an absolute, home-directory, runtime, or project-root path from "
         "context into the action.\n"
         "Choose at most one action; it executes once, then Planning resumes.\n"
         f"TASK:\n{task}\nCURRENT PLANNING CONTEXT:\n{context}"
