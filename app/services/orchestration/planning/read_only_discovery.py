@@ -1007,13 +1007,13 @@ def build_discovery_prompt(
         '{"action":"read_file","path":"..."}, or {"action":"stop"}.\n'
         "For search_text, query is a bounded ripgrep-compatible text/regex "
         "pattern; spaces are literal, and use `|` for alternatives when useful.\n"
-        "Use relative paths in the admitted workspace; search_text paths may "
+        'Use relative paths in the admitted workspace; paths:["."] searches the workspace read-only. search_text paths may '
         f"name existing files or directories (at most {MAX_DISCOVERY_PATHS}), "
         "while read_file requires one "
         "existing regular file. Return no plan, shell "
         "command, mutation, old/new, target ID, selector, offsets, or tests.\n"
         "Path fields must be relative to the admitted workspace root; never "
-        "copy an absolute, home-directory, runtime, or project-root path from "
+        "copy an absolute, home-directory, runtime, or absolute project-root path from "
         "context into the action.\n"
         "Choose at most one action; it executes once, then Planning resumes.\n"
         f"TASK:\n{task}\nCURRENT PLANNING CONTEXT:\n{context}"
@@ -1795,6 +1795,9 @@ def _validate_declared_path(value: Any) -> str:
 def _validate_search_scope(value: Any) -> str:
     if not isinstance(value, str) or len(value) > MAX_DISCOVERY_PATH_CHARS:
         raise DiscoveryContractError("discovery_path_bound_exceeded")
+    # A search scope is read-only orientation, never a declared mutation path.
+    if value == ".":
+        return value
     normalized = value.rstrip("/")
     if not normalized:
         raise DiscoveryContractError("discovery_path_unsafe")
@@ -1848,7 +1851,7 @@ def _observe_requested(
 
 def _execute_search(root: Path, request: DiscoveryRequest) -> DiscoveryObservation:
     assert request.query is not None
-    _observe_requested(root, request.paths)
+    _observe_requested(root, tuple(path for path in request.paths if path != "."))
     executable = shutil.which("rg")
     if executable is None:
         raise DiscoveryContractError("discovery_search_execution_failed")
@@ -1899,6 +1902,9 @@ def _execute_search(root: Path, request: DiscoveryRequest) -> DiscoveryObservati
                 raise DiscoveryContractError("discovery_search_output_invalid")
             continue
         relative_path, raw_line_number, snippet = match.groups()
+        # rg prefixes root-scope hits with ./; only its output is normalized.
+        if "." in request.paths and relative_path.startswith("./"):
+            relative_path = relative_path[2:]
         normalized_path = _validate_declared_path(relative_path)
         _observe_entry(root, normalized_path, require_file=True)
         try:

@@ -464,9 +464,15 @@ def test_search_rejects_absolute_and_traversal_scopes(path):
         )
 
 
-def test_search_rejects_project_root_scope():
+def test_search_admits_project_root_scope_without_file_authority(tmp_path):
+    (tmp_path / "source.py").write_text("needle = 1\n")
+    request = parse_discovery_request(
+        '{"action":"search_text","query":"needle","paths":["."]}'
+    )
+    observation = execute_discovery_request(tmp_path, request)
+    assert [hit.path for hit in observation.hits] == ["source.py"]
     with pytest.raises(DiscoveryContractError, match="unsafe"):
-        parse_discovery_request('{"action":"search_text","query":"x","paths":["."]}')
+        parse_discovery_request('{"action":"read_file","path":"."}')
 
 
 def test_search_rejects_symlink_scopes_inside_and_outside_project(tmp_path):
@@ -602,3 +608,38 @@ def test_read_file_remains_exact_existing_regular_file_only(tmp_path):
     directory_request = parse_discovery_request('{"action":"read_file","path":"src"}')
     with pytest.raises(DiscoveryContractError, match="regular_file"):
         execute_discovery_request(tmp_path, directory_request)
+
+
+@pytest.mark.parametrize(
+    "scope", ["./", "./..", ".//", "../../", "/", "$(pwd)", "`pwd`"]
+)
+def test_root_search_does_not_admit_other_scope_tokens(scope, tmp_path):
+    with pytest.raises(DiscoveryContractError):
+        request = parse_discovery_request(
+            json.dumps({"action": "search_text", "query": "x", "paths": [scope]})
+        )
+        execute_discovery_request(tmp_path, request)
+
+
+def test_root_search_preserves_exclusions_and_does_not_follow_links(tmp_path):
+    from app.services.orchestration.validation.path_authority import (
+        declare,
+        PathAuthorityError,
+    )
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "source.py").write_text("needle = 1\n")
+    (root / "node_modules").mkdir()
+    (root / "node_modules" / "hidden.py").write_text("needle = 2\n")
+    outside = tmp_path / "outside.py"
+    outside.write_text("needle = 3\n")
+    (root / "link.py").symlink_to(outside)
+    request = parse_discovery_request(
+        '{"action":"search_text","query":"needle","paths":["."]}'
+    )
+    observation = execute_discovery_request(root, request)
+    assert [hit.path for hit in observation.hits] == ["source.py"]
+    assert outside.read_text() == "needle = 3\n"
+    with pytest.raises(PathAuthorityError):
+        declare(".")
