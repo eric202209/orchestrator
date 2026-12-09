@@ -3655,9 +3655,16 @@ def execute_orchestration_task(
                         task_execution_id=task_execution_id,
                         expected_session_instance_id=_claimed_session_instance_id,
                     )
-                raise RuntimeError(
+                planning_failure = RuntimeError(
                     str(planning_phase_result.get("reason") or "planning_failed")
                 )
+                if getattr(run_ctx, "planning_repair_response_completed", False):
+                    planning_failure.runtime_diagnostics = {
+                        "planning_repair_response_completed": True,
+                        "retry_fence": "completed_semantic_repair_response",
+                        "failure_phase": "planning",
+                    }
+                raise planning_failure
 
         _save_orchestration_checkpoint(
             db, session_id, task_id, prompt, orchestration_state

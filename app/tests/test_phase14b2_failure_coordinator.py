@@ -230,6 +230,35 @@ def test_retry_eligible_path_raises_retry_signal(db_session):
         )
 
 
+def test_completed_semantic_repair_response_fences_celery_retry(db_session):
+    """A completed but unusable Repair cannot renew the Planning invocation."""
+    ctx, session, task, execution = _seed_ctx(db_session)
+    error_handler = type("EH", (), {"should_retry": staticmethod(lambda e, c: True)})()
+    object.__setattr__(ctx, "error_handler", error_handler)
+    exc = RuntimeError("planning_repair_output_contract_violation")
+    exc.runtime_diagnostics = {
+        "planning_repair_response_completed": True,
+        "retry_fence": "completed_semantic_repair_response",
+        "failure_phase": "planning",
+    }
+
+    with pytest.raises(RuntimeError, match="planning_repair_output_contract_violation"):
+        FailureCoordinator().handle_failure(
+            self_task=_RetryCapableSelfTask(),
+            ctx=ctx,
+            exc=exc,
+            get_latest_session_task_link_fn=lambda *a, **k: None,
+            write_project_state_snapshot_fn=_NOOP,
+            save_orchestration_checkpoint_fn=_NOOP,
+            record_live_log_fn=_NOOP,
+        )
+
+    db_session.refresh(task)
+    db_session.refresh(execution)
+    assert task.status == TaskStatus.FAILED
+    assert execution.status == TaskStatus.FAILED
+
+
 def test_retry_eligible_path_stamps_a_fresh_dispatch_provenance(
     db_session, tmp_path: Path, monkeypatch
 ):

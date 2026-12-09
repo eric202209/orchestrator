@@ -33,12 +33,14 @@ from app.services.orchestration.planning.source_materialization import (
     SOURCE_STATUS_NEW,
     TARGET_HINT_ABSENT,
     TARGET_REGION_IDENTIFIER_LOCATOR,
+    MAX_STRUCTURAL_OUTLINE_BYTES,
     PlannerSourceMaterialization,
     SourceRegionPick,
     SourceTargetHint,
     _read_source_text,
     _source_line_table,
     acceptance_implementation_imports,
+    build_structural_selection_outline,
     extract_source_target_hints,
     python_symbol_definitions,
     _is_test_path as is_test_path,
@@ -73,6 +75,7 @@ MAX_SEARCH_RESULTS = 20
 MAX_OBSERVATION_BYTES = 8192
 MAX_FILE_BYTES = 4096
 MAX_FILE_LINES = 200
+MAX_STRUCTURAL_READ_BYTES = 256 * 1024
 MAX_SNIPPET_CHARS = 240
 MAX_ORIENTATION_BLOCK_BYTES = 4096
 DISCOVERY_PROVIDER_TIMEOUT_SECONDS = 120
@@ -153,6 +156,11 @@ class DiscoveryObservation:
     hits: tuple[SearchHit, ...] = ()
     content: str | None = None
     truncated: bool = False
+    # Factual, body-free structure derived from the same read-only file
+    # descriptor.  It is advisory metadata and never enters source budgets or
+    # grants mutation authority.
+    structural_outline: str | None = None
+    structural_outline_status: str | None = None
     reason: str | None = None
     query: str | None = None
     query_history: tuple[str, ...] = ()
@@ -576,18 +584,42 @@ def assess_discovery_recovery_admission(
         return DiscoveryAdmission(
             DISCOVERY_ADMISSION_REQUIRED, latest.reason or "discovery_observation_empty"
         )
-    if (
-        any(
-            item.action == "read_file" and bool(item.content)
-            for item in _observation_items(observation)
-        )
-        and records
-    ):
-        # A bounded explicit source read is already a legitimate source
-        # visibility route; truncation alone is not a recovery signal.
-        return DiscoveryAdmission(
-            DISCOVERY_ADMISSION_SKIPPED, "explicit_source_observation_visible"
-        )
+    read_observations = tuple(
+        item
+        for item in _observation_items(observation)
+        if item.action == "read_file" and bool(item.content)
+    )
+    if read_observations and records:
+        # A prefix-only read is factual evidence, but it is not sufficient
+        # source continuity for an implementation change.  Preserve the
+        # existing bounded action opportunity so the next action can search
+        # for the actual region.  A complete read keeps the CORE-14 fast path.
+        if any(item.truncated for item in read_observations):
+            has_search_region = any(
+                getattr(item, "selection_strategy", None) == SELECTION_SELECTED_REGIONS
+                and any(
+                    getattr(span, "origin", None) == REGION_ORIGIN_SEARCH_HIT
+                    for span in getattr(item, "spans", ()) or ()
+                )
+                for item in records
+            )
+            if (
+                not has_search_region
+                and len(_observation_items(observation)) < MAX_DISCOVERY_ACTIONS
+            ):
+                return DiscoveryAdmission(
+                    DISCOVERY_ADMISSION_REQUIRED,
+                    "truncated_source_observation_requires_region_recovery",
+                )
+            if not has_search_region:
+                return DiscoveryAdmission(
+                    DISCOVERY_ADMISSION_SKIPPED,
+                    "truncated_source_observation_after_action_bound",
+                )
+        else:
+            return DiscoveryAdmission(
+                DISCOVERY_ADMISSION_SKIPPED, "explicit_source_observation_visible"
+            )
 
     semantic_authorities = {
         HINT_AUTHORITY_TASK_DESCRIPTION,
@@ -716,6 +748,16 @@ def _recovery_prompt_context(
             "implementation region."
         )
         facts = []
+        for item in _observation_items(observation):
+            if item.action == "read_file" and item.structural_outline:
+                facts.extend(
+                    (
+                        "bounded_structural_outline (advisory facts; choose a "
+                        "narrower read/search region):",
+                        _bounded_text(item.structural_outline, 1200),
+                    )
+                )
+                break
     paths = tuple(
         path
         for path in observation.materialization_paths()
@@ -1086,6 +1128,45 @@ def execute_discovery_request(
     if request.action == "read_file":
         return _execute_read_file(root, request)
     raise DiscoveryContractError("discovery_action_unsupported")
+
+
+def _read_structural_outline(
+    descriptor: int, path: str, before: os.stat_result
+) -> tuple[str | None, str]:
+    """Read bounded Python structure from the already-admitted descriptor."""
+
+    if not path.endswith(".py"):
+        return None, "unsupported_language"
+    if before.st_size > MAX_STRUCTURAL_READ_BYTES:
+        return None, "source_exceeds_structural_read_bound"
+    chunks: list[bytes] = []
+    total = 0
+    while total <= MAX_STRUCTURAL_READ_BYTES:
+        part = os.pread(
+            descriptor,
+            min(64 * 1024, MAX_STRUCTURAL_READ_BYTES + 1 - total),
+            total,
+        )
+        if not part:
+            break
+        chunks.append(part)
+        total += len(part)
+        if total > MAX_STRUCTURAL_READ_BYTES:
+            return None, "source_exceeds_structural_read_bound"
+    after = os.fstat(descriptor)
+    if (before.st_dev, before.st_ino, before.st_size) != (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+    ):
+        raise DiscoveryContractError("discovery_source_changed_during_read")
+    outline, metadata = build_structural_selection_outline(
+        {path: b"".join(chunks)},
+        maximum_bytes=MAX_STRUCTURAL_OUTLINE_BYTES,
+    )
+    if not metadata["symbols_shown"] and metadata["symbols_omitted"] == 0:
+        return None, "structural_parse_unavailable"
+    return outline, "complete"
 
 
 def run_discovery_stage(
@@ -1623,6 +1704,17 @@ def _observation_item_lines(
                 if ranges
                 else "content: not shown (outside the visible source budget)"
             )
+        if item.structural_outline:
+            lines.append(
+                "bounded structural outline (facts only; source body is shown "
+                "only under CURRENT SOURCE MATERIALIZATION):"
+            )
+            lines.extend(item.structural_outline.splitlines())
+        elif item.structural_outline_status not in (None, "unsupported_language"):
+            lines.append(
+                "bounded structural outline unavailable: "
+                f"{item.structural_outline_status}"
+            )
     return lines
 
 
@@ -1846,6 +1938,8 @@ def _execute_read_file(root: Path, request: DiscoveryRequest) -> DiscoveryObserv
     except OSError as exc:
         raise DiscoveryContractError("discovery_file_open_failed") from exc
     truncated = False
+    structural_outline: str | None = None
+    structural_outline_status: str | None = None
     try:
         before = os.fstat(descriptor)
         chunks: list[bytes] = []
@@ -1866,6 +1960,9 @@ def _execute_read_file(root: Path, request: DiscoveryRequest) -> DiscoveryObserv
             before.st_size,
         ):
             raise DiscoveryContractError("discovery_source_changed_during_read")
+        structural_outline, structural_outline_status = _read_structural_outline(
+            descriptor, request.path, before
+        )
     except OSError as exc:
         raise DiscoveryContractError("discovery_file_read_failed") from exc
     finally:
@@ -1881,6 +1978,8 @@ def _execute_read_file(root: Path, request: DiscoveryRequest) -> DiscoveryObserv
         paths=(request.path,),
         content=content,
         truncated=truncated,
+        structural_outline=structural_outline,
+        structural_outline_status=structural_outline_status,
     )
 
 

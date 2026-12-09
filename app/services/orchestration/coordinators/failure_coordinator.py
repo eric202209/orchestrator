@@ -369,6 +369,9 @@ class FailureCoordinator:
         )
         max_retries = int(getattr(self_task, "max_retries", 0) or 0)
         runtime_diagnostics = getattr(exc, "runtime_diagnostics", None) or {}
+        completed_semantic_repair_response = (
+            runtime_diagnostics.get("planning_repair_response_completed") is True
+        )
         from app.services.session.execution_policy import (
             automatic_recovery_rerun_allowed as _automatic_recovery_rerun_allowed,
             classify_failure as _classify_failure_category,
@@ -458,6 +461,7 @@ class FailureCoordinator:
             and not is_project_mutation_lock_conflict
             and not is_discovery_terminal_failure
             and not is_containment_refusal
+            and not completed_semantic_repair_response
             and not _is_celery_retry_exempt_category(failure_category_for_retry)
         )
         is_timeout = (
@@ -515,6 +519,7 @@ class FailureCoordinator:
             and not is_project_mutation_lock_conflict
             and not is_discovery_terminal_failure
             and not is_containment_refusal
+            and not completed_semantic_repair_response
             and not _is_retry_exempt_category(failure_category_for_retry)
             and getattr(task, "workspace_status", None) != "changes_requested"
             and _automatic_recovery_rerun_allowed(
@@ -705,6 +710,7 @@ class FailureCoordinator:
                 planning_lock_classification=is_planning_lock_wait_timeout,
                 timeout_classification=is_timeout,
                 authoritative_success_recorded=authoritative_success_recorded,
+                completed_semantic_repair_response=completed_semantic_repair_response,
             ),
             project_dir=_durable_project_dir(ctx, orchestration_state),
             session_id=session_id,
@@ -828,6 +834,9 @@ class FailureCoordinator:
                         ),
                         "planning_lock_wait_timeout": is_planning_lock_wait_timeout,
                         "project_mutation_lock_conflict": is_project_mutation_lock_conflict,
+                        "planning_repair_response_completed": (
+                            completed_semantic_repair_response
+                        ),
                         "failure_category": failure_category_for_retry,
                         "terminal_cause": (
                             None if recovery_started else failure_category_for_retry

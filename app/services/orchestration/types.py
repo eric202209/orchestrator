@@ -385,6 +385,10 @@ class OrchestrationRunContext:
     # PER1: one stable evidence identity per Planning repair generation, minted
     # by the single repair dispatcher and consumed by the arbitration writer.
     planning_repair_evidence_seq: int = 0
+    # A completed provider Repair response is a consumed semantic opportunity,
+    # even when its payload is empty or contract-invalid. Worker failure
+    # routing uses this request-local fact to prevent full Planning renewal.
+    planning_repair_response_completed: bool = False
 
     @property
     def control_state_location(self) -> ControlStateLocation:

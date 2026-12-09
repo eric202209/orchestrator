@@ -343,7 +343,7 @@ def _repair_planning_output(
         rejection_reasons=rejection_reasons,
     ):
         retry_state.source_materialization_required_after_repair = True
-    return PlannerService.repair_output(
+    result = PlannerService.repair_output(
         runtime_service=ctx.runtime_service,
         task_description=ctx.prompt,
         malformed_output=malformed_output,
@@ -371,6 +371,12 @@ def _repair_planning_output(
         read_only_observation=getattr(ctx, "read_only_observation", None),
         **PlannerService.planning_response_evidence_kwargs(ctx.runtime_service),
     )
+    if isinstance(result, dict) and result.get("status") == "completed":
+        # The provider request completed. The caller may still reject an
+        # empty, malformed or structurally unusable payload, but that semantic
+        # failure must not renew the whole Planning invocation.
+        ctx.planning_repair_response_completed = True
+    return result
 
 
 def _coerce_output_text(

@@ -343,8 +343,9 @@ def test_r4_to_r8_rejection_enters_one_bounded_repair_then_terminates(
     assert len(calls.repair_prompts) == 1
     assert [call["failure_type"] for call in terminal] == [REJECTED_AFTER_REPAIR]
     assert POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE in terminal[0]["failure_reason"]
-    # R13: one logical attempt — one discovery, one Plan, one repair.
-    assert (calls.discovery, calls.planning) == (1, 1)
+    # CORE-15: the initial large-file prefix consumes the existing second
+    # Discovery opportunity; the lifecycle remains bounded at two actions.
+    assert (calls.discovery, calls.planning) == (2, 1)
 
     # R5: the repair receives the typed rejection reason.
     kwargs = calls.repair_kwargs[0]

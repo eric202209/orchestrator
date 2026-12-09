@@ -26,6 +26,10 @@ from app.services.orchestration.planning.repair_faithfulness import (
 MAX_RELEVANT_FILES = 25
 MAX_SOURCE_CONTENT_PER_FILE_CHARS = 2000
 MAX_SOURCE_CONTENT_TOTAL_CHARS = 5000
+# Structural facts are advisory metadata, not source material.  They use the
+# existing selection-outline bound and never consume the visible source
+# budget.
+MAX_STRUCTURAL_OUTLINE_BYTES = 4096
 # P47-CORE-14: Engine-only evidence that verifies a Plan's mutation target but
 # was never shown to the Plan's author has its own bound.  It never consumes
 # the model-visible budget above and never counts as seen source.
@@ -1656,6 +1660,79 @@ def resolve_python_symbol(
     if found is None:
         raise ValueError("symbol_unknown")
     return found
+
+
+def build_structural_selection_outline(
+    targets: Mapping[str, bytes], *, maximum_bytes: int = MAX_STRUCTURAL_OUTLINE_BYTES
+) -> tuple[str, dict[str, Any]]:
+    """Render bounded, factual Python definition identities and boundaries.
+
+    The outline is shared by Discovery orientation and Plan-target selection.
+    It contains no source body and grants no authority.  Class members are
+    emitted as qualified selections with their own AST line ranges so an
+    oversized class is not silently represented by its prefix.
+    """
+
+    lines: list[str] = []
+    shown = omitted = 0
+    budget = max(64, int(maximum_bytes)) - 64
+    size = 0
+
+    def add(entry: str, omitted_count: int = 1) -> bool:
+        nonlocal size, omitted
+        encoded = len(entry.encode("utf-8")) + 1
+        if size + encoded > budget:
+            omitted += omitted_count
+            return False
+        lines.append(entry)
+        size += encoded
+        return True
+
+    for relative_path, raw in targets.items():
+        definitions = python_symbol_definitions(relative_path, raw)
+        header = f"path: {relative_path}"
+        if not add(header, max(1, len(definitions))):
+            continue
+        top_level = [qualified for qualified in definitions if "." not in qualified]
+        for qualified in top_level:
+            regions = definitions[qualified]
+            region = regions[0]
+            children = [
+                child
+                for child in definitions
+                if child.startswith(qualified + ".") and child.count(".") == 1
+            ]
+            entry = (
+                f"- {qualified} ({region.kind}) lines "
+                f"{region.start_line}-{regions[-1].end_line}"
+            )
+            if children:
+                entry += ": " + ", ".join(
+                    child.rsplit(".", 1)[-1] for child in children
+                )
+            if not add(entry, 1 + len(children)):
+                continue
+            shown += 1
+            for child in children:
+                child_region = definitions[child][0]
+                if add(
+                    f"  - {child} ({child_region.kind}) lines "
+                    f"{child_region.start_line}-{definitions[child][-1].end_line}"
+                ):
+                    shown += 1
+        omitted += sum(
+            1
+            for qualified in definitions
+            if "." in qualified and qualified.count(".") > 1
+        )
+    if omitted:
+        lines.append(f"outline truncated: {omitted} symbols not shown")
+    outline = "\n".join(lines)
+    return outline, {
+        "outline_bytes": len(outline.encode("utf-8")),
+        "symbols_shown": shown,
+        "symbols_omitted": omitted,
+    }
 
 
 def _projected_record(

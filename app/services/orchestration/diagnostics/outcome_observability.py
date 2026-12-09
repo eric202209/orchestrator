@@ -144,6 +144,7 @@ def build_failure_evidence(
     planning_lock_classification: bool,
     timeout_classification: bool,
     authoritative_success_recorded: bool,
+    completed_semantic_repair_response: bool = False,
 ) -> dict[str, Any]:
     raw_exception_code = getattr(exc, "code", None)
     exception_code = (
@@ -181,6 +182,7 @@ def build_failure_evidence(
         ),
         "planning_lock_classification": bool(planning_lock_classification),
         "timeout_classification": bool(timeout_classification),
+        "completed_semantic_repair_response": bool(completed_semantic_repair_response),
         "authoritative_success_recorded": bool(authoritative_success_recorded),
     }
 

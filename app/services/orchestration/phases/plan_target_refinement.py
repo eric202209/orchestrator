@@ -46,6 +46,7 @@ from app.services.orchestration.planning.source_materialization import (
     SOURCE_STATUS_OMITTED,
     PlannerSourceMaterialization,
     SourceRegionPick,
+    build_structural_selection_outline,
     project_source_regions,
     python_symbol_definitions,
     resolve_python_symbol,
@@ -118,61 +119,12 @@ def _old_text_pick(
 def build_selection_outline(
     targets: dict[str, bytes],
 ) -> tuple[str, dict[str, Any]]:
-    """Bounded ``symbol_regions`` outline; omitted symbols are counted.
+    """Bounded shared structural outline; omitted symbols are counted."""
 
-    One line per top-level definition with its lines; a class lists its
-    members by name (``Class.member`` resolves deterministically), so large
-    modules fit the bound.
-    """
-
-    lines: list[str] = []
-    shown = omitted = 0
-    size = 0
-    budget = MAX_OUTLINE_BYTES - 64  # room for the truncation line
-    for relative_path, raw in targets.items():
-        definitions = python_symbol_definitions(relative_path, raw)
-        header = f"path: {relative_path}"
-        if size + len(header) + 1 > budget:
-            omitted += len(definitions)
-            continue
-        lines.append(header)
-        size += len(header) + 1
-        members: dict[str, list[str]] = {}
-        for qualified in definitions:
-            owner, _, member = qualified.partition(".")
-            if member and "." not in member:
-                members.setdefault(owner, []).append(member)
-        for qualified, regions in definitions.items():
-            if "." in qualified:
-                if (
-                    qualified.split(".", 1)[0] not in definitions
-                    or qualified.count(".") > 1
-                ):
-                    omitted += 1  # nested deeper than one class level
-                continue
-            region = regions[0]
-            entry = (
-                f"- {qualified} ({region.kind}) lines "
-                f"{region.start_line}-{regions[-1].end_line}"
-            )
-            names = members.get(qualified, [])
-            if names:
-                entry += ": " + ", ".join(names)
-            encoded = len(entry.encode("utf-8")) + 1
-            if size + encoded > budget:
-                omitted += 1 + len(names)
-                continue
-            lines.append(entry)
-            size += encoded
-            shown += 1 + len(names)
-    if omitted:
-        lines.append(f"outline truncated: {omitted} symbols not shown")
-    outline = "\n".join(lines)
-    return outline, {
-        "outline_bytes": len(outline.encode("utf-8")),
-        "symbols_shown": shown,
-        "symbols_omitted": omitted,
-    }
+    return build_structural_selection_outline(
+        targets,
+        maximum_bytes=MAX_OUTLINE_BYTES,
+    )
 
 
 def build_selection_prompt(task: str, outline: str) -> str:
@@ -541,8 +493,30 @@ def refine_plan_target_evidence(
             materialization, root, tuple(picks)
         )
         ctx.planner_source_materialization = refit
-        report["outcome"] = "target_evidence_visible"
         report["regions"] = regions
+        target_regions = [
+            entry
+            for entry in regions
+            if entry.get("origin") == REGION_ORIGIN_PLAN_TARGET
+        ]
+        report["target_regions"] = target_regions
+        report["resolution_regions"] = [
+            {
+                "path": entry.get("path"),
+                "label": entry.get("label"),
+                "status": entry.get("status"),
+                "region_lines": entry.get("region_lines"),
+                "region_bytes": entry.get("region_bytes"),
+                "shown_bytes": entry.get("shown_bytes"),
+                "reason": entry.get("reason"),
+            }
+            for entry in target_regions
+        ]
+        report["outcome"] = (
+            "target_evidence_region_incomplete"
+            if any(entry.get("status") != "complete" for entry in target_regions)
+            else "target_evidence_visible"
+        )
         report["visible_source_bytes"] = refit.materialized_source_bytes
     emit_phase_event(
         ctx.orchestration_state,
