@@ -159,6 +159,43 @@ def _repair_prompt_budget() -> int:
     return _effective_repair_prompt_max_chars()
 
 
+def _compact_repair_observation_block(observation_block: str) -> str:
+    """Keep bounded advisory facts when the fail-safe repair floor is tight.
+
+    The canonical source projection owns source bytes.  Under the 8,000
+    character fail-safe floor, the observation's structural outline can be
+    discarded while its advisory identity, action, status and path facts stay
+    useful to the repair provider.
+    """
+
+    keep_prefixes = (
+        "## READ-ONLY OBSERVATION",
+        "## DISCOVERY ACTION ",
+        "This is bounded,",
+        "It is advisory context only;",
+        "action:",
+        "status:",
+        "reason:",
+        "path:",
+        "content:",
+        "result_count:",
+        "truncated:",
+    )
+    compact_lines = [
+        line
+        for line in observation_block.splitlines()
+        if line.startswith(keep_prefixes)
+        or (
+            line.startswith("- ")
+            and (
+                "shown under CURRENT SOURCE MATERIALIZATION" in line
+                or "source not shown:" in line
+            )
+        )
+    ]
+    return "\n".join(compact_lines)
+
+
 def _repair_source_evidence(
     repair_prompt: str,
     *,
@@ -3041,8 +3078,8 @@ class PlannerService:
         # GR12: the repair continues the Planning attempt whose Plan it repairs,
         # so it keeps that attempt's read-only observation, rendered with the
         # same advisory label (never source or mutation authority).  It is
-        # dropped, not allowed to fail the repair, when it would exceed the
-        # existing repair prompt budget.
+        # compacted to bounded facts, or dropped, rather than allowed to fail
+        # the repair when it would exceed the existing prompt budget.
         observation_block = render_discovery_observation(
             read_only_observation, source_materialization
         )
@@ -3091,10 +3128,47 @@ class PlannerService:
                     observation_omitted_reason = "prompt_builder_omitted"
                 else:
                     observation_omitted_reason = "prompt_builder_rejected"
-                repair_prompt, repair_prompt_metadata = (
-                    entering_prompt,
-                    entering_prompt_metadata,
+                compact_observation_block = (
+                    _compact_repair_observation_block(observation_block)
+                    if source_materialization is not None
+                    and _repair_prompt_budget()
+                    <= repair_prompts.REPAIR_PROMPT_MAX_CHARS
+                    else ""
                 )
+                compact_guidance_block = "\n\n".join(
+                    block
+                    for block in (guidance_block, compact_observation_block)
+                    if block
+                )
+                if compact_observation_block and (
+                    compact_observation_block != observation_block
+                ):
+                    compact_prompt, compact_prompt_metadata = _build_repair_prompt(
+                        compact_guidance_block
+                    )
+                    compact_projection_failure = compact_prompt_metadata.get(
+                        "repair_prompt_failure"
+                    )
+                    if (
+                        len(compact_prompt) <= _repair_prompt_budget()
+                        and "## READ-ONLY OBSERVATION" in compact_prompt
+                        and not isinstance(compact_projection_failure, dict)
+                    ):
+                        guidance_block = compact_guidance_block
+                        repair_prompt = compact_prompt
+                        repair_prompt_metadata = compact_prompt_metadata
+                        observation_omitted_reason = None
+                        repair_prompt_metadata["read_only_observation_compacted"] = True
+                    else:
+                        repair_prompt, repair_prompt_metadata = (
+                            entering_prompt,
+                            entering_prompt_metadata,
+                        )
+                else:
+                    repair_prompt, repair_prompt_metadata = (
+                        entering_prompt,
+                        entering_prompt_metadata,
+                    )
         else:
             repair_prompt, repair_prompt_metadata = _build_repair_prompt(guidance_block)
         repair_prompt_metadata["read_only_observation_included"] = (

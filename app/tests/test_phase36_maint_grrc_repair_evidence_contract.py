@@ -22,6 +22,7 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 
+from app.config import settings
 from app.services.orchestration.phases import planning_support
 from app.services.orchestration.phases.post_plan_source_grounding import (
     FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE,
@@ -196,6 +197,10 @@ def _builder_file(metadata: dict, path: str) -> dict:
 def test_g1_t5_reentry13_shape_never_reports_router_as_provider_visible(
     tmp_path, monkeypatch
 ):
+    # Exercise the hosted-CI/default path: with no declared repair context the
+    # fail-safe floor is 8,000 characters, so advisory continuity must survive
+    # prompt compaction instead of silently disappearing.
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", None)
     root = _workspace(tmp_path)
     prompt, metadata, observation, entering = _gr13_repair(root, monkeypatch)
 
