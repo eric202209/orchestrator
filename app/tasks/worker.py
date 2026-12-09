@@ -330,6 +330,7 @@ from app.services.orchestration.execution.runtime import (
     get_state_manager_read_path as _get_state_manager_read_path,
     maybe_allocate_runtime_workspace as _maybe_allocate_runtime_workspace,
     maybe_bind_runtime_cwd_override as _maybe_bind_runtime_cwd_override,
+    reused_workspace_baseline_source as _reused_workspace_baseline_source,
     resolve_workspace_contract_args as _resolve_workspace_contract_args,
     snapshot_workspace_before_run as _snapshot_workspace_before_run,
     workspace_snapshot_key as _workspace_snapshot_key,
@@ -2465,6 +2466,25 @@ def execute_orchestration_task(
         active_policy_name = get_effective_policy_profile(db=db)
         active_policy = get_policy_profile(active_policy_name)
         if project:
+            snapshot_source_dir = orchestration_state.project_dir
+            reuses_workspace_after_prior_attempt = bool(
+                task_execution
+                and int(getattr(task_execution, "attempt_number", 1) or 1) > 1
+                and _runtime_sandbox is None
+                and (is_resume_execution or is_e3_continuation_dispatch)
+            )
+            if reuses_workspace_after_prior_attempt:
+                snapshot_source_dir = _reused_workspace_baseline_source(
+                    db,
+                    session_id=session_id,
+                    task_id=task_id,
+                    task_execution_id=task_execution_id,
+                    target_dir=orchestration_state.project_dir,
+                )
+                if snapshot_source_dir is None:
+                    raise RuntimeError(
+                        "authoritative pre-run baseline unavailable for reused workspace"
+                    )
             workspace_snapshot_result = _snapshot_workspace_before_run(
                 task_service,
                 project,
@@ -2472,6 +2492,7 @@ def execute_orchestration_task(
                 orchestration_state.project_dir,
                 task_execution_id=task_execution_id,
                 preserve_project_root_rules=runs_in_canonical_baseline,
+                source_dir=snapshot_source_dir,
             )
             if workspace_snapshot_result is not None:
                 emit_live(

@@ -10,7 +10,13 @@ from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session
 
-from app.models import Project, Session as SessionModel, Task, TaskStatus
+from app.models import (
+    Project,
+    Session as SessionModel,
+    Task,
+    TaskExecution,
+    TaskStatus,
+)
 from app.services.workspace.project_isolation_service import (
     resolve_project_workspace_path,
 )
@@ -182,6 +188,49 @@ def workspace_snapshot_key(
     return f"task-{task_id}-pre-run"
 
 
+def reused_workspace_baseline_source(
+    db: Session,
+    *,
+    session_id: int,
+    task_id: int,
+    task_execution_id: int,
+    target_dir: Path,
+) -> Optional[Path]:
+    """Return the original retained baseline for a reused Task workspace.
+
+    A workspace-reusing retry or checkpoint resume must not snapshot its
+    interrupted candidate as the new execution's baseline. The first attempt
+    in this Session/Task owns the cumulative baseline. If that snapshot is not
+    retained at the reusable workspace, return ``None`` so the caller can fail
+    closed rather than guessing from a later candidate snapshot.
+    """
+
+    first_prior_execution = (
+        db.query(TaskExecution)
+        .filter(
+            TaskExecution.session_id == session_id,
+            TaskExecution.task_id == task_id,
+            TaskExecution.id != task_execution_id,
+        )
+        .order_by(TaskExecution.attempt_number.asc(), TaskExecution.id.asc())
+        .first()
+    )
+    if first_prior_execution is None:
+        return None
+
+    target_root = Path(target_dir).resolve()
+    snapshot_path = (
+        target_root
+        / AUTO_SNAPSHOT_ROOT
+        / workspace_snapshot_key(task_id, first_prior_execution.id)
+    ).resolve()
+    try:
+        snapshot_path.relative_to(target_root)
+    except ValueError:
+        return None
+    return snapshot_path if snapshot_path.is_dir() else None
+
+
 def pre_run_baseline(
     project_dir: Path, task_id: int, task_execution_id: Optional[int]
 ) -> Optional[Dict[str, Any]]:
@@ -206,12 +255,13 @@ def snapshot_workspace_before_run(
     *,
     task_execution_id: Optional[int] = None,
     preserve_project_root_rules: bool,
+    source_dir: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
     if not project:
         return None
     return task_service.create_workspace_snapshot(
         project,
-        target_dir,
+        source_dir or target_dir,
         snapshot_key=workspace_snapshot_key(task_id, task_execution_id),
         preserve_project_root_rules=preserve_project_root_rules,
         snapshot_root=target_dir,
