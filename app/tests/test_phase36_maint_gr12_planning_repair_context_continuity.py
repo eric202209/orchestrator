@@ -65,6 +65,25 @@ INSPECT_ONLY = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _declared_repair_context(monkeypatch):
+    """Pin the declared production repair context (32768 tokens).
+
+    P47-CORE-14: the fixture's read region (3,826 B) is now canonical visible
+    source, so under the undeclared 8,000-character floor the repair prompt is
+    refused (fail-closed, covered by
+    ``test_r10_genuine_overflow_still_fails_closed``).  These cases are about
+    observation continuity, so they run at the declared budget and do not
+    depend on the local ``.env``.
+    """
+
+    monkeypatch.setattr(
+        planner_module.repair_prompts.settings,
+        "PLANNING_REPAIR_CONTEXT_TOKENS",
+        32768,
+    )
+
+
 @pytest.fixture
 def captured(monkeypatch) -> list[str]:
     prompts: list[str] = []
@@ -297,16 +316,6 @@ def test_r10_over_budget_observation_is_omitted_not_fatal(
     tmp_path, captured, monkeypatch
 ):
     root, observation, materialization, rejected, verdict = _fixture(tmp_path)
-    # Pin the declared production repair context (32768 tokens) so the local
-    # .env cannot change the builder budget.  P47-CORE-14: the read region is
-    # canonical source now, so under the 8,000-character floor the builder
-    # would already compact the entering prompt; this case is about omitting
-    # the observation, not about that floor.
-    monkeypatch.setattr(
-        planner_module.repair_prompts.settings,
-        "PLANNING_REPAIR_CONTEXT_TOKENS",
-        32768,
-    )
     _repair(root, materialization, rejected, list(verdict.reasons))
     entering_prompt = captured.pop()
     # A budget between the entering prompt and the observed prompt.
