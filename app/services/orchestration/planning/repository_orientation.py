@@ -358,6 +358,37 @@ def workspace_product_paths(project_dir: Path) -> tuple[str, ...] | None:
     return tuple(paths)
 
 
+def product_path_listing(
+    project_dir: Path, *, non_git_workspace_fallback: bool = False
+) -> tuple[tuple[str, ...], str, str | None]:
+    """Return ``(paths, scope, unavailable_reason)`` for the admitted workspace."""
+
+    tracked = tracked_product_paths(project_dir)
+    disowned = (
+        non_git_workspace_fallback
+        and tracked == ()
+        and _ignored_by_enclosing_git_checkout(project_dir)
+    )
+    if tracked is not None and not disowned:
+        return tracked, ORIENTATION_SCOPE_TRACKED, None
+    if not disowned and (
+        not non_git_workspace_fallback or not _confirmed_not_git_work_tree(project_dir)
+    ):
+        return (), ORIENTATION_SCOPE_UNAVAILABLE, ORIENTATION_UNAVAILABLE_NOT_GIT
+    listed = workspace_product_paths(project_dir)
+    if not listed:
+        return (
+            (),
+            ORIENTATION_SCOPE_UNAVAILABLE,
+            (
+                ORIENTATION_UNAVAILABLE_WORKSPACE_UNLISTABLE
+                if listed is None
+                else ORIENTATION_UNAVAILABLE_WORKSPACE_EMPTY
+            ),
+        )
+    return listed, ORIENTATION_SCOPE_WORKSPACE, None
+
+
 def derive_repository_orientation(
     project_dir: Path,
     task_description: str,
@@ -387,25 +418,12 @@ def derive_repository_orientation(
     ``_ignored_by_enclosing_git_checkout``).
     """
 
-    scope = ORIENTATION_SCOPE_TRACKED
-    tracked = tracked_product_paths(Path(project_dir))
-    disowned = (
-        non_git_workspace_fallback
-        and tracked == ()
-        and _ignored_by_enclosing_git_checkout(Path(project_dir))
+    tracked, scope, unavailable_reason = product_path_listing(
+        Path(project_dir), non_git_workspace_fallback=non_git_workspace_fallback
     )
-    if tracked is None or disowned:
-        if not disowned and (
-            not non_git_workspace_fallback
-            or not _confirmed_not_git_work_tree(Path(project_dir))
-        ):
-            return _unavailable(ORIENTATION_UNAVAILABLE_NOT_GIT)
-        tracked = workspace_product_paths(Path(project_dir))
-        if tracked is None:
-            return _unavailable(ORIENTATION_UNAVAILABLE_WORKSPACE_UNLISTABLE)
-        if not tracked:
-            return _unavailable(ORIENTATION_UNAVAILABLE_WORKSPACE_EMPTY)
-        scope = ORIENTATION_SCOPE_WORKSPACE
+    if unavailable_reason is not None:
+        return _unavailable(unavailable_reason)
+    if scope == ORIENTATION_SCOPE_WORKSPACE:
         include_import_neighbors = False
     excluded_prefixes = tuple(
         prefix

@@ -528,7 +528,11 @@ def _run_generic_repair_flow(
         async def execute_task(self, *args, **kwargs):
             runtime_calls.append(kwargs.get("diagnostic_label"))
             if kwargs.get("diagnostic_label") == "PLANNING_DISCOVERY":
-                return {"status": "completed", "output": '{"action":"stop"}'}
+                # A repair of existing source reaches Planning only with source.
+                return {
+                    "status": "completed",
+                    "output": '{"action":"read_file","path":"dataflow/aggregate.py"}',
+                }
             return {"status": "completed", "output": json.dumps(_original_plan())}
 
     task = SimpleNamespace(

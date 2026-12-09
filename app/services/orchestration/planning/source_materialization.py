@@ -438,6 +438,13 @@ _READ_ONLY_DIRECTIVE = re.compile(
     re.IGNORECASE,
 )
 _REPAIR_VERBS = frozenset({"correct", "fix", "implement", "repair", "resolve"})
+_CREATION_DIRECTIVE = re.compile(
+    _DIRECTIVE.format(
+        verbs="add|author|build|create|develop|generate|implement|introduce"
+        "|scaffold|write"
+    ),
+    re.IGNORECASE,
+)
 _NEGATED_CHANGE_CLAUSE = re.compile(
     r"\b(?:do\s+not|don't|must\s+not|should\s+not|never|without)\b[^.;\n]*",
     re.IGNORECASE,
@@ -664,6 +671,32 @@ def requests_unnamed_implementation_change(task_description: str) -> bool:
                 return True
             self_contained = True
     return not self_contained
+
+
+def requests_new_implementation(task_description: str) -> bool:
+    """Whether a directive may be met by new source instead of an existing edit.
+
+    A requested test is not an implementation, and a repair directive always
+    refers to behavior that already exists.
+    """
+
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        explicit_test_writing_requirement,
+    )
+
+    creates = False
+    for sentence in _SENTENCE_BOUNDARY.split(str(task_description or "")):
+        text = _NEGATED_CHANGE_CLAUSE.sub(" ", sentence)
+        if any(
+            match.group("verb").lower() in _REPAIR_VERBS - {"implement"}
+            for match in _CHANGE_DIRECTIVE.finditer(text)
+        ):
+            return False
+        creates |= (
+            bool(_CREATION_DIRECTIVE.search(text))
+            and not explicit_test_writing_requirement(sentence).required
+        )
+    return creates
 
 
 def _acceptance_context_supporting_paths(

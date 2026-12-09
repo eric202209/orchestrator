@@ -160,7 +160,12 @@ def _prepare(root: Path, task: str, monkeypatch):
         emit_phase_event=lambda *a, **k: events.append(k.get("details") or {}),
         materialize=materialize_planner_source_context,
     )
-    return events[-1], stage_calls
+    admission = next(
+        event
+        for event in events
+        if event.get("stage") == "read_only_discovery_admission"
+    )
+    return admission, stage_calls
 
 
 def test_v17y_layout_reproduces_the_preconditions(dotconf):

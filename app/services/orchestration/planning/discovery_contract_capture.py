@@ -404,6 +404,8 @@ class DiscoveryContractCapture:
         executable: bool,
         action: str,
         reason: str | None,
+        result_count: int | None = None,
+        truncated: bool | None = None,
     ) -> None:
         self._set_section(
             "action",
@@ -412,6 +414,8 @@ class DiscoveryContractCapture:
                 "executable": bool(executable),
                 "action": action,
                 "reason": reason,
+                "result_count": result_count,
+                "truncated": truncated,
             },
         )
         self._persist()
