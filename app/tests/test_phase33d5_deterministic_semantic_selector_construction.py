@@ -35,7 +35,10 @@ from app.services.orchestration.validation.accepted_path_authority import (
 from app.services.orchestration.validation.path_authority import (
     AcceptedPathAuthority,
 )
-from app.services.orchestration.validation.validator import ValidatorService
+from app.services.orchestration.validation.validator import (
+    ValidatorService,
+    _observed_mutation_source_hashes,
+)
 
 
 def _materialize(
@@ -63,9 +66,14 @@ def _authority(
     mutable: bool = True,
 ) -> AcceptedPathAuthority:
     scope_plan = [{"ops": [{"op": "replace_in_file", "path": path}]}] if mutable else []
+    # P47-CORE-24: as in validate_plan, the Engine supplies the whole-file
+    # identity a truncated record cannot.
     authority, undeclarable = build_accepted_path_authority(
         plan=scope_plan,
         source_materialization=materialization,
+        existing_source_hashes=_observed_mutation_source_hashes(
+            scope_plan, materialization
+        ),
     )
     assert not undeclarable
     return authority
