@@ -337,6 +337,35 @@ def _mutation_local_grounded_record(
     return record.target_hint == old_text and old_text in record.content
 
 
+def _append_only_grounded_record(
+    record: MaterializedSourceFile | None,
+    *,
+    target: _MutationTarget,
+    workspace_identity: str,
+    observation: Any,
+) -> bool:
+    """Return whether a bounded record can support an append-only target.
+
+    P47-CORE-24: appending preserves every existing byte, so it needs the
+    Engine-observed identity of the existing file (its length here, its full
+    SHA-256 at Path Authority construction, its version in the fenced
+    preflight), not its complete body.  The record stays hidden from the
+    provider.  Any other operation on the same path keeps its own predicate.
+    """
+
+    return (
+        target.operation_names == ("append_file",)
+        and record is not None
+        and record.relative_path == target.path.value
+        and record.workspace_identity == workspace_identity
+        and record.status == SOURCE_STATUS_EXISTING
+        and record.content is not None
+        and record.content_hash is not None
+        and record.version_identity is not None
+        and record.full_source_bytes == observation.byte_length
+    )
+
+
 def _replacement_target_hints(
     target: _MutationTarget,
 ) -> tuple[SourceTargetHint, ...]:
@@ -605,7 +634,13 @@ def ground_post_plan_source_materialization(
                 workspace_identity=runtime_identity,
                 observation=observation,
             )
-            if not complete and not mutation_local:
+            append_only = _append_only_grounded_record(
+                record,
+                target=target,
+                workspace_identity=runtime_identity,
+                observation=observation,
+            )
+            if not complete and not mutation_local and not append_only:
                 return _failure(
                     source_materialization,
                     POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,

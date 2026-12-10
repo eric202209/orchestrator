@@ -192,6 +192,17 @@ def _provenance_for(
     return GrantProvenance.SOURCE_GROUNDING
 
 
+def _complete_record(item: Any) -> bool:
+    """Whether a record's ``content_hash`` is also its whole-file hash."""
+
+    content = getattr(item, "content", None)
+    return (
+        isinstance(content, str)
+        and not getattr(item, "truncated", False)
+        and getattr(item, "full_source_bytes", None) == len(content.encode("utf-8"))
+    )
+
+
 def build_accepted_path_authority(
     *,
     plan: Any,
@@ -200,6 +211,7 @@ def build_accepted_path_authority(
     creation_requested_paths: Iterable[Any] = (),
     accepted_creation_paths: Iterable[Any] = (),
     accepted_existing_mutation_paths: Iterable[Any] = (),
+    existing_source_hashes: Mapping[str, str] | None = None,
 ) -> tuple[AcceptedPathAuthority, tuple[str, ...]]:
     """Freeze the grant an accepted Plan carries.
 
@@ -247,6 +259,14 @@ def build_accepted_path_authority(
     existing-file write is deliberately rejected here when its source evidence
     is absent: manufacturing an existing-file baseline digest would either be
     a whole-file mutation fence or fabricated evidence.
+
+    ``existing_source_hashes`` (P47-CORE-24) maps an existing path to the
+    Engine-observed SHA-256 of the whole file, observed under the source
+    version its record captured.  An ``existing_mutable`` baseline must name
+    the whole file publication later compares; a truncated record's
+    ``content_hash`` names only its span.  It grants nothing: without a grant
+    decision above it is ignored, and a mutable path with neither an observed
+    hash nor a complete record fails closed.
     """
 
     scope_paths = {str(path) for path in (task_explicit_scope_paths or ()) if str(path)}
@@ -281,6 +301,7 @@ def build_accepted_path_authority(
 
     grants: list[PathGrant] = []
     undeclarable: list[str] = []
+    incomplete_mutable: set[str] = set()
     source_paths: set[str] = set()
     for item in getattr(source_materialization, "files", ()) or ():
         relative_path = str(getattr(item, "relative_path", "") or "")
@@ -291,6 +312,12 @@ def build_accepted_path_authority(
         baseline_content_hash: str | None
         if status == SOURCE_STATUS_EXISTING:
             baseline_content_hash = getattr(item, "content_hash", None) or None
+            if relative_path in mutation_paths:
+                baseline_content_hash = (existing_source_hashes or {}).get(
+                    relative_path
+                ) or (baseline_content_hash if _complete_record(item) else None)
+                if baseline_content_hash is None:
+                    incomplete_mutable.add(relative_path)
             if baseline_content_hash is None:
                 # No durable source-grounding hash means no provable baseline,
                 # and both existing classes require one.  No grant, no
@@ -345,6 +372,7 @@ def build_accepted_path_authority(
         and str(getattr(item, "relative_path", "") or "") in mutation_paths
         and not getattr(item, "content_hash", None)
     )
+    missing_existing_evidence.update(incomplete_mutable)
     missing_existing_evidence = {path for path in missing_existing_evidence if path}
     if missing_existing_evidence:
         raise PathGrantError(

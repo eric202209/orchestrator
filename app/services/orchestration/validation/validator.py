@@ -55,6 +55,7 @@ from .accepted_path_authority import (
     ACCEPTED_PLAN_STATUSES,
     accepted_plan_identity,
     build_accepted_path_authority,
+    plan_mutation_paths,
 )
 from .path_authority import (
     GrantClass,
@@ -62,6 +63,7 @@ from .path_authority import (
     PathDeclarationError,
     publication_scope_violations,
     declare,
+    observe,
 )
 from .candidate_checks import (
     candidate_observed_paths,
@@ -98,6 +100,7 @@ from app.services.orchestration.planning.repair_faithfulness import (
 from app.services.orchestration.planning.source_materialization import (
     SOURCE_STATUS_EXISTING,
     SOURCE_STATUS_NEW,
+    current_source_version_identity,
     materialize_planner_source_context,
     materialized_source_file,
 )
@@ -610,6 +613,51 @@ def _existing_file_rewrite_evidence_failure(
     if resolved.full_content != content:
         return "source_materialization_differs_from_current_source"
     return None
+
+
+def _observed_mutation_source_hashes(
+    plan: Any, source_materialization: Any
+) -> dict[str, str]:
+    """Return the whole-file SHA-256 of each existing mutation target.
+
+    P47-CORE-24: observed by the Engine through the canonical path observation,
+    and only while the source version its materialization record captured
+    still holds on both sides of the read.  A path whose version moved, or
+    which cannot be observed, gets no entry, and Path Authority construction
+    then fails closed for a record that is not complete.
+    """
+
+    workspace = str(getattr(source_materialization, "workspace_identity", "") or "")
+    root = Path(workspace)
+    if not workspace or not root.is_absolute():
+        return {}
+    mutation_paths = plan_mutation_paths(plan)
+    hashes: dict[str, str] = {}
+    for item in getattr(source_materialization, "files", ()) or ():
+        relative_path = str(getattr(item, "relative_path", "") or "")
+        version = getattr(item, "version_identity", None)
+        if (
+            getattr(item, "status", None) != SOURCE_STATUS_EXISTING
+            or relative_path not in mutation_paths
+            or not version
+        ):
+            continue
+        try:
+            canonical = declare(relative_path)
+            target = root / canonical.value
+            if current_source_version_identity(target) != version:
+                continue
+            observation = observe(root, canonical)
+        except PathAuthorityError:
+            continue
+        if (
+            observation.symlink_segment
+            or observation.content_sha256 is None
+            or current_source_version_identity(target) != version
+        ):
+            continue
+        hashes[relative_path] = observation.content_sha256
+    return hashes
 
 
 def _plan_creation_authorized_paths(
@@ -3254,6 +3302,9 @@ class ValidatorService:
                         ),
                         accepted_creation_paths=accepted_creation_paths,
                         accepted_existing_mutation_paths=accepted_existing_mutation_paths,
+                        existing_source_hashes=_observed_mutation_source_hashes(
+                            accepted_plan, source_materialization
+                        ),
                     )
                 except PathAuthorityError as exc:
                     # A contradictory grant set is not downgraded to a warning

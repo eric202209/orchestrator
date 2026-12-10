@@ -254,6 +254,21 @@ def test_per_file_truncation_does_not_become_complete_test_evidence(tmp_path):
         _normalized_plan(), project_dir=root, source_materialization=initial
     )
 
+    # P47-CORE-24: an append-only target is admitted on Engine-observed
+    # identity, but its truncated record never becomes complete or visible.
+    assert result.ok
+    record = result.materialization.file_map()[TEST_PATH]
+    assert record.truncated and not record.planning_visible
+    assert record.full_source_bytes == len((root / TEST_PATH).read_bytes())
+
+    replace_plan = _normalized_plan()
+    replace_plan[1]["ops"] = [
+        {"op": "replace_in_file", "path": TEST_PATH, "old": "# filler", "new": "#"}
+    ]
+    result = ground_post_plan_source_materialization(
+        replace_plan, project_dir=root, source_materialization=initial
+    )
+
     assert result.failure_code == POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE
     assert result.failure_path == TEST_PATH
 
