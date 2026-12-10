@@ -180,11 +180,17 @@ def _apply_checkpoint_payload(
         len(orchestration_state.execution_results),
         int(orchestration_state.current_step_index or 0),
     )
+    checkpoint_result_evidence = checkpoint_state.get(
+        "execution_results", checkpoint_payload.get("step_results", [])
+    )
+    if not isinstance(checkpoint_result_evidence, list):
+        checkpoint_result_evidence = []
     compatibility = (
         ValidatorService.assess_plan_workspace_compatibility(
             project_dir=orchestration_state.project_dir,
             plan=orchestration_state.plan,
             completed_step_count=completed_step_count,
+            completed_step_results=checkpoint_result_evidence,
         )
         if orchestration_state.plan
         else {"compatible": True}

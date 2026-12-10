@@ -332,6 +332,48 @@ def test_checkpoint_apply_reconciles_execution_results_ahead_of_cursor(
     assert reconciliation_events[0]["details"]["reconciled_current_step_index"] == 2
 
 
+def test_checkpoint_apply_refuses_lost_mutation_from_persisted_step_results(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(
+        checkpoint_support,
+        "_append_orchestration_event",
+        lambda **_kwargs: {"event_id": "event-1"},
+    )
+    project_dir = tmp_path / "fresh-runtime-workspace"
+    project_dir.mkdir()
+    (project_dir / "app.py").write_text("baseline = True\n", encoding="utf-8")
+    payload = _checkpoint_payload(current_step_index=1, execution_result_count=1)
+    payload["orchestration_state"]["plan"] = [
+        {
+            "step_number": 1,
+            "ops": [
+                {"op": "append_file", "path": "app.py", "content": "done = True\n"}
+            ],
+            "expected_files": ["app.py"],
+        }
+    ]
+    payload["orchestration_state"]["execution_results"][0]["files_changed"] = ["app.py"]
+
+    state = _CheckpointApplyState(project_dir)
+    _prompt, compatibility = checkpoint_support._apply_checkpoint_payload(
+        payload,
+        orchestration_state=state,
+        task=_CheckpointApplyTask(),
+        session_id=123,
+        task_id=456,
+        prompt="original",
+        emit_live=lambda *_args, **_kwargs: None,
+    )
+
+    assert state.current_step_index == 1
+    assert compatibility["compatible"] is False
+    assert (
+        compatibility["disposition"]
+        == "checkpoint_incompatible_source_continuity_unproven"
+    )
+
+
 def test_checkpoint_apply_sanitizes_stale_absolute_project_context(
     tmp_path: Path, monkeypatch
 ):

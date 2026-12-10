@@ -2915,6 +2915,66 @@ def execute_orchestration_task(
                 prompt=prompt,
                 emit_live=emit_live,
             )
+            if (
+                orchestration_state.plan
+                and resume_workspace_compatibility.get("disposition")
+                == "checkpoint_incompatible_source_continuity_unproven"
+            ):
+                recovery_error = (
+                    "Checkpoint continuation refused: completed source mutations "
+                    "cannot be proven present in this workspace. Preserve the "
+                    "checkpoint and recover from an operator-selected safe baseline."
+                )
+                orchestration_state.status = OrchestrationStatus.ABORTED
+                orchestration_state.abort_reason = recovery_error
+                _append_orchestration_event(
+                    project_dir=control_state_of(orchestration_state),
+                    session_id=session_id,
+                    task_id=task_id,
+                    event_type=EventType.RESUME_WORKSPACE_DRIFT,
+                    details={
+                        "requested_checkpoint_name": requested_resume_checkpoint_name,
+                        "resolved_checkpoint_name": resolved_resume_checkpoint_name,
+                        "compatibility": resume_workspace_compatibility,
+                        "action": "refuse_checkpoint_continuation",
+                    },
+                )
+                emit_live(
+                    "ERROR",
+                    f"[ORCHESTRATION] {recovery_error}",
+                    metadata={
+                        "phase": "resume",
+                        "reason": resume_workspace_compatibility.get("reason"),
+                        "disposition": resume_workspace_compatibility.get(
+                            "disposition"
+                        ),
+                        "unproven_steps": resume_workspace_compatibility.get(
+                            "unproven_steps", []
+                        ),
+                    },
+                )
+                mark_execution_failed(
+                    task=task,
+                    session_task_link=session_task_link,
+                    task_execution=task_execution,
+                    error_message=recovery_error,
+                    completed_at=datetime.now(timezone.utc),
+                )
+                if task_execution is not None:
+                    update_execution_failure_metadata(
+                        db,
+                        task_execution.id,
+                        failure_category="recovery_incompatible",
+                        backend_id=_resolved_execution_backend,
+                    )
+                mark_session_failed(session, alert_message=recovery_error[:2000])
+                _write_project_state_snapshot(db, project, task, session_id)
+                db.commit()
+                return {
+                    "status": "failed",
+                    "reason": "checkpoint_source_continuity_unproven",
+                    "checkpoint_preserved": True,
+                }
             if orchestration_state.plan and not resume_workspace_compatibility.get(
                 "compatible", True
             ):

@@ -501,6 +501,7 @@ def assess_plan_workspace_compatibility(
     project_dir: Path,
     plan: List[Dict[str, Any]],
     completed_step_count: int = 0,
+    completed_step_results: List[Any] | None = None,
 ) -> Dict[str, Any]:
     """Check whether a saved plan's completed portion still matches the current workspace."""
 
@@ -518,6 +519,49 @@ def assess_plan_workspace_compatibility(
         }
 
     scoped_plan = plan[:completed_step_count]
+    # Checkpoints persist the cursor and step results, but not the resulting
+    # source contents. A successful step with a persisted empty files_changed
+    # list establishes that it left no source mutation to carry forward. A
+    # changed path, missing field, failed result, or missing result does not
+    # establish continuity; workspace identity is not a content receipt.
+    mutation_reasons: list[str] = []
+    if completed_step_results is not None:
+        results = completed_step_results
+        if completed_step_count > len(results):
+            mutation_reasons.append("completed_step_results_missing")
+        for index, step in enumerate(scoped_plan):
+            if not isinstance(step, dict):
+                mutation_reasons.append(f"step_{index + 1}_evidence_invalid")
+                continue
+            result = results[index] if index < len(results) else None
+            if result is None:
+                continue
+            if isinstance(result, dict):
+                result_status = result.get("status")
+                has_changed_files = "files_changed" in result
+                changed_files = result.get("files_changed")
+            else:
+                result_status = getattr(result, "status", None)
+                has_changed_files = hasattr(result, "files_changed")
+                changed_files = getattr(result, "files_changed", None)
+            if result_status != "success":
+                mutation_reasons.append(f"step_{index + 1}_result_not_successful")
+            elif not has_changed_files or changed_files is None:
+                mutation_reasons.append(f"step_{index + 1}_mutation_evidence_missing")
+            elif changed_files:
+                mutation_reasons.append(f"step_{index + 1}_source_continuity_unproven")
+    if mutation_reasons:
+        return {
+            "compatible": False,
+            "disposition": "checkpoint_incompatible_source_continuity_unproven",
+            "reason": "completed_step_source_state_not_persisted",
+            "completed_step_count": completed_step_count,
+            "source_continuity_proven": False,
+            "unproven_steps": mutation_reasons[:20],
+            "expected_core_files": [],
+            "matched_core_files": [],
+            "nested_matches": {},
+        }
     expected_core_files = core_expected_files(scoped_plan)
     candidate_files = iter_candidate_files(project_dir, expected_core_files)
     nested_matches = find_nested_expected_file_matches(project_dir, expected_core_files)
