@@ -143,6 +143,7 @@ from app.services.orchestration.validation.path_authority import (
     GrantClass,
     PathAuthorityError,
     declare,
+    require_unchanged_mutation_baselines,
 )
 from app.services.orchestration.validation.workspace_guard import (
     TaskOperationContractViolation,
@@ -767,6 +768,12 @@ def execute_step_loop(
             plan=orchestration_state.plan,
             workspace_identity=str(Path(orchestration_state.project_dir).resolve()),
         )
+        if not orchestration_state.execution_results and not int(
+            orchestration_state.current_step_index or 0
+        ):
+            require_unchanged_mutation_baselines(
+                accepted_path_authority, Path(orchestration_state.project_dir)
+            )
     except PathAuthorityError as exc:
         error_message = f"Execution authority admission failed: {exc}"
         orchestration_state.status = OrchestrationStatus.ABORTED

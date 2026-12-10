@@ -23,7 +23,10 @@ from app.services.orchestration.events.event_types import (
     EventType,
     is_known_event_type,
 )
-from app.services.orchestration.phases.execution_loop import execute_step_loop
+from app.tests.phase33c4_test_helpers import (
+    execute_step_loop_with_observed_baselines,
+    reseal_executor_test_authority,
+)
 from app.services.orchestration.phases.failure_flow import handle_task_failure
 from app.services.orchestration.prompt_templates import (
     OrchestrationState,
@@ -88,7 +91,7 @@ REVISED_STEP = {
 
 def _run_with_real_normalization(ctx):
     # Production normalization, so a revised Plan would survive into the loop.
-    return execute_step_loop(
+    return execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -272,6 +275,7 @@ def test_bounded_debug_repair_still_delivers_under_the_accepted_authority(
         debug_responses=[_ops_fix(PYTEST)],
     )
     accepted_plan = json.loads(json.dumps(ctx.orchestration_state.plan))
+    reseal_executor_test_authority(ctx)
     authority = _accepted_authority(db_session, ctx, accepted_plan, project_dir)
 
     result = _run_with_real_normalization(ctx)

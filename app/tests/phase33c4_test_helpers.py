@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
+
+from app.models import TaskCheckpoint
 
 from app.services.orchestration.validation.path_authority import (
     AcceptedPathAuthority,
@@ -82,3 +85,62 @@ def executor_test_authority(
         maximum_scope_digest="b" * 64,
         grants=tuple(grants.values()),
     )
+
+
+def reseal_executor_test_authority(ctx: Any) -> None:
+    """Re-observe existing-file grant baselines after a fixture wrote files.
+
+    P47-CORE-25: Execution admission compares each ``existing_mutable`` grant
+    with the Runtime Workspace file before the first mutation.  Production
+    observes that hash when the Plan is accepted; these legacy fixtures mint
+    the authority first and write the files afterwards.  A missing file keeps
+    its placeholder hash and is still refused.
+    """
+
+    root = Path(ctx.orchestration_state.project_dir).resolve()
+    checkpoints = (
+        ctx.db.query(TaskCheckpoint)
+        .filter(
+            TaskCheckpoint.session_id == ctx.session_id,
+            TaskCheckpoint.task_id == ctx.task_id,
+            TaskCheckpoint.checkpoint_type == "validation_plan",
+        )
+        .all()
+    )
+    for checkpoint in checkpoints:
+        snapshot = json.loads(checkpoint.state_snapshot or "{}")
+        details = snapshot.get("details") or {}
+        payload = details.get("accepted_path_authority")
+        if not payload:
+            continue
+        authority = AcceptedPathAuthority.from_dict(payload)
+        grants = []
+        for grant in authority.grants:
+            target = root / grant.path.value
+            if grant.grant_class is GrantClass.EXISTING_MUTABLE and target.is_file():
+                grant = PathGrant(
+                    path=grant.path,
+                    grant_class=grant.grant_class,
+                    provenance=grant.provenance,
+                    baseline_content_hash=hashlib.sha256(
+                        target.read_bytes()
+                    ).hexdigest(),
+                )
+            grants.append(grant)
+        details["accepted_path_authority"] = AcceptedPathAuthority.create(
+            accepted_plan_identity=authority.accepted_plan_identity,
+            workspace_identity=authority.workspace_identity,
+            maximum_scope_digest=authority.maximum_scope_digest,
+            grants=tuple(grants),
+        ).to_dict()
+        checkpoint.state_snapshot = json.dumps(snapshot)
+    ctx.db.flush()
+
+
+def execute_step_loop_with_observed_baselines(*, ctx: Any, **kwargs: Any) -> Any:
+    """``execute_step_loop`` after :func:`reseal_executor_test_authority`."""
+
+    from app.services.orchestration.phases.execution_loop import execute_step_loop
+
+    reseal_executor_test_authority(ctx)
+    return execute_step_loop(ctx=ctx, **kwargs)

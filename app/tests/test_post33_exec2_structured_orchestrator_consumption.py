@@ -44,7 +44,7 @@ from app.services.agents.interfaces import (
 )
 from app.services.agents.runtime_configuration import BackendRole
 from app.services.orchestration.error_handler import error_handler
-from app.services.orchestration.phases.execution_loop import execute_step_loop
+from app.tests.phase33c4_test_helpers import execute_step_loop_with_observed_baselines
 from app.services.orchestration.prompt_templates import OrchestrationState
 from app.services.orchestration.types import OrchestrationRunContext
 from app.services.orchestration.validation.accepted_path_authority import (
@@ -326,7 +326,7 @@ def _make_loop_context(
 
 
 def _run_loop(ctx: OrchestrationRunContext) -> dict[str, Any]:
-    return execute_step_loop(
+    return execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=lambda value: (
             str(value.get("output", value)) if isinstance(value, dict) else str(value)

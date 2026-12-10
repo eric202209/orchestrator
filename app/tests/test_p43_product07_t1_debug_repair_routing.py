@@ -20,7 +20,7 @@ from app.services.orchestration.coordinators.failure_coordinator import (
     FailureCoordinator,
 )
 from app.services.orchestration.events.event_types import EventType
-from app.services.orchestration.phases.execution_loop import execute_step_loop
+from app.tests.phase33c4_test_helpers import execute_step_loop_with_observed_baselines
 from app.services.orchestration.state.persistence import read_orchestration_events
 from app.tests.test_phase14b2_failure_coordinator import _RetryCapableSelfTask
 from app.tests.test_phase7f_debug_feedback import (
@@ -104,7 +104,7 @@ def test_diff_scoped_debug_repair_uses_role_owned_runtime_first(
         "VALUE = 1\n", encoding="utf-8"
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -189,7 +189,7 @@ def test_debug_repair_provider_connection_refusal_keeps_transient_retry_contract
     }
 
     with pytest.raises(AgentRuntimeError) as raised:
-        execute_step_loop(
+        execute_step_loop_with_observed_baselines(
             ctx=ctx,
             extract_structured_text=_extract_structured_text,
             normalize_step=_normalize_step,

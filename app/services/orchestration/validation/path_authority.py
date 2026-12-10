@@ -1041,3 +1041,31 @@ def publication_scope_violations(
                 )
 
     return tuple(violations)
+
+
+def require_unchanged_mutation_baselines(
+    authority: AcceptedPathAuthority, workspace: Path
+) -> None:
+    """Refuse a first mutation of a file that changed since Plan acceptance.
+
+    P47-CORE-25: each ``existing_mutable`` grant carries the whole-file SHA-256
+    observed when the Plan was accepted.  Before the attempt's first mutation
+    the Runtime Workspace file must still have it.  Later operations are not
+    compared: a Plan may legitimately change the same file in sequence.
+    """
+
+    drifted = [
+        grant.path.value
+        for grant in authority.grants
+        if grant.grant_class is GrantClass.EXISTING_MUTABLE
+        and (
+            (observation := observe(Path(workspace), grant.path)).symlink_segment
+            or observation.content_sha256 != grant.baseline_content_hash
+        )
+    ]
+    if drifted:
+        raise PathGrantError(
+            "execution_baseline_drift",
+            "accepted mutation targets changed before the first mutation: "
+            + ", ".join(drifted[:8]),
+        )

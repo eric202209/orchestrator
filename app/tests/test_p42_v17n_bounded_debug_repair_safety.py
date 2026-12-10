@@ -36,7 +36,7 @@ from app.services.orchestration.phases.execution_debug_repair import (
     bounded_debug_repair_target_guard_failures,
     bounded_debug_repair_target_identities,
 )
-from app.services.orchestration.phases.execution_loop import execute_step_loop
+from app.tests.phase33c4_test_helpers import execute_step_loop_with_observed_baselines
 from app.services.orchestration.state.persistence import read_orchestration_events
 from app.services.orchestration.validation.path_authority import (
     PathObservationError,
@@ -160,7 +160,7 @@ def _stale_scenario(db_session, tmp_path, monkeypatch, *, debug_runtime=None):
 
 
 def _run(ctx):
-    return execute_step_loop(
+    return execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,

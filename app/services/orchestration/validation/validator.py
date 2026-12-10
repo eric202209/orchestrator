@@ -3082,7 +3082,9 @@ class ValidatorService:
                     undefined_js_identifier_files[:20]
                 )
             undefined_python_test_name_files = (
-                cls._plan_writes_obvious_undefined_python_test_names(plan, project_dir)
+                cls._plan_writes_obvious_undefined_python_test_names(
+                    plan, project_dir, source_materialization
+                )
             )
             if undefined_python_test_name_files:
                 repairable.append(
@@ -3093,7 +3095,9 @@ class ValidatorService:
                     undefined_python_test_name_files[:20]
                 )
             undefined_python_decorator_files = (
-                cls._plan_writes_obvious_undefined_python_decorators(plan, project_dir)
+                cls._plan_writes_obvious_undefined_python_decorators(
+                    plan, project_dir, source_materialization
+                )
             )
             if undefined_python_decorator_files:
                 repairable.append(

@@ -366,6 +366,25 @@ def scan_python_test_text(text: str, rel_path: str) -> list[IntegrityFinding]:
     return _scan_test_text(text, rel_path)
 
 
+def python_test_undefined_name_occurrences(
+    text: str, rel_path: str
+) -> Optional[list[IntegrityFinding]]:
+    """Every ``undefined_test_name`` occurrence in ``text``; None if unparsable.
+
+    P47-CORE-25: the integrity scan reports a name once per test function, so
+    a later use of the same name in that function is not listed. Baseline
+    attribution compares occurrences, which therefore must all be present.
+    """
+
+    if not is_python_test_path(rel_path):
+        return []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    return _undefined_test_name_findings(tree, rel_path, every_occurrence=True)
+
+
 def check_test_preservation(
     change_set: Optional[dict[str, Any]],
     project_dir: str | Path,
@@ -484,6 +503,8 @@ def _scan_test_text(text: str, rel_path: str) -> list[IntegrityFinding]:
 def _undefined_test_name_findings(
     tree: ast.AST,
     rel_path: str,
+    *,
+    every_occurrence: bool = False,
 ) -> list[IntegrityFinding]:
     imported: set[str] = set()
     module_defined: set[str] = set()
@@ -534,7 +555,7 @@ def _undefined_test_name_findings(
 
         seen: set[str] = set()
         for name in loaded_before_store:
-            if name.id in seen:
+            if name.id in seen and not every_occurrence:
                 continue
             seen.add(name.id)
             findings.append(

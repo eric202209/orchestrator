@@ -52,7 +52,6 @@ from app.services.orchestration.phases.execution_loop import (
     _mark_bounded_debug_repair_timeout_if_applicable,
     _is_read_only_inspection_command,
     _same_simple_verification_command,
-    execute_step_loop,
 )
 from app.services.orchestration.state.persistence import (
     read_orchestration_events,
@@ -62,7 +61,10 @@ from app.services.workspace.control_state_paths import control_state_of
 from app.services.orchestration.types import OrchestrationRunContext
 from app.services.orchestration.prompt_templates import OrchestrationState
 from app.services.workspace.checkpoint_service import CheckpointService
-from app.tests.phase33c4_test_helpers import executor_test_authority
+from app.tests.phase33c4_test_helpers import (
+    execute_step_loop_with_observed_baselines,
+    executor_test_authority,
+)
 
 
 def _seed_execution(db_session, tmp_path):
@@ -474,7 +476,7 @@ def test_structured_write_file_safe_open_read_verification_runs_locally(
         },
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -513,7 +515,7 @@ def test_structured_write_file_compileall_verification_runs_locally(
         },
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -640,7 +642,7 @@ def test_structured_ops_compileall_without_declared_verification_skips_runtime(
         },
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -1555,7 +1557,7 @@ def test_phase7f_valid_bounded_repair_is_retried_and_succeeds(db_session, tmp_pa
     )
 
     accepted_plan = deepcopy(ctx.orchestration_state.plan)
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -1639,7 +1641,7 @@ def _run_signature_guard_wiring_case(db_session, tmp_path, monkeypatch, candidat
         "def format_summary(total: int, completed: int) -> str:\n    return f'{total} tasks, {completed} complete'\n",
         encoding="utf-8",
     )
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -2170,7 +2172,7 @@ def test_command_fix_replaces_failed_structured_ops_before_retry(db_session, tmp
     )
 
     accepted_plan = deepcopy(ctx.orchestration_state.plan)
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -2238,7 +2240,7 @@ def test_code_fix_verification_replaces_stale_commands_before_retry(
     )
 
     accepted_plan = deepcopy(ctx.orchestration_state.plan)
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -2308,7 +2310,7 @@ def test_non_actionable_code_fix_for_structured_ops_is_rejected(db_session, tmp_
         encoding="utf-8",
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -2350,7 +2352,7 @@ def test_max_step_attempts_pauses_session(db_session, tmp_path, monkeypatch):
         },
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -2420,7 +2422,7 @@ def test_typed_ops_fix_replaces_failed_structured_ops_before_retry(
     )
 
     accepted_plan = deepcopy(ctx.orchestration_state.plan)
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -2563,7 +2565,7 @@ def test_wrapped_typed_ops_fix_applies_to_repeated_structured_op_failures(
     )
 
     accepted_plan = deepcopy(ctx.orchestration_state.plan)
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -2686,7 +2688,7 @@ def test_phase7f_ops_fix_stale_replace_correction_prevents_partial_mutation(
         encoding="utf-8",
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -2789,7 +2791,7 @@ def test_phase7f_ops_fix_stale_replace_correction_accepts_write_file(
         encoding="utf-8",
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -2881,7 +2883,7 @@ def test_phase7f_ops_fix_stale_replace_failed_correction_is_rejected(
     )
     source_path.write_text(original_source, encoding="utf-8")
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -2980,7 +2982,7 @@ def test_phase7g_diff_repair_prompt_is_used_when_capsule_available(
     (holder["project_dir"] / "src" / "demo.py").write_text(
         "VALUE = 1\n", encoding="utf-8"
     )
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -3066,7 +3068,7 @@ def test_diff_scoped_parse_failure_fails_closed_without_second_repair_request(
         encoding="utf-8",
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -3112,7 +3114,7 @@ def test_phase7f_invalid_bounded_repair_terminalizes(db_session, tmp_path):
         step_overrides={"commands": ["custom-test-command"], "verification": ""},
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -3186,7 +3188,7 @@ def test_phase7f_parse_failure_records_diagnostics_without_compliance_retry(
         step_overrides={"commands": ["custom-test-command"], "verification": ""},
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -3255,7 +3257,7 @@ def test_phase7f_missing_command_fails_closed_without_second_repair_request(
         step_overrides={"commands": ["custom-test-command"], "verification": ""},
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,
@@ -3302,7 +3304,7 @@ def test_phase7f_second_debug_repair_for_task_execution_is_blocked(
         step_overrides={"commands": ["custom-test-command"], "verification": ""},
     )
 
-    result = execute_step_loop(
+    result = execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,

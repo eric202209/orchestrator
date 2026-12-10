@@ -36,7 +36,7 @@ from app.services.orchestration.execution.sandbox_gateway import (
     SandboxGatewayOutcome,
     SandboxLocalExecutionRefused,
 )
-from app.services.orchestration.phases.execution_loop import execute_step_loop
+from app.tests.phase33c4_test_helpers import execute_step_loop_with_observed_baselines
 from app.services.orchestration.recovery.failure_classifier import FailureClassifier
 from app.services.orchestration.recovery.recovery_policy import RECOVERY_POLICY_V1
 from app.services.orchestration.recovery.recovery_strategy_registry import (
@@ -178,7 +178,7 @@ def _loop(
 
 
 def _run(ctx):
-    return execute_step_loop(
+    return execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,

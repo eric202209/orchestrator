@@ -33,7 +33,7 @@ from app.tests.test_phase7f_debug_feedback import (
     _make_run_context,
     _normalize_step,
 )
-from app.services.orchestration.phases.execution_loop import execute_step_loop
+from app.tests.phase33c4_test_helpers import execute_step_loop_with_observed_baselines
 
 # P44-EVAL-08 fixture ``tests/test_format.py`` (clockfmt), vendored byte-exact.
 EVAL08_TEST_FORMAT = (
@@ -110,7 +110,7 @@ def _write(project_dir: Path, relative: str, content: str) -> None:
 
 
 def _run_loop(ctx):
-    return execute_step_loop(
+    return execute_step_loop_with_observed_baselines(
         ctx=ctx,
         extract_structured_text=_extract_structured_text,
         normalize_step=_normalize_step,

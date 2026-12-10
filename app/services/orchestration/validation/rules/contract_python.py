@@ -12,8 +12,9 @@ import ast
 import builtins
 import hashlib
 import re
+from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from app.services.orchestration.operations.file_ops_contract import (
     normalize_file_op_shape,
@@ -25,9 +26,17 @@ from app.services.orchestration.operations.source_region_identity import (
 from app.services.orchestration.planning.source_materialization import (
     current_source_version_identity,
 )
+from app.services.orchestration.planning.source_operation_verification import (
+    resolve_version_fenced_source,
+)
 from app.services.project.source_imports import extract_python_test_contract
 
-from ..integrity import is_python_test_path, scan_python_test_text
+from ..integrity import (
+    is_python_test_path,
+    python_test_undefined_name_occurrences,
+    scan_python_test_text,
+)
+from ..workspace_checks import candidate_introduced_lines
 from ..workspace_guard import TaskWorkspaceViolationError, normalize_path_reference
 from .contract_placeholders import _plan_materialized_file_targets
 
@@ -336,24 +345,56 @@ def _expected_source_files_not_materialized(
     return missing_sources
 
 
-def _plan_writes_obvious_undefined_python_test_names(
+def _plan_python_write_scan_texts(
     plan: List[Dict[str, Any]],
     project_dir: Optional[Path],
-) -> List[str]:
-    bad_paths: List[str] = []
+    source_materialization: Any = None,
+) -> Iterator[tuple[str, str, str, Optional[str]]]:
+    """Yield ``(path, content, scan_text, baseline_text)`` per Python write/append.
+
+    P47-CORE-25: an ``append_file`` to an existing file is judged on the exact
+    result of the Plan's appends so far (the executor writes ``content``
+    unchanged after the current bytes), with ``baseline_text`` set to the
+    version-fenced pre-Plan file.  Without that evidence, or after another
+    operation changed the path earlier in the Plan, ``baseline_text`` is None
+    and the scan text is the unattributed legacy one.
+    """
+
     root = project_dir.resolve() if project_dir is not None else None
+    baselines: Dict[str, str] = {}
+    candidates: Dict[str, str] = {}
+    unattributable: set[str] = set()
     for step in plan:
         for operation in step.get("ops", []) or []:
             if not isinstance(operation, dict):
                 continue
             op_name = str(operation.get("op") or "")
+            path_text = str(operation.get("path") or "").strip().lstrip("./")
+            content = str(operation.get("content") or "")
+            if op_name != "append_file":
+                unattributable.add(path_text)
+                candidates.pop(path_text, None)
+            elif path_text not in unattributable and path_text not in candidates:
+                baseline = None
+                if (
+                    source_materialization is not None
+                    and root is not None
+                    and Path(path_text).suffix.lower() == ".py"
+                ):
+                    resolved = resolve_version_fenced_source(
+                        source_materialization, path_text, root
+                    )
+                    if resolved.failure_code is None:
+                        baseline = resolved.full_content
+                if baseline is None:
+                    unattributable.add(path_text)
+                else:
+                    baselines[path_text] = candidates[path_text] = baseline
             if op_name not in {"write_file", "append_file"}:
                 continue
-            path_text = str(operation.get("path") or "").strip().lstrip("./")
-            if not is_python_test_path(path_text):
-                continue
-            content = str(operation.get("content") or "")
-            if not content.strip():
+            if op_name == "append_file" and path_text in candidates:
+                candidates[path_text] += content
+                yield path_text, content, candidates[path_text], baselines[path_text]
                 continue
             scan_text = content
             if op_name == "append_file" and project_dir is not None:
@@ -372,67 +413,116 @@ def _plan_writes_obvious_undefined_python_test_names(
                             scan_text = f"{existing_text.rstrip()}\n{content}"
                 except ValueError:
                     pass
-            findings = scan_python_test_text(scan_text, path_text)
-            if any(
-                finding.code == "undefined_test_name" and finding.severity == "error"
-                for finding in findings
+            yield path_text, content, scan_text, None
+
+
+def _introduced_python_occurrences(
+    baseline_text: str,
+    candidate_text: str,
+    occurrences: Callable[[str], Optional[List[tuple[str, Optional[int]]]]],
+) -> List[tuple[str, Optional[int]]]:
+    """Occurrences of ``candidate_text`` not attributable to the baseline.
+
+    Lines come from the CORE-13 line attribution.  An occurrence on an added
+    line is always introduced, even when the baseline has the same name.  On
+    unchanged lines a name is the baseline's only up to its baseline count, so
+    previously valid code that the change made invalid is still reported.
+    """
+
+    found = occurrences(candidate_text) or []
+    if not found:
+        return []
+    added = candidate_introduced_lines(baseline_text, candidate_text)
+    remaining = Counter(name for name, _ in occurrences(baseline_text) or [])
+    introduced: List[tuple[str, Optional[int]]] = []
+    for name, line in sorted(found, key=lambda item: (item[1] or 0, item[0])):
+        if line is not None and line not in added and remaining[name] > 0:
+            remaining[name] -= 1
+            continue
+        introduced.append((name, line))
+    return introduced
+
+
+def _undefined_python_test_name_occurrences(
+    path_text: str,
+) -> Callable[[str], Optional[List[tuple[str, Optional[int]]]]]:
+    def occurrences(text: str) -> Optional[List[tuple[str, Optional[int]]]]:
+        findings = python_test_undefined_name_occurrences(text, path_text)
+        if findings is None:
+            return None
+        return [
+            (finding.message.rsplit(": ", 1)[-1], finding.line)
+            for finding in findings
+            if finding.code == "undefined_test_name" and finding.severity == "error"
+        ]
+
+    return occurrences
+
+
+def _undefined_python_decorator_roots(
+    text: str,
+) -> Optional[List[tuple[str, Optional[int]]]]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    defined = _python_module_defined_names(tree)
+    roots: List[tuple[str, Optional[int]]] = []
+    for node in ast.walk(tree):
+        for decorator in getattr(node, "decorator_list", None) or ():
+            root_name = _python_expression_root_name(decorator)
+            if root_name and root_name not in defined:
+                roots.append((root_name, getattr(decorator, "lineno", None)))
+    return roots
+
+
+def _plan_writes_obvious_undefined_python_test_names(
+    plan: List[Dict[str, Any]],
+    project_dir: Optional[Path],
+    source_materialization: Any = None,
+) -> List[str]:
+    bad_paths: List[str] = []
+    for path_text, content, scan_text, baseline_text in _plan_python_write_scan_texts(
+        plan, project_dir, source_materialization
+    ):
+        if not is_python_test_path(path_text) or not content.strip():
+            continue
+        if baseline_text is not None:
+            if _introduced_python_occurrences(
+                baseline_text,
+                scan_text,
+                _undefined_python_test_name_occurrences(path_text),
             ):
                 bad_paths.append(path_text or "(missing path)")
+            continue
+        findings = scan_python_test_text(scan_text, path_text)
+        if any(
+            finding.code == "undefined_test_name" and finding.severity == "error"
+            for finding in findings
+        ):
+            bad_paths.append(path_text or "(missing path)")
     return sorted(set(bad_paths))
 
 
 def _plan_writes_obvious_undefined_python_decorators(
     plan: List[Dict[str, Any]],
     project_dir: Optional[Path],
+    source_materialization: Any = None,
 ) -> List[str]:
     bad_paths: List[str] = []
-    root = project_dir.resolve() if project_dir is not None else None
-    for step in plan:
-        for operation in step.get("ops", []) or []:
-            if not isinstance(operation, dict):
-                continue
-            op_name = str(operation.get("op") or "")
-            if op_name not in {"write_file", "append_file"}:
-                continue
-            path_text = str(operation.get("path") or "").strip().lstrip("./")
-            if Path(path_text).suffix.lower() != ".py":
-                continue
-            content = str(operation.get("content") or "")
-            if not content.strip():
-                continue
-            scan_text = content
-            if op_name == "append_file" and project_dir is not None:
-                existing_path = (project_dir / path_text).resolve()
-                try:
-                    if root is not None and existing_path.is_relative_to(root):
-                        try:
-                            existing_text = existing_path.read_text(encoding="utf-8")
-                        except UnicodeDecodeError:
-                            existing_text = existing_path.read_text(
-                                encoding="utf-8", errors="ignore"
-                            )
-                        except OSError:
-                            existing_text = ""
-                        if existing_text:
-                            scan_text = f"{existing_text.rstrip()}\n{content}"
-                except ValueError:
-                    pass
-            try:
-                tree = ast.parse(scan_text)
-            except SyntaxError:
-                continue
-            defined = _python_module_defined_names(tree)
-            for node in ast.walk(tree):
-                decorators = getattr(node, "decorator_list", None)
-                if not decorators:
-                    continue
-                for decorator in decorators:
-                    root_name = _python_expression_root_name(decorator)
-                    if root_name and root_name not in defined:
-                        bad_paths.append(path_text or "(missing path)")
-                        break
-                if bad_paths and bad_paths[-1] == (path_text or "(missing path)"):
-                    break
+    for path_text, content, scan_text, baseline_text in _plan_python_write_scan_texts(
+        plan, project_dir, source_materialization
+    ):
+        if Path(path_text).suffix.lower() != ".py" or not content.strip():
+            continue
+        if baseline_text is not None:
+            introduced = _introduced_python_occurrences(
+                baseline_text, scan_text, _undefined_python_decorator_roots
+            )
+        else:
+            introduced = _undefined_python_decorator_roots(scan_text) or []
+        if introduced:
+            bad_paths.append(path_text or "(missing path)")
     return sorted(set(bad_paths))
 
 
