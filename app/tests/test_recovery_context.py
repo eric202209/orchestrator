@@ -88,7 +88,6 @@ def test_recovery_context_defaults(tmp_path):
     assert context.command_runner is None
     assert context.policy_version == PolicyTable.VERSION
     assert isinstance(context.runtime_profile, str)
-    assert context.reflection_result is None
     assert context.working_memory is None
     assert context.human_guidance is None
     assert context.recovery_metadata is None

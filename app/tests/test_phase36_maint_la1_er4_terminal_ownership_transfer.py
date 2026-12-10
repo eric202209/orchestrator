@@ -199,10 +199,6 @@ def _provider_free_failure_setup(monkeypatch) -> _ProviderLedger:
         "app.services.orchestration.phases.failure_flow.record_failure_knowledge_for_stopped_session",
         lambda **_kwargs: True,
     )
-    monkeypatch.setattr(
-        "app.services.orchestration.coordinators.failure_coordinator._invoke_reflection_prompt",
-        ledger.forbid("failure_reflection"),
-    )
     return ledger
 
 

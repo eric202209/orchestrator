@@ -7,7 +7,6 @@ from app.services.orchestration.context.assembly import (
     assemble_completion_repair_inputs,
     assemble_debugging_prompt,
     assemble_execution_prompt,
-    assemble_plan_revision_prompt,
     assemble_planning_prompt,
     build_workspace_inventory_summary,
     collect_workspace_inventory_paths,
@@ -266,13 +265,6 @@ def test_operator_guidance_reaches_next_runtime_boundaries(tmp_path, db_session)
             max_attempts=2,
         ),
     )
-    revision_prompt = assemble_plan_revision_prompt(
-        ctx,
-        failed_steps=[
-            StepResult(step_number=1, status="failed", error_message="failed")
-        ],
-        debug_analysis="Need a smaller fix.",
-    )
     completion_inputs = assemble_completion_repair_inputs(
         ctx,
         SimpleNamespace(details={"expected_core_files": ["tests/main.test.ts"]}),
@@ -280,7 +272,6 @@ def test_operator_guidance_reaches_next_runtime_boundaries(tmp_path, db_session)
 
     assert "Prefer the smaller fix." in execution_prompt
     assert "Prefer the smaller fix." in debugging_prompt
-    assert "Prefer the smaller fix." in revision_prompt
     assert "Prefer the smaller fix." in completion_inputs["project_context"]
 
 

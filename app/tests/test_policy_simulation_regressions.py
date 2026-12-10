@@ -169,7 +169,6 @@ def test_policy_checksum_is_stable_across_restore_label_copy_changes():
             "Preserve resumable stops; restore known orchestration failures "
             "to the pre-run snapshot"
         ),
-        max_plan_revisions=baseline.max_plan_revisions,
         allow_relaxed_mode=baseline.allow_relaxed_mode,
     )
 

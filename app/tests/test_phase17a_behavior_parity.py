@@ -48,7 +48,7 @@ def test_recovery_policy_importable():
     from app.services.orchestration.recovery.recovery_policy import PolicyTable
 
     rule = PolicyTable.lookup("unknown_failure")
-    assert rule.strategy == "retry_with_reflection"
+    assert rule.strategy == "terminal"
 
 
 def test_recovery_strategy_registry_importable():

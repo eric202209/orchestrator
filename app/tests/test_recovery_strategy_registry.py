@@ -80,7 +80,7 @@ def test_policy_version_propagated(tmp_path):
     decision = RecoveryStrategyRegistry.route(
         ev, project_dir=tmp_path, session_id=1, task_id=1
     )
-    assert decision.policy_version == "v2"
+    assert decision.policy_version == "v3"
 
 
 # ── audit event emission ──────────────────────────────────────────────────────
@@ -142,7 +142,7 @@ def test_event_details_include_policy_version(tmp_path):
         task_id=1,
         event_type_filter=EventType.RECOVERY_NOISE_ANNOTATED,
     )
-    assert events[0]["details"]["policy_version"] == "v2"
+    assert events[0]["details"]["policy_version"] == "v3"
 
 
 def test_event_details_include_session_and_task(tmp_path):

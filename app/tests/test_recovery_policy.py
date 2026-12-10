@@ -6,7 +6,6 @@ from app.services.orchestration.recovery.recovery_policy import (
     RECOVERY_POLICY_V1,
     STRATEGY_ANNOTATE_AND_CONTINUE,
     STRATEGY_EXISTING_RECOVERY,
-    STRATEGY_RETRY_WITH_REFLECTION,
     STRATEGY_TERMINAL,
     PolicyTable,
     _DEFAULT_TERMINAL_RULE,
@@ -40,9 +39,12 @@ def test_all_eligible_recovery_classes_consume_budget():
         assert rule.consumes_budget is True, f"{fc!r} should consume budget"
 
 
-def test_unknown_failure_routes_to_retry_with_reflection():
-    rule = PolicyTable.lookup("unknown_failure")
-    assert rule.strategy == STRATEGY_RETRY_WITH_REFLECTION
+def test_unknown_failure_and_debug_parse_error_route_to_terminal():
+    # P47-ARCH-23: terminal Reflection is retired; the classes stay terminal.
+    for failure_class in ("unknown_failure", "debug_parse_error"):
+        rule = PolicyTable.lookup(failure_class)
+        assert rule.strategy == STRATEGY_TERMINAL
+        assert rule.consumes_budget is False
 
 
 def test_unrecognised_class_returns_default_terminal_rule():

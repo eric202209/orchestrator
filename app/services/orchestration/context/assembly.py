@@ -1196,52 +1196,6 @@ def assemble_debugging_prompt(
     )
 
 
-def assemble_plan_revision_prompt(
-    ctx: OrchestrationContext,
-    *,
-    failed_steps: List[StepResult],
-    debug_analysis: str,
-) -> str:
-    prompt_project_dir = render_workspace_path_for_prompt(
-        ctx.orchestration_state.project_dir, db=ctx.db
-    )
-    operator_guidance = _recent_operator_guidance(
-        ctx.db,
-        session_id=_state_session_id(ctx.orchestration_state),
-        task_id=getattr(ctx.orchestration_state, "task_id", None),
-        max_entries=4,
-        max_chars=700,
-    )
-    raw_prompt = PromptTemplates.build_plan_revision_prompt(
-        original_plan=ctx.orchestration_state.plan,
-        failed_steps=failed_steps,
-        debug_analysis=debug_analysis,
-        completed_steps=ctx.orchestration_state.completed_steps,
-        workspace_root=str(ctx.orchestration_state.workspace_root),
-        project_dir=prompt_project_dir,
-    )
-    if operator_guidance:
-        raw_prompt += (
-            "\n\nOperator guidance received during this session:\n" + operator_guidance
-        )
-    return render_adapted_runtime_prompt(
-        ctx.db,
-        objective="Revise the remaining orchestration plan without discarding completed work.",
-        execution_mode="plan_revision",
-        prompt_body=raw_prompt,
-        instructions=[
-            "Preserve completed steps.",
-            "Return only a revised machine-runnable plan payload.",
-        ],
-        context={
-            "Project Directory": prompt_project_dir,
-            "Completed Step Count": len(ctx.orchestration_state.completed_steps),
-            "Original Plan Length": len(ctx.orchestration_state.plan),
-        },
-        expected_output="JSON object containing a revised_plan array.",
-    )
-
-
 def assemble_task_summary_prompt(ctx: OrchestrationContext) -> str:
     from app.services.orchestration.phases.completion_summary import (
         build_workspace_evidence_block,

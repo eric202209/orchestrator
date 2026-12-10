@@ -16,7 +16,6 @@ from app.services.agents.providers.openai_chat_adapter import (
     OpenAIChatCompletionsRuntime,
 )
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
-from app.services.orchestration.coordinators import failure_coordinator
 
 
 class _SlowRuntime:
@@ -172,20 +171,6 @@ def test_openai_chat_production_grounding_policy_uses_270_transport(monkeypatch)
     assert error.runtime_diagnostics["configured_logical_timeout_seconds"] == 240
     assert error.runtime_diagnostics["effective_logical_deadline_seconds"] == 240
     assert error.runtime_diagnostics["effective_transport_timeout_seconds"] == 270
-
-
-def test_reflection_logical_deadline_wins_over_padded_wait():
-    started_at = time.monotonic()
-    with pytest.raises(AgentRuntimeError) as caught:
-        failure_coordinator._invoke_reflection_prompt(
-            _SlowRuntime(), "reflection probe", timeout_seconds=0.05
-        )
-
-    assert 0.03 <= time.monotonic() - started_at < 0.15
-    assert caught.value.provider_failure_classification == "provider_timeout"
-    assert caught.value.runtime_diagnostics["effective_transport_timeout_seconds"] == (
-        30.05
-    )
 
 
 def test_timeout_contract_does_not_require_exact_invocation_options(monkeypatch):

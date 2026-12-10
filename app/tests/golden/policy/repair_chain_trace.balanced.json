@@ -30,7 +30,7 @@
     }
   ],
   "policy": {
-    "checksum": "71580d89e26d9faf",
+    "checksum": "6c0d397781179066",
     "family": "orchestration-safety",
     "profile": "balanced",
     "version": "orchestration-safety:balanced:v1"

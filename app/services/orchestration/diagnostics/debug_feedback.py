@@ -78,7 +78,7 @@ _FAILURE_LOCATION_RE = re.compile(
     r"((?:[A-Za-z]:)?[^\s:'\"]+\.py)(?::|\", line )(\d+)\b"
 )
 BOUNDED_DEBUG_REPAIR_SUPPORTED_SHAPES = (
-    "object: fix_type in {code_fix, command_fix, ops_fix, revise_plan} "
+    "object: fix_type in {code_fix, command_fix, ops_fix} "
     "with expected_files, verification, or ops",
     "list: exactly one object with command and verification_command, or "
     "one source ops_fix object (verification_command only when the accepted "

@@ -10,12 +10,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-POLICY_VERSION = "v2"
+POLICY_VERSION = "v3"
 
 # Strategy names
 STRATEGY_EXISTING_RECOVERY = "existing_recovery"
 STRATEGY_ANNOTATE_AND_CONTINUE = "annotate_and_continue"
-STRATEGY_RETRY_WITH_REFLECTION = "retry_with_reflection"
 STRATEGY_TERMINAL = "terminal"
 
 
@@ -102,18 +101,19 @@ RECOVERY_POLICY_V1: dict[str, PolicyRule] = {
         consumes_budget=False,
         note="execution timeout — no recovery",
     ),
-    # ── New in 17B: reflection retry ─────────────────────────────────────────
+    # P47-ARCH-23: the 17B terminal Reflection request is retired.  These
+    # classes always ended terminal; they now do so without a provider call.
     "debug_parse_error": PolicyRule(
         failure_class="debug_parse_error",
-        strategy=STRATEGY_RETRY_WITH_REFLECTION,
+        strategy=STRATEGY_TERMINAL,
         consumes_budget=False,
-        note="17B: one reflection retry before terminal (disabled on low_resource)",
+        note="debug parse error — no recovery",
     ),
     "unknown_failure": PolicyRule(
         failure_class="unknown_failure",
-        strategy=STRATEGY_RETRY_WITH_REFLECTION,
+        strategy=STRATEGY_TERMINAL,
         consumes_budget=False,
-        note="17B: one reflection retry before terminal (disabled on low_resource)",
+        note="unknown failure — no recovery",
     ),
 }
 

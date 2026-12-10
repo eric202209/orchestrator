@@ -246,14 +246,11 @@ def test_discovery_failure_is_terminal_and_not_reflection_retryable():
     assert PolicyTable.lookup("discovery_terminal_failure").strategy == "terminal"
     assert is_retry_exempt_category("discovery_terminal_failure") is True
 
-    reflection_calls = []
     decision = RecoveryStrategyRegistry.route(
         event,
         orchestration_state=SimpleNamespace(),
-        llm_callable=lambda _prompt: reflection_calls.append(True),
     )
     assert decision.strategy == "terminal"
-    assert reflection_calls == []
 
 
 @pytest.mark.parametrize(
@@ -366,15 +363,12 @@ def test_2r_openclaw_timeout_shape_stays_terminal_through_worker_policy(
     )
     ctx.error_handler = SimpleNamespace(should_retry=lambda _exc, _scope: True)
     queue = []
-    reflection_calls = []
     event = FailureClassifier.classify(error, SimpleNamespace())
     decision = RecoveryStrategyRegistry.route(
         event,
         orchestration_state=SimpleNamespace(),
-        llm_callable=lambda _prompt: reflection_calls.append(True),
     )
     assert decision.strategy == "terminal"
-    assert reflection_calls == []
 
     with pytest.raises(DiscoveryContractError):
         FailureCoordinator().handle_failure(

@@ -524,7 +524,6 @@ def test_r18_reflection_cannot_reopen_the_deterministic_failure():
         event,
         session_id=1306,
         task_id=1306,
-        llm_callable=lambda prompt: "Retry the full Planning attempt.",
     )
 
     assert decision.strategy == "terminal"

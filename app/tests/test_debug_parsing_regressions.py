@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 
-from app.services.orchestration.prompt_templates import PromptTemplates, StepResult
 from app.services.orchestration.execution.step_support import coerce_debug_step_result
 from app.services.orchestration.validation.parsing import (
     extract_plan_steps_from_summary_text,
@@ -204,34 +203,6 @@ def test_debug_parser_accepts_wrapped_fenced_typed_structured_op_repair():
             "content": "# Demo\n\n## Changelog\n- 1.1.0\n",
         }
     ]
-
-
-def test_plan_revision_prompt_serializes_original_plan():
-    prompt = PromptTemplates.build_plan_revision_prompt(
-        original_plan=[
-            {
-                "step_number": 1,
-                "description": "Add test coverage for formatter",
-                "commands": ["npm test -- format"],
-            }
-        ],
-        failed_steps=[
-            StepResult(
-                step_number=2,
-                status="failed",
-                error_message="Expected src/utils/format.test.ts to exist",
-            )
-        ],
-        debug_analysis="The execution reported success but did not create the expected file.",
-        completed_steps=[
-            {"step_number": 1, "description": "Inspect formatter helpers"}
-        ],
-        workspace_root="/tmp/workspace",
-        project_dir="/tmp/workspace/demo-project",
-    )
-
-    assert "Add test coverage for formatter" in prompt
-    assert "Expected src/utils/format.test.ts to exist" in prompt
 
 
 def test_extract_structured_text_prefers_final_assistant_visible_text():

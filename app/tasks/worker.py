@@ -2,7 +2,7 @@
 
 Background task processing for the orchestrator.
 Implements multi-step orchestration workflow:
-PLANNING → EXECUTING (step-by-step) → DEBUGGING (on failure) → PLAN_REVISION → DONE
+PLANNING → EXECUTING (step-by-step) → DEBUGGING (on failure) → DONE
 """
 
 import os
@@ -1000,8 +1000,7 @@ def execute_orchestration_task(
     1. PLANNING → Generate step plan
     2. EXECUTING → Execute each step
     3. DEBUGGING → Fix failed steps
-    4. PLAN_REVISION → Revise plan if needed
-    5. DONE → Summarize completion
+    4. DONE → Summarize completion
 
     Args:
         session_id: Session ID

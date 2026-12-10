@@ -12,7 +12,6 @@ from app.services.workspace.control_state_paths import (
 from app.services.orchestration.recovery.execution_recovery_evidence import (
     ExecutionRecoveryEvidence,
 )
-from app.services.orchestration.recovery.reflection_evidence import ReflectionEvidence
 from app.services.orchestration.recovery.recovery_policy import PolicyTable
 
 
@@ -52,7 +51,6 @@ class RecoveryContext:
     policy_version: str = PolicyTable.VERSION
     runtime_profile: str = field(default_factory=_runtime_profile)
 
-    reflection_result: Optional[ReflectionEvidence] = None
     working_memory: Optional[Any] = None
     human_guidance: Optional[Any] = None
     recovery_metadata: Optional[dict[str, Any]] = None

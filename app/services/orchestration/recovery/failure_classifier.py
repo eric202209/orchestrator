@@ -83,7 +83,7 @@ class FailureClassifier:
 
         # Bounded read-only discovery owns a single request-local turn. Once
         # that stage fails, the result is terminal for this execution attempt;
-        # it must not enter the generic reflection policy.
+        # it must not fall into the generic unknown-failure class.
         if (
             getattr(exc, "failure_category", None) == "discovery_terminal_failure"
             or "canonical_workspace_pollution_detected" in exc_str
@@ -95,8 +95,8 @@ class FailureClassifier:
                 **common,
             )
 
-        # P46C-01-C3: an open Planning circuit breaker refuses provider work; a
-        # reflection request would spend the one it exists to prevent.  C6: this
+        # P46C-01-C3: an open Planning circuit breaker refuses provider work;
+        # its own class keeps it terminal and attributable.  C6: this
         # also covers a breaker opened by this run's failures alone.
         if "planning_circuit_breaker_opened" in exc_str:
             return make_failure_event(
@@ -144,7 +144,7 @@ class FailureClassifier:
 
         # P44-CORE-01: the C2 route refused a model-influenced local execution
         # (shell, structured ops without attempt authority, runtime dispatch).
-        # Deterministic: a reflection prompt cannot make the route admit it.
+        # Deterministic: no model answer can make the route admit it.
         try:
             from app.services.orchestration.execution.sandbox_gateway import (
                 SandboxLocalExecutionRefused,

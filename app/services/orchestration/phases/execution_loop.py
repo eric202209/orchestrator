@@ -20,7 +20,6 @@ from app.services.orchestration.context.assembly import (
     DebugPromptInputs,
     assemble_debugging_prompt,
     assemble_execution_prompt,
-    assemble_plan_revision_prompt,
     render_knowledge_references_block,
 )
 from app.services.orchestration.events.event_types import EventType
@@ -117,10 +116,7 @@ from app.services.orchestration.run_state import (
     mark_task_attempt_failed,
     refresh_task_execution_lease,
 )
-from app.services.orchestration.state.execution_states import (
-    OrchestrationPhase,
-    TerminalReason,
-)
+from app.services.orchestration.state.execution_states import TerminalReason
 from app.services.orchestration.state.persistence import (
     append_orchestration_event,
     append_verification_execution_evidence,
@@ -938,7 +934,6 @@ def execute_step_loop(
             "reason": f"session_{session_status}",
         }
 
-    plan_revision_count = 0
     while orchestration_state.current_step_index < len(orchestration_state.plan):
         step_index = orchestration_state.current_step_index
         step = orchestration_state.plan[step_index]
@@ -1963,7 +1958,7 @@ def execute_step_loop(
                         "cove_changes": cove_changes[:20],
                     },
                 )
-            if plan_revision_count == 0 and _restore_authority_bound_step(
+            if _restore_authority_bound_step(
                 orchestration_state.plan,
                 accepted_plan_snapshot,
                 step_index=step_index,
@@ -2452,7 +2447,7 @@ def execute_step_loop(
                 _patch_path = _step_recovery_result.get("patch_path")
                 if _patch_path and _patch_path not in _recovery_changed:
                     _recovery_changed.append(_patch_path)
-                if plan_revision_count == 0 and _restore_authority_bound_step(
+                if _restore_authority_bound_step(
                     orchestration_state.plan,
                     accepted_plan_snapshot,
                     step_index=step_index,
@@ -2603,7 +2598,7 @@ def execute_step_loop(
         # accepted Plan of this attempt, not to the repair answer.
         accepted_step = (
             accepted_plan_snapshot[step_index]
-            if plan_revision_count == 0 and step_index < len(accepted_plan_snapshot)
+            if step_index < len(accepted_plan_snapshot)
             else accepted_step_snapshot
         )
         accepted_verification = accepted_step_verification(
@@ -3562,7 +3557,7 @@ def execute_step_loop(
                     )
                 except Exception:
                     pass
-                if plan_revision_count == 0 and _restore_authority_bound_step(
+                if _restore_authority_bound_step(
                     orchestration_state.plan,
                     accepted_plan_snapshot,
                     step_index=step_index,
@@ -3886,22 +3881,23 @@ def execute_step_loop(
                 except Exception:
                     pass
 
-            max_plan_revisions = ctx.policy_profile.max_plan_revisions
-            if fix_type == "revise_plan" and plan_revision_count >= max_plan_revisions:
-                logger.warning(
-                    "[ORCHESTRATION] Plan revision cap (%d) reached; aborting instead of re-planning",
-                    max_plan_revisions,
+            if fix_type == "revise_plan":
+                # P47-ARCH-23: in-Execution Plan revision is retired.  A
+                # revised Plan would need its own Accepted Path Authority,
+                # which only Planning admission may mint.  The answer is
+                # refused through the existing terminal path; it is never
+                # reinterpreted as a mutation.
+                orchestration_state.status = OrchestrationStatus.ABORTED
+                orchestration_state.abort_reason = (
+                    "Plan revision is not supported during Execution; "
+                    f"revise_plan refused after step {step_index + 1}"
                 )
+                logger.warning("[ORCHESTRATION] %s", orchestration_state.abort_reason)
                 emit_live(
                     "ERROR",
-                    f"[ORCHESTRATION] Plan revision cap ({max_plan_revisions}) reached; aborting",
-                    metadata={
-                        "phase": OrchestrationPhase.PLAN_REVISION,
-                        "step_index": step_index + 1,
-                    },
+                    f"[ORCHESTRATION] {orchestration_state.abort_reason}",
+                    metadata={"phase": "debugging", "step_index": step_index + 1},
                 )
-                orchestration_state.status = OrchestrationStatus.ABORTED
-                orchestration_state.abort_reason = f"Plan revision cap ({max_plan_revisions}) reached after step {step_index + 1}"
                 mark_task_attempt_failed(
                     task=task,
                     session_task_link=session_task_link,
@@ -3910,231 +3906,12 @@ def execute_step_loop(
                     completed_at=datetime.now(timezone.utc),
                 )
                 db.commit()
-                restore_workspace_snapshot_if_needed("max step attempts reached")
+                restore_workspace_snapshot_if_needed("plan revision refused")
                 write_project_state_snapshot_fn(db, project, task, session_id)
                 return {
                     "status": "failed",
                     "reason": TerminalReason.PLAN_REVISION_CAP_REACHED,
                 }
-
-            if fix_type == "revise_plan":
-                plan_revision_count += 1
-                logger.info(
-                    "[ORCHESTRATION] Plan revision needed, entering PLAN_REVISION phase"
-                )
-                emit_live(
-                    "WARN",
-                    "[ORCHESTRATION] Plan revision needed, entering PLAN_REVISION phase",
-                    metadata={
-                        "phase": OrchestrationPhase.PLAN_REVISION,
-                        "step_index": step_index + 1,
-                    },
-                )
-                try:
-                    append_orchestration_event(
-                        project_dir=control_state_of(orchestration_state),
-                        session_id=session_id,
-                        task_id=task_id,
-                        event_type=EventType.PHASE_FINISHED,
-                        parent_event_id=(debugging_phase_event or {}).get("event_id"),
-                        details={
-                            "phase": "debugging",
-                            "status": "handed_off_to_plan_revision",
-                            "step_index": step_index + 1,
-                        },
-                    )
-                except Exception:
-                    pass
-                plan_revision_phase_event = None
-                try:
-                    plan_revision_phase_event = append_orchestration_event(
-                        project_dir=control_state_of(orchestration_state),
-                        session_id=session_id,
-                        task_id=task_id,
-                        event_type=EventType.PHASE_STARTED,
-                        parent_event_id=(debugging_phase_event or {}).get("event_id"),
-                        details={
-                            "phase": OrchestrationPhase.PLAN_REVISION,
-                            "step_index": step_index + 1,
-                        },
-                    )
-                    write_orchestration_state_snapshot(
-                        project_dir=orchestration_state.project_dir,
-                        session_id=session_id,
-                        task_id=task_id,
-                        orchestration_state=orchestration_state,
-                        trigger="phase_started",
-                        related_event_id=plan_revision_phase_event.get("event_id"),
-                    )
-                except Exception:
-                    pass
-                revise_prompt = assemble_plan_revision_prompt(
-                    ctx,
-                    failed_steps=[step_record],
-                    debug_analysis=debug_result.get("output", ""),
-                )
-                revise_result = _run_coroutine(
-                    runtime_service.execute_task(
-                        revise_prompt, timeout_seconds=DEBUG_TIMEOUT_SECONDS
-                    )
-                )
-                revise_output = revise_result.get("output", "{}")
-                success, revise_data, strategy_info = (
-                    error_handler.attempt_json_parsing(
-                        revise_output, context="revision"
-                    )
-                )
-                if not success:
-                    raise ValueError(f"Failed to parse revision: {strategy_info}")
-
-                orchestration_state.plan = normalize_plan_with_live_logging(
-                    db,
-                    session_id,
-                    task_id,
-                    revise_data.get("revised_plan", orchestration_state.plan),
-                    orchestration_state.project_dir,
-                    logger,
-                    session.instance_id,
-                    "Plan revision",
-                )
-                revised_plan_verdict = ValidatorService.validate_plan(
-                    orchestration_state.plan,
-                    output_text=revise_output,
-                    task_prompt=prompt,
-                    execution_profile=execution_profile,
-                    project_dir=orchestration_state.project_dir,
-                    title=task.title if task else None,
-                    description=task.description if task else None,
-                    validation_severity=ctx.validation_severity,
-                    workflow_profile=getattr(ctx, "workflow_profile", None),
-                    workflow_stage=getattr(ctx, "workflow_stage", None),
-                    is_first_ordered_task=getattr(task, "plan_position", None) == 1,
-                    planner_contract=ctx.planner_contract,
-                    execution_topology=_execution_topology_for_runtime(runtime_service),
-                    intent_mode=getattr(ctx, "intent_mode", "default"),
-                )
-                record_validation_verdict(
-                    db,
-                    session_id,
-                    task_id,
-                    orchestration_state,
-                    revised_plan_verdict.verdict,
-                    parent_event_id=(plan_revision_phase_event or {}).get("event_id"),
-                )
-                db.commit()
-                if not revised_plan_verdict.accepted:
-                    revised_plan_error = "Revised plan failed validation: " + "; ".join(
-                        revised_plan_verdict.reasons[:3]
-                    )
-                    orchestration_state.status = OrchestrationStatus.ABORTED
-                    orchestration_state.abort_reason = revised_plan_error
-                    mark_task_attempt_failed(
-                        task=task,
-                        session_task_link=session_task_link,
-                        task_execution=_get_task_execution(db, task_execution_id),
-                        error_message=revised_plan_error,
-                        completed_at=datetime.now(timezone.utc),
-                    )
-                    emit_live(
-                        "ERROR",
-                        "[ORCHESTRATION] Revised plan failed validation",
-                        metadata={
-                            "phase": OrchestrationPhase.PLAN_REVISION,
-                            "validation_status": revised_plan_verdict.status,
-                            "reasons": revised_plan_verdict.reasons[:10],
-                        },
-                    )
-                    db.commit()
-                    try:
-                        phase_finished_event = append_orchestration_event(
-                            project_dir=control_state_of(orchestration_state),
-                            session_id=session_id,
-                            task_id=task_id,
-                            event_type=EventType.PHASE_FINISHED,
-                            parent_event_id=(plan_revision_phase_event or {}).get(
-                                "event_id"
-                            ),
-                            details={
-                                "phase": OrchestrationPhase.PLAN_REVISION,
-                                "status": "revised_plan_validation_failed",
-                                "step_index": step_index + 1,
-                            },
-                        )
-                        write_orchestration_state_snapshot(
-                            project_dir=orchestration_state.project_dir,
-                            session_id=session_id,
-                            task_id=task_id,
-                            orchestration_state=orchestration_state,
-                            trigger="phase_finished",
-                            related_event_id=phase_finished_event.get("event_id"),
-                        )
-                    except Exception:
-                        pass
-                    restore_workspace_snapshot_if_needed(
-                        "revised plan validation failure"
-                    )
-                    write_project_state_snapshot_fn(db, project, task, session_id)
-                    return {
-                        "status": "failed",
-                        "reason": TerminalReason.REVISED_PLAN_VALIDATION_FAILED,
-                    }
-
-                logger.info(
-                    "[ORCHESTRATION] Plan revised, %s steps",
-                    len(orchestration_state.plan),
-                )
-                emit_live(
-                    "INFO",
-                    f"[ORCHESTRATION] Plan revised, {len(orchestration_state.plan)} steps",
-                    metadata={
-                        "phase": OrchestrationPhase.PLAN_REVISION,
-                        "steps": len(orchestration_state.plan),
-                        "strategy": strategy_info,
-                    },
-                )
-                try:
-                    append_orchestration_event(
-                        project_dir=control_state_of(orchestration_state),
-                        session_id=session_id,
-                        task_id=task_id,
-                        event_type=EventType.PLAN_REVISED,
-                        parent_event_id=(plan_revision_phase_event or {}).get(
-                            "event_id"
-                        ),
-                        details={
-                            "step_index": step_index + 1,
-                            "steps": len(orchestration_state.plan),
-                            "strategy": strategy_info,
-                        },
-                    )
-                except Exception:
-                    pass
-                try:
-                    phase_finished_event = append_orchestration_event(
-                        project_dir=control_state_of(orchestration_state),
-                        session_id=session_id,
-                        task_id=task_id,
-                        event_type=EventType.PHASE_FINISHED,
-                        parent_event_id=(plan_revision_phase_event or {}).get(
-                            "event_id"
-                        ),
-                        details={
-                            "phase": OrchestrationPhase.PLAN_REVISION,
-                            "status": "completed",
-                            "step_index": step_index + 1,
-                        },
-                    )
-                    write_orchestration_state_snapshot(
-                        project_dir=orchestration_state.project_dir,
-                        session_id=session_id,
-                        task_id=task_id,
-                        orchestration_state=orchestration_state,
-                        trigger="phase_finished",
-                        related_event_id=phase_finished_event.get("event_id"),
-                    )
-                except Exception:
-                    pass
-                continue
 
             if fix_type in {"code_fix", "command_fix", "ops_fix"}:
                 debug_files_changed = debug_result.get("files_changed")

@@ -2,7 +2,7 @@
 
 Integration service for orchestrating AI development tasks via OpenClaw sessions.
 Handles session lifecycle, tool execution tracking, and log streaming.
-Implements multi-step orchestration workflow: PLANNING → EXECUTING → DEBUGGING → PLAN_REVISION → DONE
+Implements multi-step orchestration workflow: PLANNING → EXECUTING → DEBUGGING → DONE
 
 OPTIMIZATIONS:
 - Reduced planning time through context caching and prompt optimization

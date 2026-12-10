@@ -506,8 +506,7 @@ def test_c2_shell_step_raises_the_route_refusal(
     assert debug_runtime.prompts == [] and runtime.prompts == []
 
 
-def test_route_refusal_exception_is_terminal_without_reflection():
-    calls = []
+def test_route_refusal_exception_is_terminal():
     event = FailureClassifier.classify(
         SandboxLocalExecutionRefused(
             "c2_sandbox_mode_refuses_local_execution:local_shell_commands"
@@ -520,13 +519,11 @@ def test_route_refusal_exception_is_terminal_without_reflection():
         session_id=None,
         task_id=None,
         orchestration_state=None,
-        llm_callable=lambda prompt: calls.append(prompt) or "NO_RECOVERY_POSSIBLE",
     )
 
     assert event.failure_class == "execution_route_refused"
     assert RECOVERY_POLICY_V1["execution_route_refused"].strategy == "terminal"
     assert decision.strategy == "terminal"
-    assert calls == []
 
 
 # --- Part E: a repair cannot introduce a verification the route refuses ---------------

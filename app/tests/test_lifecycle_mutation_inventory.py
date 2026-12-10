@@ -122,7 +122,7 @@ EXPECTED_TASK_ATTEMPT_CALLS = {
     },
     "app/services/orchestration/phases/execution_loop.py": {
         "mark_task_attempt_cancelled": 1,
-        "mark_task_attempt_failed": 14,
+        "mark_task_attempt_failed": 13,
     },
     "app/services/orchestration/execution/step_assessment.py": {
         "mark_task_attempt_failed": 1,

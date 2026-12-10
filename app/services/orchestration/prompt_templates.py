@@ -5,16 +5,14 @@ Templates are designed for AI development agent tasks.
 
 Architecture:
 - Orchestration follows a strict state machine:
-  PLANNING → EXECUTING (step-by-step) → DEBUGGING (on failure) → PLAN_REVISION (if needed) → DONE
+  PLANNING → EXECUTING (step-by-step) → DEBUGGING (on failure) → DONE
 - Key design principles:
   - Planning and execution are always separate LLM calls
   - Execution is step-gated (one step per call, not bulk)
   - Debugging receives full attempt history, not just the latest error
-  - Plan revision preserves completed steps and only rewrites remaining ones
   - Every step has a machine-runnable verification command and rollback command
 """
 
-import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -98,7 +96,7 @@ class StepResult:
 @dataclass
 class OrchestrationState:
     """
-    Carries all context through the full plan → execute → debug → revise cycle.
+    Carries all context through the full plan → execute → debug cycle.
     Pass this into every PromptTemplates builder so the LLM always has full history.
 
     Workspace layout (new architecture):
@@ -329,8 +327,7 @@ class PromptTemplates:
     1. TASK_PLANNING — one call, produces JSON step plan
     2. STEP_EXECUTION — one call per step
     3. DEBUGGING_TASK — one call per failed attempt
-    4. PLAN_REVISION — one call when debugging signals fix_type=revise_plan
-    5. TASK_SUMMARY — one call at the end
+    4. TASK_SUMMARY — one call at the end
 
     Supporting templates:
     CODE_IMPLEMENTATION, CODE_REVIEW, GIT_COMMIT, TESTING_STRATEGY,
@@ -578,16 +575,15 @@ Return only a JSON array matching this shape. No markdown. No prose.
 
 **Debugging Rules:**
 1. Prefer the smallest fix that can unblock the current step
-2. If the step failed because it was too large or brittle, return `revise_plan`
-3. Prefer fixing bad paths, missing files, or invalid assumptions before suggesting a full rewrite
-4. Avoid suggesting large heredoc-based rewrites unless the task cannot be completed safely any other way
-5. Keep fixes retry-friendly and compatible with partial progress already made inside `{project_dir}`
-6. If failure was caused by a background process, `cd ... && ...`, or complex interpreter wrapper, replace it with a direct tool-safe command
-7. If the failure mentions `raw_params` or shows a file path resolved under the wrong workspace root, fix that first by using the full absolute file-tool path inside `{project_dir}`
-8. If the failure is `read failed: ENOENT` for a guessed source path, do not guess another path blindly; first enumerate the actual workspace files with `rg --files .` or `find . -maxdepth 4 -type f`, then read only confirmed files
-9. Never assume a step description corresponds to a markdown file on disk; strings like `step-03-test-config-and-scripts.md` are guessed paths unless the workspace listing proves they exist
-10. If a structured `ops` item failed, prefer `replace_op` with `replacement_ops` using supported file operations instead of a prose `code_fix`
-11. For stale `replace_in_file old text not found`, prefer a `write_file` replacement op for the complete small file or a corrected `replace_in_file` op; do not retry the same stale op
+2. Prefer fixing bad paths, missing files, or invalid assumptions before suggesting a full rewrite
+3. Avoid suggesting large heredoc-based rewrites unless the task cannot be completed safely any other way
+4. Keep fixes retry-friendly and compatible with partial progress already made inside `{project_dir}`
+5. If failure was caused by a background process, `cd ... && ...`, or complex interpreter wrapper, replace it with a direct tool-safe command
+6. If the failure mentions `raw_params` or shows a file path resolved under the wrong workspace root, fix that first by using the full absolute file-tool path inside `{project_dir}`
+7. If the failure is `read failed: ENOENT` for a guessed source path, do not guess another path blindly; first enumerate the actual workspace files with `rg --files .` or `find . -maxdepth 4 -type f`, then read only confirmed files
+8. Never assume a step description corresponds to a markdown file on disk; strings like `step-03-test-config-and-scripts.md` are guessed paths unless the workspace listing proves they exist
+9. If a structured `ops` item failed, prefer `replace_op` with `replacement_ops` using supported file operations instead of a prose `code_fix`
+10. For stale `replace_in_file old text not found`, prefer a `write_file` replacement op for the complete small file or a corrected `replace_in_file` op; do not retry the same stale op
 
 **CRITICAL — Do NOT write any files to disk during this debugging phase.**
 Do NOT create `debug_report.json`, `analysis.json`, `notes.md`, or any other file.
@@ -595,7 +591,7 @@ Return your analysis ONLY as JSON text in your response. The orchestrator reads 
 
 **Output (JSON in response text only):**
 {{
-  "fix_type": "code_fix" | "command_fix" | "replace_op" | "revise_plan",
+  "fix_type": "code_fix" | "command_fix" | "replace_op",
   "analysis": "...",
   "fix": "...",
   "replacement_ops": [
@@ -604,47 +600,6 @@ Return your analysis ONLY as JSON text in your response. The orchestrator reads 
   "confidence": "HIGH" | "MEDIUM" | "LOW",
   "expected_files": ["optional", "replacement", "list"],
   "verification": "optional replacement verification command"
-}}
-"""
-
-    # ── 4. PLAN REVISION (Concise) ────────────────────────────────────────────
-
-    PLAN_REVISION = """Revise plan after failures.
-
-**Original Plan:** {original_plan_truncated}...
-
-**Failed Steps:** {failed_steps}
-
-**Debug Analysis:** {debug_analysis_truncated}...
-
-**Completed (preserve):** {completed_steps}
-
-**Working Directory:** {project_dir}
-
-**Path Rules:**
-1. Revised commands MUST stay inside `{project_dir}`
-2. Use relative paths for shell commands and verification commands
-3. Keep planned file references relative, but use absolute canonical paths rooted under `{project_dir}` when invoking file-read or file-write tools
-4. Never shorten the absolute workspace path; use the full real path beginning with `{project_dir}`
-5. Do NOT create sibling folders under `{workspace_root}`
-6. Do NOT add documentation-only steps unless the task explicitly requires them
-7. Avoid README files, notes files, summaries, or explanation documents unless required by the task
-
-**Revision Rules:**
-1. Preserve already completed steps exactly as completed
-2. Rewrite only the remaining steps that need adjustment
-3. Split oversized steps into smaller, safer steps when that reduces risk
-4. Prefer simple commands and direct file edits over large inline file-generation commands
-5. Add or improve verification commands when the original plan had weak verification
-6. If earlier steps revealed missing base files, add a minimal initialization step before dependent edits
-7. Keep the revised plan concise and retry-friendly
-8. Remove background-process verification, `cd ... && ...` wrappers, and other commands that are likely to be rejected by execution-tool preflight
-
-**Output (JSON):**
-{{
-  "revised_plan": [...],
-  "changes_made": ["..."],
-  "confidence": "HIGH" | "MEDIUM" | "LOW"
 }}
 """
 
@@ -972,7 +927,6 @@ Examples:
             "step_execution": cls.STEP_EXECUTION,
             "step_execution_structured": cls.STEP_EXECUTION_STRUCTURED,
             "debugging": cls.DEBUGGING_TASK,
-            "plan_revision": cls.PLAN_REVISION,
             "task_summary": cls.TASK_SUMMARY,
             "code_implementation": cls.CODE_IMPLEMENTATION,
             "code_review": cls.CODE_REVIEW,
@@ -998,7 +952,6 @@ Examples:
                 "task_execution",
                 "task_planning",
                 "task_debugging",
-                "plan_revision",
                 "task_summary",
                 "tool_call",
                 "agent_response",
@@ -1376,60 +1329,6 @@ Examples:
         }
 
         return cls.render("task_execution", **context)
-
-    @classmethod
-    def build_plan_revision_prompt(
-        cls,
-        original_plan: List[Dict[str, Any]],
-        failed_steps: List[StepResult],
-        debug_analysis: str,
-        completed_steps: List[Dict[str, Any]],
-        workspace_root: Optional[str] = None,
-        project_dir: Optional[str] = None,
-    ) -> str:
-        """
-        Build a prompt for plan revision phase.
-
-        Args:
-            original_plan: The original plan before failures.
-            failed_steps: Steps that failed during execution.
-            debug_analysis: Analysis from debugging phase.
-            completed_steps: Steps that completed successfully.
-
-        Returns:
-            Plan revision prompt string.
-        """
-        original_plan_text = json.dumps(original_plan, indent=2)
-        failed_steps_text = "\n".join(
-            f"Step {s.step_number}: {s.error_message}" for s in failed_steps
-        )
-        completed_steps_text = "\n".join(
-            f"Step {s['step_number']}: {s['description']}" for s in completed_steps
-        )
-
-        # Truncate long strings for the template
-        truncated_original_plan = (
-            original_plan_text[:500] + "..."
-            if len(original_plan_text) > 500
-            else original_plan_text
-        )
-        truncated_debug_analysis = (
-            debug_analysis[:300] + "..."
-            if len(debug_analysis) > 300
-            else debug_analysis
-        )
-
-        context = {
-            "original_plan_truncated": truncated_original_plan,
-            "failed_steps": failed_steps_text,
-            "debug_analysis_truncated": truncated_debug_analysis,
-            "completed_steps": completed_steps_text,
-            "workspace_root": workspace_root or str(get_effective_workspace_root()),
-            "project_dir": project_dir or "Current task workspace",
-        }
-
-        # Use the PLAN_REVISION template
-        return cls.render("plan_revision", **context)
 
     @classmethod
     def build_orchestrator_mobile_assistant_prompt(

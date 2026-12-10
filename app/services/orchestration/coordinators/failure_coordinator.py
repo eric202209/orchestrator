@@ -8,8 +8,6 @@ Orchestration decisions live here. Algorithm helpers remain in failure_flow.py.
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 import json
 import logging
 import os
@@ -63,40 +61,12 @@ from app.services.orchestration.worker_boundary import disposable_c2_execution_m
 from app.services.orchestration.prompt_templates import OrchestrationStatus
 from app.services.workspace.project_mutation_lock import ProjectMutationLockError
 from app.services.workspace.control_state_paths import control_state_of
-from app.services.agents.provider_deadline import (
-    ProviderDeadline,
-    invoke_with_provider_deadline,
-)
 
 # A session that already reached a terminal state must never be re-armed by an
 # automatic recovery rerun queued from a late failure of its last execution.
 _TERMINAL_SESSION_STATUSES = frozenset(
     {"stopped", "completed", "cancelled", "failed", "archived"}
 )
-REFLECTION_PROVIDER_TIMEOUT_SECONDS = 60
-
-
-def _invoke_reflection_prompt(
-    runtime: Any,
-    prompt: str,
-    *,
-    timeout_seconds: float = REFLECTION_PROVIDER_TIMEOUT_SECONDS,
-) -> dict[str, Any]:
-    """Invoke failure-only reflection under one total logical deadline."""
-
-    deadline = ProviderDeadline.start(timeout_seconds)
-    return asyncio.run(
-        invoke_with_provider_deadline(
-            lambda: runtime.invoke_prompt(
-                prompt,
-                timeout_seconds=timeout_seconds,
-                source_brain="local",
-                session_prefix="reflection",
-            ),
-            deadline=deadline,
-        )
-    )
-
 
 # Session states an operator or an already-completed generation owns.  A
 # fenced terminal handoff from an older owner never overwrites one of these.
@@ -352,10 +322,9 @@ class FailureCoordinator:
 
         _preserve_committed_cancellation()
 
-        # Phase 36 E3 deliberately delays reflection/classification until the
-        # attempt has entered the nonterminal recovery state below.  This
-        # closes the former interval in which reflection could run while the
-        # Session was already exposed as paused/aborted.
+        # Phase 36 E3 deliberately delays classification until the attempt
+        # has entered the nonterminal recovery state below, so a routing
+        # decision never runs while the Session is exposed as paused/aborted.
         _failure_event = None
         _recovery_decision = None
 
@@ -567,7 +536,7 @@ class FailureCoordinator:
 
         # E3: make the failed attempt visible without making the logical
         # generation terminal.  This commit is intentionally before the
-        # classifier/reflection call below, so a held recovery decision reads
+        # classifier/registry call below, so a held recovery decision reads
         # ``recovering`` through the normal lifecycle projection.
         recovery_identity: Optional[ContinuationIdentity] = None
         recovery_started = False
@@ -643,7 +612,7 @@ class FailureCoordinator:
                     )
                 raise exc
 
-        # ── Phase 17A/17B: classify failure + route through recovery registry ───
+        # ── Phase 17A: classify failure + route through recovery registry ───────
         try:
             from app.services.orchestration.recovery.failure_classifier import (
                 FailureClassifier,
@@ -659,37 +628,19 @@ class FailureCoordinator:
                 task_id=task_id,
             )
 
-            # 17B: build a sync LLM callable for reflection retry when runtime is available.
-            _llm_callable = None
-            _runtime = getattr(ctx, "runtime_service", None) if ctx else None
-            if _runtime is not None:
-
-                def _reflection_llm_callable(_prompt: str) -> str:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as _ex:
-                        _res = _ex.submit(
-                            _invoke_reflection_prompt,
-                            _runtime,
-                            _prompt,
-                            timeout_seconds=REFLECTION_PROVIDER_TIMEOUT_SECONDS,
-                        ).result()
-                    return str(_res.get("output", ""))
-
-                _llm_callable = _reflection_llm_callable
-
             _recovery_decision = RecoveryStrategyRegistry.route(
                 _failure_event,
                 project_dir=getattr(orchestration_state, "project_dir", None),
                 session_id=session_id,
                 task_id=task_id,
                 orchestration_state=orchestration_state,
-                llm_callable=_llm_callable,
             )
 
             # 17A-6: wrapper_timeout_noise → annotate_and_continue
             # Timeout fired after the task already reached terminal state (DONE).
             # Treat as watchdog noise — do not mark task failed, do not re-raise.
         except Exception as _17a_exc:
-            logger.debug("[17A/17B] classifier/registry raised: %s", _17a_exc)
+            logger.debug("[17A] classifier/registry raised: %s", _17a_exc)
 
         persist_failure_evidence(
             evidence=build_failure_evidence(
@@ -757,7 +708,6 @@ class FailureCoordinator:
         if not session_task_link:
             session_task_link = get_latest_session_task_link_fn(db, session_id, task_id)
         completed_at = datetime.now(UTC)
-        # Reflection above may have taken a provider call's time.
         _preserve_committed_cancellation()
         # A fenced handoff's Task/SessionTask facts were committed by Planning
         # and may since belong to a successor continuation; only its own
@@ -794,7 +744,7 @@ class FailureCoordinator:
             if recovery_started:
                 # E3 has already committed the authoritative recovering state.
                 # In particular, do not translate an attempt failure into the
-                # legacy operator-paused state while reflection is live.
+                # legacy operator-paused state while recovery is pending.
                 pass
             elif other_active_execution:
                 mark_session_running(

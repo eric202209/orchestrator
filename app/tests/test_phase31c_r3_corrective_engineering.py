@@ -333,13 +333,8 @@ def test_structured_provider_context_code_overrides_capacity_text_and_is_durable
     assert is_retry_exempt_category(category)
     failure_event = FailureClassifier.classify(exc)
     assert failure_event.failure_class == "backend_configuration_invalid"
-    reflection = MagicMock()
-    decision = RecoveryStrategyRegistry.route(
-        failure_event,
-        llm_callable=reflection,
-    )
+    decision = RecoveryStrategyRegistry.route(failure_event)
     assert decision.strategy == "terminal"
-    reflection.assert_not_called()
 
     evidence = build_failure_evidence(
         exc=exc,
