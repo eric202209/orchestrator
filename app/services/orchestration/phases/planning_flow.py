@@ -70,6 +70,8 @@ from app.services.orchestration.prompt_templates import (
     estimate_token_count,
 )
 from app.services.orchestration.phases.planning_verification import (
+    admit_baseline_verification,
+    baseline_unusable_repair_verdict,
     _commands_are_weak_expected_file_verification,
     _grep_quiet_verification_target,
     _python_exists_verification_command,
@@ -605,6 +607,10 @@ def execute_planning_phase(
     retry_with_minimal_prompt = _refuse_discarded_planning_requests(
         ctx, retry_state, __retry_with_minimal_prompt
     )
+
+    # P47-CORE-22: baseline verification results for this Planning invocation
+    # only, keyed by baseline snapshot digest and admitted pytest arguments.
+    baseline_verification_results: dict[Any, dict[str, Any]] = {}
 
     try:
         while True:
@@ -1813,6 +1819,40 @@ def execute_planning_phase(
                 if reconciled_verdict is not None:
                     plan_verdict = reconciled_verdict
                     output_text = json.dumps(ctx.orchestration_state.plan)
+            if plan_verdict.accepted:
+                # P47-CORE-22: Validator acceptance is final only after the
+                # pre-mutation baseline verification admission below.
+                baseline_admission = admit_baseline_verification(
+                    ctx,
+                    ctx.orchestration_state.plan,
+                    results_cache=baseline_verification_results,
+                )
+                if baseline_admission["reason"] not in {
+                    "no_admitted_pytest_command",
+                    "contained_route_unavailable",
+                }:
+                    emit_phase_event(
+                        ctx.orchestration_state,
+                        ctx.emit_live,
+                        level="WARN" if baseline_admission["unusable"] else "INFO",
+                        phase="planning",
+                        message=(
+                            "[ORCHESTRATION] Baseline verification admission: "
+                            f"{baseline_admission['status']}"
+                        ),
+                        details={
+                            "reason": "baseline_verification_admission",
+                            "admission": baseline_admission,
+                        },
+                    )
+                if baseline_admission["unusable"]:
+                    plan_verdict = baseline_unusable_repair_verdict(
+                        plan_verdict, baseline_admission
+                    )
+                elif baseline_admission["status"] == "checked":
+                    plan_verdict.details["baseline_verification_admission"] = (
+                        baseline_admission
+                    )
             record_validation_verdict(
                 ctx.db,
                 ctx.session_id,

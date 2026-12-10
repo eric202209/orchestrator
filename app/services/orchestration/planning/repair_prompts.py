@@ -981,6 +981,8 @@ def build_planning_repair_prompt_with_metadata(
             or "Current file excerpt:" in str(reason or "")
             or "Candidate source excerpt with real newlines preserved:"
             in str(reason or "")
+            # P47-CORE-22: the bounded baseline verification diagnostic.
+            or "Baseline verification output:" in str(reason or "")
             for reason in rejection_reasons
         )
         reason_char_limit = 1200 if stale_fallback_repair else 180

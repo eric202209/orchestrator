@@ -1,0 +1,48 @@
+{
+ "accepted_plan": [
+  {
+   "commands": [],
+   "description": "Fix add_metaclass to preserve __qualname__ for nested classes",
+   "expected_files": [
+    "six.py"
+   ],
+   "ops": [
+    {
+     "new": "def add_metaclass(metaclass):\n    \"\"\"Class decorator for creating a class with a metaclass.\"\"\"\n    def wrapper(cls):\n        orig_vars = cls.__dict__.copy()\n        slots = orig_vars.get('__slots__')\n        if slots is not None:\n            if isinstance(slots, str):\n                slots = [slots]\n            for slots_var in slots:\n                orig_vars.pop(slots_var)\n        orig_vars.pop('__dict__', None)\n        orig_vars.pop('__weakref__', None)\n        if hasattr(cls, '__qualname__'):\n            orig_vars['__qualname__'] = cls.__qualname__\n        return metaclass(cls.__name__, cls.__bases__, orig_vars)\n    return wrapper",
+     "old": "def add_metaclass(metaclass):\n    \"\"\"Class decorator for creating a class with a metaclass.\"\"\"\n    def wrapper(cls):\n        orig_vars = cls.__dict__.copy()\n        slots = orig_vars.get('__slots__')\n        if slots is not None:\n            if isinstance(slots, str):\n                slots = [slots]\n            for slots_var in slots:\n                orig_vars.pop(slots_var)\n        orig_vars.pop('__dict__', None)\n        orig_vars.pop('__weakref__', None)\n        return metaclass(cls.__name__, cls.__bases__, orig_vars)\n    return wrapper",
+     "op": "replace_in_file",
+     "path": "six.py"
+    }
+   ],
+   "rollback": null,
+   "step_number": 1,
+   "verification": null
+  },
+  {
+   "commands": [
+    "python -m pytest -q test_six.py"
+   ],
+   "description": "Verify the fix using existing tests",
+   "expected_files": [],
+   "ops": [],
+   "rollback": null,
+   "step_number": 2,
+   "verification": "python -m pytest -q test_six.py"
+  }
+ ],
+ "provenance": {
+  "six_py_sha256": "63f1288c00ea4ac113f364e38ed052121fa319b2b2a8dd4471955d2194a41ce8",
+  "source": "P47-EVAL-18 retained evidence (Task 356 / TaskExecution 452)",
+  "state_snapshots_jsonl_sha256": "97432e749256b65add42541c55cf2c69b8467b6c7075b0f23e8799f0af0b06de",
+  "verification_jsonl_sha256": "b6b016edbbee421857682add03aea42a5f61620443964d950a254eff1af70231",
+  "workspace_note": "six_py_region is the exact add_metaclass block (the accepted replace_in_file anchor); test_six_head is lines 1-116 of the frozen baseline test_six.py, which reach the failing py.test decorator at line 115."
+ },
+ "six_py_region": "def add_metaclass(metaclass):\n    \"\"\"Class decorator for creating a class with a metaclass.\"\"\"\n    def wrapper(cls):\n        orig_vars = cls.__dict__.copy()\n        slots = orig_vars.get('__slots__')\n        if slots is not None:\n            if isinstance(slots, str):\n                slots = [slots]\n            for slots_var in slots:\n                orig_vars.pop(slots_var)\n        orig_vars.pop('__dict__', None)\n        orig_vars.pop('__weakref__', None)\n        return metaclass(cls.__name__, cls.__bases__, orig_vars)\n    return wrapper\n",
+ "test_six_head": "# Copyright (c) 2010-2018 Benjamin Peterson\n#\n# Permission is hereby granted, free of charge, to any person obtaining a copy\n# of this software and associated documentation files (the \"Software\"), to deal\n# in the Software without restriction, including without limitation the rights\n# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n# copies of the Software, and to permit persons to whom the Software is\n# furnished to do so, subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be included in all\n# copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n# SOFTWARE.\n\nimport operator\nimport sys\nimport types\nimport unittest\n\nimport py\n\nimport six\n\n\ndef test_add_doc():\n    def f():\n        \"\"\"Icky doc\"\"\"\n        pass\n    six._add_doc(f, \"\"\"New doc\"\"\")\n    assert f.__doc__ == \"New doc\"\n\n\ndef test_import_module():\n    from logging import handlers\n    m = six._import_module(\"logging.handlers\")\n    assert m is handlers\n\n\ndef test_integer_types():\n    assert isinstance(1, six.integer_types)\n    assert isinstance(-1, six.integer_types)\n    assert isinstance(six.MAXSIZE + 23, six.integer_types)\n    assert not isinstance(.1, six.integer_types)\n\n\ndef test_string_types():\n    assert isinstance(\"hi\", six.string_types)\n    assert isinstance(six.u(\"hi\"), six.string_types)\n    assert issubclass(six.text_type, six.string_types)\n\n\ndef test_class_types():\n    class X:\n        pass\n    class Y(object):\n        pass\n    assert isinstance(X, six.class_types)\n    assert isinstance(Y, six.class_types)\n    assert not isinstance(X(), six.class_types)\n\n\ndef test_text_type():\n    assert type(six.u(\"hi\")) is six.text_type\n\n\ndef test_binary_type():\n    assert type(six.b(\"hi\")) is six.binary_type\n\n\ndef test_MAXSIZE():\n    try:\n        # This shouldn't raise an overflow error.\n        six.MAXSIZE.__index__()\n    except AttributeError:\n        # Before Python 2.6.\n        pass\n    py.test.raises(\n        (ValueError, OverflowError),\n        operator.mul, [None], six.MAXSIZE + 1)\n\n\ndef test_lazy():\n    if six.PY3:\n        html_name = \"html.parser\"\n    else:\n        html_name = \"HTMLParser\"\n    assert html_name not in sys.modules\n    mod = six.moves.html_parser\n    assert sys.modules[html_name] is mod\n    assert \"htmlparser\" not in six._MovedItems.__dict__\n\n\ntry:\n    import _tkinter\nexcept ImportError:\n    have_tkinter = False\nelse:\n    have_tkinter = True\n\nhave_gdbm = True\ntry:\n    import gdbm\nexcept ImportError:\n    try:\n        import dbm.gnu\n    except ImportError:\n        have_gdbm = False\n\n@py.test.mark.parametrize(\"item_name\",\n                          [item.name for item in six._moved_attributes])\n",
+ "verification": {
+  "bounded_output": "==================================== ERRORS ====================================\n_________________________ ERROR collecting test_six.py _________________________\ntest_six.py:115: in <module>\n    @py.test.mark.parametrize(\"item_name\",\n     ^^^^^^^\nE   AttributeError: module 'py' has no attribute 'test'\n=============================== warnings summary ===============================\n../../usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py:1434\n  /usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py:1434: PytestConfigWarning: Unknown config option: flakes-ignore\n  \n    self._warn_or_fail_if_strict(f\"Unknown config option: {key}\\n\")\n\n../../usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py:1434\n  /usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py:1434: PytestConfigWarning: Unknown config option: pep8ignore\n  \n    self._warn_or_fail_if_strict(f\"Unknown config option: {key}\\n\")\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nERROR test_six.py - AttributeError: module 'py' has no attribute 'test'\n!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n2 warnings, 1 error in 0.11s",
+  "declared_command": "python -m pytest -q test_six.py",
+  "process_exit_code": 2,
+  "verification_status": "failed"
+ }
+}

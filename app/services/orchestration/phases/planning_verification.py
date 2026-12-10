@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import shlex
 from typing import Any
@@ -140,3 +141,382 @@ def _strengthen_weak_expected_file_verifications(
                 updated["commands"] = [str(updated.get("verification") or "").strip()]
         strengthened.append(updated)
     return strengthened
+
+
+# P47-CORE-22: pre-mutation baseline verification admission ------------------
+#
+# The model selects verification; the Engine establishes, before Accepted Plan
+# persistence and before any mutation, whether an admitted pytest command can
+# run on the unchanged baseline.  Execution is only through the existing C2
+# Gateway (a digest-bound snapshot copy that never writes back); there is no
+# local fallback.  Only a demonstrated, model-correctable outcome changes the
+# Validator verdict, and it does so by entering the existing Planning Repair
+# funnel; every other outcome is recorded and leaves final verification as is.
+
+BASELINE_VERIFICATION_UNUSABLE = "verification_unusable_on_baseline"
+MAX_BASELINE_VERIFICATION_COMMANDS = 3
+_BASELINE_EXCERPT_CHARS = 600
+
+BASELINE_PASSED = "passed"
+BASELINE_TESTS_FAILED = "tests_failed"
+BASELINE_UNUSABLE = "unusable"
+BASELINE_DEFERRED = "deferred_until_mutation"
+BASELINE_INFRASTRUCTURE = "infrastructure_unavailable"
+BASELINE_REFUSED = "refused"
+BASELINE_INDETERMINATE = "indeterminate"
+
+_CONFIG_OR_DEPENDENCY_FILES = frozenset(
+    {
+        "conftest.py",
+        "pytest.ini",
+        "tox.ini",
+        "setup.cfg",
+        "setup.py",
+        "pyproject.toml",
+        "Pipfile",
+        "poetry.lock",
+    }
+)
+_COLLECTION_ERROR = re.compile(r"ERROR collecting (\S+)")
+_TARGET_NOT_FOUND = re.compile(
+    r"ERROR: (?:file or directory not found|not found): (\S+)"
+)
+
+
+def _plan_path(value: Any) -> str:
+    return str(value or "").strip().replace("\\", "/").lstrip("./").rstrip("/")
+
+
+def _planned_change_paths(plan: list[dict[str, Any]]) -> set[str]:
+    """Every path an accepted step operates on or expects to produce."""
+
+    paths: set[str] = set()
+    for step in plan or []:
+        if not isinstance(step, dict):
+            continue
+        for operation in step.get("ops") or []:
+            if isinstance(operation, dict) and _plan_path(operation.get("path")):
+                paths.add(_plan_path(operation.get("path")))
+        for expected in step.get("expected_files") or []:
+            if _plan_path(expected):
+                paths.add(_plan_path(expected))
+    return paths
+
+
+def _is_test_like(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or name == "conftest.py"
+        or bool({"tests", "test"} & set(path.split("/")[:-1]))
+    )
+
+
+def _touches(path: str, planned: set[str]) -> bool:
+    path = _plan_path(path)
+    return bool(path) and any(
+        item == path or item.startswith(path + "/") or path.startswith(item + "/")
+        for item in planned
+    )
+
+
+def _planned_pytest_commands(
+    plan: list[dict[str, Any]], project_dir: Path
+) -> list[tuple[str, tuple[str, ...], list[int]]]:
+    """Distinct admitted pytest commands, in Plan order, with their steps.
+
+    Admission and argument normalization are the C2 Gateway's own
+    (``sandbox_pytest_arguments``); no second parser.
+    """
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        sandbox_pytest_arguments,
+    )
+
+    found: dict[tuple[str, ...], tuple[str, list[int]]] = {}
+    for index, step in enumerate(plan or []):
+        if not isinstance(step, dict):
+            continue
+        for command in [*(step.get("commands") or []), step.get("verification")]:
+            text = " ".join(str(command or "").split())
+            if not text:
+                continue
+            args = sandbox_pytest_arguments(text, project_dir)
+            if not args:
+                continue
+            key = tuple(args)
+            try:
+                step_number = int(step.get("step_number") or index + 1)
+            except (TypeError, ValueError):
+                step_number = index + 1
+            if key not in found:
+                found[key] = (text, [step_number])
+            elif step_number not in found[key][1]:
+                found[key][1].append(step_number)
+    return [(text, key, steps) for key, (text, steps) in found.items()]
+
+
+def _baseline_excerpt(output: str) -> str:
+    lines = str(output or "").splitlines()
+    picked = [
+        line
+        for line in lines
+        if line.startswith(("E ", "ERROR", "_"))
+        or "ERROR collecting" in line
+        or "Interrupted" in line
+        or "no tests ran" in line
+    ]
+    text = "\n".join(picked or lines)
+    return text[:_BASELINE_EXCERPT_CHARS]
+
+
+def classify_baseline_pytest_result(
+    *,
+    return_code: int | None,
+    output: str,
+    pytest_args: tuple[str, ...],
+    planned: set[str],
+) -> tuple[str, str]:
+    """Attribute one baseline pytest result as ``(outcome, cause)``.
+
+    An exit code alone never establishes a correctable diagnosis: collection,
+    missing-target and empty-selection outcomes also need their pytest output
+    evidence, and anything the accepted Plan itself changes is deferred.
+    """
+
+    text = str(output or "")
+    if return_code is None:
+        return BASELINE_INFRASTRUCTURE, "timeout"
+    if return_code == 0:
+        return BASELINE_PASSED, "exit_0"
+    if return_code == 1:
+        return BASELINE_TESTS_FAILED, "exit_1"
+    if return_code == 2:
+        failing = _COLLECTION_ERROR.findall(text)
+        if not failing:
+            return BASELINE_INDETERMINATE, "exit_2_without_collection_error"
+        if any(_touches(path, planned) for path in failing):
+            return BASELINE_DEFERRED, "collection_error_in_planned_file"
+        return BASELINE_UNUSABLE, "collection_error"
+    if return_code == 4:
+        missing = _TARGET_NOT_FOUND.search(text)
+        if not missing:
+            return BASELINE_INDETERMINATE, "exit_4_without_missing_target"
+        if _touches(missing.group(1).partition("::")[0], planned):
+            return BASELINE_DEFERRED, "target_planned"
+        return BASELINE_UNUSABLE, "target_not_found"
+    if return_code == 5:
+        if "no tests ran" not in text:
+            return BASELINE_INDETERMINATE, "exit_5_without_empty_run"
+        targets = [arg.partition("::")[0] for arg in pytest_args if arg[:1] != "-"]
+        if any(_is_test_like(path) for path in planned) or any(
+            _touches(path, planned) for path in targets
+        ):
+            return BASELINE_DEFERRED, "tests_planned"
+        return BASELINE_UNUSABLE, "no_tests_collected"
+    return BASELINE_INDETERMINATE, f"exit_{return_code}"
+
+
+def _baseline_is_original_workspace(ctx: Any) -> bool:
+    """True only for the first TaskExecution of this Session/Task.
+
+    A later attempt may reuse an interrupted candidate workspace (CORE-13-R1);
+    its current content is never presented as baseline evidence.
+    """
+
+    from app.models import TaskExecution
+
+    prior = (
+        ctx.db.query(TaskExecution.id)
+        .filter(
+            TaskExecution.session_id == ctx.session_id,
+            TaskExecution.task_id == ctx.task_id,
+            TaskExecution.id != ctx.task_execution_id,
+        )
+        .first()
+    )
+    return prior is None
+
+
+def _run_baseline_pytest(
+    ctx: Any, project_dir: Path, command: str
+) -> tuple[str, str, int | None, str]:
+    """One contained run; returns ``(outcome, cause, return_code, output)``."""
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        C2_SANDBOX_TIMEOUT_CAP_SECONDS,
+        SANDBOX_INFRASTRUCTURE_REFUSALS,
+        SandboxExecutionContext,
+        SandboxLateResult,
+        bound_sandbox_execution_context,
+        execute_candidate_command_in_sandbox,
+    )
+
+    context = SandboxExecutionContext(
+        db=ctx.db,
+        task_execution_id=ctx.task_execution_id,
+        session_id=ctx.session_id,
+        task_id=ctx.task_id,
+        session_instance_id=getattr(ctx.session, "instance_id", None),
+    )
+    try:
+        with bound_sandbox_execution_context(context):
+            return_code, output = execute_candidate_command_in_sandbox(
+                project_dir=project_dir,
+                command=command,
+                timeout_seconds=C2_SANDBOX_TIMEOUT_CAP_SECONDS,
+            )
+    except SandboxLateResult as exc:
+        return BASELINE_REFUSED, str(exc), None, ""
+    except OSError as exc:
+        reason = str(exc).removeprefix("sandbox_gateway_refused:")
+        if reason in SANDBOX_INFRASTRUCTURE_REFUSALS or reason.startswith(
+            "bridge_result_invalid"
+        ):
+            return BASELINE_INFRASTRUCTURE, reason, None, ""
+        return BASELINE_REFUSED, reason, None, ""
+    return "", "", return_code, output
+
+
+def admit_baseline_verification(
+    ctx: Any,
+    plan: list[dict[str, Any]],
+    *,
+    results_cache: dict[tuple[str, tuple[str, ...]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Run applicable admitted pytest commands once on the unchanged baseline.
+
+    Returns a JSON-safe record; ``unusable`` lists demonstrated,
+    model-correctable findings.  ``results_cache`` is Planning-invocation
+    state keyed by (baseline snapshot digest, admitted pytest arguments), so
+    a repaired Plan never reruns an unchanged command on an unchanged baseline.
+    """
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        SandboxSnapshotRejected,
+        build_workspace_snapshot,
+        sandbox_c2_mode_enabled,
+    )
+
+    record: dict[str, Any] = {
+        "status": "not_applicable",
+        "reason": None,
+        "commands": [],
+        "unusable": [],
+        "gateway_executions": 0,
+    }
+    if not sandbox_c2_mode_enabled():
+        record["reason"] = "contained_route_unavailable"
+        return record
+    project_dir = Path(str(ctx.orchestration_state.project_dir))
+    commands = _planned_pytest_commands(plan, project_dir)
+    if not commands:
+        record["reason"] = "no_admitted_pytest_command"
+        return record
+    if not getattr(ctx, "task_execution_id", None):
+        record["reason"] = "task_execution_identity_missing"
+        return record
+    if not _baseline_is_original_workspace(ctx):
+        record["reason"] = "workspace_baseline_unproven"
+        return record
+    try:
+        _snapshot, digest = build_workspace_snapshot(project_dir)
+    except SandboxSnapshotRejected as exc:
+        record.update(status="refused", reason=f"snapshot_refused:{exc.reason}")
+        return record
+    record.update(status="checked", snapshot_sha256=digest)
+    planned = _planned_change_paths(plan)
+    deferred_config = sorted(
+        path
+        for path in planned
+        if path.rsplit("/", 1)[-1] in _CONFIG_OR_DEPENDENCY_FILES
+        or path.rsplit("/", 1)[-1].startswith("requirements")
+    )
+    stop_reason: str | None = None
+    for position, (text, args, steps) in enumerate(commands):
+        entry: dict[str, Any] = {"command": text, "step_numbers": steps}
+        targets = [arg.partition("::")[0] for arg in args if arg[:1] != "-"]
+        if position >= MAX_BASELINE_VERIFICATION_COMMANDS:
+            entry.update(outcome="not_checked", cause="baseline_command_bound")
+        elif stop_reason is not None:
+            entry.update(outcome="not_checked", cause=stop_reason)
+        elif deferred_config:
+            entry.update(outcome=BASELINE_DEFERRED, cause="planned_configuration")
+        elif any(_touches(path, planned) for path in targets):
+            entry.update(outcome=BASELINE_DEFERRED, cause="target_planned")
+        elif (digest, args) in results_cache:
+            entry.update(results_cache[(digest, args)], reused=True)
+        else:
+            outcome, cause, return_code, output = _run_baseline_pytest(
+                ctx, project_dir, text
+            )
+            record["gateway_executions"] += 1
+            if not outcome:
+                outcome, cause = classify_baseline_pytest_result(
+                    return_code=return_code,
+                    output=output,
+                    pytest_args=args,
+                    planned=planned,
+                )
+            result = {
+                "outcome": outcome,
+                "cause": cause,
+                "exit_code": return_code,
+                "excerpt": _baseline_excerpt(output) if output else "",
+            }
+            if outcome in {BASELINE_INFRASTRUCTURE, BASELINE_REFUSED}:
+                # The same Gateway answer applies to every later command.
+                stop_reason = f"{outcome}:{cause}"
+            else:
+                results_cache[(digest, args)] = dict(result)
+            entry.update(result, reused=False)
+        record["commands"].append(entry)
+        if entry.get("outcome") == BASELINE_UNUSABLE:
+            record["unusable"].append(entry)
+    return record
+
+
+def baseline_unusable_repair_verdict(verdict: Any, record: dict[str, Any]) -> Any:
+    """The existing Validator verdict, downgraded to ``repair_required``.
+
+    The accepted Plan's authority is withheld: an unresolved unusable Plan
+    is never persisted with Accepted Path Authority.
+    """
+
+    from dataclasses import replace
+
+    from app.services.orchestration.types import PlanRepairRequired
+
+    reasons = [
+        f"{BASELINE_VERIFICATION_UNUSABLE}: step "
+        + ", ".join(str(n) for n in item["step_numbers"])
+        + f" command `{item['command']}` cannot run on the unchanged repository "
+        f"baseline ({item['cause']}, exit {item.get('exit_code')}). "
+        f"Baseline verification output: {item.get('excerpt') or 'unavailable'}\n"
+        "Select verification that can run on this repository (or a focused "
+        "test file the Plan creates); keep a real verification step."
+        for item in record["unusable"]
+    ]
+    details = {
+        key: value
+        for key, value in dict(verdict.details or {}).items()
+        if key != "accepted_path_authority"
+    }
+    details["semantic_violation_codes"] = list(
+        dict.fromkeys(
+            [
+                *(details.get("semantic_violation_codes") or []),
+                BASELINE_VERIFICATION_UNUSABLE,
+            ]
+        )
+    )
+    details["baseline_verification_admission"] = record
+    return PlanRepairRequired(
+        replace(
+            verdict.verdict,
+            status="repair_required",
+            reasons=reasons,
+            details=details,
+        )
+    )

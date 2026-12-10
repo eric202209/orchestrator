@@ -77,6 +77,16 @@ AUTHORIZATION_TTL_SECONDS = 20
 # 30 s SQLite busy_timeout, so a concurrent cancellation waits instead of
 # failing with "database is locked". Not a cancellation mechanism.
 C2_SANDBOX_TIMEOUT_CAP_SECONDS = 10
+# Refusals that mean the contained route itself was unavailable, as opposed
+# to a policy, authority or request refusal (P47-CORE-22 attribution).
+SANDBOX_INFRASTRUCTURE_REFUSALS = frozenset(
+    {
+        "host_unavailable",
+        "sandbox_bridge_unconfigured",
+        "sandbox_bridge_key_unavailable",
+        "unavailable",
+    }
+)
 
 
 def sandbox_c2_mode_enabled() -> bool:

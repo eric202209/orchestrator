@@ -341,9 +341,11 @@ def test_normal_execution_is_held_then_promoted_unless_stale(
 
 
 @pytest.mark.parametrize("force", [False, True])
-@pytest.mark.parametrize("call", [5, 6, 7, 8])
+@pytest.mark.parametrize("call", [6, 7, 8, 9])
 def test_stop_during_a_candidate_check_is_final(world, monkeypatch, call, force):
-    """Calls 5-8 are candidate pytest/compileall, before and after the capture.
+    """Calls 6-9 are candidate pytest/compileall, before and after the capture.
+
+    (Call 1 is the P47-CORE-22 baseline verification admission in Planning.)
 
     The Launcher still reports SUCCESS, so only attempt authority can reject
     the late result. On entry non-force Stop returned 500, and after a force
@@ -370,13 +372,36 @@ def test_stop_during_a_candidate_check_is_final(world, monkeypatch, call, force)
     assert "return 1" in (world.workspace / "calculator.py").read_text()
 
 
+def test_stop_during_baseline_verification_admission_is_final(world, monkeypatch):
+    """P47-CORE-22: a Stop during the Planning-time baseline run is final.
+
+    The late result is refused by attempt authority; nothing mutates and no
+    later Sandbox call is made.
+    """
+
+    stops = []
+
+    def stop_in_flight(index):
+        if index == 1:
+            stops.append(world.stop(force=True))
+
+    launcher = _launcher(monkeypatch, stop_in_flight)
+    world.run()
+
+    assert [response.status_code for response in stops] == [200], stops[0].text
+    assert len(launcher.requests) == 1
+    assert len(world.deliveries) == 1
+    _assert_stopped(world.state())
+    assert "return 1" in (world.workspace / "calculator.py").read_text()
+
+
 def test_stop_during_completion_repair_is_final(world, monkeypatch):
     """No Sandbox result is late here: the failure writer itself is fenced."""
 
     from app.services.orchestration.phases import completion_flow
 
     launcher = _launcher(monkeypatch)
-    launcher.fail_from = 5
+    launcher.fail_from = 6  # the first candidate check (P47-CORE-22 shift)
     stops = []
 
     def repair(**_kwargs):
