@@ -467,7 +467,6 @@ NON_SECRET_CONFIGURATION_KEYS = frozenset(
         "route.repair_model",
         "route.inline_planning",
         "route.planning_repair_enabled",
-        "route.typed_grounding_enabled",
         "route.artifact_continuation_enabled",
         "celery.task_serializer",
         "celery.accept_content",
@@ -2860,9 +2859,6 @@ def collect_worker_configuration(
         "route.inline_planning": getattr(settings_object, "INLINE_PLANNING", None),
         "route.planning_repair_enabled": getattr(
             settings_object, "PLANNING_REPAIR_ENABLED", None
-        ),
-        "route.typed_grounding_enabled": getattr(
-            settings_object, "ENABLE_TYPED_GROUNDING_COORDINATOR", None
         ),
         "route.artifact_continuation_enabled": getattr(
             settings_object, "ARTIFACT_CONTINUATION_ENABLED", None

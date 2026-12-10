@@ -116,8 +116,6 @@ def _prepare(root: Path, text: str, action: dict | None = None):
         emit_phase_event=lambda *a, **k: events.append(k.get("details") or {}),
         materialize=materialize_planner_source_context,
         finalize_failure=lambda **k: None,
-        run_typed_grounding=lambda _ctx: pytest.fail("typed grounding is not enabled"),
-        fail_typed_grounding=lambda **k: pytest.fail("typed grounding is not enabled"),
     )
     materialization = getattr(ctx, "planner_source_materialization", None)
     return SimpleNamespace(

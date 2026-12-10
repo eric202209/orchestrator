@@ -2974,7 +2974,6 @@ class PlannerService:
         workspace_identity: PlannerWorkspaceIdentity | None = None,
         planner_contract: Optional[Dict[str, Any]] = None,
         source_materialization: Any = None,
-        grounding_planning_context: Any = None,
         provider_response_evidence_path: Optional[str] = None,
         provider_response_evidence_correlation_id: Optional[str] = None,
         read_only_observation: Any = None,
@@ -2996,30 +2995,6 @@ class PlannerService:
             ):
                 guidance_block = "\n\n".join(
                     block for block in (guidance_block, source_block) if block
-                )
-        if grounding_planning_context is not None:
-            grounding_sections = str(
-                getattr(
-                    grounding_planning_context,
-                    "rendered_prompt_sections",
-                    "",
-                )
-                or ""
-            ).strip()
-            if grounding_sections and "## GROUNDING EVIDENCE" not in guidance_block:
-                guidance_block = "\n\n".join(
-                    block
-                    for block in (
-                        guidance_block,
-                        grounding_sections,
-                        (
-                            "## FROZEN GROUNDING HANDOFF\n"
-                            "Planning repair may validate or repair the Plan only. "
-                            "It must not reground, issue repository actions, or "
-                            "change the final cited observation IDs."
-                        ),
-                    )
-                    if block
                 )
 
         def _build_repair_prompt(current_guidance_block: str):
@@ -3659,7 +3634,6 @@ class PlannerService:
                         # Prompt-neutral: guidance_block already carries this
                         # block; passed so retry evidence can describe it.
                         source_materialization=source_materialization,
-                        grounding_planning_context=grounding_planning_context,
                         provider_response_evidence_path=provider_response_evidence_path,
                         provider_response_evidence_correlation_id=(
                             provider_response_evidence_correlation_id

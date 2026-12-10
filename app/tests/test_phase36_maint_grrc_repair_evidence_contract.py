@@ -169,7 +169,6 @@ def _gr13_repair(root: Path, monkeypatch, *, observe: bool = True):
         workflow_phases=[],
         workspace_has_existing_files=True,
         planner_contract=None,
-        grounding_planning_context=None,
         planning_repair_evidence_seq=0,
     )
     planning_support._repair_planning_output(

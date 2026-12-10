@@ -12,14 +12,6 @@ from app.services.agents.providers.openai_chat_adapter import (
     OpenAIChatCompletionsRuntime,
 )
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
-from app.services.orchestration.planning.grounding import (
-    GroundingCoordinator,
-    GroundingDecisionContext,
-    GroundingExecutor,
-    GroundingRunConfig,
-    GroundingTaskReference,
-    PlanningGroundingProviderAdapter,
-)
 from app.services.planning.providers.base import (
     ExecutionMetadata,
     PlanningArtifactKind,
@@ -79,39 +71,6 @@ class _CapturingPlanningProvider:
                 runtime_name="ptr1-backend", model="ptr1-model"
             ),
         )
-
-
-def _grounding_context(tmp_path, provider) -> GroundingDecisionContext:
-    config = GroundingRunConfig(
-        grounding_run_id="ptr1-run",
-        task_reference=GroundingTaskReference(task_id="ptr1-task"),
-        workspace_identity=str(tmp_path.resolve()),
-        snapshot_identity="ptr1-snapshot",
-        max_steps=1,
-        max_exploration_provider_requests=1,
-        operator_task="Find the implementation.",
-    )
-    coordinator = GroundingCoordinator(
-        executor=GroundingExecutor(tmp_path, snapshot_identity="ptr1-snapshot"),
-        provider=PlanningGroundingProviderAdapter(provider, timeout_seconds=180),
-        config=config,
-    )
-    return GroundingDecisionContext(
-        state=coordinator._initial_state(),
-        rendered_grounding_state="",
-        operator_task=config.operator_task,
-    )
-
-
-def test_typed_grounding_adapter_passes_180_to_planning_provider(tmp_path):
-    provider = _CapturingPlanningProvider()
-
-    PlanningGroundingProviderAdapter(provider, timeout_seconds=180).decide(
-        _grounding_context(tmp_path, provider)
-    )
-
-    assert provider.requests[0].artifact_kind is PlanningArtifactKind.GROUNDING
-    assert provider.requests[0].runtime_options.timeout_seconds == 180
 
 
 def test_openclaw_planning_provider_forwards_runtime_timeout(monkeypatch):

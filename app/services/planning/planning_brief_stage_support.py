@@ -407,9 +407,6 @@ def build_planning_brief_provider_input(
     input_manifest = context.input_manifest
 
     configuration = dict(context.configuration)
-    # The request-local immutable result is projected into the manifest, not
-    # serialized as stage configuration or routing metadata.
-    configuration.pop("grounding_result", None)
     source_limit = int(configuration.get("max_source_chars", DEFAULT_SOURCE_CHAR_LIMIT))
     total_limit = int(
         configuration.get("max_total_source_chars", DEFAULT_TOTAL_SOURCE_CHAR_LIMIT)

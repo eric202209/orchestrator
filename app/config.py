@@ -1,5 +1,7 @@
 """Configuration settings"""
 
+import os
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import model_validator, field_validator
 from typing import Any, List, Optional
@@ -45,6 +47,14 @@ LEGACY_ENV_ALIASES = {
 }
 
 
+# Retired feature switches.  Unknown settings are ignored, but an explicit
+# request to enable a retired feature must not silently run other behavior.
+RETIRED_FEATURE_SWITCHES = {
+    "ENABLE_TYPED_GROUNDING_COORDINATOR": "P47-ARCH-20 retired typed grounding",
+}
+_TRUTHY_SETTING_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
+
+
 class Settings(BaseSettings):
     """Application settings"""
 
@@ -65,6 +75,18 @@ class Settings(BaseSettings):
             if current_name not in normalized and legacy_name in normalized:
                 normalized[current_name] = normalized[legacy_name]
         return normalized
+
+    @model_validator(mode="before")
+    @classmethod
+    def refuse_enabled_retired_features(cls, data: Any) -> Any:
+        values = data if isinstance(data, dict) else {}
+        for name, reason in RETIRED_FEATURE_SWITCHES.items():
+            for value in (values.get(name), os.environ.get(name)):
+                if str(value).strip().lower() in _TRUTHY_SETTING_VALUES:
+                    raise ValueError(
+                        f"{name} is enabled but {reason}; remove the setting"
+                    )
+        return data
 
     # Project
     PROJECT_NAME: str = "AI Dev Agent Orchestrator"
@@ -209,25 +231,6 @@ class Settings(BaseSettings):
     PLANNING_DIRECT_TEMPERATURE: float = 0.0
     PLANNING_BACKEND: Optional[str] = None
     EXECUTION_BACKEND: Optional[str] = None
-    # PHASE35-PGI3: provider-injected typed grounding remains fail-safe off.
-    # PHASE35-BPR1 deployment policy, PHASE35-CPR1 correction partition,
-    # PHASE36-GB2 three-action budget.  The provider-request limit bounds
-    # exploration turns only; the coordinator additionally reserves exactly one
-    # non-renewable terminal-assessment turn and exactly one non-renewable
-    # mechanical correction turn, so the truthful total provider ceiling is
-    # this value plus two.  The coordinator stays inert until
-    # ENABLE_TYPED_GROUNDING_COORDINATOR is turned on.
-    #
-    # The two limits below are a pair and must move together.  Exploration
-    # turns upper-bound repository actions, because the reserved terminal turn
-    # can never carry an action, so raising the step ceiling alone is inert.
-    # Three supports the ordinary cross-file shape adjudicated in PHASE36-GB1:
-    # inspect_file, same-file resolve_structure, one cross-file
-    # resolve_structure.  It is a ceiling, not a quota; early SUFFICIENT after
-    # one or two actions still terminates immediately.
-    ENABLE_TYPED_GROUNDING_COORDINATOR: bool = False
-    TYPED_GROUNDING_MAX_STEPS: Optional[int] = 3
-    TYPED_GROUNDING_MAX_PROVIDER_REQUESTS: Optional[int] = 3
     # Opt-in deployment contract for machines that intentionally expose one
     # direct inference runtime and one generation model to every lifecycle
     # role.  False preserves the existing role-specific GX10 configuration.

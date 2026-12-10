@@ -8,29 +8,18 @@ bound (8192).  The post-Plan source fence then re-validated the stale total and
 rejected *every* Plan containing any mutating operation -- including a fully
 grounded, semantically correct repair of the cited implementation file.
 
-These tests fence the reconciled contract: the producer declares the budget it
-actually used, and the consumer verifies that declared budget.
+P47-ARCH-20 retired that typed-grounding producer; these tests fence the
+remaining consumer contract: the post-Plan fence verifies the declared budget.
 """
 
 from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-import subprocess
 
 from app.services.orchestration.phases.post_plan_source_grounding import (
     POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
     ground_post_plan_source_materialization,
-)
-from app.services.orchestration.planning.grounding import (
-    GroundingCoordinator,
-    GroundingExecutor,
-    GroundingRunConfig,
-    GroundingTaskReference,
-    build_grounding_planning_context,
-)
-from app.services.orchestration.planning.grounding.contracts import (
-    MAX_OBSERVATION_BYTES,
 )
 from app.services.orchestration.planning.source_materialization import (
     MAX_RELEVANT_FILES,
@@ -42,51 +31,9 @@ from app.services.orchestration.planning.source_materialization import (
 
 
 APPROVAL = "app/services/permissions/approval.py"
-
-
-def _repo(tmp_path: Path, files: dict[str, str]) -> Path:
-    for name, content in files.items():
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, shell=False)
-    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, shell=False)
-    return tmp_path
-
-
-class _Provider:
-    def __init__(self, responses):
-        self.responses = list(responses)
-
-    def decide(self, context):
-        response = self.responses.pop(0)
-        return response(context) if callable(response) else response
-
-
-def _sufficient(context):
-    observation = context.state.observation_history[-1]
-    return {
-        "decision": "SUFFICIENT",
-        "cited_observation_ids": [observation.observation_id],
-        "rationale": "The cited repository evidence is sufficient.",
-    }
-
-
-def _result(root: Path, responses):
-    config = GroundingRunConfig(
-        grounding_run_id="sb1-run",
-        task_reference=GroundingTaskReference(task_id="task-1"),
-        workspace_identity=str(root.resolve()),
-        snapshot_identity="snapshot-1",
-        max_steps=5,
-        max_exploration_provider_requests=4,
-        operator_task="Find the implementation.",
-    )
-    return GroundingCoordinator(
-        executor=GroundingExecutor(root, snapshot_identity="snapshot-1"),
-        provider=_Provider(responses),
-        config=config,
-    ).run()
+# The per-observation cap the retired typed-grounding handoff declared; kept as
+# a fixture value because the post-Plan fence must honor any declared budget.
+MAX_OBSERVATION_BYTES = 8192
 
 
 def _large_source(marker: str = "# approval", lines: int = 2500) -> str:
@@ -177,102 +124,6 @@ def _write_plan(path: str):
             "ops": [{"op": "write_file", "path": path, "content": "x = 1\n"}],
         }
     ]
-
-
-# --------------------------------------------------------------------------
-# Producer: the canonical handoff declares the budget it actually used.
-# --------------------------------------------------------------------------
-
-
-def test_canonical_handoff_declares_grounding_owned_caps(tmp_path):
-    """The handoff must not inherit the unrelated planner-prompt defaults."""
-
-    root = _repo(tmp_path, {"app/sample.py": "def target():\n    return 'needle'\n"})
-    result = _result(
-        root,
-        [
-            {
-                "action": "resolve_structure",
-                "relation": "symbol_definition",
-                "locator": {"path": "app/sample.py", "name": "target"},
-            },
-            _sufficient,
-        ],
-    )
-    materialization = build_grounding_planning_context(
-        result, project_dir=root
-    ).source_materialization
-
-    assert materialization.maximum_bytes_per_file == MAX_OBSERVATION_BYTES
-    assert materialization.maximum_files == MAX_RELEVANT_FILES
-    assert (
-        materialization.maximum_total_source_bytes
-        == MAX_RELEVANT_FILES * MAX_OBSERVATION_BYTES
-    )
-    # The stale planner defaults that caused the A2D rejection must be gone.
-    assert materialization.maximum_bytes_per_file != 2000
-    assert materialization.maximum_total_source_bytes != 5000
-
-
-def test_canonical_handoff_is_internally_self_consistent(tmp_path):
-    """A valid Grounding state can never declare a budget it has already broken."""
-
-    root = _repo(tmp_path, {"app/sample.py": "def target():\n    return 'needle'\n"})
-    result = _result(
-        root,
-        [
-            {
-                "action": "resolve_structure",
-                "relation": "symbol_definition",
-                "locator": {"path": "app/sample.py", "name": "target"},
-            },
-            _sufficient,
-        ],
-    )
-    materialization = build_grounding_planning_context(
-        result, project_dir=root
-    ).source_materialization
-
-    assert materialization.materialized_source_bytes == sum(
-        item.included_source_bytes for item in materialization.files
-    )
-    assert (
-        materialization.materialized_source_bytes
-        <= materialization.maximum_total_source_bytes
-    )
-    assert len(materialization.files) <= materialization.maximum_files
-    for item in materialization.files:
-        assert item.included_source_bytes <= materialization.maximum_bytes_per_file
-
-
-def test_structural_region_at_the_observation_bound_stays_within_declared_caps(
-    tmp_path,
-):
-    """The 8192-byte structural region is the exact mechanism PA1 exposed."""
-
-    root = _repo(tmp_path, {"app/sample.py": _large_source("def target(): pass")})
-    result = _result(
-        root,
-        [
-            {
-                "action": "resolve_structure",
-                "relation": "symbol_definition",
-                "locator": {"path": "app/sample.py", "name": "target"},
-            },
-            _sufficient,
-        ],
-    )
-    materialization = build_grounding_planning_context(
-        result, project_dir=root
-    ).source_materialization
-
-    for item in materialization.files:
-        assert item.included_source_bytes <= MAX_OBSERVATION_BYTES
-        assert item.included_source_bytes <= materialization.maximum_bytes_per_file
-    assert (
-        materialization.materialized_source_bytes
-        <= materialization.maximum_total_source_bytes
-    )
 
 
 # --------------------------------------------------------------------------

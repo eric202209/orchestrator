@@ -346,7 +346,6 @@ class TestDriftDetector:
             ("lifecycle_authority_hash", lambda v: "1" * 64),
             ("harness_version", lambda v: "rr1/9.9.9"),
             ("oracle_hashes", lambda v: {"oracle.py": "2" * 64}),
-            ("grounding_budgets", lambda v: {"GROUNDING_MAX_TURNS": 99}),
             ("retry_limits", lambda v: {"MAX_TASK_RETRIES": 99}),
         ],
     )

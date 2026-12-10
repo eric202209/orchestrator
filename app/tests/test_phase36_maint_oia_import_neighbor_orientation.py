@@ -374,7 +374,7 @@ def test_typescript_tsconfig_alias_and_lazy_import_resolve(tmp_path: Path):
     )
 
 
-def test_default_derivation_and_provider_advisory_are_unchanged(tmp_path: Path):
+def test_default_derivation_is_unchanged(tmp_path: Path):
     root = _project(
         tmp_path,
         {"app/widget.py": "", "app/wiring.py": "from app import widget\n"},
@@ -382,10 +382,9 @@ def test_default_derivation_and_provider_advisory_are_unchanged(tmp_path: Path):
     plain = derive_repository_orientation(root, "Repair the widget.")
     assert plain.import_neighbors == ()
     assert "orientation_import_neighbors_shown" not in plain.as_details()
-    assert set(plain.as_provider_advisory()) == {*plain.as_details(), "paths"}
     oia = _oia(root, "Repair the widget.")
     assert oia.as_details()["orientation_import_neighbors_shown"] == 1
-    assert "app/wiring.py" not in oia.as_provider_advisory()["paths"]
+    assert "app/wiring.py" not in oia.paths
 
 
 def test_discovery_stage_requests_import_neighbors(monkeypatch):

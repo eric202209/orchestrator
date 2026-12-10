@@ -234,3 +234,44 @@ def test_retired_incremental_execution_setting_is_not_part_of_configuration():
 
     settings = Settings(_env_file=None, INCREMENTAL_EXECUTION_ENABLED=True)
     assert not hasattr(settings, "INCREMENTAL_EXECUTION_ENABLED")
+
+
+def test_retired_typed_grounding_settings_are_ignored_when_not_enabled(monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.delenv("ENABLE_TYPED_GROUNDING_COORDINATOR", raising=False)
+    settings = Settings(
+        _env_file=None,
+        ENABLE_TYPED_GROUNDING_COORDINATOR=False,
+        TYPED_GROUNDING_MAX_STEPS=3,
+        TYPED_GROUNDING_MAX_PROVIDER_REQUESTS=3,
+    )
+    for name in (
+        "ENABLE_TYPED_GROUNDING_COORDINATOR",
+        "TYPED_GROUNDING_MAX_STEPS",
+        "TYPED_GROUNDING_MAX_PROVIDER_REQUESTS",
+    ):
+        assert not hasattr(settings, name)
+
+
+@pytest.mark.parametrize("source", ["init", "environment", "dotenv"])
+def test_enabled_retired_typed_grounding_is_refused_not_redirected(
+    monkeypatch, tmp_path, source
+):
+    from pydantic import ValidationError
+
+    from app.config import Settings
+
+    monkeypatch.delenv("ENABLE_TYPED_GROUNDING_COORDINATOR", raising=False)
+    kwargs = {"_env_file": None}
+    if source == "init":
+        kwargs["ENABLE_TYPED_GROUNDING_COORDINATOR"] = True
+    elif source == "environment":
+        monkeypatch.setenv("ENABLE_TYPED_GROUNDING_COORDINATOR", "true")
+    else:
+        env_file = tmp_path / ".env"
+        env_file.write_text("ENABLE_TYPED_GROUNDING_COORDINATOR=1\n")
+        kwargs["_env_file"] = env_file
+
+    with pytest.raises(ValidationError, match="retired typed grounding"):
+        Settings(**kwargs)

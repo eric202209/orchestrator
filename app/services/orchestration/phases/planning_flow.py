@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from functools import partial
 import hashlib
 import json
 import re
@@ -42,9 +41,7 @@ from app.services.orchestration.planning.source_materialization import (
 )
 from app.services.orchestration.planning import read_only_discovery
 from app.services.orchestration.phases.planning_grounding_integration import (
-    fail_closed_typed_grounding as _fail_closed_typed_grounding_impl,
     prepare_planning_source_context as _prepare_planning_source_context,
-    run_typed_grounding_for_planning as _run_typed_grounding_for_planning_impl,
 )
 from app.services.orchestration.planning.semantic_target_inventory import (
     SemanticTargetContractError,
@@ -176,16 +173,6 @@ from app.services.orchestration.phases.planning_support import (
 
 prepare_discovery_context = read_only_discovery.prepare_discovery_context
 
-_fail_closed_typed_grounding = partial(
-    _fail_closed_typed_grounding_impl,
-    finalize_failure=_finalize_planning_terminal_failure,
-)
-
-
-_run_typed_grounding_for_planning = partial(
-    _run_typed_grounding_for_planning_impl, append_event=append_orchestration_event
-)
-
 
 def execute_planning_phase(
     *,
@@ -278,7 +265,6 @@ def execute_planning_phase(
     ctx.workflow_phases = get_workflow_phases(ctx.workflow_profile)
     ctx.workspace_has_existing_files = bool(workspace_review.get("has_existing_files"))
     planning_timeout_seconds = clamp_planning_timeout(ctx.timeout_seconds)
-    # `ENABLE_TYPED_GROUNDING_COORDINATOR` is evaluated inside this seam.
     source_preparation_failure = _prepare_planning_source_context(
         ctx=ctx,
         planning_timeout_seconds=planning_timeout_seconds,
@@ -287,8 +273,6 @@ def execute_planning_phase(
         emit_phase_event=emit_phase_event,
         materialize=materialize_planner_source_context,
         finalize_failure=_finalize_planning_terminal_failure,
-        run_typed_grounding=_run_typed_grounding_for_planning,
-        fail_typed_grounding=_fail_closed_typed_grounding,
         prepare_discovery=prepare_discovery_context,
     )
     if source_preparation_failure is not None:

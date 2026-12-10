@@ -414,7 +414,6 @@ def _funnel_ctx(observation: Any) -> SimpleNamespace:
         task_id=1,
         planner_contract=None,
         planner_source_materialization="materialization",
-        grounding_planning_context=None,
         execution_profile="full_lifecycle",
         read_only_observation=observation,
     )

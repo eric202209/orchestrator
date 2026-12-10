@@ -11,27 +11,12 @@ import pytest
 
 from app.services.agents import agent_runtime
 from app.services.agents.interfaces import AgentRuntimeError
-from app.services.agents.provider_deadline import (
-    ProviderDeadline,
-    TRANSPORT_TIMEOUT_MARGIN_SECONDS,
-)
 from app.services.agents.providers import openai_chat_adapter
 from app.services.agents.providers.openai_chat_adapter import (
     OpenAIChatCompletionsRuntime,
 )
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.orchestration.coordinators import failure_coordinator
-from app.services.orchestration.planning.grounding import (
-    GroundingCoordinator,
-    GroundingDecisionContext,
-    GroundingExecutor,
-    GroundingProviderError,
-    GroundingRunConfig,
-    GroundingTaskReference,
-    GROUNDING_PROVIDER_TIMEOUT_SECONDS,
-    PlanningGroundingProviderAdapter,
-)
-from app.services.planning.providers.openclaw import OpenClawPlanningProvider
 
 
 class _SlowRuntime:
@@ -69,30 +54,6 @@ def _invoke_runtime_with_fake(monkeypatch, runtime, *, timeout_seconds=0.05):
         "provider-free probe",
         timeout_seconds=timeout_seconds,
         session_prefix="grounding",
-    )
-
-
-def _grounding_context(tmp_path, provider, *, provider_timeout_seconds=1):
-    config = GroundingRunConfig(
-        grounding_run_id="pt2-run",
-        task_reference=GroundingTaskReference(task_id="pt2-task"),
-        workspace_identity=str(tmp_path.resolve()),
-        snapshot_identity="pt2-snapshot",
-        max_steps=1,
-        max_exploration_provider_requests=1,
-        operator_task="Find the implementation.",
-    )
-    coordinator = GroundingCoordinator(
-        executor=GroundingExecutor(tmp_path, snapshot_identity="pt2-snapshot"),
-        provider=PlanningGroundingProviderAdapter(
-            provider, timeout_seconds=provider_timeout_seconds
-        ),
-        config=config,
-    )
-    return GroundingDecisionContext(
-        state=coordinator._initial_state(),
-        rendered_grounding_state="",
-        operator_task=config.operator_task,
     )
 
 
@@ -183,53 +144,6 @@ def test_grounding_fast_provider_success_is_preserved(monkeypatch):
     assert result["output"] == "fast"
 
 
-def test_grounding_production_policy_defaults_to_240_and_derives_270():
-    adapter = PlanningGroundingProviderAdapter(OpenClawPlanningProvider(None))
-    deadline = ProviderDeadline.start(adapter.timeout_seconds)
-
-    assert GROUNDING_PROVIDER_TIMEOUT_SECONDS == 240
-    assert adapter.timeout_seconds == 240
-    assert TRANSPORT_TIMEOUT_MARGIN_SECONDS == 30
-    assert deadline.logical_timeout_seconds == 240
-    assert deadline.transport_timeout_seconds == 270
-
-
-def test_grounding_production_policy_reaches_event_telemetry(monkeypatch, tmp_path):
-    captured = {}
-
-    def fake_invoke(_db, _prompt, **kwargs):
-        captured.update(kwargs)
-        return {
-            "status": "completed",
-            "output": '{"action":"inspect_file","path":"app/example.py"}',
-            "runtime_diagnostics": {
-                **ProviderDeadline.start(kwargs["timeout_seconds"]).diagnostics(),
-                "timed_out": False,
-                "diagnostic_category": "provider_success",
-            },
-        }
-
-    monkeypatch.setattr(
-        "app.services.planning.providers.openclaw.invoke_runtime_prompt",
-        fake_invoke,
-    )
-    events = []
-    provider = OpenClawPlanningProvider(None)
-    adapter = PlanningGroundingProviderAdapter(
-        provider,
-        event_sink=lambda _kind, details: events.append(details),
-    )
-
-    proposal = adapter.decide(_grounding_context(tmp_path, provider))
-
-    assert proposal.action_payload["action"] == "inspect_file"
-    assert captured["timeout_seconds"] == 240
-    details = events[-1]
-    assert details["configured_logical_timeout_seconds"] == 240
-    assert details["effective_logical_deadline_seconds"] == 240
-    assert details["effective_transport_timeout_seconds"] == 270
-
-
 def test_openai_chat_transport_margin_and_timeout_classification(monkeypatch):
     _ImmediateTimeoutClient.timeouts.clear()
     monkeypatch.setattr(
@@ -272,69 +186,6 @@ def test_reflection_logical_deadline_wins_over_padded_wait():
     assert caught.value.runtime_diagnostics["effective_transport_timeout_seconds"] == (
         30.05
     )
-
-
-def test_grounding_timeout_event_exposes_effective_deadlines(monkeypatch, tmp_path):
-    def fake_invoke(*_args, **_kwargs):
-        error = AgentRuntimeError("provider logical deadline exceeded")
-        error.provider_failure_classification = "provider_timeout"
-        error.runtime_diagnostics = _timeout_runtime_diagnostics()
-        raise error
-
-    monkeypatch.setattr(
-        "app.services.planning.providers.openclaw.invoke_runtime_prompt",
-        fake_invoke,
-    )
-    events = []
-    provider = OpenClawPlanningProvider(None)
-    adapter = PlanningGroundingProviderAdapter(
-        provider,
-        timeout_seconds=1,
-        event_sink=lambda _kind, details: events.append(details),
-    )
-
-    with pytest.raises(GroundingProviderError, match="provider_timeout"):
-        adapter.decide(_grounding_context(tmp_path, provider))
-
-    details = events[-1]
-    assert details["failure_classification"] == "provider_timeout"
-    assert details["failure_layer"] == "L0_TRANSPORT"
-    assert details["configured_logical_timeout_seconds"] == 1
-    assert details["effective_logical_deadline_seconds"] == 1
-    assert details["effective_transport_timeout_seconds"] == 31
-
-
-def test_grounding_success_event_exposes_effective_deadlines(monkeypatch, tmp_path):
-    def fake_invoke(*_args, **_kwargs):
-        return {
-            "status": "completed",
-            "output": '{"action":"inspect_file","path":"app/example.py"}',
-            "runtime_diagnostics": {
-                **_timeout_runtime_diagnostics(),
-                "timed_out": False,
-                "diagnostic_category": "provider_success",
-            },
-        }
-
-    monkeypatch.setattr(
-        "app.services.planning.providers.openclaw.invoke_runtime_prompt",
-        fake_invoke,
-    )
-    events = []
-    provider = OpenClawPlanningProvider(None)
-    adapter = PlanningGroundingProviderAdapter(
-        provider,
-        timeout_seconds=1,
-        event_sink=lambda _kind, details: events.append(details),
-    )
-
-    proposal = adapter.decide(_grounding_context(tmp_path, provider))
-
-    assert proposal.action_payload["action"] == "inspect_file"
-    details = events[-1]
-    assert details["configured_logical_timeout_seconds"] == 1
-    assert details["effective_logical_deadline_seconds"] == 1
-    assert details["effective_transport_timeout_seconds"] == 31
 
 
 def test_timeout_contract_does_not_require_exact_invocation_options(monkeypatch):

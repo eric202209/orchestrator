@@ -58,7 +58,6 @@ TREATMENT_FIELDS: tuple[str, ...] = (
     "provider_role_resolution",
     "timeouts",
     "retry_limits",
-    "grounding_budgets",
     "sb1_values",
     "completion_repair_configuration",
     "capture_configuration",
@@ -244,21 +243,11 @@ def capture_treatment_manifest(
     manifest["provider_role_resolution"] = _role_resolution(db)
     manifest["timeouts"] = _timeouts()
     manifest["retry_limits"] = _retry_limits()
-    manifest["grounding_budgets"] = _settings_values(
-        (
-            "ENABLE_TYPED_GROUNDING_COORDINATOR",
-            "TYPED_GROUNDING_MAX_STEPS",
-            "TYPED_GROUNDING_MAX_PROVIDER_REQUESTS",
-        )
-    )
     # SB1 is a code-level source-grounding budget contract, not a settings
     # value: it is frozen by hashing the modules that declare it.
     manifest["sb1_values"] = {
         "post_plan_source_grounding_hash": _sha256_file(
             root / "app/services/orchestration/phases/post_plan_source_grounding.py"
-        ),
-        "grounding_consumer_hash": _sha256_file(
-            root / "app/services/orchestration/planning/grounding/consumer.py"
         ),
     }
     manifest["oracle_hashes"] = {

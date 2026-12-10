@@ -142,7 +142,6 @@ def test_completed_repair_response_is_marked_without_retrying_provider(
             "emit_live": lambda *args, **kwargs: None,
             "workflow_profile": "default",
             "planner_contract": None,
-            "grounding_planning_context": "",
             "planning_repair_evidence_seq": 0,
             "planning_repair_response_completed": False,
         },

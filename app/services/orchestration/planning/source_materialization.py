@@ -1558,23 +1558,64 @@ def _with_authoritative_hint_picks(
     return tuple(dict.fromkeys(result))
 
 
-def python_symbol_definitions(relative_path: str, raw: bytes) -> dict[str, list[Any]]:
-    """Qualified name -> every definition region (typing overloads excluded).
+@dataclass(frozen=True, slots=True)
+class SymbolRegion:
+    """One exact function/class AST region, decorators included."""
 
-    Reuses the pure ``grounding.structure.symbol_regions`` helper; it is
-    imported lazily because the grounding package imports this module.
+    name: str
+    kind: str
+    start_line: int
+    end_line: int
+    start_byte: int
+    end_byte: int
+
+
+def symbol_regions(path: str, raw: bytes) -> tuple[SymbolRegion, ...]:
+    """Return exact function/class AST regions, including nested definitions.
+
+    Deterministic and side-effect free: the source is parsed, never imported
+    or executed.  Raises ``SyntaxError``/``ValueError`` for unparsable input.
     """
+
+    tree = ast.parse(raw.decode("utf-8", errors="replace"), filename=path)
+    offsets = [0]
+    offsets.extend(index + 1 for index, byte in enumerate(raw) if byte == 10)
+
+    def _start(line: int) -> int:
+        return offsets[line - 1] if 0 < line <= len(offsets) else 0
+
+    def _end(line: int) -> int:
+        return offsets[line] if line < len(offsets) else len(raw)
+
+    regions: list[SymbolRegion] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        start_line = min([node.lineno, *(item.lineno for item in node.decorator_list)])
+        end_line = node.end_lineno or node.lineno
+        regions.append(
+            SymbolRegion(
+                name=node.name,
+                kind="class" if isinstance(node, ast.ClassDef) else "function",
+                start_line=start_line,
+                end_line=end_line,
+                start_byte=_start(start_line),
+                end_byte=_end(end_line),
+            )
+        )
+    return tuple(
+        sorted(regions, key=lambda item: (item.start_byte, item.end_byte, item.name))
+    )
+
+
+def python_symbol_definitions(relative_path: str, raw: bytes) -> dict[str, list[Any]]:
+    """Qualified name -> every definition region (typing overloads excluded)."""
 
     if not str(relative_path).endswith(".py"):
         return {}
-    from app.services.orchestration.planning.grounding.structure import (
-        PythonStructureError,
-        symbol_regions,
-    )
-
     try:
         regions = symbol_regions(relative_path, raw)
-    except (PythonStructureError, RecursionError, SyntaxError, ValueError):
+    except (RecursionError, SyntaxError, ValueError, TypeError):
         return {}
     definitions: dict[str, list[Any]] = {}
     stack: list[tuple[str, Any]] = []

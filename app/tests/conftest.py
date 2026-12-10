@@ -17,6 +17,11 @@ from app.database import get_db
 from app.dependencies import get_current_active_user, get_current_user
 from app.models import Base, User
 from app.services.auth.rate_limit import clear_auth_rate_limits
+from app.tests.provider_isolation import (
+    configured_provider_endpoints,
+    install_provider_guard,
+    live_provider_tests_enabled,
+)
 
 
 def repo_default_settings() -> Settings:
@@ -59,7 +64,19 @@ SLOW_TEST_NODEIDS = {
 def pytest_configure(config):
     # Marker definitions live in pytest.ini so CI, local pytest, and future
     # Codex sessions share one visible test-tier contract.
+    # P47-ARCH-20: provider reachability never authorizes a live request; only
+    # the explicit ORCHESTRATOR_LIVE_PROVIDER_TESTS=1 opt-in lifts this guard.
+    if not live_provider_tests_enabled():
+        guard = pytest.MonkeyPatch()
+        install_provider_guard(guard, configured_provider_endpoints(settings))
+        config._provider_isolation_guard = guard
     return None
+
+
+def pytest_unconfigure(config):
+    guard = getattr(config, "_provider_isolation_guard", None)
+    if guard is not None:
+        guard.undo()
 
 
 INTEGRATION_TEST_MODULE_KEYWORDS = (
