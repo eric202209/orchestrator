@@ -24,6 +24,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from app.config import settings
 from app.models import TaskExecution, TaskStatus
 from app.services.orchestration.execution import sandbox_gateway
 from app.services.orchestration.phases import planning_verification as pv
@@ -237,6 +238,10 @@ class _Calls:
 
 def _run_planning(tmp_path, monkeypatch, *, initial, repaired, answers):
     _patch_planning_flow_external_writes(monkeypatch)
+    # Pin the runtime's declared repair context (32768) so the repair prompt
+    # route does not depend on whether a local .env is loaded (CI has none
+    # and would otherwise fall back to the compact 8000-char prompt).
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 32768)
     monkeypatch.setattr(
         "app.services.orchestration.phases.planning_flow._build_reasoning_artifact",
         lambda *args, **kwargs: {
