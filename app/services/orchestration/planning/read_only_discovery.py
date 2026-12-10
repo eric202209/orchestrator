@@ -290,16 +290,6 @@ def _observation_is_support_only(observation: DiscoveryObservation) -> bool:
     )
 
 
-class DiscoveryTurnGuard:
-    def __init__(self) -> None:
-        self._used = False
-
-    def claim(self) -> None:
-        if self._used:
-            raise DiscoveryContractError("discovery_turn_already_used")
-        self._used = True
-
-
 @dataclass(frozen=True)
 class DiscoveryAdmission:
     status: str

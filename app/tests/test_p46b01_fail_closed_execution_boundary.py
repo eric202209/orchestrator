@@ -166,15 +166,6 @@ def test_deterministic_patch_is_refused_without_mutation(workspace, no_process):
     assert no_process == []
 
 
-def test_incremental_flow_is_refused(normal_worker_env):
-    from app.services.orchestration.phases.incremental_flow import (
-        attempt_incremental_execution,
-    )
-
-    with pytest.raises(SandboxLocalExecutionRefused, match=CONTAINMENT):
-        attempt_incremental_execution(ctx=object(), task_description="create x.py")
-
-
 def test_partial_protected_identity_does_not_admit_local_execution(
     workspace, no_process, monkeypatch
 ):

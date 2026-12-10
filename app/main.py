@@ -13,7 +13,6 @@ from fastapi.responses import JSONResponse
 from app.config import (
     settings,
     validate_runtime_secrets,
-    warn_incremental_execution,
     warn_local_openclaw_timeout,
 )
 from app.api.v1.router import api_router
@@ -108,7 +107,6 @@ async def lifespan(app: FastAPI):
 
     emit_runtime_lane_warning()
     warn_local_openclaw_timeout()
-    warn_incremental_execution()
 
     logger.info("=" * 50)
     logger.info("Orchestrator API starting up")

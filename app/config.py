@@ -340,11 +340,6 @@ class Settings(BaseSettings):
     # Off by default. Read-only; load only, never rebuilds during prompt assembly.
     # No effect on planning behavior when False.
     REPO_MEMORY_INJECTION_ENABLED: bool = False
-    # Slice J: incremental execution prototype — bypass full planning for
-    # creation-only tasks where the target path, content, and verify command are
-    # explicit in the description. Off by default. Enablement requires ≥20 live
-    # observations, ≥70% success rate, 0 destructive false positives.
-    INCREMENTAL_EXECUTION_ENABLED: bool = False
     # Priority 7: inject requirements_excerpt and implementation_plan_excerpt from
     # PlanningArtifact into Task 2+ planning prompt via a dedicated post-shaping
     # block. Off by default. When True, PSS block suppresses artifact lines to
@@ -676,22 +671,3 @@ def warn_local_openclaw_timeout() -> None:
         settings.PLANNING_REPAIR_TIMEOUT_SECONDS,
         LOCAL_OPENCLAW_VALIDATED_TIMEOUT_SECONDS,
     )
-
-
-def warn_incremental_execution() -> None:
-    """Log startup notice and safety warning when incremental execution is enabled."""
-    import logging
-
-    logger = logging.getLogger(__name__)
-
-    if not settings.INCREMENTAL_EXECUTION_ENABLED:
-        return
-
-    logger.info("[ORCHESTRATION] Incremental execution ENABLED — limited opt-in only")
-
-    effective_backend = (settings.AGENT_BACKEND or "").strip()
-    if effective_backend == "local_openclaw":
-        logger.warning(
-            "[ORCHESTRATION] Incremental execution on local_openclaw may still "
-            "fallback on OpenClawSessionError/timeouts"
-        )

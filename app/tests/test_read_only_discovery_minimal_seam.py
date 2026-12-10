@@ -18,7 +18,6 @@ from app.services.orchestration.planning.read_only_discovery import (
     MAX_SEARCH_RESULTS,
     DiscoveryContractError,
     DiscoveryObservation,
-    DiscoveryTurnGuard,
     SearchHit,
     build_discovery_prompt,
     execute_discovery_request,
@@ -167,13 +166,6 @@ def test_stop_is_terminal_request_and_has_no_action_payload():
     assert observation.action == "stop"
     assert observation.status == "stopped"
     assert observation.materialization_paths() == ()
-
-
-def test_duplicate_turn_is_rejected_before_a_second_action():
-    guard = DiscoveryTurnGuard()
-    guard.claim()
-    with pytest.raises(DiscoveryContractError, match="already_used"):
-        guard.claim()
 
 
 def test_empty_search_is_bounded_no_result_evidence():
