@@ -262,10 +262,52 @@ def test_process_substitution_is_rejected_and_cleanup_remains_safe(
         process.wait(timeout=5)
     finally:
         if process.poll() is None:
-            dev_runtime._stop_one(
-                {**record, "expected_cmdline": ["sleep"]}, diagnostic_path=path
-            )
+            # Test-owned Popen handle is the cleanup authority if the behavior
+            # under test itself fails; never leave this fixture process behind.
+            process.terminate()
             process.wait(timeout=5)
+
+
+def test_unreaped_zombie_is_stopped_when_its_process_group_is_empty(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / "logs" / "identity.jsonl"
+    path.parent.mkdir(parents=True)
+    observation = _observation(cmdline="")
+    observation["process_state"] = "Z"
+    monkeypatch.setattr(
+        dev_runtime, "_read_proc_diagnostic_observation", lambda _pid: observation
+    )
+    monkeypatch.setattr(
+        dev_runtime, "_process_group_has_live_members", lambda _pgid: False
+    )
+
+    dev_runtime._stop_one(_record(), diagnostic_path=path)
+
+    entry = _diagnostics(path)[0]
+    assert entry["identity_classification"] == "stopped"
+    assert entry["process_state"] == "Z"
+
+
+def test_unreaped_zombie_with_live_group_members_stays_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / "logs" / "identity.jsonl"
+    path.parent.mkdir(parents=True)
+    observation = _observation(cmdline="")
+    observation["process_state"] = "Z"
+    monkeypatch.setattr(
+        dev_runtime, "_read_proc_diagnostic_observation", lambda _pid: observation
+    )
+    monkeypatch.setattr(
+        dev_runtime, "_process_group_has_live_members", lambda _pgid: True
+    )
+
+    with pytest.raises(
+        dev_runtime.RuntimeToolError,
+        match="redis leader is absent but its process group remains; refusing cleanup",
+    ):
+        dev_runtime._stop_one(_record(), diagnostic_path=path)
 
 
 def test_startup_failure_and_rollback_retain_evidence_without_unsafe_cleanup(

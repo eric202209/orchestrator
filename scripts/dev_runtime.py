@@ -1091,6 +1091,11 @@ def _process_identity_result(
         return "unknown", "PID start time changed", observation
     if process_group != int(record["process_group"]):
         return "unknown", "process group changed", observation
+    if observation is not None and observation.get("process_state") == "Z":
+        # A child may exit between reading /proc/<pid>/stat and cmdline. A
+        # zombie keeps its PID identity but no longer exposes its argv; _stop_one
+        # still checks that its process group has no live members before cleanup.
+        return "stopped", "process is a zombie", observation
     expected = [str(item) for item in record.get("expected_cmdline", [])]
     if not all(item in cmdline for item in expected):
         return "unknown", "process command identity changed", observation
