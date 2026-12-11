@@ -194,7 +194,7 @@ class TaskService:
         *,
         ignored_top_level_dirs: Optional[set[str]] = None,
     ) -> dict[str, Any]:
-        """Inspect a workspace for mixed stacks or nested duplicate implementations."""
+        """Inspect a workspace for mixed stacks."""
         target_dir = target_dir.resolve()
         ignored_top_level_dirs = set(ignored_top_level_dirs or set())
 
@@ -207,7 +207,6 @@ class TaskService:
                 "node_source_count": 0,
                 "python_markers": [],
                 "node_markers": [],
-                "nested_duplicate_dirs": [],
                 "issues": [],
             }
 
@@ -215,7 +214,6 @@ class TaskService:
         node_files: list[str] = []
         python_markers: list[str] = []
         node_markers: list[str] = []
-        nested_duplicate_dirs: list[str] = []
 
         marker_files = {
             "requirements.txt": "python",
@@ -254,29 +252,6 @@ class TaskService:
             elif suffix in {".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs"}:
                 node_files.append(relative_text)
 
-        for child in target_dir.rglob("*"):
-            if not child.is_dir():
-                continue
-            relative = child.relative_to(target_dir)
-            if not relative.parts:
-                continue
-            if (
-                child.name in HYDRATION_EXCLUDED_NAMES
-                or relative.parts[0] in ignored_top_level_dirs
-            ):
-                continue
-            if child.name != child.parent.name:
-                continue
-            nested_source_files = [
-                path
-                for path in child.rglob("*")
-                if path.is_file()
-                and path.suffix.lower()
-                in {".py", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs"}
-            ]
-            if nested_source_files:
-                nested_duplicate_dirs.append(str(relative))
-
         mixed_stack = bool(python_files and node_files)
         if mixed_stack:
             dominant_stack = "mixed"
@@ -292,11 +267,6 @@ class TaskService:
             issues.append(
                 "Workspace contains both Python and Node/JS implementation artifacts"
             )
-        if nested_duplicate_dirs:
-            issues.append(
-                "Workspace contains a nested duplicate task directory: "
-                + ", ".join(nested_duplicate_dirs[:4])
-            )
 
         return {
             "exists": True,
@@ -308,9 +278,32 @@ class TaskService:
             "node_markers": node_markers[:10],
             "python_files": python_files[:20],
             "node_files": node_files[:20],
-            "nested_duplicate_dirs": nested_duplicate_dirs[:10],
             "issues": issues,
         }
+
+    @staticmethod
+    def _nested_same_name_source_dirs(target_dir: Path) -> list[str]:
+        """List ``x/x`` folders holding source, for the Planning review text only.
+
+        A shared name is not evidence of a defect: upstream projects use this
+        layout. No validator may refuse a candidate or a publication on it.
+        """
+        nested_dirs: list[str] = []
+        for child in target_dir.rglob("*"):
+            if (
+                not child.is_dir()
+                or child.name in HYDRATION_EXCLUDED_NAMES
+                or child.name != child.parent.name
+            ):
+                continue
+            if any(
+                path.is_file()
+                and path.suffix.lower()
+                in {".py", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs"}
+                for path in child.rglob("*")
+            ):
+                nested_dirs.append(str(child.relative_to(target_dir)))
+        return nested_dirs
 
     def _parse_task_steps(self, task: Task) -> list[dict]:
         raw_steps = getattr(task, "steps", None)
@@ -1481,10 +1474,11 @@ class TaskService:
             lines.append(
                 "- workspace currently mixes Python and Node/JS implementation files; unify around the dominant intended stack instead of leaving both"
             )
-        if consistency.get("nested_duplicate_dirs"):
+        nested_same_name_dirs = self._nested_same_name_source_dirs(target_dir.resolve())
+        if nested_same_name_dirs:
             lines.append(
                 "- nested duplicate task directories detected: "
-                + ", ".join(consistency.get("nested_duplicate_dirs", [])[:4])
+                + ", ".join(nested_same_name_dirs[:4])
             )
 
         summary = "\n".join(lines)

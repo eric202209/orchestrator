@@ -4098,14 +4098,6 @@ class ValidatorService:
         details["workspace_consistency"] = workspace_consistency
 
         if profile == "implementation":
-            if workspace_consistency.get("nested_duplicate_dirs"):
-                target = warnings if relaxed_mode else repairable
-                target.append(
-                    "Workspace contains nested duplicate implementation directories: "
-                    + ", ".join(
-                        workspace_consistency.get("nested_duplicate_dirs", [])[:4]
-                    )
-                )
             if workspace_consistency.get("mixed_stack") and not allows_multiple_stacks:
                 if plan_stack in {"node", "python"}:
                     target = warnings if relaxed_mode else repairable
