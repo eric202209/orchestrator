@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import re
+import shutil
+import stat
 from pathlib import Path
+from typing import Callable
 
 from sqlalchemy.orm import Session
 
@@ -121,3 +126,121 @@ def is_executor_runtime_scaffold(path: Path) -> bool:
     return content.startswith(OPENCLAW_RUNTIME_SCAFFOLD_HEADER) and (
         "This folder is home. Treat it that way." in content
     )
+
+
+class WorkspaceCopyRefused(Exception):
+    """A project copy met an entry it must not read or write through.
+
+    The refusal is decided by the files on disk, so the same attempt is refused
+    again: ``failure_category`` is the existing no-retry containment category.
+    """
+
+    failure_category = "execution_route_refused"
+
+    def __init__(self, reason: str, path: Path | str):
+        super().__init__(f"{reason}: {path}")
+        self.reason = reason
+
+
+def _open_nofollow(
+    name: Path | str, flags: int, *, dir_fd: int | None, label: Path, mode: int = 0o600
+) -> int:
+    try:
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dir_fd)
+    except OSError as exc:
+        # A symlink, or a directory that stopped being one.
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise WorkspaceCopyRefused("workspace_copy_symlink", label) from None
+        raise
+
+
+def _open_directory(name: Path | str, *, dir_fd: int | None, label: Path) -> int:
+    return _open_nofollow(
+        name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd, label=label
+    )
+
+
+def _copy_entry(name: str, dir_fd: int, destination: Path, label: Path) -> None:
+    source_fd = _open_nofollow(
+        name, os.O_RDONLY | os.O_NONBLOCK, dir_fd=dir_fd, label=label
+    )
+    with os.fdopen(source_fd, "rb") as source:
+        metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(metadata.st_mode):
+            raise WorkspaceCopyRefused("workspace_copy_special_file", label)
+        target_fd = _open_nofollow(
+            destination,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            dir_fd=None,
+            label=label,
+        )
+        with os.fdopen(target_fd, "wb") as target:
+            shutil.copyfileobj(source, target)
+            target.flush()
+            os.fchmod(target.fileno(), stat.S_IMODE(metadata.st_mode))
+            os.utime(target.fileno(), ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+
+
+def copy_regular_file(root: Path, relative: Path, destination: Path) -> None:
+    """Copy ``root/relative`` without reading through any symlink below ``root``.
+
+    Every segment is opened relative to its parent's descriptor with
+    ``O_NOFOLLOW``, so replacing one during the copy is refused, not followed.
+    Directories above the resolved ``root`` are trusted.
+    """
+
+    parts = Path(relative).parts
+    if not parts or Path(relative).is_absolute() or ".." in parts:
+        raise WorkspaceCopyRefused("workspace_copy_path_invalid", relative)
+    directory = _open_directory(
+        os.path.realpath(root), dir_fd=None, label=Path(relative)
+    )
+    try:
+        for part in parts[:-1]:
+            child = _open_directory(part, dir_fd=directory, label=Path(relative))
+            os.close(directory)
+            directory = child
+        _copy_entry(parts[-1], directory, destination, Path(relative))
+    finally:
+        os.close(directory)
+
+
+def copy_project_tree(
+    source: Path,
+    destination: Path,
+    *,
+    ignore: Callable[[Path], bool],
+    skip_symlinks: bool = False,
+) -> None:
+    """Copy regular files and directories; refuse (or skip) every symlink.
+
+    Same descriptor discipline as :func:`copy_regular_file`. A refusal can leave
+    a partial ``destination``, which the caller must discard.
+    """
+
+    def walk(directory: int, target: Path, relative: Path) -> None:
+        target.mkdir(parents=True, exist_ok=True)
+        for name in sorted(os.listdir(directory)):
+            entry = relative / name
+            if ignore(entry):
+                continue
+            mode = os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                if skip_symlinks:
+                    continue
+                raise WorkspaceCopyRefused("workspace_copy_symlink", entry)
+            if stat.S_ISDIR(mode):
+                child = _open_directory(name, dir_fd=directory, label=entry)
+                try:
+                    walk(child, target / name, entry)
+                finally:
+                    os.close(child)
+            else:
+                _copy_entry(name, directory, target / name, entry)
+        os.chmod(target, stat.S_IMODE(os.fstat(directory).st_mode))
+
+    root = _open_directory(os.path.realpath(source), dir_fd=None, label=Path(source))
+    try:
+        walk(root, Path(destination), Path())
+    finally:
+        os.close(root)

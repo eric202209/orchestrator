@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,8 @@ from app.services.workspace.workspace_paths import (
     HYDRATION_EXCLUDED_NAMES,
     LEGACY_BASELINE_DIR_NAME,
     TASK_REPORT_RE,
+    WorkspaceCopyRefused,
+    copy_regular_file,
     resolve_project_root,
 )
 
@@ -112,10 +115,19 @@ class WorkspaceSnapshotService:
                     continue
             if is_rollback_excluded_path(relative):
                 continue
+            # The workspace may hold its project's own symlinks (a Git worktree
+            # does). One that leaves the workspace must not become ordinary
+            # content here: a later restore would write it into the workspace.
+            source_relative = relative
+            if source_path.is_symlink():
+                target = Path(os.path.realpath(source_path))
+                if not target.is_relative_to(source_dir):
+                    raise WorkspaceCopyRefused("workspace_copy_symlink", relative)
+                source_relative = target.relative_to(source_dir)
             destination = snapshot_dir / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             ensure_shared_path_to_root(destination.parent, snapshot_anchor)
-            shutil.copy2(source_path, destination)
+            copy_regular_file(source_dir, source_relative, destination)
             ensure_shared_permissions(destination)
             files_copied += 1
 

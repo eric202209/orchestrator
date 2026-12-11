@@ -41,6 +41,7 @@ from app.services.execution.workflow_lifecycle import (
     RetainedExecutionEvidenceConflict,
     retained_execution_evidence_exists,
 )
+from app.services.orchestration.validation.path_authority import PathAuthorityError
 from app.services.workspace.project_mutation_lock import ProjectMutationLockError
 from app.config import settings
 from app.dev_api_only import validate_api_only_project_path
@@ -545,7 +546,7 @@ def rebuild_project_baseline(
 
     try:
         result = TaskService(db).rebuild_project_baseline(project)
-    except ProjectMutationLockError as exc:
+    except (ProjectMutationLockError, PathAuthorityError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
         "project_id": project.id,

@@ -48,6 +48,8 @@ from app.services.workspace.workspace_paths import (
     TASK_REPORT_RE,
     is_executor_runtime_scaffold,
     is_hydration_excluded_path,
+    WorkspaceCopyRefused,
+    copy_regular_file,
     resolve_project_root,
 )
 
@@ -200,7 +202,8 @@ class BaselinePromotionService:
         }
         candidates: list[tuple[Path, Path]] = []
         for source_path in source_dir.rglob("*"):
-            if source_path.is_dir():
+            is_symlink = source_path.is_symlink()
+            if source_path.is_dir() and not is_symlink:
                 continue
             relative = source_path.relative_to(source_dir)
             if source_dir.resolve() == project_root and relative.parts:
@@ -215,6 +218,11 @@ class BaselinePromotionService:
                 continue
             if TASK_REPORT_RE.match(source_path.name):
                 continue
+            if is_symlink:
+                raise PathAuthorityError(
+                    "publication_source_unsafe",
+                    f"unsafe source contains a symlink: {relative.as_posix()}",
+                )
             candidates.append((relative, source_path))
         return candidates
 
@@ -239,9 +247,18 @@ class BaselinePromotionService:
             if destination.exists() and not overwrite:
                 continue
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_path, destination)
+            self._copy_publication_file(source_dir, relative, destination)
             copied += 1
         return copied
+
+    @staticmethod
+    def _copy_publication_file(
+        source_dir: Path, relative: Path, destination: Path
+    ) -> None:
+        try:
+            copy_regular_file(source_dir, relative, destination)
+        except WorkspaceCopyRefused as exc:
+            raise PathAuthorityError("publication_source_unsafe", str(exc)) from exc
 
     def _change_set_artifact_files_root(
         self, project: Project, task_execution_id: int
@@ -776,7 +793,9 @@ class BaselinePromotionService:
                 )
             destination = baseline_dir / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_path, destination)
+            self._copy_publication_file(
+                source_dir, source_path.relative_to(source_dir.resolve()), destination
+            )
             files_copied += 1
 
         for relative_path in sorted(set(change_set.get("deleted_files") or [])):
@@ -852,6 +871,16 @@ class BaselinePromotionService:
                 str(exc)[:240],
             )
 
+    def _task_workspace_source(self, project: Project, task: Task) -> Path:
+        project_root = self.get_project_root(project).resolve()
+        source_dir = (project_root / task.task_subfolder).resolve()
+        if not source_dir.is_relative_to(project_root):
+            raise PathAuthorityError(
+                "publication_source_unsafe",
+                f"task workspace resolves outside the project: {task.task_subfolder}",
+            )
+        return source_dir
+
     def promote_task_into_baseline_unlocked(
         self,
         project: Project,
@@ -863,8 +892,7 @@ class BaselinePromotionService:
         if not task.task_subfolder:
             return {"baseline_path": str(baseline_dir), "files_copied": 0}
 
-        project_root = self.get_project_root(project)
-        source_dir = (project_root / task.task_subfolder).resolve()
+        source_dir = self._task_workspace_source(project, task)
         if not source_dir.exists():
             return {"baseline_path": str(baseline_dir), "files_copied": 0}
 
@@ -905,16 +933,21 @@ class BaselinePromotionService:
 
     def rebuild_project_baseline_unlocked(self, project: Project) -> dict[str, Any]:
         baseline_dir = self.get_project_baseline_dir(project)
-        baseline_dir.mkdir(parents=True, exist_ok=True)
-        self.ensure_project_gitignore_guard(project)
-        self.clear_project_root_baseline_contents(project)
-
         merged_tasks = [
             task
             for task in self.get_project_tasks(project.id)
             if getattr(task, "task_subfolder", None)
             and getattr(task, "workspace_status", None) == "promoted"
         ]
+        # Refuse an unsafe source before the baseline is cleared.
+        for task in merged_tasks:
+            self._iter_copy_candidates(
+                project, self._task_workspace_source(project, task)
+            )
+
+        baseline_dir.mkdir(parents=True, exist_ok=True)
+        self.ensure_project_gitignore_guard(project)
+        self.clear_project_root_baseline_contents(project)
 
         applied_tasks = []
         total_files = 0

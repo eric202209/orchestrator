@@ -15,12 +15,14 @@ import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, Optional
 from contextlib import contextmanager
 
 from app.services.workspace.workspace_paths import (
     HYDRATION_EXCLUDED_NAMES,
     RUNTIME_METADATA_FILENAME,
+    WorkspaceCopyRefused,
+    copy_project_tree,
 )
 
 RUNTIME_SCHEMA_VERSION = 1
@@ -126,10 +128,11 @@ def _build_metadata(
 
 
 def _copy_project_tree(project_root: Path, destination: Path) -> None:
-    def _ignore(_dirpath: str, names: List[str]) -> Set[str]:
-        return {name for name in names if name in HYDRATION_EXCLUDED_NAMES}
-
-    shutil.copytree(project_root, destination, ignore=_ignore, dirs_exist_ok=True)
+    copy_project_tree(
+        project_root,
+        destination,
+        ignore=lambda relative: relative.name in HYDRATION_EXCLUDED_NAMES,
+    )
 
 
 @contextmanager
@@ -468,10 +471,16 @@ def allocate_task_sandbox(
     else:
         try:
             _copy_project_tree(project_root, sandbox_dir)
-        except OSError as exc:
-            raise TaskSandboxError(
+        except (OSError, RecursionError, WorkspaceCopyRefused) as exc:
+            # sandbox_dir did not exist before this call: never leave a partial
+            # Runtime Workspace behind.
+            shutil.rmtree(sandbox_dir, ignore_errors=True)
+            error = TaskSandboxError(
                 f"Failed to copy project tree {project_root} -> {sandbox_dir}: {exc}"
-            ) from exc
+            )
+            if isinstance(exc, WorkspaceCopyRefused):
+                error.failure_category = exc.failure_category
+            raise error from exc
 
     metadata = _build_metadata(
         project_id=project_id,

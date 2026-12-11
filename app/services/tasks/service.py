@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import shutil
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -37,6 +38,8 @@ from app.services.workspace.workspace_paths import (
     LEGACY_BASELINE_DIR_NAME,
     REJECTED_CHANGE_ARCHIVE_ROOT,
     TASK_REPORT_RE,
+    WorkspaceCopyRefused,
+    copy_regular_file,
     is_hydration_excluded_path,
     resolve_project_root,
 )
@@ -1608,6 +1611,9 @@ class TaskService:
     ) -> int:
         copied = 0
         project_root = self.get_project_root(project).resolve()
+        source_dir = source_dir.resolve()
+        if not source_dir.is_relative_to(project_root):
+            raise WorkspaceCopyRefused("workspace_copy_outside_project", source_dir)
         task_subfolders = {
             task.task_subfolder
             for task in self.get_project_tasks(project.id)
@@ -1617,7 +1623,7 @@ class TaskService:
             if source_path.is_dir():
                 continue
             relative = source_path.relative_to(source_dir)
-            if source_dir.resolve() == project_root:
+            if source_dir == project_root:
                 if relative.parts:
                     first_part = relative.parts[0]
                     if (
@@ -1631,10 +1637,14 @@ class TaskService:
             if TASK_REPORT_RE.match(source_path.name):
                 continue
             destination = target_dir / relative
-            if destination.exists() and not overwrite:
+            if os.path.lexists(destination) and not overwrite:
                 continue
+            if not self.baselines._destination_is_containable(target_dir, relative):
+                raise WorkspaceCopyRefused(
+                    "workspace_copy_destination_symlink", relative
+                )
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_path, destination)
+            copy_regular_file(source_dir, relative, destination)
             copied += 1
         return copied
 

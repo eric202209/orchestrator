@@ -122,6 +122,7 @@ from app.services.workspace.system_settings import (
 )
 from app.services.workspace.workspace_paths import (
     HYDRATION_EXCLUDED_NAMES,
+    copy_project_tree,
     is_executor_runtime_scaffold,
 )
 from app.services.agents.openclaw_response import (
@@ -4044,24 +4045,14 @@ class OpenClawSessionService:
                 )
                 runtime_workspace = Path(planning_temp_dir.name).resolve()
 
-                def _ignore_runtime_scaffold(
-                    source_dir: str, names: List[str]
-                ) -> set[str]:
-                    ignored = {
-                        name for name in names if name in HYDRATION_EXCLUDED_NAMES
-                    }
-                    agents_path = Path(source_dir) / "AGENTS.md"
-                    if "AGENTS.md" in names and is_executor_runtime_scaffold(
-                        agents_path
-                    ):
-                        ignored.add("AGENTS.md")
-                    return ignored
-
-                shutil.copytree(
+                # A throwaway read-only view for the model: symlinks are left
+                # out, so no outside-project content can reach the provider.
+                copy_project_tree(
                     project_workspace,
                     runtime_workspace,
-                    ignore=_ignore_runtime_scaffold,
-                    dirs_exist_ok=True,
+                    ignore=lambda relative: relative.name in HYDRATION_EXCLUDED_NAMES
+                    or is_executor_runtime_scaffold(project_workspace / relative),
+                    skip_symlinks=True,
                 )
                 context = SimpleNamespace(
                     executor="openclaw",
