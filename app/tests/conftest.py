@@ -17,6 +17,7 @@ from app.database import get_db
 from app.dependencies import get_current_active_user, get_current_user
 from app.models import Base, User
 from app.services.auth.rate_limit import clear_auth_rate_limits
+from app.tests.checkpoint_isolation import CheckpointIsolation, use_checkpoint_root
 from app.tests.provider_isolation import (
     configured_provider_endpoints,
     install_provider_guard,
@@ -64,6 +65,9 @@ SLOW_TEST_NODEIDS = {
 def pytest_configure(config):
     # Marker definitions live in pytest.ini so CI, local pytest, and future
     # Codex sessions share one visible test-tier contract.
+    # P48-BASELINE-01: before collection, so no import, wider-scoped fixture or
+    # child process can reach the product's checkpoints. Not opt-out.
+    config._checkpoint_isolation = CheckpointIsolation()
     # P47-ARCH-20: provider reachability never authorizes a live request; only
     # the explicit ORCHESTRATOR_LIVE_PROVIDER_TESTS=1 opt-in lifts this guard.
     if not live_provider_tests_enabled():
@@ -77,6 +81,9 @@ def pytest_unconfigure(config):
     guard = getattr(config, "_provider_isolation_guard", None)
     if guard is not None:
         guard.undo()
+    checkpoint_isolation = getattr(config, "_checkpoint_isolation", None)
+    if checkpoint_isolation is not None:
+        checkpoint_isolation.undo()
 
 
 INTEGRATION_TEST_MODULE_KEYWORDS = (
@@ -315,6 +322,18 @@ def isolated_runtime_root(monkeypatch, tmp_path):
         str(runtime_root),
     )
     return runtime_root
+
+
+@pytest.fixture(autouse=True)
+def isolated_checkpoint_root(monkeypatch, tmp_path):
+    """Give each test its own checkpoint storage.
+
+    Every test database numbers its Sessions from 1, so a root shared between
+    tests would let one test load or sweep another's checkpoints.
+    """
+    checkpoint_root = tmp_path / "checkpoint-root"
+    use_checkpoint_root(monkeypatch, checkpoint_root)
+    return checkpoint_root
 
 
 @pytest.fixture(autouse=True)
