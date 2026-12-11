@@ -37,6 +37,7 @@ import secrets
 import stat
 import shlex
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -49,6 +50,7 @@ from app.services.sandbox_bridge.authorization import (
     operation_sha256,
 )
 from app.services.sandbox_bridge.contract import (
+    MAX_PYTEST_ARGS,
     MAX_SNAPSHOT_BYTES,
     MAX_SNAPSHOT_FILE_BYTES,
     MAX_SNAPSHOT_FILES,
@@ -86,6 +88,8 @@ SANDBOX_INFRASTRUCTURE_REFUSALS = frozenset(
         "sandbox_bridge_unconfigured",
         "sandbox_bridge_key_unavailable",
         "unavailable",
+        "internal_error",
+        "cancelled",
     }
 )
 
@@ -586,6 +590,79 @@ def build_workspace_snapshot(
     return entries, digest
 
 
+# The packages of the pytest image (scripts/sandbox/pytest-image). pytest has
+# already imported them when a project's source directory joins the path.
+_SANDBOX_IMAGE_MODULES = frozenset(
+    {"_pytest", "iniconfig", "packaging", "pluggy", "py", "pygments", "pytest"}
+)
+_PYTEST_CONFIG_FILES = frozenset(
+    {
+        "pytest.toml",
+        ".pytest.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "pyproject.toml",
+        "tox.ini",
+        "setup.cfg",
+    }
+)
+_SRC_LAYOUT_OPTION = "--override-ini=pythonpath=src"
+
+
+def src_layout_pytest_arguments(
+    snapshot: list[dict[str, object]], pytest_args: list[str]
+) -> list[str]:
+    """P47-PORTABILITY-02: the fixed pytest option for a ``src/`` layout, or none.
+
+    Decided only from the snapshot about to run, so the baseline, every step
+    and the candidate follow one rule. The option is a constant: no part of it
+    comes from the project or the model. It is left out when the project sets
+    its own ``pythonpath``, when a nested pytest configuration would change
+    what ``src`` is relative to, and when a ``src/`` name is also a root or
+    standard-library name.
+
+    Raises ``SandboxSnapshotRejected`` when a ``src/`` package has the name of
+    an image package: the tests would import the image's copy, and their result
+    would say nothing about the project.
+    """
+
+    paths = {str(entry["path"]): entry for entry in snapshot}
+
+    def top_level(prefix: str) -> set[str]:
+        names = set()
+        for path in paths:
+            if path.startswith(prefix) and path.endswith(".py"):
+                name = path[len(prefix) :].partition("/")[0].removesuffix(".py")
+                if name.isidentifier():
+                    names.add(name)
+        return names
+
+    if "src/__init__.py" in paths:
+        return []
+    source_names = top_level("src/")
+    if not source_names:
+        return []
+    root_names = top_level("")
+    if (source_names & _SANDBOX_IMAGE_MODULES) - root_names:
+        raise SandboxSnapshotRejected("snapshot_shadowed_by_sandbox_image")
+    if source_names & (root_names | sys.stdlib_module_names):
+        return []
+    for name in _PYTEST_CONFIG_FILES & set(paths):
+        if b"pythonpath" in base64.b64decode(str(paths[name]["content"])):
+            return []
+    for argument in pytest_args:
+        if argument.startswith("-"):
+            continue
+        parts = argument.partition("::")[0].rstrip("/").split("/")
+        for depth in range(1, len(parts) + 1):
+            directory = "/".join(parts[:depth])
+            if any(f"{directory}/{name}" in paths for name in _PYTEST_CONFIG_FILES):
+                return []
+    if len(pytest_args) >= MAX_PYTEST_ARGS:
+        return []
+    return [_SRC_LAYOUT_OPTION]
+
+
 def _current_worker_identity() -> tuple[int, str, str | None]:
     from app.services.execution.process_identity import (
         current_process_start_identity,
@@ -742,9 +819,12 @@ class SandboxExecutionGateway:
             snapshot, digest = build_workspace_snapshot(
                 root, task_sandbox_root=task_sandbox_root
             )
+            arguments = list(pytest_args)
+            if tool == "pytest":
+                arguments = src_layout_pytest_arguments(snapshot, arguments) + arguments
         except SandboxSnapshotRejected as exc:
             return SandboxGatewayOutcome(False, exc.reason)
-        code = encode_tool_invocation(tool, list(pytest_args))
+        code = encode_tool_invocation(tool, arguments)
         return self._execute(
             context,
             PYTEST_PROFILE,
@@ -871,6 +951,7 @@ __all__ = [
     "build_workspace_snapshot",
     "sandbox_compileall_paths",
     "sandbox_pytest_arguments",
+    "src_layout_pytest_arguments",
     "C2_BRIDGE_MODE",
     "C2_SANDBOX_TIMEOUT_CAP_SECONDS",
     "SandboxAuthorityError",

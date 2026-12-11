@@ -178,6 +178,17 @@ _CONFIG_OR_DEPENDENCY_FILES = frozenset(
     }
 )
 _COLLECTION_ERROR = re.compile(r"ERROR collecting (\S+)")
+_CONFTEST_IMPORT_ERROR = "ImportError while loading conftest"
+# A traceback frame, the file of an ImportError, the file of a SyntaxError.
+_TRACEBACK_FILE = re.compile(
+    r"""(?m)(?:^|[("])([^\s:"()]+\.py)(?=:\d+: in |\)$|", line \d+)"""
+)
+_MISSING_MODULE = re.compile(
+    r"(?m)^E\s+ModuleNotFoundError: No module named '([\w.]+)'"
+)
+_MISSING_NAME = re.compile(
+    r"(?m)^E\s+ImportError: cannot import name '(\w+)' from '([\w.]+)'"
+)
 _TARGET_NOT_FOUND = re.compile(
     r"ERROR: (?:file or directory not found|not found): (\S+)"
 )
@@ -257,6 +268,41 @@ def _planned_pytest_commands(
     return [(text, key, steps) for key, (text, steps) in found.items()]
 
 
+def _implicates_planned_path(text: str, planned: set[str]) -> bool:
+    """Whether a collection traceback runs through something the Plan changes.
+
+    P47-PORTABILITY-02: an unchanged test file can fail to collect because of
+    production code the Plan is about to repair or add. The evidence is the
+    traceback itself: its frames, the file an import failed in, and the module
+    that is missing.
+    """
+
+    named = set(_TRACEBACK_FILE.findall(text))
+    modules = _MISSING_MODULE.findall(text) + [
+        f"{module}.{name}" for name, module in _MISSING_NAME.findall(text)
+    ]
+    for item in planned:
+        # Frames are project-relative; ImportError and SyntaxError paths are not.
+        if item in named or any(
+            path.startswith("/") and path.endswith(f"/{item}") for path in named
+        ):
+            return True
+        module_path = item.removesuffix(".py").removesuffix("/__init__")
+        if module_path.removeprefix("src/").replace("/", ".") in modules:
+            return True
+    return False
+
+
+def _sandbox_module_unavailable(text: str, baseline_root: Path | None) -> bool:
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        unavailable_baseline_modules,
+    )
+
+    return baseline_root is not None and bool(
+        unavailable_baseline_modules(text, baseline_root)
+    )
+
+
 def _baseline_excerpt(output: str) -> str:
     lines = str(output or "").splitlines()
     picked = [
@@ -277,6 +323,7 @@ def classify_baseline_pytest_result(
     output: str,
     pytest_args: tuple[str, ...],
     planned: set[str],
+    baseline_root: Path | None = None,
 ) -> tuple[str, str]:
     """Attribute one baseline pytest result as ``(outcome, cause)``.
 
@@ -298,9 +345,20 @@ def classify_baseline_pytest_result(
             return BASELINE_INDETERMINATE, "exit_2_without_collection_error"
         if any(_touches(path, planned) for path in failing):
             return BASELINE_DEFERRED, "collection_error_in_planned_file"
+        if _implicates_planned_path(text, planned):
+            return BASELINE_DEFERRED, "collection_error_in_planned_source"
+        if _sandbox_module_unavailable(text, baseline_root):
+            return BASELINE_UNUSABLE, "sandbox_module_unavailable"
         return BASELINE_UNUSABLE, "collection_error"
     if return_code == 4:
         missing = _TARGET_NOT_FOUND.search(text)
+        if (
+            not missing
+            and _CONFTEST_IMPORT_ERROR in text
+            and _sandbox_module_unavailable(text, baseline_root)
+            and not _implicates_planned_path(text, planned)
+        ):
+            return BASELINE_UNUSABLE, "sandbox_module_unavailable"
         if not missing:
             return BASELINE_INDETERMINATE, "exit_4_without_missing_target"
         if _touches(missing.group(1).partition("::")[0], planned):
@@ -458,6 +516,7 @@ def admit_baseline_verification(
                     output=output,
                     pytest_args=args,
                     planned=planned,
+                    baseline_root=project_dir,
                 )
             result = {
                 "outcome": outcome,

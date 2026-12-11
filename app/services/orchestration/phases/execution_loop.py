@@ -526,10 +526,16 @@ def _fail_verification_not_started(
     outcome = {
         "host_sandbox": "Verification result discarded",
         "unknown": "Verification result unavailable",
+        "unsupported_environment": "Verification environment unsupported",
     }.get(refusal.get("execution_kind", ""), "Verification not started")
+    verb = (
+        "cannot run"
+        if refusal.get("execution_kind") == "unsupported_environment"
+        else "refused"
+    )
     terminal_message = (
         f"{outcome} on step {step_index + 1}: the execution route "
-        f"refused `{refusal.get('command', '')[:200]}` "
+        f"{verb} `{refusal.get('command', '')[:200]}` "
         f"({refusal_class}: {refusal.get('reason', '')}); no repair can run it"
     )
     step_record.error_message = terminal_message

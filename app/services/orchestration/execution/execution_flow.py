@@ -724,7 +724,9 @@ _ATTEMPT_AUTHORITY_REFUSALS = frozenset(
         "task_not_running",
     }
 )
-_INFRASTRUCTURE_REFUSALS = frozenset({"host_unavailable", "sandbox_result_missing"})
+_INFRASTRUCTURE_REFUSALS = frozenset(
+    {"host_unavailable", "sandbox_result_missing", "internal_error", "cancelled"}
+)
 
 
 def _verification_refusal_class(capture_error: str, reason: str) -> str:
@@ -774,6 +776,44 @@ def verification_refusal(result: Dict[str, Any]) -> Optional[Dict[str, str]]:
         "reason": reason,
         "capture_error": capture_error,
         "command": str(result.get("command") or "")[:500],
+    }
+
+
+def _unsupported_environment_refusal(
+    *,
+    step: Dict[str, Any],
+    step_result: Dict[str, Any],
+    output: str,
+    baseline: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, str]]:
+    """A contained pytest run stopped by a module the Sandbox does not have.
+
+    P47-PORTABILITY-02: no source edit can install it, so it takes the existing
+    unsupported-operation terminal instead of Debug Repair.
+    """
+
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        unavailable_baseline_modules,
+    )
+
+    records = step_result.get("_verification_evidence")
+    evidence = records[-1] if isinstance(records, list) and records else None
+    if (
+        baseline is None
+        or not isinstance(evidence, dict)
+        or evidence.get("execution_kind") != "host_sandbox"
+        or evidence.get("process_exit_code") not in {2, 4}
+    ):
+        return None
+    modules = unavailable_baseline_modules(output, Path(baseline["snapshot_path"]))
+    if not modules:
+        return None
+    return {
+        "execution_kind": "unsupported_environment",
+        "refusal_class": "unsupported_operation",
+        "reason": "sandbox_module_unavailable:" + ",".join(modules),
+        "capture_error": "",
+        "command": str(step.get("verification") or "")[:500],
     }
 
 
@@ -881,6 +921,12 @@ def _execute_verification_in_sandbox(
             result=outcome.result,
         )
     result = outcome.result
+    if result.execution_status not in {"SUCCESS", "EXECUTION_FAILED", "TIMEOUT"}:
+        # As in candidate validation: the Sandbox itself failed, so its output
+        # says nothing about the candidate.
+        return refused(
+            result.execution_status.lower(), execution_kind=outcome.execution_kind
+        )
     stdout_bytes = result.stdout.encode("utf-8")
     stderr_bytes = result.stderr.encode("utf-8")
     output = "\n".join(
@@ -1302,6 +1348,14 @@ def assess_step_execution(
             error_message = "Step failed implementation validation: " + " | ".join(
                 validation_verdict.reasons[:3]
             )
+
+    if step_status == "failed" and refusal is None:
+        refusal = _unsupported_environment_refusal(
+            step=step,
+            step_result=step_result,
+            output=verification_output or step_output,
+            baseline=pre_run_baseline(project_dir, task_id, task_execution_id),
+        )
 
     return StepExecutionAssessment(
         step_status=step_status,

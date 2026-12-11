@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import shutil
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -1135,16 +1134,21 @@ class TaskService:
         archive_dir.mkdir(parents=True, exist_ok=True)
 
         copied_files = 0
+        not_archived: list[dict[str, str]] = []
         for relative in sorted(
             set(change_set.get("added_files", []))
             | set(change_set.get("modified_files", []))
         ):
-            source = (project_root / relative).resolve()
-            if not source.exists() or not source.is_file():
+            if not os.path.lexists(project_root / relative):
                 continue
             destination = archive_dir / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
+            try:
+                copy_regular_file(project_root, Path(relative), destination)
+            except WorkspaceCopyRefused as exc:
+                # A link must not block the rejection that removes it.
+                not_archived.append({"path": relative, "reason": exc.reason})
+                continue
             copied_files += 1
 
         manifest = {
@@ -1152,6 +1156,7 @@ class TaskService:
             "reason": reason,
             "archived_at": archived_at.isoformat(),
             "copied_files": copied_files,
+            "not_archived": not_archived,
             "change_set": change_set,
         }
         manifest_path = archive_dir / "manifest.json"

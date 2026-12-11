@@ -403,6 +403,54 @@ def classify_debug_failure(
     return "unknown"
 
 
+_PYTEST_FRAME_RE = re.compile(r"^([^\s:][^:]*\.py):\d+: in ")
+_PYTEST_EXCEPTION_RE = re.compile(r"^E\s+[A-Za-z_][\w.]*(?::|$)")
+_MISSING_MODULE_RE = re.compile(
+    r"^E\s+ModuleNotFoundError: No module named '([A-Za-z_][\w.]*)'"
+)
+
+
+def unavailable_baseline_modules(output: str, baseline_root: Path) -> list[str]:
+    """Modules the unchanged project imports and the Sandbox does not have.
+
+    P47-PORTABILITY-02: such a collection error is a property of the
+    verification environment, whichever candidate is being checked. Every
+    reported exception must be a ``ModuleNotFoundError`` raised from a file
+    that already imports the module in ``baseline_root``, for a module with no
+    file or directory of its name there. Anything else returns ``[]``: an
+    import the candidate added, or any other error, stays a candidate finding.
+    """
+
+    modules: list[str] = []
+    frame = ""
+    for line in str(output or "").splitlines():
+        location = _PYTEST_FRAME_RE.match(line)
+        if location:
+            frame = location.group(1)
+        if not _PYTEST_EXCEPTION_RE.match(line):
+            continue
+        missing = _MISSING_MODULE_RE.match(line)
+        if missing is None:
+            return []
+        module = missing.group(1).partition(".")[0]
+        relative = Path(frame)
+        if not frame or relative.is_absolute() or ".." in relative.parts:
+            return []
+        try:
+            source = (baseline_root / relative).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return []
+        if not re.search(rf"(?m)^\s*(?:import|from)\s+{module}\b", source):
+            return []
+        if any(
+            path.name in {module, f"{module}.py"} for path in baseline_root.rglob("*")
+        ):
+            return []
+        if module not in modules:
+            modules.append(module)
+    return modules
+
+
 def _is_source_step_validation_failure(reasons: str) -> bool:
     lowered = str(reasons or "").lower()
     if not lowered:

@@ -14,6 +14,10 @@ from app.services.workspace.project_isolation_service import (
     ProjectIsolationService,
     ProjectIsolationError,
 )
+from app.services.workspace.workspace_paths import (
+    WorkspaceCopyRefused,
+    copy_project_tree,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +302,10 @@ class OverwriteProtectionService:
                     "success": False,
                     "error": "Workspace does not exist",
                 }
+            if not workspace_path.is_relative_to(project_root.resolve()):
+                raise WorkspaceCopyRefused(
+                    "workspace_copy_outside_project", task_subfolder
+                )
 
             # Create backup directory
             timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
@@ -306,8 +314,19 @@ class OverwriteProtectionService:
                 project_root / f"{task_subfolder}_backup_{backup_name}"
             ).resolve()
 
-            # Copy workspace to backup location
-            shutil.copytree(workspace_path, backup_path)
+            # Copy workspace to backup location. The backup is project content,
+            # so a symlink is refused rather than copied as what it points to.
+            backup_path.mkdir(parents=True)
+            try:
+                copy_project_tree(
+                    workspace_path,
+                    backup_path,
+                    # Only when the workspace is the project root itself.
+                    ignore=lambda relative: workspace_path / relative == backup_path,
+                )
+            except BaseException:
+                shutil.rmtree(backup_path, ignore_errors=True)
+                raise
 
             # Count files backed up
             file_count = sum(len(files) for _, _, files in os.walk(backup_path))
