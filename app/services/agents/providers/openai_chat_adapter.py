@@ -109,6 +109,34 @@ def _strip_thinking(text: Any) -> str:
     return re.sub(r"<think>.*?</think>", "", normalized, flags=re.DOTALL).strip()
 
 
+def _official_openai_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Express a chat request in parameters the official OpenAI endpoint takes.
+
+    The thinking flags and ``repeat_penalty`` belong to local model servers;
+    OpenAI's reasoning models also refuse ``max_tokens`` and ``temperature``.
+    Messages, model, response format and the output limit are unchanged.
+    """
+
+    local_only = {
+        "think",
+        "enable_thinking",
+        "chat_template_kwargs",
+        "num_ctx",
+        "repeat_penalty",
+    }
+    translated = {
+        key: value
+        for key, value in payload.items()
+        if key not in local_only | {"max_tokens", "temperature"}
+    }
+    if "max_tokens" in payload:
+        translated["max_completion_tokens"] = payload["max_tokens"]
+    if payload.get("think") is False:
+        translated["reasoning_effort"] = "low"
+    translated["store"] = False
+    return translated
+
+
 def _structured_response_format(schema: dict[str, Any]) -> dict[str, Any]:
     """Translate the semantic schema into the standard JSON-schema shape."""
 
@@ -533,6 +561,8 @@ class OpenAIChatCompletionsRuntime:
         request_url = (
             f"{self._invocation_base_url(invocation_options)}" "/chat/completions"
         )
+        if urlsplit(request_url).hostname == _OFFICIAL_OPENAI_HOSTNAME:
+            payload = _official_openai_payload(payload)
         configured_policy = getattr(
             self.runtime_configuration,
             "routing_policy",

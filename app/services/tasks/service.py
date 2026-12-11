@@ -281,30 +281,6 @@ class TaskService:
             "issues": issues,
         }
 
-    @staticmethod
-    def _nested_same_name_source_dirs(target_dir: Path) -> list[str]:
-        """List ``x/x`` folders holding source, for the Planning review text only.
-
-        A shared name is not evidence of a defect: upstream projects use this
-        layout. No validator may refuse a candidate or a publication on it.
-        """
-        nested_dirs: list[str] = []
-        for child in target_dir.rglob("*"):
-            if (
-                not child.is_dir()
-                or child.name in HYDRATION_EXCLUDED_NAMES
-                or child.name != child.parent.name
-            ):
-                continue
-            if any(
-                path.is_file()
-                and path.suffix.lower()
-                in {".py", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs"}
-                for path in child.rglob("*")
-            ):
-                nested_dirs.append(str(child.relative_to(target_dir)))
-        return nested_dirs
-
     def _parse_task_steps(self, task: Task) -> list[dict]:
         raw_steps = getattr(task, "steps", None)
         if not raw_steps:
@@ -1473,12 +1449,6 @@ class TaskService:
         if consistency.get("mixed_stack"):
             lines.append(
                 "- workspace currently mixes Python and Node/JS implementation files; unify around the dominant intended stack instead of leaving both"
-            )
-        nested_same_name_dirs = self._nested_same_name_source_dirs(target_dir.resolve())
-        if nested_same_name_dirs:
-            lines.append(
-                "- nested duplicate task directories detected: "
-                + ", ".join(nested_same_name_dirs[:4])
             )
 
         summary = "\n".join(lines)

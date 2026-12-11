@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -327,25 +326,15 @@ def test_output_misplaced_below_the_root_is_still_reported(tmp_path):
     assert verdict.details["nested_expected_file_matches"] == {"wrapper": ["app.py"]}
 
 
-def test_planning_review_text_is_unchanged(tmp_path):
-    """The advisory Planning line is kept as it was; it decides nothing."""
+def test_planning_review_does_not_report_same_name_directories(tmp_path):
+    """A shared name is not a defect, in the project or in its snapshots."""
 
     _write(tmp_path, NESTED, "VALUE = 1\n")
-    _write(tmp_path, "docs/docs/readme.md", "no source\n")
-    service = TaskService(None)
-
-    review = service.review_existing_workspace(
+    _write(tmp_path, ".agent/snapshots/1/" + NESTED, "VALUE = 1\n")
+    review = TaskService(None).review_existing_workspace(
         project=None, current_task=None, target_dir=tmp_path
     )
 
-    assert (
-        "- nested duplicate task directories detected: examples/complex/complex"
-        in review["summary"].splitlines()
-    )
-    assert service.analyze_workspace_consistency(tmp_path)["issues"] == []
-    shutil.rmtree(tmp_path / "examples/complex/complex")
-    assert "nested duplicate" not in str(
-        service.review_existing_workspace(
-            project=None, current_task=None, target_dir=tmp_path
-        )
-    )
+    assert review["has_existing_files"] is True
+    assert "nested duplicate" not in review["summary"]
+    assert TaskService(None).analyze_workspace_consistency(tmp_path)["issues"] == []
