@@ -10,6 +10,7 @@ deduplication.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -497,6 +498,87 @@ def test_one_selection_request_puts_the_selected_region_in_view(tmp_path, monkey
     # Non-renewable: a second refinement sends nothing.
     again, _ = _refine(ctx, retry_state)
     assert len(calls.prompts) == 1 and again["requests"] == 0
+
+
+def test_plan_target_refit_shares_budget_with_prior_visible_evidence(tmp_path):
+    root = _workspace(tmp_path)
+    small_source = "def normalize_flag(value):\n    return bool(value)\n"
+    (root / "pkg/support.py").write_text(small_source, encoding="utf-8")
+    documentation = []
+    for index in range(4):
+        relative = f"docs/context-{index}.rst"
+        path = root / relative
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(
+            "".join(
+                f"Existing supporting note {index}-{line}: " + ("context " * 20) + "\n"
+                for line in range(40)
+            ),
+            encoding="utf-8",
+        )
+        documentation.append(relative)
+
+    materialization = materialize_planner_source_context(
+        root,
+        task_description=TASK,
+        supporting_paths=["pkg/support.py", *documentation],
+        workspace_identity=str(root),
+    )
+    assert materialization.materialized_source_bytes >= 4800
+    wrong_but_parseable_regions = []
+    for index in range(4):
+        start, end = _lines_of(CORE, f"def helper_{index}", f"def helper_{index + 1}")
+        wrong_but_parseable_regions.append(
+            SourceRegionPick(
+                TARGET,
+                f"model-selected helper_{index}",
+                "plan_target_selection",
+                tuple(range(start, end)),
+            )
+        )
+
+    refit, report = ptr._refit_visible_materialization(
+        materialization,
+        root,
+        tuple(wrong_but_parseable_regions),
+    )
+
+    target = refit.file_map()[TARGET]
+    retained_docs = [
+        refit.file_map()[path]
+        for path in documentation
+        if path in refit.file_map() and refit.file_map()[path].content is not None
+    ]
+    retained_small_source = refit.file_map()["pkg/support.py"]
+    assert target.content is not None
+    assert retained_docs
+    assert refit.materialized_source_bytes >= MAX_SOURCE_CONTENT_TOTAL_CHARS - 50
+    assert refit.materialized_source_bytes <= MAX_SOURCE_CONTENT_TOTAL_CHARS
+    assert retained_small_source.content == small_source
+    assert retained_small_source.truncated is False
+    assert retained_small_source.included_source_bytes == len(
+        small_source.encode("utf-8")
+    )
+    assert retained_small_source.version_identity
+    assert target.expected is False and target.creation_authorized is False
+    target_regions = [entry for entry in report if entry["path"] == TARGET]
+    assert len(target_regions) == 4
+    assert all(entry["status"] == "complete" for entry in target_regions)
+    assert target.content_hash == hashlib.sha256(target.content.encode()).hexdigest()
+    assert all(
+        item.expected is False and item.creation_authorized is False
+        for item in retained_docs
+    )
+    assert any(
+        entry["path"] in documentation and entry["status"] == "truncated"
+        for entry in report
+    )
+    assert any(
+        entry["path"] in documentation
+        and entry["status"] == "omitted"
+        and entry["reason"] == "maximum_regions"
+        for entry in report
+    )
 
 
 @pytest.mark.parametrize(

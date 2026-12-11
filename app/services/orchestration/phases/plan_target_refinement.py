@@ -13,7 +13,7 @@ re-grounded and validated exactly as before.
   read-only selection request asks the model to pick symbols from a
   ``symbol_regions`` outline.  The response contract is ``{"regions":
   [{"path", "symbol"}]}`` and nothing else; resolution is deterministic.
-* Every outcome (resolved, truncated, unsupported, unresolved, displaced) is
+* Every outcome (resolved, truncated, unsupported, unresolved, omitted) is
   reported truthfully and bounded.
 """
 
@@ -39,11 +39,10 @@ from app.services.orchestration.planning.read_only_discovery import (
     _default_discovery_capture_path,
 )
 from app.services.orchestration.planning.source_materialization import (
+    MAX_SELECTED_REGIONS,
     REGION_ORIGIN_PLAN_OLD_TEXT,
     REGION_ORIGIN_PLAN_TARGET,
-    SELECTION_OMITTED_TOTAL_BUDGET,
     SOURCE_STATUS_EXISTING,
-    SOURCE_STATUS_OMITTED,
     PlannerSourceMaterialization,
     SourceRegionPick,
     build_structural_selection_outline,
@@ -61,7 +60,6 @@ SELECTION_STAGE = "plan_target_selection"
 # The selection turn reuses the bounded Discovery transport, including its
 # native-tool suppression, which is keyed on this label.
 SELECTION_DIAGNOSTIC_LABEL = "PLANNING_DISCOVERY"
-DISPLACED_REASON = "displaced_by_plan_target_evidence"
 
 
 def _bounded(text: str, maximum: int) -> str:
@@ -276,28 +274,28 @@ def _refit_visible_materialization(
     root: Path,
     picks: tuple[SourceRegionPick, ...],
 ) -> tuple[PlannerSourceMaterialization, list[dict[str, Any]]]:
-    """Target regions first, earlier visible evidence after, one budget."""
+    """Refit prior and rejected-Plan regions through one fair byte allocation."""
 
     target_paths = {pick.path for pick in picks}
-    base = [
+    visible_files = [
         item
         for item in materialization.files
-        if item.planning_visible and item.relative_path not in target_paths
+        if item.planning_visible and item.content is not None
     ]
-    expected = {
-        item.relative_path
-        for item in materialization.files
-        if item.relative_path in target_paths and item.expected
-    }
-    # Regions of a target file that Planning already showed stay as
-    # lower-priority picks, so re-projecting the file never silently drops them.
+    visible_paths = {item.relative_path for item in visible_files}
+    new_target_paths = target_paths - visible_paths
+
+    # Keep the existing file-count limit while reserving slots for the rejected
+    # Plan's source files.  Byte allocation below remains shared and non-priority.
+    existing_path_order = list(
+        dict.fromkeys(item.relative_path for item in visible_files)
+    )
+    existing_path_limit = max(0, materialization.maximum_files - len(new_target_paths))
+    admitted_existing_paths = set(existing_path_order[:existing_path_limit])
     earlier: list[SourceRegionPick] = []
-    for item in materialization.files:
-        if (
-            item.relative_path not in target_paths
-            or not item.planning_visible
-            or item.content is None
-        ):
+    expected = {item.relative_path for item in visible_files if item.expected}
+    for item in visible_files:
+        if item.relative_path not in admitted_existing_paths:
             continue
         spans = [(span.start_line, span.end_line, span) for span in item.spans] or (
             [(item.start_line, item.end_line, None)]
@@ -315,64 +313,31 @@ def _refit_visible_materialization(
                     lines=tuple(range(start, end + 1)),
                 )
             )
+    expected.update(
+        item.relative_path
+        for item in materialization.files
+        if item.relative_path in target_paths and item.expected
+    )
+    # Keep every rejected-Plan region within the existing region-count limit.
+    # Earlier evidence receives any remaining region slots; all admitted picks
+    # then share the byte budget before prior evidence receives the remainder.
+    prior_region_slots = max(0, MAX_SELECTED_REGIONS - len(picks))
+    all_picks = (
+        *earlier[:prior_region_slots],
+        *picks,
+        *earlier[prior_region_slots:],
+    )
     projected, report = project_source_regions(
         root,
-        (*picks, *earlier),
+        all_picks,
         workspace_identity=materialization.workspace_identity,
         budget_bytes=materialization.maximum_total_source_bytes,
         expected_paths=expected,
-        maximum_files=min(MAX_SELECTION_TARGETS, materialization.maximum_files),
-        priority_picks=len(picks),
+        maximum_files=materialization.maximum_files,
     )
-    remaining = materialization.maximum_total_source_bytes - sum(
-        item.included_source_bytes for item in projected
-    )
-    slots = materialization.maximum_files - len(projected)
-    kept = []
-    displaced: list[dict[str, Any]] = []
-    for item in base:
-        size = int(item.included_source_bytes or 0) if item.content is not None else 0
-        if slots > 0 and size <= remaining:
-            kept.append(item)
-            remaining -= size
-            slots -= 1
-            continue
-        displaced.append(
-            {
-                "path": item.relative_path,
-                "label": "earlier visible source",
-                "origin": "planning_materialization",
-                "region_lines": (
-                    [item.start_line, item.end_line]
-                    if item.start_line is not None
-                    else None
-                ),
-                "status": "displaced",
-                "reason": DISPLACED_REASON,
-                "region_bytes": size,
-                "shown_bytes": 0,
-            }
-        )
-        if slots > 0:
-            kept.append(
-                replace(
-                    item,
-                    content=None,
-                    content_hash=None,
-                    status=SOURCE_STATUS_OMITTED,
-                    truncated=False,
-                    included_prompt_length=0,
-                    included_source_bytes=0,
-                    omission_reason=DISPLACED_REASON,
-                    selection_strategy=SELECTION_OMITTED_TOTAL_BUDGET,
-                    spans=(),
-                )
-            )
-            slots -= 1
-    files = (*projected, *kept)
-    # Earlier report entries describe paths that are re-projected or displaced
-    # now; only entries for untouched paths stay.
-    replaced_paths = target_paths | {entry["path"] for entry in displaced}
+    files = projected
+    # Earlier report entries for re-projected paths would double-count source.
+    replaced_paths = {item.relative_path for item in visible_files} | target_paths
     earlier_report = tuple(
         entry
         for entry in materialization.region_report
@@ -387,9 +352,9 @@ def _refit_visible_materialization(
             if item.content is not None
         ),
         hidden_verification_source_bytes=0,
-        region_report=(*earlier_report, *report, *displaced),
+        region_report=(*earlier_report, *report),
     )
-    return refit, [*report, *displaced]
+    return refit, list(report)
 
 
 def refine_plan_target_evidence(
