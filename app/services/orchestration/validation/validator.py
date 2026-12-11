@@ -136,8 +136,7 @@ from .rules.contract_python import (
     _plan_python_source_syntax_issues,
     _plan_write_file_drops_referenced_python_definitions,
     _plan_writes_import_time_python_parse_args,
-    _plan_writes_obvious_undefined_python_decorators,
-    _plan_writes_obvious_undefined_python_test_names,
+    _plan_undefined_python_names,
     _plan_writes_physical_src_python_imports,
     _plan_verification_internal_contradiction,
     _python_package_root_contract_violation,
@@ -1313,12 +1312,7 @@ class ValidatorService:
     _plan_writes_import_time_python_parse_args = staticmethod(
         _plan_writes_import_time_python_parse_args
     )
-    _plan_writes_obvious_undefined_python_decorators = staticmethod(
-        _plan_writes_obvious_undefined_python_decorators
-    )
-    _plan_writes_obvious_undefined_python_test_names = staticmethod(
-        _plan_writes_obvious_undefined_python_test_names
-    )
+    _plan_undefined_python_names = staticmethod(_plan_undefined_python_names)
     _plan_writes_physical_src_python_imports = staticmethod(
         _plan_writes_physical_src_python_imports
     )
@@ -3081,8 +3075,8 @@ class ValidatorService:
                 details["undefined_js_identifier_materializations"] = (
                     undefined_js_identifier_files[:20]
                 )
-            undefined_python_test_name_files = (
-                cls._plan_writes_obvious_undefined_python_test_names(
+            undefined_python_test_name_files, undefined_python_decorator_files = (
+                cls._plan_undefined_python_names(
                     plan, project_dir, source_materialization
                 )
             )
@@ -3094,11 +3088,6 @@ class ValidatorService:
                 details["undefined_python_test_name_materializations"] = (
                     undefined_python_test_name_files[:20]
                 )
-            undefined_python_decorator_files = (
-                cls._plan_writes_obvious_undefined_python_decorators(
-                    plan, project_dir, source_materialization
-                )
-            )
             if undefined_python_decorator_files:
                 repairable.append(
                     "Plan writes Python decorators whose root name is undefined "

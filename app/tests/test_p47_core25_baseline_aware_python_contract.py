@@ -8,8 +8,7 @@ after another operation changed the path, the rules keep their unattributed
 whole-file scan.
 
 Provider-free: production functions over isolated temporary workspaces.  The
-historical more-itertools replay lives in the CORE-25 evidence probe; the
-baseline here reproduces the same detector limitation (nested-scope names).
+historical more-itertools replay lives in the CORE-25 evidence probe.
 """
 
 from __future__ import annotations
@@ -31,33 +30,31 @@ from app.services.orchestration.validation.accepted_path_authority import (
 from app.services.orchestration.validation.path_authority import GrantClass, declare
 from app.services.orchestration.validation.rules.contract_python import (
     _introduced_python_occurrences,
-    _plan_writes_obvious_undefined_python_decorators,
-    _plan_writes_obvious_undefined_python_test_names,
-    _undefined_python_test_name_occurrences,
+    _plan_undefined_python_names,
+    _undefined_python_names,
 )
 from app.services.orchestration.validation.validator import ValidatorService
+from app.services.orchestration.validation.workspace_checks import (
+    candidate_introduced_lines,
+)
 
 IMPL = "pkg/core.py"
 TEST = "tests/test_core.py"
 TASK = "Add a focused regression test for the add helper in pkg/core.py."
 
-# The detector does not bind lambda parameters or names defined in a nested
-# scope, so this valid baseline already yields undefined-name findings (``x``,
-# ``helper``) and an undefined decorator root (``wrap``).
-BASELINE_FALSE_POSITIVES = """
-def test_lambda_parameter():
-    assert list(map(lambda x: x + 1, [1])) == [2]
+# Names the pre-Plan file really leaves undefined (P47-OPTIMIZATION-01: the
+# nested-scope names this baseline used before are no longer findings).
+BASELINE_UNDEFINED = """
+def test_legacy_names():
+    assert x == helper()
 
 
-def test_nested_decorator():
-    def wrap(func):
-        return func
-
+def test_legacy_decorator():
     @wrap
-    def helper():
+    def inner():
         return add(1, 1)
 
-    assert helper() == 2
+    assert inner() == helper()
 """
 VALID = "\n\ndef test_added_case():\n    assert add(2, 3) == 5\n"
 
@@ -65,7 +62,7 @@ VALID = "\n\ndef test_added_case():\n    assert add(2, 3) == 5\n"
 def _test_source(cases: int) -> str:
     return (
         "from pkg.core import add\n"
-        + BASELINE_FALSE_POSITIVES
+        + BASELINE_UNDEFINED
         + "".join(
             f"\ndef test_case_{index}():\n    assert add({index}, 1) == {index + 1}\n"
             for index in range(cases)
@@ -118,10 +115,7 @@ def _materialization(root: Path, plan: list[dict]):
 
 
 def _rules(plan, root, materialization):
-    return (
-        _plan_writes_obvious_undefined_python_test_names(plan, root, materialization),
-        _plan_writes_obvious_undefined_python_decorators(plan, root, materialization),
-    )
+    return _plan_undefined_python_names(plan, root, materialization)
 
 
 def _validate(plan, root: Path, materialization):
@@ -228,7 +222,9 @@ def test_unchanged_line_that_becomes_invalid_is_reported():
     baseline = "from pkg.core import add\n\ndef test_a():\n    assert add(1, 1) == 2\n"
     candidate = "\n\ndef test_a():\n    assert add(1, 1) == 2\n"
     introduced = _introduced_python_occurrences(
-        baseline, candidate, _undefined_python_test_name_occurrences(TEST)
+        _undefined_python_names(TEST, candidate).test_names,
+        _undefined_python_names(TEST, baseline).test_names,
+        candidate_introduced_lines(baseline, candidate),
     )
     assert introduced == [("add", 4)]
 

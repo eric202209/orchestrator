@@ -86,7 +86,7 @@ def test_planning_prompt_includes_stub_block(tmp_path: Path):
 
     prompt = assemble_planning_prompt(_make_context(tmp_path), {})
 
-    assert "## SOURCE STUBS REQUIRING IMPLEMENTATION" in prompt
+    assert "## SOURCE PLACEHOLDER FUNCTIONS" in prompt
     assert "src/pkg/api.py :: pending()" in prompt
 
 
@@ -105,7 +105,7 @@ def test_debugging_prompt_includes_stub_block(tmp_path: Path):
         ),
     )
 
-    assert "## SOURCE STUBS REQUIRING IMPLEMENTATION" in prompt
+    assert "## SOURCE PLACEHOLDER FUNCTIONS" in prompt
     assert "src/pkg/api.py :: pending()" in prompt
 
 
@@ -119,7 +119,9 @@ def test_returns_empty_for_non_python_projects(tmp_path: Path):
     _write(tmp_path / "src/main.ts", "export const ready = true;\n")
 
     assert render_source_stub_block(tmp_path) == ""
-    assert "SOURCE STUBS" not in assemble_planning_prompt(_make_context(tmp_path), {})
+    assert "SOURCE PLACEHOLDER" not in assemble_planning_prompt(
+        _make_context(tmp_path), {}
+    )
 
 
 def test_enforces_max_chars(tmp_path: Path):

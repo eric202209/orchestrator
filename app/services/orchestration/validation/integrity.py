@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import builtins
+import dis
 import hashlib
 import re
 import shlex
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from types import CodeType
 from typing import Any, Iterable, Literal, Optional
 
 CommandQuality = Literal[
@@ -366,23 +368,86 @@ def scan_python_test_text(text: str, rel_path: str) -> list[IntegrityFinding]:
     return _scan_test_text(text, rel_path)
 
 
-def python_test_undefined_name_occurrences(
-    text: str, rel_path: str
-) -> Optional[list[IntegrityFinding]]:
-    """Every ``undefined_test_name`` occurrence in ``text``; None if unparsable.
+def unresolved_python_names(tree: ast.Module) -> Optional[frozenset[tuple[str, int]]]:
+    """``(name, line)`` of loads that no scope of the module binds.
 
-    P47-CORE-25: the integrity scan reports a name once per test function, so
-    a later use of the same name in that function is not listed. Baseline
-    attribution compares occurrences, which therefore must all be present.
+    P47-OPTIMIZATION-01: the compiler resolves the scopes; nothing is executed.
+    None when the module does not compile. A star import or a module-level
+    ``globals()``/``exec`` makes module names undecidable, so nothing is
+    reported. Use before assignment is left to contained verification.
     """
 
-    if not is_python_test_path(rel_path):
-        return []
     try:
-        tree = ast.parse(text)
-    except SyntaxError:
+        module = compile(tree, "<candidate>", "exec", dont_inherit=True, optimize=0)
+    except (SyntaxError, ValueError, RecursionError):
         return None
-    return _undefined_test_name_findings(tree, rel_path, every_occurrence=True)
+
+    codes = [module]
+    for code in codes:
+        codes.extend(const for const in code.co_consts if isinstance(const, CodeType))
+    if {"globals", "exec"}.intersection(module.co_names):
+        return frozenset()
+    bound = set(_BUILTIN_NAMES)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            bound.update(node.names)
+        elif isinstance(node, ast.ImportFrom) and node.names[0].name == "*":
+            return frozenset()
+    bound.update(_stored_names(module))
+
+    unresolved: set[tuple[str, int]] = set()
+    for code in codes:
+        # ``co_names`` also lists attributes; it only avoids needless decoding.
+        if not any(name not in bound for name in code.co_names):
+            continue
+        local = _stored_names(code)
+        for instruction in dis.get_instructions(code):
+            if instruction.opname not in {"LOAD_GLOBAL", "LOAD_NAME"}:
+                continue
+            name = instruction.argval
+            if name in bound or name in local:
+                continue
+            if name.startswith("__") and name.endswith("__"):
+                continue
+            if instruction.positions and instruction.positions.lineno:
+                unresolved.add((name, instruction.positions.lineno))
+    return frozenset(unresolved)
+
+
+def _stored_names(code: CodeType) -> set[str]:
+    return {
+        instruction.argval
+        for instruction in dis.get_instructions(code)
+        if instruction.opname == "STORE_NAME"
+    }
+
+
+def undefined_test_names(
+    tree: ast.Module, unresolved: frozenset[tuple[str, int]]
+) -> list[tuple[str, int]]:
+    """Every unresolved name load inside a test function, each node once."""
+
+    occurrences: list[tuple[str, int]] = []
+    seen: set[int] = set()
+    if not unresolved:
+        return occurrences
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("test"):
+            continue
+        for child in ast.walk(node):
+            if (
+                isinstance(child, ast.Name)
+                and isinstance(child.ctx, ast.Load)
+                and id(child) not in seen
+                and (child.id, child.lineno) in unresolved
+                and child.id not in _PYTEST_KNOWN_GLOBALS
+                and child.id not in {"self", "cls"}
+            ):
+                seen.add(id(child))
+                occurrences.append((child.id, child.lineno))
+    return occurrences
 
 
 def check_test_preservation(
@@ -501,134 +566,26 @@ def _scan_test_text(text: str, rel_path: str) -> list[IntegrityFinding]:
 
 
 def _undefined_test_name_findings(
-    tree: ast.AST,
-    rel_path: str,
-    *,
-    every_occurrence: bool = False,
+    tree: ast.Module, rel_path: str
 ) -> list[IntegrityFinding]:
-    imported: set[str] = set()
-    module_defined: set[str] = set()
-    for node in getattr(tree, "body", []):
-        if isinstance(node, ast.Import):
-            imported.update(
-                alias.asname or alias.name.split(".")[0] for alias in node.names
-            )
-        elif isinstance(node, ast.ImportFrom):
-            imported.update(alias.asname or alias.name for alias in node.names)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            module_defined.add(node.name)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                module_defined.update(_bound_names(target))
-        elif isinstance(node, ast.AnnAssign):
-            module_defined.update(_bound_names(node.target))
-        elif isinstance(node, (ast.For, ast.AsyncFor, ast.With, ast.AsyncWith)):
-            module_defined.update(_statement_bound_names(node))
-
     findings: list[IntegrityFinding] = []
-    module_scope = imported | module_defined | _BUILTIN_NAMES | _PYTEST_KNOWN_GLOBALS
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    seen: set[str] = set()
+    unresolved = unresolved_python_names(tree) or frozenset()
+    for name, line in undefined_test_names(tree, unresolved):
+        if name in seen:
             continue
-        if not node.name.startswith("test"):
-            continue
-        local_defined = set(module_scope)
-        local_defined.update(arg.arg for arg in node.args.args)
-        local_defined.update(arg.arg for arg in node.args.kwonlyargs)
-        if node.args.vararg:
-            local_defined.add(node.args.vararg.arg)
-        if node.args.kwarg:
-            local_defined.add(node.args.kwarg.arg)
-        local_defined.update(_function_imported_names(node))
-
-        loaded_before_store: list[ast.Name] = []
-        for child in ast.walk(node):
-            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
-                if child.id not in local_defined and child.id not in {"self", "cls"}:
-                    loaded_before_store.append(child)
-            elif isinstance(child, ast.Name) and isinstance(
-                child.ctx, (ast.Store, ast.Param)
-            ):
-                local_defined.add(child.id)
-            elif isinstance(child, (ast.For, ast.AsyncFor, ast.With, ast.AsyncWith)):
-                local_defined.update(_statement_bound_names(child))
-
-        seen: set[str] = set()
-        for name in loaded_before_store:
-            if name.id in seen and not every_occurrence:
-                continue
-            seen.add(name.id)
-            findings.append(
-                IntegrityFinding(
-                    code="undefined_test_name",
-                    message=(
-                        "Python test references an obvious undefined name: "
-                        f"{name.id}"
-                    ),
-                    path=rel_path,
-                    line=getattr(name, "lineno", None),
-                    severity="error",
-                    confidence="high",
-                )
+        seen.add(name)
+        findings.append(
+            IntegrityFinding(
+                code="undefined_test_name",
+                message=f"Python test references an obvious undefined name: {name}",
+                path=rel_path,
+                line=line,
+                severity="error",
+                confidence="high",
             )
+        )
     return findings
-
-
-def _function_imported_names(
-    node: ast.FunctionDef | ast.AsyncFunctionDef,
-) -> set[str]:
-    names: set[str] = set()
-
-    class ImportCollector(ast.NodeVisitor):
-        def visit_Import(self, import_node: ast.Import) -> None:
-            names.update(
-                alias.asname or alias.name.split(".")[0] for alias in import_node.names
-            )
-
-        def visit_ImportFrom(self, import_node: ast.ImportFrom) -> None:
-            names.update(alias.asname or alias.name for alias in import_node.names)
-
-        def visit_FunctionDef(self, function_node: ast.FunctionDef) -> None:
-            return
-
-        def visit_AsyncFunctionDef(
-            self,
-            function_node: ast.AsyncFunctionDef,
-        ) -> None:
-            return
-
-        def visit_ClassDef(self, class_node: ast.ClassDef) -> None:
-            return
-
-        def visit_Lambda(self, lambda_node: ast.Lambda) -> None:
-            return
-
-    collector = ImportCollector()
-    for statement in node.body:
-        collector.visit(statement)
-    return names
-
-
-def _statement_bound_names(node: ast.AST) -> set[str]:
-    names: set[str] = set()
-    if isinstance(node, (ast.For, ast.AsyncFor)):
-        names.update(_bound_names(node.target))
-    elif isinstance(node, (ast.With, ast.AsyncWith)):
-        for item in node.items:
-            if item.optional_vars is not None:
-                names.update(_bound_names(item.optional_vars))
-    return names
-
-
-def _bound_names(node: ast.AST) -> set[str]:
-    if isinstance(node, ast.Name):
-        return {node.id}
-    if isinstance(node, (ast.Tuple, ast.List)):
-        names: set[str] = set()
-        for elt in node.elts:
-            names.update(_bound_names(elt))
-        return names
-    return set()
 
 
 def _scan_assertion_drops(

@@ -14,7 +14,7 @@ import hashlib
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional
 
 from app.services.orchestration.operations.file_ops_contract import (
     normalize_file_op_shape,
@@ -33,8 +33,8 @@ from app.services.project.source_imports import extract_python_test_contract
 
 from ..integrity import (
     is_python_test_path,
-    python_test_undefined_name_occurrences,
-    scan_python_test_text,
+    undefined_test_names,
+    unresolved_python_names,
 )
 from ..workspace_checks import candidate_introduced_lines
 from ..workspace_guard import TaskWorkspaceViolationError, normalize_path_reference
@@ -416,12 +416,43 @@ def _plan_python_write_scan_texts(
             yield path_text, content, scan_text, None
 
 
+class _UndefinedPythonNames(NamedTuple):
+    test_names: List[tuple[str, int]]
+    decorators: List[tuple[str, int]]
+
+
+def _undefined_python_names(path_text: str, text: str) -> _UndefinedPythonNames:
+    """Both undefined-name contracts of one Python text, from one parse."""
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return _UndefinedPythonNames([], [])
+    unresolved = unresolved_python_names(tree)
+    if not unresolved:
+        return _UndefinedPythonNames([], [])
+    decorators: List[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        for decorator in getattr(node, "decorator_list", None) or ():
+            root = _python_expression_root(decorator)
+            if root is not None and (root.id, root.lineno) in unresolved:
+                decorators.append((root.id, root.lineno))
+    return _UndefinedPythonNames(
+        (
+            undefined_test_names(tree, unresolved)
+            if is_python_test_path(path_text)
+            else []
+        ),
+        decorators,
+    )
+
+
 def _introduced_python_occurrences(
-    baseline_text: str,
-    candidate_text: str,
-    occurrences: Callable[[str], Optional[List[tuple[str, Optional[int]]]]],
-) -> List[tuple[str, Optional[int]]]:
-    """Occurrences of ``candidate_text`` not attributable to the baseline.
+    found: List[tuple[str, int]],
+    baseline_found: List[tuple[str, int]],
+    added_lines: Dict[int, str],
+) -> List[tuple[str, int]]:
+    """``found`` candidate occurrences not attributable to the baseline.
 
     Lines come from the CORE-13 line attribution.  An occurrence on an added
     line is always introduced, even when the baseline has the same name.  On
@@ -429,101 +460,52 @@ def _introduced_python_occurrences(
     previously valid code that the change made invalid is still reported.
     """
 
-    found = occurrences(candidate_text) or []
-    if not found:
-        return []
-    added = candidate_introduced_lines(baseline_text, candidate_text)
-    remaining = Counter(name for name, _ in occurrences(baseline_text) or [])
-    introduced: List[tuple[str, Optional[int]]] = []
-    for name, line in sorted(found, key=lambda item: (item[1] or 0, item[0])):
-        if line is not None and line not in added and remaining[name] > 0:
+    remaining = Counter(name for name, _ in baseline_found)
+    introduced: List[tuple[str, int]] = []
+    for name, line in sorted(found, key=lambda item: (item[1], item[0])):
+        if line not in added_lines and remaining[name] > 0:
             remaining[name] -= 1
             continue
         introduced.append((name, line))
     return introduced
 
 
-def _undefined_python_test_name_occurrences(
-    path_text: str,
-) -> Callable[[str], Optional[List[tuple[str, Optional[int]]]]]:
-    def occurrences(text: str) -> Optional[List[tuple[str, Optional[int]]]]:
-        findings = python_test_undefined_name_occurrences(text, path_text)
-        if findings is None:
-            return None
-        return [
-            (finding.message.rsplit(": ", 1)[-1], finding.line)
-            for finding in findings
-            if finding.code == "undefined_test_name" and finding.severity == "error"
-        ]
-
-    return occurrences
-
-
-def _undefined_python_decorator_roots(
-    text: str,
-) -> Optional[List[tuple[str, Optional[int]]]]:
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return None
-    defined = _python_module_defined_names(tree)
-    roots: List[tuple[str, Optional[int]]] = []
-    for node in ast.walk(tree):
-        for decorator in getattr(node, "decorator_list", None) or ():
-            root_name = _python_expression_root_name(decorator)
-            if root_name and root_name not in defined:
-                roots.append((root_name, getattr(decorator, "lineno", None)))
-    return roots
-
-
-def _plan_writes_obvious_undefined_python_test_names(
+def _plan_undefined_python_names(
     plan: List[Dict[str, Any]],
     project_dir: Optional[Path],
     source_materialization: Any = None,
-) -> List[str]:
-    bad_paths: List[str] = []
-    for path_text, content, scan_text, baseline_text in _plan_python_write_scan_texts(
-        plan, project_dir, source_materialization
-    ):
-        if not is_python_test_path(path_text) or not content.strip():
-            continue
-        if baseline_text is not None:
-            if _introduced_python_occurrences(
-                baseline_text,
-                scan_text,
-                _undefined_python_test_name_occurrences(path_text),
-            ):
-                bad_paths.append(path_text or "(missing path)")
-            continue
-        findings = scan_python_test_text(scan_text, path_text)
-        if any(
-            finding.code == "undefined_test_name" and finding.severity == "error"
-            for finding in findings
-        ):
-            bad_paths.append(path_text or "(missing path)")
-    return sorted(set(bad_paths))
+) -> tuple[List[str], List[str]]:
+    """Paths whose Plan writes add undefined test names and decorator roots.
 
+    P47-OPTIMIZATION-01: both contracts share one construction, parse and line
+    attribution per write.  The baseline is analysed only when the written
+    result has a finding to attribute.
+    """
 
-def _plan_writes_obvious_undefined_python_decorators(
-    plan: List[Dict[str, Any]],
-    project_dir: Optional[Path],
-    source_materialization: Any = None,
-) -> List[str]:
-    bad_paths: List[str] = []
+    test_name_paths: set[str] = set()
+    decorator_paths: set[str] = set()
+    baselines: Dict[str, _UndefinedPythonNames] = {}
     for path_text, content, scan_text, baseline_text in _plan_python_write_scan_texts(
         plan, project_dir, source_materialization
     ):
         if Path(path_text).suffix.lower() != ".py" or not content.strip():
             continue
-        if baseline_text is not None:
-            introduced = _introduced_python_occurrences(
-                baseline_text, scan_text, _undefined_python_decorator_roots
+        found = _undefined_python_names(path_text, scan_text)
+        if baseline_text is not None and any(found):
+            if path_text not in baselines:
+                baselines[path_text] = _undefined_python_names(path_text, baseline_text)
+            added = candidate_introduced_lines(baseline_text, scan_text)
+            found = _UndefinedPythonNames(
+                *(
+                    _introduced_python_occurrences(current, known, added)
+                    for current, known in zip(found, baselines[path_text])
+                )
             )
-        else:
-            introduced = _undefined_python_decorator_roots(scan_text) or []
-        if introduced:
-            bad_paths.append(path_text or "(missing path)")
-    return sorted(set(bad_paths))
+        if found.test_names:
+            test_name_paths.add(path_text)
+        if found.decorators:
+            decorator_paths.add(path_text)
+    return sorted(test_name_paths), sorted(decorator_paths)
 
 
 # PHASE40C5: ``write_file`` replaces the whole file. Workflows A and B returned
@@ -985,25 +967,6 @@ def _is_main_string(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and node.value == "__main__"
 
 
-def _python_module_defined_names(tree: ast.AST) -> set[str]:
-    names = set(dir(builtins))
-    for node in getattr(tree, "body", []):
-        if isinstance(node, ast.Import):
-            names.update(
-                alias.asname or alias.name.split(".")[0] for alias in node.names
-            )
-        elif isinstance(node, ast.ImportFrom):
-            names.update(alias.asname or alias.name for alias in node.names)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                names.update(_python_bound_names(target))
-        elif isinstance(node, ast.AnnAssign):
-            names.update(_python_bound_names(node.target))
-    return names
-
-
 def _python_bound_names(node: ast.AST) -> set[str]:
     if isinstance(node, ast.Name):
         return {node.id}
@@ -1015,7 +978,7 @@ def _python_bound_names(node: ast.AST) -> set[str]:
     return set()
 
 
-def _python_expression_root_name(node: ast.AST) -> Optional[str]:
+def _python_expression_root(node: ast.AST) -> Optional[ast.Name]:
     current = node
     while isinstance(current, (ast.Call, ast.Attribute, ast.Subscript)):
         if isinstance(current, ast.Call):
@@ -1024,9 +987,7 @@ def _python_expression_root_name(node: ast.AST) -> Optional[str]:
             current = current.value
         else:
             current = current.value
-    if isinstance(current, ast.Name):
-        return current.id
-    return None
+    return current if isinstance(current, ast.Name) else None
 
 
 # --------------------------------------------------------------------------

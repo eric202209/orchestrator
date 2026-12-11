@@ -3021,7 +3021,16 @@ def _render_provider_planner_source_materialization(
             "Legacy replace_in_file is unavailable because no exact current source evidence is supplied.",
             "Use only non-replace operations that do not require fabricated existing-file content.",
         ]
+    displaced = {
+        entry.get("path")
+        for entry in materialization.region_report[:16]
+        if entry.get("status") == "displaced"
+    }
     for item in materialization.files:
+        # The region report below already states an unexpected file's displacement.
+        displaced_record = item.content is None and not item.expected
+        if displaced_record and item.relative_path in displaced:
+            continue
         handle = handles.get(item.relative_path)
         record_lines = [
             f"### {item.relative_path}",

@@ -277,8 +277,9 @@ def render_source_stub_block(project_dir: Path, *, max_chars: int = 1200) -> str
         return ""
     rendered = "\n".join(
         [
-            "## SOURCE STUBS REQUIRING IMPLEMENTATION",
-            "These functions are incomplete and must be implemented:",
+            "## SOURCE PLACEHOLDER FUNCTIONS",
+            "These functions have placeholder bodies; some may be intentional, such as "
+            "abstract methods. Implement only those the Task requires:",
             *stubs,
         ]
     )
@@ -330,16 +331,35 @@ def _call_name(node: ast.Call) -> Optional[str]:
     return None
 
 
-def _render_call(node: ast.Call, source: str) -> str:
-    segment = ast.get_source_segment(source, node)
+class _SourceSegments:
+    """``ast.get_source_segment`` over one text, split into lines only once."""
+
+    def __init__(self, source: str) -> None:
+        # The parser's own line breaks; ``str.splitlines`` also breaks on \f.
+        self._lines = re.split(rb"(?<=\n)|(?<=\r)(?!\n)", source.encode())
+
+    def get(self, node: ast.AST) -> Optional[str]:
+        first = getattr(node, "lineno", None)
+        last = getattr(node, "end_lineno", None)
+        if first is None or last is None:
+            return None
+        lines = self._lines[first - 1 : last]
+        # The end is cut first: on one line it is an offset from the same start.
+        lines[-1] = lines[-1][: node.end_col_offset]
+        lines[0] = lines[0][node.col_offset :]
+        return b"".join(lines).decode()
+
+
+def _render_call(node: ast.Call, source: _SourceSegments) -> str:
+    segment = source.get(node)
     if segment:
         return _truncate(segment, 120)
     name = _call_name(node)
     return f"{name}(...)" if name else "call(...)"
 
 
-def _render_assertion(node: ast.AST, source: str) -> Optional[str]:
-    segment = ast.get_source_segment(source, node)
+def _render_assertion(node: ast.AST, source: _SourceSegments) -> Optional[str]:
+    segment = source.get(node)
     if segment:
         rendered = segment.strip()
         if rendered.startswith("assert "):
@@ -390,6 +410,7 @@ def extract_python_test_contract(
             tree = ast.parse(text)
         except SyntaxError:
             continue
+        segments = _SourceSegments(text)
 
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
@@ -453,7 +474,7 @@ def extract_python_test_contract(
             if isinstance(node, ast.Call):
                 name = _call_name(node)
                 if name and name in imported_symbols:
-                    call = _render_call(node, text)
+                    call = _render_call(node, segments)
                     public_calls.append(call)
                     target = imported_symbols.get(name)
                     if target and target.endswith(".py"):
@@ -466,11 +487,11 @@ def extract_python_test_contract(
                         )
                         bucket.setdefault(target, []).append(f"{rel_test} calls {call}")
             elif isinstance(node, ast.Assert):
-                rendered = _render_assertion(node, text)
+                rendered = _render_assertion(node, segments)
                 if rendered:
                     assertions.append(rendered)
             elif isinstance(node, ast.With):
-                rendered = ast.get_source_segment(text, node)
+                rendered = segments.get(node)
                 if rendered and "pytest.raises" in rendered:
                     assertions.append(_truncate(rendered, 160))
 

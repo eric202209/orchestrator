@@ -1124,10 +1124,13 @@ def build_planning_repair_prompt_with_metadata(
     # bootstrap) asks the repair to test behaviour that only the Task states,
     # so it keeps the objective and names the admissible test target.
     test_deliverable_rejected = _is_test_deliverable_rejection(rejection_reasons)
+    # P47-OPTIMIZATION-01: so does a grounding rejection. The repair writes a new
+    # operation from the supplied source; only the Task says which change to make.
     preserve_task_objective = (
         test_deliverable_rejected
         or any(
             "python_write_file_drops_referenced_definitions" in str(reason).lower()
+            or "POST_PLAN_GROUNDING_" in str(reason)
             for reason in (rejection_reasons or ())
         )
         or str(bootstrap_task_type).upper() == "ARTIFACT_ONLY"
