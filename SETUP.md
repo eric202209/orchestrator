@@ -506,7 +506,7 @@ not a setup option.
 | Orchestrator's own check | Python syntax check (`compileall`) of changed files |
 | Not supported | Other languages, `black`, `flake8`, and other commands |
 | Time | 10 seconds for each check |
-| Workspace | 256 files, 256 KiB per file, 1 MiB in total |
+| Workspace | 1,024 files, 1 MiB per file, 4 MiB in total |
 | Refused files | Symlinks, and credential-like names such as `.env` or `*.key` |
 
 To confirm that it works, see [Health and Readiness](OPERATIONS.md#health-and-readiness).

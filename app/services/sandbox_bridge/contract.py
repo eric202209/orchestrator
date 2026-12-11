@@ -20,18 +20,21 @@ PROFILE = "python312-no-network-v1"
 PYTEST_PROFILE = "python312-pytest-no-network-v1"
 PROFILES = frozenset({PROFILE, PYTEST_PROFILE})
 MAX_CODE_BYTES = 64 * 1024
-# Provisional U1 evaluation bounds, not a general workspace limit.
-MAX_SNAPSHOT_FILES = 256
-MAX_SNAPSHOT_FILE_BYTES = 256 * 1024
-MAX_SNAPSHOT_BYTES = 1024 * 1024
+# P47-PORTABILITY-01: sized to the existing transport frame (MAX_RESULT_BYTES),
+# which bounds per-request memory on both sides. A full ASCII-path snapshot
+# fits it base64-encoded; larger values need a larger frame, not only these.
+MAX_SNAPSHOT_FILES = 1024
+MAX_SNAPSHOT_FILE_BYTES = 1024 * 1024
+MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
 MAX_SNAPSHOT_PATH_CHARS = 240
 MAX_SNAPSHOT_DEPTH = 16
-MAX_REQUEST_WIRE_BYTES = 2 * 1024 * 1024
 MAX_PYTEST_ARGS = 32
 MAX_PYTEST_ARG_CHARS = 512
 MAX_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_RESULT_BYTES = 6 * 1024 * 1024
+# One transport frame, less the request envelope (operation and MAC).
+MAX_REQUEST_WIRE_BYTES = MAX_RESULT_BYTES - 4096
 MAX_REQUEST_AGE_SECONDS = 30
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 

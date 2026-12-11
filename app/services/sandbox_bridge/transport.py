@@ -30,6 +30,10 @@ from .ledger import RequestLedger
 MAX_FRAME = MAX_RESULT_BYTES
 
 
+class RequestNotSubmitted(RequestRejected):
+    """Refused by the sender's own contract check; no byte was sent."""
+
+
 def _mac(key: bytes, payload: bytes) -> str:
     return hmac.new(key, payload, hashlib.sha256).hexdigest()
 
@@ -127,8 +131,10 @@ class SandboxClient:
                 time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
 
     def execute(self, request: ExecutionRequest) -> ExecutionResult:
-        request.validate()
-        wire = request.to_wire()
+        try:
+            wire = request.to_wire()  # validates the request
+        except RequestRejected as exc:
+            raise RequestNotSubmitted(str(exc)) from None
         payload = json.dumps(wire, separators=(",", ":"), sort_keys=True).encode()
         try:
             sock = self._connect_before_submission()

@@ -62,6 +62,7 @@ from app.services.sandbox_bridge.contract import (
     encode_tool_invocation,
     validate_snapshot_path,
 )
+from app.services.sandbox_bridge.transport import RequestNotSubmitted, SandboxClient
 from app.services.orchestration.worker_boundary import (
     normal_product_contained_execution_mode,
     protected_product_execution_mode,
@@ -694,7 +695,6 @@ class SandboxExecutionGateway:
     @classmethod
     def from_environment(cls) -> "SandboxExecutionGateway":
         from app.services.sandbox_bridge.host_service import load_key
-        from app.services.sandbox_bridge.transport import SandboxClient
 
         socket_path = os.environ.get("SANDBOX_BRIDGE_SOCKET", "").strip()
         key_file = os.environ.get("SANDBOX_BRIDGE_KEY_FILE", "").strip()
@@ -817,6 +817,8 @@ class SandboxExecutionGateway:
         )
         try:
             result = self.client.execute(request)
+        except RequestNotSubmitted as exc:
+            return SandboxGatewayOutcome(False, f"request_not_submitted:{exc}")
         except RequestRejected as exc:
             return SandboxGatewayOutcome(
                 False, f"bridge_result_invalid:{exc}", authorization=authorization

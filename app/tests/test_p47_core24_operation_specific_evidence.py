@@ -424,8 +424,8 @@ def test_whole_file_rewrite_still_requires_visible_complete_source(tmp_path):
 
 
 def test_operation_admission_does_not_override_snapshot_refusal(tmp_path):
-    root = _workspace(tmp_path, cases=6000)
-    assert (root / TEST).stat().st_size > 256 * 1024
+    root = _workspace(tmp_path, cases=24000)
+    assert (root / TEST).stat().st_size > 1024 * 1024
     plan = _append_plan()
 
     grounded = ground_post_plan_source_materialization(
