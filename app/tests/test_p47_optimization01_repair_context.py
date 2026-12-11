@@ -8,7 +8,6 @@ import json
 import pytest
 
 from app.config import settings
-from app.services.orchestration.phases.plan_target_refinement import DISPLACED_REASON
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.source_materialization import (
     SOURCE_STATUS_OMITTED,
@@ -71,9 +70,10 @@ def test_grounding_repair_states_the_task(tmp_path, monkeypatch, reason, stated)
     assert (f"Task objective (preserve): {TASK}" in prompt) is stated
 
 
-def test_a_displaced_record_is_stated_once(tmp_path):
+def test_a_materialization_omission_reason_is_stated_once(tmp_path):
     from dataclasses import replace
 
+    reason = "displaced_by_plan_target_evidence"
     root = _workspace(tmp_path)
     materialization = materialize_planner_source_context(
         root,
@@ -88,7 +88,7 @@ def test_a_displaced_record_is_stated_once(tmp_path):
                 content=None,
                 content_hash=None,
                 status=SOURCE_STATUS_OMITTED,
-                omission_reason=DISPLACED_REASON,
+                omission_reason=reason,
                 spans=(),
             )
             if item.relative_path == "pkg/other.py"
@@ -105,13 +105,13 @@ def test_a_displaced_record_is_stated_once(tmp_path):
                 "label": "earlier visible source",
                 "region_lines": [1, 1],
                 "status": "displaced",
-                "reason": DISPLACED_REASON,
+                "reason": reason,
             },
         ),
     )
     text = render_planner_source_materialization(displaced, provider_safe=True)
     assert text.count("pkg/other.py") == 1
-    assert f"displaced ({DISPLACED_REASON})" in text
+    assert f"displaced ({reason})" in text
     assert "### pkg/core.py" in text
 
     # Without the report entry the record itself still states the omission.
