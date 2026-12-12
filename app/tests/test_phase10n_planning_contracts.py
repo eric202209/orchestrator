@@ -93,58 +93,6 @@ def test_phase10n_minimal_planning_prompt_prefers_source_when_tests_exist(
     assert len(prompt) < 12000
 
 
-def test_phase10n_unittest_inference_prefers_pytest_when_project_signal_exists():
-    plan = [
-        {
-            "step_number": 1,
-            "description": "Create tests/test_smoke_status.py unittest coverage",
-            "commands": [],
-            "verification": None,
-            "rollback": "rm -f tests/test_smoke_status.py",
-            "expected_files": ["tests/test_smoke_status.py"],
-        }
-    ]
-    task_prompt = (
-        "pytest.ini exists. Add unittest coverage in tests/test_smoke_status.py. "
-        "Run scripts/smoke_status.py and stdout equals 'ready'."
-    )
-
-    sanitized = PlannerService.sanitize_common_plan_issues(
-        plan, task_prompt=task_prompt
-    )
-
-    assert sanitized[0]["verification"] == "python -m pytest tests/ -q"
-    assert sanitized[0]["commands"] == []
-    assert sanitized[0]["ops"][0]["op"] == "write_file"
-    assert sanitized[0]["ops"][0]["path"] == "tests/test_smoke_status.py"
-    assert "def test_smoke_status_output" in sanitized[0]["ops"][0]["content"]
-    assert "import unittest" not in sanitized[0]["ops"][0]["content"]
-
-
-def test_phase10n_unittest_inference_keeps_unittest_without_pytest_signal():
-    plan = [
-        {
-            "step_number": 1,
-            "description": "Create tests/test_smoke_status.py unittest coverage",
-            "commands": [],
-            "verification": None,
-            "rollback": "rm -f tests/test_smoke_status.py",
-            "expected_files": ["tests/test_smoke_status.py"],
-        }
-    ]
-    task_prompt = (
-        "Add unittest coverage in tests/test_smoke_status.py. "
-        "Run scripts/smoke_status.py and stdout equals 'ready'."
-    )
-
-    sanitized = PlannerService.sanitize_common_plan_issues(
-        plan, task_prompt=task_prompt
-    )
-
-    assert sanitized[0]["verification"] == "python -m unittest discover -s tests"
-    assert "import unittest" in sanitized[0]["ops"][0]["content"]
-
-
 def test_phase10n_test_scaffold_failure_classifier_uses_specific_buckets():
     assert (
         _classify_test_scaffold_failure(

@@ -121,8 +121,15 @@ def _failing_verification_command() -> str:
 
 
 def _python_exists_verification_command(paths: List[str]) -> str:
-    safe_paths = _safe_relative_verification_paths(paths)
-    if not safe_paths:
+    """Canonical Planning file-presence check (P48-ARCH-01).
+
+    One unsafe target fails the whole check closed: dropping it would turn
+    the check into a weaker one that can pass without the requested file.
+    """
+
+    requested = [str(path or "").strip() for path in paths if str(path or "").strip()]
+    safe_paths = _safe_relative_verification_paths(requested)
+    if not safe_paths or len(safe_paths) != len(requested):
         return _failing_verification_command()
     encoded_paths = json.dumps(safe_paths)
     script = (
@@ -345,187 +352,6 @@ def _extract_top_level_file_verification(step: Dict[str, Any]) -> Optional[str]:
     return _python_file_contains_verification_command(path, expected_text)
 
 
-def _path_from_rm_rollback(command: Any) -> Optional[str]:
-    text = str(command or "").strip()
-    match = re.match(r"^rm\s+-f\s+([A-Za-z0-9_./-]+)\s*$", text)
-    if not match:
-        return None
-    path = match.group(1).strip().lstrip("./")
-    if not path or Path(path).is_absolute() or ".." in Path(path).parts:
-        return None
-    return path
-
-
-def _infer_unittest_write_op(
-    *,
-    task_prompt: str,
-    description: str,
-    rollback: Any,
-    prefer_pytest: bool = False,
-) -> Optional[Dict[str, Any]]:
-    prompt = str(task_prompt or "")
-    if "unittest" not in prompt.lower():
-        return None
-    path = _path_from_rm_rollback(rollback)
-    if not path or not path.startswith("tests/") or not path.endswith(".py"):
-        return None
-    if path not in description and path not in prompt:
-        return None
-
-    script_match = re.search(
-        r"(?:execute|run)\s+([A-Za-z0-9_./-]+\.py)", prompt, re.IGNORECASE
-    )
-    expected_match = re.search(
-        r"stdout\s+equals\s+[\"']([^\"']+)[\"']", prompt, re.IGNORECASE
-    )
-    if not script_match or not expected_match:
-        return None
-    script_path = script_match.group(1).strip().lstrip("./")
-    expected = expected_match.group(1)
-    if (
-        not script_path
-        or Path(script_path).is_absolute()
-        or ".." in Path(script_path).parts
-    ):
-        return None
-
-    if prefer_pytest:
-        content = (
-            "import subprocess\n"
-            "import sys\n\n\n"
-            "def test_smoke_status_output():\n"
-            "    completed = subprocess.run(\n"
-            f"        [sys.executable, {json.dumps(script_path)}],\n"
-            "        check=True,\n"
-            "        capture_output=True,\n"
-            "        text=True,\n"
-            "    )\n"
-            f"    assert completed.stdout.strip() == {json.dumps(expected)}\n"
-        )
-    else:
-        content = (
-            "import subprocess\n"
-            "import sys\n"
-            "import unittest\n\n\n"
-            "class SmokeStatusTest(unittest.TestCase):\n"
-            "    def test_smoke_status_output(self):\n"
-            "        completed = subprocess.run(\n"
-            f"            [sys.executable, {json.dumps(script_path)}],\n"
-            "            check=True,\n"
-            "            capture_output=True,\n"
-            "            text=True,\n"
-            "        )\n"
-            f"        self.assertEqual(completed.stdout.strip(), {json.dumps(expected)})\n\n\n"
-            "if __name__ == '__main__':\n"
-            "    unittest.main()\n"
-        )
-    return {"op": "write_file", "path": path, "content": content}
-
-
-def _prompt_has_pytest_project_signal(*texts: str) -> bool:
-    combined = "\n".join(str(text or "") for text in texts).lower()
-    pytest_markers = (
-        "pytest",
-        "pytest.ini",
-        "[tool.pytest",
-        "pytest_plugins",
-        "@pytest.mark",
-        "conftest.py",
-        "python -m pytest",
-    )
-    return any(marker in combined for marker in pytest_markers)
-
-
-def _normalize_unittest_write_content(operation: Dict[str, Any]) -> Dict[str, Any]:
-    path = str(operation.get("path") or "").strip().lstrip("./")
-    content = operation.get("content")
-    if (
-        str(operation.get("op") or "") != "write_file"
-        or not path.startswith("tests/")
-        or not path.endswith(".py")
-        or not isinstance(content, str)
-        or "unittest" not in content
-        or "subprocess.run(['python'," not in content
-    ):
-        return operation
-    updated = dict(operation)
-    normalized_content = content.replace(
-        "subprocess.run(['python',", "subprocess.run([sys.executable,"
-    )
-    normalized_content = normalized_content.replace(
-        "'../scripts/smoke_status.py'", "'scripts/smoke_status.py'"
-    ).replace('"../scripts/smoke_status.py"', '"scripts/smoke_status.py"')
-    if "import sys" not in normalized_content:
-        lines = normalized_content.splitlines()
-        insert_at = 0
-        while insert_at < len(lines) and lines[insert_at].startswith("import "):
-            insert_at += 1
-        lines.insert(insert_at, "import sys")
-        normalized_content = "\n".join(lines)
-    updated["content"] = normalized_content
-    return updated
-
-
-def _exact_line_from_task_prompt(task_prompt: str) -> Optional[str]:
-    prompt = str(task_prompt or "")
-    patterns = (
-        r"exactly\s+this\s+line\s+and\s+no\s+trailing\s+punctuation:\s*([^\n.]+(?:\.[^\n.]+)*?)(?:\.\s|\.$|$)",
-        r"exactly\s+this\s+single\s+line:\s*([^\n.]+(?:\.[^\n.]+)*?)(?:\.\s|\.$|$)",
-        r"exactly\s+this\s+line:\s*([^\n.]+(?:\.[^\n.]+)*?)(?:\.\s|\.$|$)",
-        r"stdout(?:\.strip\(\))?\s+equals\s+([^\n.]+(?:\.[^\n.]+)*?)(?:\.\s|\.$|$)",
-    )
-    for pattern in patterns:
-        match = re.search(pattern, prompt, re.IGNORECASE)
-        if match:
-            exact_line = match.group(1).strip().strip("\"'")
-            if exact_line:
-                return exact_line
-    return None
-
-
-def _normalize_exact_line_from_task_prompt(
-    operation: Dict[str, Any], task_prompt: str
-) -> Dict[str, Any]:
-    exact_line = _exact_line_from_task_prompt(task_prompt)
-    content = operation.get("content")
-    if (
-        not exact_line
-        or str(operation.get("op") or "") != "write_file"
-        or not isinstance(content, str)
-    ):
-        return operation
-
-    updated = dict(operation)
-    updated["content"] = content.replace(f"{exact_line}.", exact_line)
-    return updated
-
-
-def _normalize_exact_line_verification(
-    command: Optional[str], task_prompt: str
-) -> Optional[str]:
-    exact_line = _exact_line_from_task_prompt(task_prompt)
-    if not exact_line or not isinstance(command, str):
-        return command
-    return command.replace(f"{exact_line}.", exact_line)
-
-
-def _normalize_exact_script_output_verification(
-    command: Optional[str], task_prompt: str
-) -> Optional[str]:
-    exact_line = _exact_line_from_task_prompt(task_prompt)
-    text = str(command or "").strip()
-    if not exact_line or not text or "scripts/smoke_status.py" not in text:
-        return command
-    script = (
-        "import subprocess,sys; "
-        "result=subprocess.run("
-        "[sys.executable, 'scripts/smoke_status.py'], "
-        "capture_output=True, text=True); "
-        f"sys.exit(0 if result.stdout.strip() == {json.dumps(exact_line)} else 1)"
-    )
-    return "python -c " + json.dumps(script)
-
-
 def _normalize_python_subprocess_verification(
     command: Optional[str],
 ) -> Optional[str]:
@@ -707,10 +533,6 @@ def sanitize_common_plan_issues(
                         and not nested_op_was_invalid
                         and not alias_op_was_invalid
                     ):
-                        normalized_op = _normalize_unittest_write_content(normalized_op)
-                        normalized_op = _normalize_exact_line_from_task_prompt(
-                            normalized_op, task_prompt
-                        )
                         raw_ops.append(normalized_op)
                     elif nested_op_was_invalid or alias_op_was_invalid:
                         raw_ops.append(normalized_op)
@@ -726,10 +548,6 @@ def sanitize_common_plan_issues(
                 if not step.get("verification"):
                     step["verification"] = top_level_verification
 
-        raw_ops = [
-            _normalize_exact_line_from_task_prompt(operation, task_prompt)
-            for operation in raw_ops
-        ]
         # Append any ops promoted from python -c rewrites.
         raw_ops.extend(extra_ops_from_rewrite)
 
@@ -763,10 +581,6 @@ def sanitize_common_plan_issues(
         if verification is not None:
             verification = str(verification).strip() or None
         verification = _normalize_python_subprocess_verification(verification)
-        verification = _normalize_exact_line_verification(verification, task_prompt)
-        verification = _normalize_exact_script_output_verification(
-            verification, task_prompt
-        )
         description_for_intent = str(step.get("description") or "").strip()
         if (
             not raw_ops
@@ -795,28 +609,6 @@ def sanitize_common_plan_issues(
         description = str(step.get("description") or "").strip()
         if not description:
             description = f"Execute step {index}"
-
-        if not raw_ops:
-            prefer_pytest = _prompt_has_pytest_project_signal(
-                task_prompt, description, verification or ""
-            )
-            inferred_unittest_op = _infer_unittest_write_op(
-                task_prompt=task_prompt,
-                description=description,
-                rollback=rollback,
-                prefer_pytest=prefer_pytest,
-            )
-            if inferred_unittest_op:
-                raw_ops.append(inferred_unittest_op)
-                inferred_path = str(inferred_unittest_op["path"])
-                if inferred_path not in expected_files:
-                    expected_files.append(inferred_path)
-                commands = []
-                verification = (
-                    "python -m pytest tests/ -q"
-                    if prefer_pytest
-                    else "python -m unittest discover -s tests"
-                )
 
         if (
             not raw_ops

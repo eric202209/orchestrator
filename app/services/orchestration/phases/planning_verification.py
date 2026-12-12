@@ -2,40 +2,19 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import re
 import shlex
 from typing import Any
 
+# P48-ARCH-01: the Planning verification builders and the route predicate have
+# one owner, the Plan Sanitizer; this module re-exports them for its callers.
+from app.services.orchestration.planning.plan_sanitizer import (
+    _contained_verification_route,
+    _python_exists_verification_command,
+    _python_file_contains_verification_command,
+)
 from app.services.orchestration.validation.validator import ValidatorService
-
-
-def _python_exists_verification_command(paths: list[str]) -> str:
-    encoded_paths = json.dumps(paths)
-    script = (
-        "import pathlib,sys; "
-        f"files={encoded_paths}; "
-        "sys.exit(0 if all(pathlib.Path(p).exists() for p in files) else 1)"
-    )
-    return "python -c " + json.dumps(script)
-
-
-def _contained_verification_route() -> bool:
-    from app.services.orchestration.execution.sandbox_gateway import (
-        sandbox_c2_mode_enabled,
-    )
-
-    return sandbox_c2_mode_enabled()
-
-
-def _python_file_contains_verification_command(path: str, needle: str) -> str:
-    script = (
-        "import pathlib,sys; "
-        f"content=pathlib.Path({json.dumps(path)}).read_text(); "
-        f"sys.exit(0 if {json.dumps(needle)} in content else 1)"
-    )
-    return "python -c " + json.dumps(script)
 
 
 def _grep_quiet_verification_target(command: str) -> tuple[str, str] | None:
