@@ -1,0 +1,20 @@
+{
+  "commands": [
+    {
+      "cause": "exit_1",
+      "command": "python -m pytest -q tests",
+      "excerpt": "______________________________ test_light_imports ______________________________\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \nE           json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+      "exit_code": 1,
+      "outcome": "tests_failed",
+      "reused": false,
+      "step_numbers": [
+        2
+      ]
+    }
+  ],
+  "gateway_executions": 1,
+  "reason": null,
+  "snapshot_sha256": "02fdf14124b3bca62245224eaa31aab5adc42027562556c5b290c40d8324a3b3",
+  "status": "checked",
+  "unusable": []
+}

@@ -431,8 +431,10 @@ def admit_baseline_verification(
 
     Returns a JSON-safe record; ``unusable`` lists demonstrated,
     model-correctable findings.  ``results_cache`` is Planning-invocation
-    state keyed by (baseline snapshot digest, admitted pytest arguments), so
-    a repaired Plan never reruns an unchanged command on an unchanged baseline.
+    state keyed by (baseline snapshot digest, admitted pytest arguments) and
+    holds the observed ``(exit code, output)``, so a repaired Plan never reruns
+    an unchanged command on an unchanged baseline and is classified against its
+    own planned paths.
     """
 
     from app.services.orchestration.execution.sandbox_gateway import (
@@ -467,7 +469,25 @@ def admit_baseline_verification(
     except SandboxSnapshotRejected as exc:
         record.update(status="refused", reason=f"snapshot_refused:{exc.reason}")
         return record
-    record.update(status="checked", snapshot_sha256=digest)
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        observed_pytest_failures,
+    )
+    from app.services.orchestration.validation.accepted_path_authority import (
+        accepted_plan_identity,
+    )
+
+    try:
+        plan_identity: str | None = accepted_plan_identity(plan)
+    except Exception:
+        plan_identity = None
+    # P48-ARCH-05-R1: bound to the attempt and Plan it was observed for, so
+    # Execution never reads it for another attempt or Plan.
+    record.update(
+        status="checked",
+        snapshot_sha256=digest,
+        task_execution_id=ctx.task_execution_id,
+        accepted_plan_identity=plan_identity,
+    )
     planned = _planned_change_paths(plan)
     deferred_config = sorted(
         path
@@ -487,13 +507,18 @@ def admit_baseline_verification(
             entry.update(outcome=BASELINE_DEFERRED, cause="planned_configuration")
         elif any(_touches(path, planned) for path in targets):
             entry.update(outcome=BASELINE_DEFERRED, cause="target_planned")
-        elif (digest, args) in results_cache:
-            entry.update(results_cache[(digest, args)], reused=True)
         else:
-            outcome, cause, return_code, output = _run_baseline_pytest(
-                ctx, project_dir, text
-            )
-            record["gateway_executions"] += 1
+            reused = (digest, args) in results_cache
+            if reused:
+                # P48-ARCH-05-R1: the cache holds the observed run; the
+                # classification depends on this Plan's planned paths.
+                outcome, cause = None, None
+                return_code, output = results_cache[(digest, args)]
+            else:
+                outcome, cause, return_code, output = _run_baseline_pytest(
+                    ctx, project_dir, text
+                )
+                record["gateway_executions"] += 1
             if not outcome:
                 outcome, cause = classify_baseline_pytest_result(
                     return_code=return_code,
@@ -507,13 +532,14 @@ def admit_baseline_verification(
                 "cause": cause,
                 "exit_code": return_code,
                 "excerpt": _baseline_excerpt(output) if output else "",
+                **(observed_pytest_failures(output) if output else {}),
             }
             if outcome in {BASELINE_INFRASTRUCTURE, BASELINE_REFUSED}:
                 # The same Gateway answer applies to every later command.
                 stop_reason = f"{outcome}:{cause}"
-            else:
-                results_cache[(digest, args)] = dict(result)
-            entry.update(result, reused=False)
+            elif not reused:
+                results_cache[(digest, args)] = (return_code, output)
+            entry.update(result, reused=reused)
         record["commands"].append(entry)
         if entry.get("outcome") == BASELINE_UNUSABLE:
             record["unusable"].append(entry)

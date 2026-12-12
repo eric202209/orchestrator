@@ -236,8 +236,132 @@ def test_container_environment_and_limits_are_unchanged(tmp_path):
         "-s",
     ):
         assert flag in argv
-    assert not any("PYTHONPATH" in item for item in argv)
+    # The Docker environment is the fixed ``env -i`` list; the only
+    # PYTHONPATH is the one the fixed bootstrap derives (ARCH-05-R1).
+    bootstrap = argv.index(docker_executor.PYTEST_BOOTSTRAP)
+    assert not any("PYTHONPATH" in item for item in argv[:bootstrap])
+    assert argv[bootstrap + 1 :] == []
     assert sandbox_gateway.C2_SANDBOX_TIMEOUT_CAP_SECONDS == 10
+
+
+# --- P48-ARCH-05-R1: child interpreters see the same src as pytest ----------
+
+CHILD = (
+    "import subprocess, sys\n\n\n"
+    "def test_child_imports_package():\n"
+    "    out = subprocess.run(\n"
+    "        [sys.executable, '-c', 'import acme; print(acme.VALUE)'],\n"
+    "        capture_output=True, text=True,\n"
+    "    )\n"
+    "    assert out.returncode == 0, out.stderr\n"
+    "    assert out.stdout.strip() == '1'\n"
+)
+SHOW_ENV = (
+    "import os, subprocess, sys\n"
+    "out = subprocess.run([sys.executable, '-c', "
+    "'import os; print(os.environ.get(\"PYTHONPATH\"))'], capture_output=True,"
+    " text=True)\n"
+    "print('CHILD_PYTHONPATH=' + out.stdout.strip())\n"
+)
+
+
+def _bootstrap(tmp_path, files, spec):
+    """The production bootstrap with the Launcher's flags, cwd and fixed env."""
+
+    import json
+    import subprocess
+    import sys
+
+    ws = tmp_path / "ws"
+    _write(ws / "src", files)
+    (ws / "args.json").write_text(json.dumps(spec))
+    home = tmp_path / "home"
+    home.mkdir()
+    return subprocess.run(
+        [sys.executable, "-B", "-E", "-s", "-c", docker_executor.PYTEST_BOOTSTRAP],
+        cwd=ws / "src",
+        env={"PATH": "/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(home)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def _child_pythonpath(result) -> str:
+    return re.search(r"CHILD_PYTHONPATH=(.*)", result.stdout).group(1)
+
+
+def test_src_layout_child_interpreter_imports_the_package(tmp_path):
+    files = {**SRC, "tests/test_child.py": CHILD}
+    ran = _bootstrap(tmp_path, files, {"tool": "pytest", "args": [OPTION, "-q"]})
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert "2 passed" in ran.stdout
+
+
+def test_src_layout_genuine_failure_still_fails(tmp_path):
+    files = {**SRC, "tests/test_child.py": CHILD.replace("== '1'", "== '2'")}
+    ran = _bootstrap(tmp_path, files, {"tool": "pytest", "args": [OPTION, "-q"]})
+    assert ran.returncode == 1
+    assert "1 failed, 1 passed" in ran.stdout
+
+
+@pytest.mark.parametrize(
+    "files, args, expected",
+    [
+        # The one derived entry: the workspace src, absolute.
+        (SRC, [OPTION, "-s", "tests/show.py"], "{src}/src"),
+        # Flat layout: the Gateway sends no option, nothing is set.
+        ({"pkg/__init__.py": ""}, ["-s", "tests/show.py"], "None"),
+        # The option anywhere but first is not the Gateway's decision.
+        (SRC, ["-s", "tests/show.py", OPTION], "None"),
+        # Missing src directory.
+        ({"tests/__init__.py": ""}, [OPTION, "-s", "tests/show.py"], "None"),
+    ],
+)
+def test_bootstrap_derives_only_the_workspace_src(tmp_path, files, args, expected):
+    files = {**files, "tests/show.py": SHOW_ENV}
+    ran = _bootstrap(tmp_path, files, {"tool": "pytest", "args": args})
+    src = str((tmp_path / "ws" / "src").resolve())
+    assert _child_pythonpath(ran) == expected.format(src=src), ran.stderr
+
+
+def test_bootstrap_ignores_a_src_symlink(tmp_path):
+    outside = _write(tmp_path / "outside", {"acme/__init__.py": "VALUE = 9\n"})
+    ws = tmp_path / "ws" / "src"
+    _write(ws, {"tests/show.py": SHOW_ENV})
+    (ws / "src").symlink_to(outside, target_is_directory=True)
+    ran = _bootstrap(
+        tmp_path, {}, {"tool": "pytest", "args": [OPTION, "-s", "tests/show.py"]}
+    )
+    assert _child_pythonpath(ran) == "None", ran.stderr
+
+
+def test_compileall_tool_sets_no_environment(tmp_path):
+    files = {**SRC, "ok.py": "x = 1\n"}
+    ran = _bootstrap(tmp_path, files, {"tool": "compileall", "args": ["ok.py"]})
+    assert ran.returncode == 0, ran.stderr
+    assert "PYTHONPATH" not in ran.stdout + ran.stderr
+
+
+def test_child_import_parity_for_step_baseline_and_candidate(
+    claimed, host, no_local_step_execution, workspace, tmp_path
+):
+    """Step and candidate verification run the same request and both pass."""
+
+    _db, context, _flat = claimed
+    _write(workspace, {"tests/test_child.py": CHILD})
+    executor = c23.LocalPytestExecutor(tmp_path / "staging")
+    host(executor)
+    command = "python -m pytest tests -q"
+    step = c23._pytest_step(workspace, context, command)
+    assert step["status"] == "completed", step
+    with sandbox_gateway.bound_sandbox_execution_context(context):
+        code, _out = sandbox_gateway.execute_candidate_command_in_sandbox(
+            project_dir=workspace, command=command, timeout_seconds=10
+        )
+    assert code == 0
+    requests = {call.code for call in executor.calls}
+    assert len(executor.calls) == 2 and len(requests) == 1
 
 
 # --- Attribution: Sandbox failure is not a candidate failure -----------------

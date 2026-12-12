@@ -21,6 +21,7 @@ from scripts.maintenance.phase39_p0b.runtime_resolution_approval_packet import (
     validate_packet,
 )
 from scripts.maintenance.phase39_p0b.worker_dependency_resolution import (
+    build_import_graph,
     semantic_digest_for_requirements,
 )
 
@@ -41,21 +42,38 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.packet = json.loads(PACKET_PATH.read_text(encoding="utf-8"))
+        # P48-ARCH-05-R1: packets are built only from an exact current graph,
+        # so the tests take the operator's step (regenerate, then build) in
+        # their own source root. The committed graph need not be exact
+        # (ARCH-05 review-surface contract), and these tests must not
+        # re-require it.
+        cls._sources = tempfile.TemporaryDirectory()
+        cls.root = cls._copy_from(REPOSITORY_ROOT, Path(cls._sources.name))
+        (cls.root / SOURCE_PATHS["import_graph"]).write_bytes(
+            canonical_json_bytes(build_import_graph(REPOSITORY_ROOT).as_dict())
+        )
 
-    def _copy_sources(self) -> tuple[tempfile.TemporaryDirectory, Path]:
-        temporary = tempfile.TemporaryDirectory()
-        root = Path(temporary.name)
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._sources.cleanup()
+
+    @staticmethod
+    def _copy_from(source: Path, root: Path) -> Path:
         for relative_path in SOURCE_PATHS.values():
             target = root / relative_path
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(REPOSITORY_ROOT / relative_path, target)
+            shutil.copyfile(source / relative_path, target)
         # The packet regenerates the import graph from the Worker source.
         (root / "app").symlink_to(REPOSITORY_ROOT / "app", target_is_directory=True)
-        return temporary, root
+        return root
+
+    def _copy_sources(self) -> tuple[tempfile.TemporaryDirectory, Path]:
+        temporary = tempfile.TemporaryDirectory()
+        return temporary, self._copy_from(self.root, Path(temporary.name))
 
     def test_worker_source_digest_consistency(self) -> None:
         relative = SOURCE_PATHS["worker_source"]
-        generated = build_packet(REPOSITORY_ROOT)
+        generated = build_packet(self.root)
         digest = semantic_digest_for_requirements(
             (REPOSITORY_ROOT / relative).read_bytes()
         )
@@ -83,7 +101,7 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
 
     def test_classification_digest_consistency(self) -> None:
         relative = SOURCE_PATHS["classification"]
-        generated = build_packet(REPOSITORY_ROOT)
+        generated = build_packet(self.root)
         self.assertEqual(
             generated["source_bindings"]["classification"]["identity"],
             "SEMANTIC_DEPENDENCY",
@@ -103,7 +121,7 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
 
     def test_import_graph_digest_consistency(self) -> None:
         relative = SOURCE_PATHS["import_graph"]
-        generated = build_packet(REPOSITORY_ROOT)
+        generated = build_packet(self.root)
         self.assertEqual(
             generated["source_bindings"]["import_graph"]["identity"],
             "SEMANTIC_DEPENDENCY",
@@ -124,11 +142,11 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
         with self.assertRaisesRegex(
             ApprovalPacketError, "packet_source_binding_mismatch:import_graph"
         ):
-            validate_packet(_rehash(earlier), repository_root=REPOSITORY_ROOT)
+            validate_packet(_rehash(earlier), repository_root=self.root)
 
     def test_stale_import_graph_is_refused_at_the_review_boundary(self) -> None:
         relative = SOURCE_PATHS["import_graph"]
-        generated = build_packet(REPOSITORY_ROOT)
+        generated = build_packet(self.root)
         temporary, root = self._copy_sources()
         with temporary:
             path = root / relative
@@ -142,13 +160,13 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
                 build_packet(root)
             with self.assertRaisesRegex(ApprovalPacketError, "import_graph_stale"):
                 validate_packet(generated, repository_root=root)
-            shutil.copyfile(REPOSITORY_ROOT / relative, path)
+            shutil.copyfile(self.root / relative, path)
             self.assertEqual(build_packet(root), generated)
             validate_packet(generated, repository_root=root)
 
     def test_resolution_input_digest_consistency(self) -> None:
         relative = SOURCE_PATHS["resolution_inputs"]
-        generated = build_packet(REPOSITORY_ROOT)
+        generated = build_packet(self.root)
         self.assertEqual(
             generated["source_bindings"]["resolution_inputs"]["identity"],
             "SEMANTIC_DEPENDENCY",
@@ -168,7 +186,7 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
         raw = PACKET_PATH.read_bytes()
         self.assertEqual(raw, canonical_json_bytes(self.packet))
         self.assertEqual(self.packet["packet_sha256"], packet_identity(self.packet))
-        generated = build_packet(REPOSITORY_ROOT)
+        generated = build_packet(self.root)
         self.assertEqual(generated["packet_sha256"], packet_identity(generated))
         self.assertEqual(generated["schema_version"], 2)
         self.assertTrue(
@@ -179,7 +197,7 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
         )
 
     def test_generated_packet_does_not_bind_incidental_source_locations(self) -> None:
-        generated = build_packet(REPOSITORY_ROOT)
+        generated = build_packet(self.root)
         self.assertTrue(
             all(
                 "source_line" not in row
@@ -266,7 +284,7 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
             patch.object(subprocess, "check_call", side_effect=blocked),
             patch.object(os, "system", side_effect=blocked),
         ):
-            packet = build_packet(REPOSITORY_ROOT)
+            packet = build_packet(self.root)
         self.assertEqual(packet["packet_sha256"], packet_identity(packet))
 
 

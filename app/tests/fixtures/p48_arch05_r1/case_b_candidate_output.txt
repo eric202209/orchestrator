@@ -1,0 +1,57 @@
+........................................................................ [ 11%]
+...................................x.................................... [ 23%]
+............................................F........................... [ 35%]
+........................................................................ [ 46%]
+........................................................................ [ 58%]
+.........................................................sssssssssssssss [ 70%]
+ssssss.................................................................. [ 82%]
+........................................................................ [ 93%]
+.....................................                                    [100%]
+=================================== FAILURES ===================================
+______________________________ test_light_imports ______________________________
+
+    def test_light_imports():
+        c = subprocess.Popen(
+            [sys.executable, "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
+        rv = c.communicate(IMPORT_TEST)[0]
+        rv = rv.decode("utf-8")
+>       imported = json.loads(rv)
+                   ^^^^^^^^^^^^^^
+
+tests/test_imports.py:62: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.12/json/__init__.py:346: in loads
+    return _default_decoder.decode(s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.12/json/decoder.py:338: in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <json.decoder.JSONDecoder object at 0xee5f847c9e20>, s = '', idx = 0
+
+    def raw_decode(self, s, idx=0):
+        """Decode a JSON document from ``s`` (a ``str`` beginning with
+        a JSON document) and return a 2-tuple of the Python
+        representation and the index in ``s`` where the document ended.
+    
+        This can be used to decode a JSON document from a string that may
+        have extraneous data at the end.
+    
+        """
+        try:
+            obj, end = self.scan_once(s, idx)
+        except StopIteration as err:
+>           raise JSONDecodeError("Expecting value", s, err.value) from None
+E           json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+
+/usr/local/lib/python3.12/json/decoder.py:356: JSONDecodeError
+----------------------------- Captured stderr call -----------------------------
+Traceback (most recent call last):
+  File "<stdin>", line 15, in <module>
+  File "<stdin>", line 9, in tracking_import
+ModuleNotFoundError: No module named 'click'
+=========================== short test summary info ============================
+FAILED tests/test_imports.py::test_light_imports - json.decoder.JSONDecodeErr...
+1 failed, 590 passed, 21 skipped, 1 xfailed in 0.50s

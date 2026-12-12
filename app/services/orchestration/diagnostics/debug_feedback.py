@@ -111,6 +111,7 @@ class DebugFeedbackEnvelope:
     workspace_path: str = ""
     failure_class: str = "unknown"
     schema_version: int = 1
+    baseline_comparison: Optional[dict[str, Any]] = None
 
     @property
     def eligible_for_debug_repair(self) -> bool:
@@ -134,6 +135,11 @@ class DebugFeedbackEnvelope:
             "workspace_path": self.workspace_path,
             "failure_class": self.failure_class,
             "eligible_for_debug_repair": self.eligible_for_debug_repair,
+            **(
+                {"baseline_comparison": dict(self.baseline_comparison)}
+                if self.baseline_comparison is not None
+                else {}
+            ),
         }
 
 
@@ -403,6 +409,169 @@ def classify_debug_failure(
     return "unknown"
 
 
+_OBSERVED_FAILURE_LIMIT = 20
+
+
+def observed_pytest_failures(output: str) -> dict[str, Any]:
+    """P48-ARCH-05-R1: the failures one pytest run reported, as observed.
+
+    ``failures`` lists each failure block's test name and exception type (its
+    first ``E`` line), at most 20; ``failure_count`` is the failed + error
+    total of pytest's own totals line, or None when the output has none (cut,
+    or not pytest). Nothing is inferred from the exit code.
+    """
+
+    failures: list[dict[str, str]] = []
+    for failure in _pytest_failures(output):
+        first_error = next(
+            (text[1:].strip() for _p, text in failure.lines if text[:1] == "E"), ""
+        )
+        error = re.match(r"[A-Za-z_][\w.]*", first_error)
+        item = {"test": failure.name, "error": error.group(0) if error else ""}
+        if item not in failures:
+            failures.append(item)
+    count: Optional[int] = None
+    for line in str(output or "").splitlines():
+        totals = _PYTEST_TOTALS_RE.match(line)
+        if totals:
+            found = re.findall(r"(\d+) (?:failed|errors?)\b", totals.group(1))
+            count = sum(map(int, found))
+    return {"failures": failures[:_OBSERVED_FAILURE_LIMIT], "failure_count": count}
+
+
+def _complete_failures(observed: Mapping[str, Any]) -> Optional[set[tuple]]:
+    failures = observed.get("failures")
+    count = observed.get("failure_count")
+    if not isinstance(failures, list) or not isinstance(count, int):
+        return None
+    if len(failures) != count:
+        return None
+    return {(str(item.get("test")), str(item.get("error"))) for item in failures}
+
+
+def accepted_baseline_admission(
+    orchestration_state: Any,
+    *,
+    task_execution_id: Optional[int],
+    accepted_plan_identity: Optional[str],
+) -> Optional[Mapping[str, Any]]:
+    """The baseline admission record of the Plan this execution runs, or None.
+
+    Only the accepted Plan verdict's own record, produced for this
+    TaskExecution and this accepted Plan identity, is returned; anything from
+    another attempt, Plan or an unchecked admission is not evidence here.
+    """
+
+    verdict = getattr(orchestration_state, "last_plan_validation", None)
+    if not isinstance(verdict, Mapping) or verdict.get("status") not in {
+        "accepted",
+        "warning",
+    }:
+        return None
+    record = (verdict.get("details") or {}).get("baseline_verification_admission")
+    if (
+        not isinstance(record, Mapping)
+        or record.get("status") != "checked"
+        or task_execution_id is None
+        or record.get("task_execution_id") != task_execution_id
+        or not accepted_plan_identity
+        or record.get("accepted_plan_identity") != accepted_plan_identity
+    ):
+        return None
+    return record
+
+
+def compare_with_baseline(
+    admission: Optional[Mapping[str, Any]],
+    *,
+    failed_command: str,
+    output: str,
+    return_code: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    """What the baseline run of the same command supports about this result.
+
+    ``relation`` is one of: ``no_comparable_baseline`` (the baseline did not
+    run this command to a pass/fail result), ``candidate_passed``,
+    ``baseline_passed`` (the failure was not there before mutation),
+    ``same_failures`` (the same failing tests with the same exception types,
+    both reports complete), ``changed_failures`` (``new``/``resolved`` tests),
+    or ``indeterminate`` (a report is cut or unparsable). A same failure says
+    nothing about whether the candidate is correct or the cause environmental.
+    """
+
+    if not admission:
+        return None
+    command = " ".join(str(failed_command or "").split())
+    entry = next(
+        (
+            item
+            for item in admission.get("commands") or []
+            if isinstance(item, Mapping)
+            and " ".join(str(item.get("command") or "").split()) == command
+        ),
+        None,
+    )
+    if not command or entry is None:
+        return None
+    result: dict[str, Any] = {
+        "command": entry.get("command"),
+        "baseline_snapshot_sha256": admission.get("snapshot_sha256"),
+        "baseline_outcome": entry.get("outcome"),
+        "baseline_exit_code": entry.get("exit_code"),
+    }
+    candidate = observed_pytest_failures(output)
+    if entry.get("outcome") not in {"passed", "tests_failed"}:
+        return {**result, "relation": "no_comparable_baseline"}
+    if candidate["failure_count"] == 0 and return_code in (None, 0):
+        return {**result, "relation": "candidate_passed"}
+    if entry.get("outcome") == "passed":
+        relation = "baseline_passed" if candidate["failures"] else "indeterminate"
+        return {**result, "relation": relation}
+    before, after = _complete_failures(entry), _complete_failures(candidate)
+    if before is None or after is None:
+        return {**result, "relation": "indeterminate"}
+    if before == after and return_code in (None, entry.get("exit_code")):
+        return {**result, "relation": "same_failures", "failures": _rows(after)}
+    return {
+        **result,
+        "relation": "changed_failures",
+        "new": _rows(after - before),
+        "resolved": _rows(before - after),
+    }
+
+
+def _rows(failures: set[tuple]) -> list[list[str]]:
+    return [list(item) for item in sorted(failures)]
+
+
+def render_baseline_comparison(envelope: "DebugFeedbackEnvelope") -> str:
+    comparison = envelope.baseline_comparison or {}
+    relation = comparison.get("relation")
+
+    def tests(rows: Iterable[Any]) -> str:
+        shown = [f"{test} ({error or 'no exception line'})" for test, error in rows]
+        return ", ".join(shown[:5]) + (" ..." if len(shown) > 5 else "") or "none"
+
+    text = {
+        "baseline_passed": "it passed then, so this failure appeared after the "
+        "Task's changes.",
+        "same_failures": "it failed then with the same failing tests and "
+        f"exception types: {tests(comparison.get('failures') or [])}.",
+        "changed_failures": "it failed then too, but differently. New: "
+        f"{tests(comparison.get('new') or [])}. No longer failing: "
+        f"{tests(comparison.get('resolved') or [])}.",
+        "indeterminate": f"it exited {comparison.get('baseline_exit_code')} "
+        "then; whether this is the same failure could not be established.",
+    }.get(str(relation))
+    if text is None:
+        return ""
+    return (
+        "Baseline comparison (this command on the unchanged repository before "
+        f"the Task's changes): {text} A failure that already existed may be the "
+        "one the Task must fix; it does not make the check optional.\n"
+    )
+
+
 _PYTEST_FRAME_RE = re.compile(r"^([^\s:][^:]*\.py):\d+: in ")
 _PYTEST_EXCEPTION_RE = re.compile(r"^E\s+[A-Za-z_][\w.]*(?::|$)")
 _MISSING_MODULE_RE = re.compile(
@@ -479,12 +648,15 @@ def build_debug_feedback_envelope(
     expected_files: Optional[Iterable[str]] = None,
     workspace_path: Any = "",
     verification_refusal: Optional[Mapping[str, Any]] = None,
+    baseline_admission: Optional[Mapping[str, Any]] = None,
 ) -> DebugFeedbackEnvelope:
     """Build the envelope; a typed verification refusal decides the class.
 
     P44-CORE-01: a verification that never started is not a source defect,
     whatever its message says, so its class is never one of
-    ``ELIGIBLE_DEBUG_FAILURE_CLASSES``.
+    ``ELIGIBLE_DEBUG_FAILURE_CLASSES``. ``baseline_admission`` (from
+    :func:`accepted_baseline_admission`) adds a baseline comparison for the
+    same command; it never changes the class or eligibility.
     """
 
     reasons = [str(reason) for reason in (validator_reasons or []) if str(reason)]
@@ -516,6 +688,16 @@ def build_debug_feedback_envelope(
                 stdout=stdout_excerpt,
                 stderr=stderr_excerpt,
                 validator_reasons=reasons,
+                return_code=return_code,
+            )
+        ),
+        baseline_comparison=(
+            None
+            if verification_refusal
+            else compare_with_baseline(
+                baseline_admission,
+                failed_command=str(failed_command or ""),
+                output="\n".join(part for part in [stdout, stderr] if part),
                 return_code=return_code,
             )
         ),
@@ -846,6 +1028,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
         "Failure excerpts:\n"
         f"{_render_bounded_failure_excerpts(excerpts)}\n"
         f"{failure_ownership_section}"
+        f"{render_baseline_comparison(envelope)}"
         f"{source_excerpt_section}\n"
         f"{evidence_section}\n"
         f"{source_contract_section}"

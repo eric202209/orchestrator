@@ -641,6 +641,55 @@ def test_i_duplicate_commands_run_once_and_reuse_never_crosses_a_change(
     assert len(gateway.calls) == 2
 
 
+def test_i_reuse_reclassifies_the_observed_result_for_the_current_plan(
+    tmp_path, monkeypatch, c2_route
+):
+    """P48-ARCH-05-R1: the cache holds the observed run, not a verdict.
+
+    The classification depends on the Plan's planned paths, which are not in
+    the cache key; a repaired Plan that adds the missing tests must not be
+    refused again with the previous Plan's verdict.
+    """
+
+    command = "python -m pytest -q"
+    gateway = _install_gateway(monkeypatch, {command: (5, "no tests ran in 0.01s")})
+    root = _workspace(tmp_path / "six")
+    cache: dict = {}
+    source_only = _plan_with(
+        command, [{"op": "append_file", "path": "six.py", "content": "x"}]
+    )
+    first = pv.admit_baseline_verification(
+        _admission_ctx(root), source_only, results_cache=cache
+    )
+    assert first["commands"][0]["cause"] == "no_tests_collected"
+    assert first["unusable"]
+
+    with_tests = _plan_with(
+        command,
+        [
+            {"op": "append_file", "path": "six.py", "content": "x"},
+            {"op": "write_file", "path": "tests/test_feature.py", "content": "x"},
+        ],
+    )
+    repaired = pv.admit_baseline_verification(
+        _admission_ctx(root), with_tests, results_cache=cache
+    )
+    entry = repaired["commands"][0]
+    assert entry["reused"] is True and len(gateway.calls) == 1
+    assert (entry["outcome"], entry["cause"]) == (
+        "deferred_until_mutation",
+        "tests_planned",
+    )
+    assert repaired["unusable"] == []
+
+    # And back: the same observation still refuses a Plan without tests.
+    again = pv.admit_baseline_verification(
+        _admission_ctx(root), source_only, results_cache=cache
+    )
+    assert again["commands"][0]["cause"] == "no_tests_collected"
+    assert len(gateway.calls) == 1
+
+
 def test_i_baseline_command_bound(tmp_path, monkeypatch, c2_route):
     commands = [f"python -m pytest -q test_{i}.py" for i in range(5)]
     gateway = _install_gateway(monkeypatch, {c: (0, "1 passed") for c in commands})

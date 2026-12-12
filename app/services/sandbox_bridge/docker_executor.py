@@ -32,10 +32,16 @@ _PINNED_IMAGE = re.compile(r"^sha256:[0-9a-f]{64}$")
 # Fixed in-container bootstrap, run with cwd /ws/src. The request supplies only
 # /ws/args.json, read before any workspace code runs. ``compileall`` mirrors
 # ``python -m compileall -q`` (exit 1 on any syntax error) without writing
-# bytecode, since the snapshot is read-only.
+# bytecode, since the snapshot is read-only. P48-ARCH-05-R1: when the Gateway
+# sends its constant src-layout option first, child interpreters get the same
+# workspace ``src`` as pytest (``PYTHONPATH`` = that one absolute path; the
+# outer ``env -i`` sets nothing else, and this process itself runs with -E).
 PYTEST_BOOTSTRAP = (
-    "import json,sys\n"
+    "import json,os,sys\n"
     "spec=json.load(open('../args.json',encoding='utf-8'))\n"
+    "if spec['args'][:1]==['--override-ini=pythonpath=src']"
+    " and os.path.isdir('src') and not os.path.islink('src'):\n"
+    "    os.environ['PYTHONPATH']=os.path.abspath('src')\n"
     "if spec['tool']=='compileall':\n"
     "    import traceback\n"
     "    failed=0\n"
