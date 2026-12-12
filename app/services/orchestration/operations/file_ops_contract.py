@@ -303,6 +303,21 @@ def _same_declared_path(canonical_path: str, candidate_operation: Any) -> bool:
         return False
 
 
+def strip_current_directory_prefix(text: Any) -> str:
+    """Remove only literal leading ``./`` prefixes from a path text.
+
+    P48-ARCH-03: this replaces ``lstrip("./")``, which removes characters and
+    so turned ``../x`` and ``/x`` into ``x`` and ``.env`` into ``env``. Parent
+    segments, absolute roots and dotfile names are kept, so an invalid path
+    stays invalid. The result is not a declaration; ``path_authority.declare`` decides.
+    """
+
+    value = str(text or "").strip()
+    while value.startswith("./"):
+        value = value[2:]
+    return value
+
+
 def is_supported_file_op_name(op_name: Any) -> bool:
     return str(op_name or "") in SUPPORTED_FILE_OPS
 

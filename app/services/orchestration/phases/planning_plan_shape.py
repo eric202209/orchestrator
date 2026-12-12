@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
 from app.services.orchestration.phases.planning_verification import (
     _contained_verification_route,
     _python_exists_verification_command,
@@ -20,7 +23,7 @@ def prune_unmaterialized_expected_files(
         return plan, {"changed": False, "reason": "no_unmaterialized_expected_files"}
 
     stale_paths = {
-        str(path or "").strip().rstrip("/").lstrip("./")
+        strip_current_directory_prefix(str(path or "").strip().rstrip("/"))
         for path in unmaterialized_paths
         if str(path or "").strip()
     }
@@ -28,7 +31,7 @@ def prune_unmaterialized_expected_files(
         return plan, {"changed": False, "reason": "empty_unmaterialized_expected_files"}
 
     concrete_op_paths = {
-        str(op.get("path") or "").strip().rstrip("/").lstrip("./")
+        strip_current_directory_prefix(str(op.get("path") or "").strip().rstrip("/"))
         for step in plan
         if isinstance(step, dict)
         for op in (step.get("ops") or [])
@@ -70,7 +73,9 @@ def prune_unmaterialized_expected_files(
         updated = dict(step)
         expected_files = []
         for raw_path in updated.get("expected_files") or []:
-            path = str(raw_path or "").strip().rstrip("/").lstrip("./")
+            path = strip_current_directory_prefix(
+                str(raw_path or "").strip().rstrip("/")
+            )
             if not path:
                 continue
             if (
@@ -141,12 +146,12 @@ def split_repaired_single_step_full_lifecycle_plan(
         else []
     )
     expected_files = [
-        str(path or "").strip().lstrip("./")
+        strip_current_directory_prefix(path)
         for path in expected_files
         if str(path or "").strip()
     ]
     op_paths = [
-        str(operation.get("path") or "").strip().lstrip("./")
+        strip_current_directory_prefix(operation.get("path"))
         for operation in ops
         if isinstance(operation, dict)
         and str(operation.get("op") or "")

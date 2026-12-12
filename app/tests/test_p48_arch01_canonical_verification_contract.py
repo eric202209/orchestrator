@@ -141,12 +141,7 @@ def test_model_verification_and_content_are_not_rewritten_from_task_wording():
             ],
         }
     ]
-    sanitized = sanitize_common_plan_issues(
-        plan,
-        task_prompt=(
-            "Create scripts/smoke_status.py that prints exactly this line: Ready."
-        ),
-    )
+    sanitized = sanitize_common_plan_issues(plan)
     assert sanitized[0]["verification"] == verification
     assert sanitized[0]["ops"][0]["content"] == "print('Ready.')\n"
 
@@ -163,13 +158,7 @@ def test_sanitizer_does_not_author_test_files_from_task_wording(monkeypatch):
             "expected_files": ["tests/test_report.py"],
         }
     ]
-    sanitized = sanitize_common_plan_issues(
-        plan,
-        task_prompt=(
-            "Add unittest coverage in tests/test_report.py. "
-            "Run tools/report.py and stdout equals 'done'."
-        ),
-    )
+    sanitized = sanitize_common_plan_issues(plan)
     assert "ops" not in sanitized[0]
     assert sanitized[0][
         "verification"

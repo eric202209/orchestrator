@@ -100,7 +100,7 @@ def _workspace(root: Path) -> Path:
 
 def _normalized_plan() -> list[dict]:
     return PlannerService.sanitize_common_plan_issues(
-        json.loads(json.dumps(RETAINED_PLAN_SHAPE)), TASK
+        json.loads(json.dumps(RETAINED_PLAN_SHAPE))
     )
 
 

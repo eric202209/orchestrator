@@ -15,6 +15,9 @@ from app.services.orchestration.planning.plan_sanitizer import (
     _python_file_contains_verification_command,
 )
 from app.services.orchestration.validation.validator import ValidatorService
+from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
 
 
 def _grep_quiet_verification_target(command: str) -> tuple[str, str] | None:
@@ -31,7 +34,7 @@ def _grep_quiet_verification_target(command: str) -> tuple[str, str] | None:
     path = tokens[quiet_index + 2]
     if not needle or not path or path.startswith("-"):
         return None
-    return path.lstrip("./"), needle
+    return strip_current_directory_prefix(path), needle
 
 
 def _test_exists_verification_targets(command: str) -> list[str] | None:
@@ -52,7 +55,7 @@ def _test_exists_verification_targets(command: str) -> list[str] | None:
         target = str(tokens[2] or "").strip()
         if not target or target.startswith("-"):
             return None
-        targets.append(target.lstrip("./"))
+        targets.append(strip_current_directory_prefix(target))
     return targets or None
 
 
@@ -78,7 +81,7 @@ def _strengthen_weak_expected_file_verifications(
     for step in plan:
         updated = dict(step)
         expected_files = [
-            str(path or "").strip().lstrip("./")
+            strip_current_directory_prefix(path)
             for path in (updated.get("expected_files") or [])
             if str(path or "").strip()
         ]
@@ -174,7 +177,9 @@ _TARGET_NOT_FOUND = re.compile(
 
 
 def _plan_path(value: Any) -> str:
-    return str(value or "").strip().replace("\\", "/").lstrip("./").rstrip("/")
+    return strip_current_directory_prefix(
+        str(value or "").strip().replace("\\", "/")
+    ).rstrip("/")
 
 
 def _planned_change_paths(plan: list[dict[str, Any]]) -> set[str]:

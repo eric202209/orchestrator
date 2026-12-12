@@ -18,6 +18,7 @@ from app.services.orchestration.operations.file_ops_contract import (
     REPLACE_IN_FILE_NEW_ALIASES,
     REPLACE_IN_FILE_OLD_ALIASES,
     normalize_file_op_shape,
+    strip_current_directory_prefix,
     validate_file_op_shape,
 )
 
@@ -352,36 +353,6 @@ def _extract_top_level_file_verification(step: Dict[str, Any]) -> Optional[str]:
     return _python_file_contains_verification_command(path, expected_text)
 
 
-def _normalize_python_subprocess_verification(
-    command: Optional[str],
-) -> Optional[str]:
-    text = str(command or "").strip()
-    if not text:
-        return command
-    match = re.search(
-        r"subprocess\.run\(\s*\[\s*['\"]python['\"]\s*,\s*['\"]([^'\"]+\.py)['\"]\s*\]\s*,\s*capture_output=True\s*\)\.stdout\.strip\(\)\s*==\s*b['\"]([^'\"]+)['\"]",
-        text,
-    )
-    if not match:
-        return command
-    script_path = match.group(1).strip().lstrip("./")
-    expected = match.group(2)
-    if (
-        not script_path
-        or Path(script_path).is_absolute()
-        or ".." in Path(script_path).parts
-    ):
-        return command
-    script = (
-        "import subprocess,sys; "
-        "result=subprocess.run("
-        f"[sys.executable, {json.dumps(script_path)}], "
-        "capture_output=True, text=True); "
-        f"sys.exit(0 if result.stdout.strip() == {json.dumps(expected)} else 1)"
-    )
-    return "python -c " + json.dumps(script)
-
-
 def _directory_creation_preconditions(
     plan: Optional[List[Dict[str, Any]]],
 ) -> set[str]:
@@ -391,14 +362,19 @@ def _directory_creation_preconditions(
             continue
         materialized_files.update(_file_write_paths_from_step(step))
         for raw_path in step.get("expected_files", []) or []:
-            path = str(raw_path or "").strip().lstrip("./")
+            path = strip_current_directory_prefix(raw_path)
             if Path(path).suffix and "/" in path:
                 materialized_files.add(path)
 
     dirs: set[str] = set()
     for path in materialized_files:
         parent = str(Path(path).parent).replace("\\", "/")
-        if parent and parent != "." and ".." not in Path(parent).parts:
+        if (
+            parent
+            and parent != "."
+            and not Path(parent).is_absolute()
+            and ".." not in Path(parent).parts
+        ):
             dirs.add(parent)
     return dirs
 
@@ -409,14 +385,14 @@ def _file_write_paths_from_step(step: Dict[str, Any]) -> set[str]:
         if not isinstance(operation, dict):
             continue
         if str(operation.get("op") or "") in {"write_file", "append_file"}:
-            path = str(operation.get("path") or "").strip().lstrip("./")
+            path = strip_current_directory_prefix(operation.get("path"))
             if path:
                 paths.add(path)
     top_level_op = str(
         step.get("op") or step.get("step") or step.get("type") or ""
     ).strip()
     if top_level_op in {"create_file", "write_file", "write", "append_file"}:
-        path = str(step.get("path") or step.get("file") or "").strip().lstrip("./")
+        path = strip_current_directory_prefix(step.get("path") or step.get("file"))
         if path:
             paths.add(path)
     return paths
@@ -451,7 +427,7 @@ def _looks_like_read_only_inspection(description: str, commands: List[str]) -> b
 
 
 def sanitize_common_plan_issues(
-    plan: Optional[List[Dict[str, Any]]], task_prompt: str = ""
+    plan: Optional[List[Dict[str, Any]]],
 ) -> List[Dict[str, Any]]:
     sanitized_plan: List[Dict[str, Any]] = []
     total_steps = len(plan or [])
@@ -490,9 +466,13 @@ def sanitize_common_plan_issues(
         for cmd in commands:
             m = _SAFE_PYTHON_C_WRITE_TEXT_RE.match(cmd.strip())
             if m:
-                rel_path = m.group("path").lstrip("./")
+                rel_path = strip_current_directory_prefix(m.group("path"))
                 content = m.group("content")
-                if rel_path and not Path(rel_path).is_absolute():
+                if (
+                    rel_path
+                    and not Path(rel_path).is_absolute()
+                    and ".." not in Path(rel_path).parts
+                ):
                     extra_ops_from_rewrite.append(
                         {"op": "write_file", "path": rel_path, "content": content}
                     )
@@ -580,7 +560,6 @@ def sanitize_common_plan_issues(
             verification = None
         if verification is not None:
             verification = str(verification).strip() or None
-        verification = _normalize_python_subprocess_verification(verification)
         description_for_intent = str(step.get("description") or "").strip()
         if (
             not raw_ops
@@ -625,7 +604,7 @@ def sanitize_common_plan_issues(
             expected_files = []
 
         mkdir_paths = [
-            str(operation.get("path") or "").strip().lstrip("./")
+            strip_current_directory_prefix(operation.get("path"))
             for operation in raw_ops
             if str(operation.get("op") or "") == "mkdir"
             and str(operation.get("path") or "").strip()

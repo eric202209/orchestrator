@@ -1243,9 +1243,7 @@ def execute_planning_phase(
                 and isinstance(ctx.orchestration_state.plan, list)
                 else []
             )
-            sanitized_plan = PlannerService.sanitize_common_plan_issues(
-                extracted_plan, task_prompt=ctx.prompt
-            )
+            sanitized_plan = PlannerService.sanitize_common_plan_issues(extracted_plan)
             sanitized_plan = _strengthen_weak_expected_file_verifications(
                 sanitized_plan
             )

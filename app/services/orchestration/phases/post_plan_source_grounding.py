@@ -51,6 +51,11 @@ POST_PLAN_GROUNDING_VERSION_STALE = "POST_PLAN_GROUNDING_VERSION_STALE"
 # authoritative source can be built.  Only this class may be handed to the
 # bounded Plan-repair funnel; every other code keeps its existing routing.
 FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE = "plan_target_ungroundable"
+# P48-ARCH-03: named so the repair feedback states this fact, not "no source".
+DETAIL_REPLACE_OLD_TEXT_ABSENT = (
+    "replace_in_file old text is absent from the current source "
+    "of a target whose complete source was not shown"
+)
 
 EXISTING_MUTATION_OPS = frozenset(
     {"write_file", "append_file", "replace_in_file", "delete_file"}
@@ -486,10 +491,7 @@ def _preflight_existing_mutations(
                 materialization,
                 POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
                 path=target.path.value,
-                detail=(
-                    "replace_in_file old text is absent from the current source "
-                    "of a target whose complete source was not shown"
-                ),
+                detail=DETAIL_REPLACE_OLD_TEXT_ABSENT,
                 grounded_paths=grounded_paths,
                 preflighted_paths=preflighted,
                 failure_class=FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE,
@@ -697,6 +699,7 @@ def ground_post_plan_source_materialization(
 
 
 __all__ = [
+    "DETAIL_REPLACE_OLD_TEXT_ABSENT",
     "EXISTING_MUTATION_OPS",
     "FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE",
     "POST_PLAN_GROUNDING_CAPACITY_EXCEEDED",

@@ -538,33 +538,6 @@ class TestReadOnlyInspectionVerification:
 
 
 class TestSanitizerVerificationShapes:
-    def test_sanitizer_rewrites_boolean_subprocess_sys_exit_verification(self):
-        from app.services.orchestration.planning.planner import PlannerService
-
-        plan = [
-            {
-                "step_number": 1,
-                "description": "Run the smoke_status.py file",
-                "commands": ["python scripts/smoke_status.py"],
-                "verification": (
-                    'python -c "import subprocess,sys; '
-                    "sys.exit(subprocess.run(['python', 'scripts/smoke_status.py'], "
-                    "capture_output=True).stdout.strip() == "
-                    "b'Phase 10G Third Machine: Ready')\""
-                ),
-                "rollback": None,
-                "expected_files": [],
-            }
-        ]
-
-        sanitized = PlannerService.sanitize_common_plan_issues(plan)
-        verification = sanitized[0]["verification"]
-
-        assert "sys.executable" in verification
-        assert "sys.exit(0 if" in verification
-        assert "else 1" in verification
-        assert "['python'," not in verification
-
     def test_sanitizer_turns_directory_existence_precondition_into_mkdir(self):
         from app.services.orchestration.planning.planner import PlannerService
 

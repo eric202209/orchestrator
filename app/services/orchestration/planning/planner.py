@@ -1274,9 +1274,9 @@ class PlannerService:
 
     @classmethod
     def sanitize_common_plan_issues(
-        cls, plan: Optional[List[Dict[str, Any]]], task_prompt: str = ""
+        cls, plan: Optional[List[Dict[str, Any]]]
     ) -> List[Dict[str, Any]]:
-        return _sanitize_common_plan_issues(plan, task_prompt)
+        return _sanitize_common_plan_issues(plan)
 
     @staticmethod
     def find_immediate_repair_step_issues(

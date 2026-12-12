@@ -461,7 +461,7 @@ def test_t10_target_id_from_another_generation_is_rejected(tmp_path):
 
 def test_reentry10_reconstruction_moves_boundary_past_bootstrap(tmp_path):
     _seed_product(tmp_path)
-    plan = PlannerService.sanitize_common_plan_issues(_plan(ALT_B), task_prompt=TASK)
+    plan = PlannerService.sanitize_common_plan_issues(_plan(ALT_B))
 
     outcome = ValidatorService.validate_plan(
         plan,

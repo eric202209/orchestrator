@@ -28,6 +28,9 @@ import hashlib
 import json
 from typing import Any, Iterable, Mapping
 
+from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
 from app.services.orchestration.planning.source_materialization import (
     SOURCE_STATUS_EXISTING,
     SOURCE_STATUS_NEW,
@@ -102,7 +105,7 @@ def accepted_plan_identity(plan: Any) -> str:
 def _normalized_plan_path(value: Any) -> str:
     """Normalize a plan-declared path exactly as existing plan validation does."""
 
-    return str(value or "").strip().replace("\\", "/").lstrip("./")
+    return strip_current_directory_prefix(str(value or "").strip().replace("\\", "/"))
 
 
 def plan_mutation_paths(plan: Any) -> set[str]:
@@ -313,6 +316,13 @@ def build_accepted_path_authority(
         if status == SOURCE_STATUS_EXISTING:
             baseline_content_hash = getattr(item, "content_hash", None) or None
             if relative_path in mutation_paths:
+                # An undeclarable target is denied by absence below; its
+                # refusal is the declaration code, not missing evidence.
+                try:
+                    declare(relative_path)
+                except PathDeclarationError as exc:
+                    undeclarable.append(f"{relative_path}:{exc.code}")
+                    continue
                 baseline_content_hash = (existing_source_hashes or {}).get(
                     relative_path
                 ) or (baseline_content_hash if _complete_record(item) else None)
@@ -359,10 +369,10 @@ def build_accepted_path_authority(
         if grant.grant_class is GrantClass.EXISTING_MUTABLE
     }
     missing_existing_evidence = {
-        str(path).strip().replace("\\", "/").lstrip("./")
+        strip_current_directory_prefix(str(path).strip().replace("\\", "/"))
         for path in (accepted_existing_mutation_paths or ())
         if str(path).strip()
-        and str(path).strip().replace("\\", "/").lstrip("./")
+        and strip_current_directory_prefix(str(path).strip().replace("\\", "/"))
         not in existing_mutable_paths
     }
     missing_existing_evidence.update(
@@ -384,7 +394,7 @@ def build_accepted_path_authority(
     granted_paths = {grant.path.value for grant in grants}
     for raw_path in sorted(
         {
-            str(path).strip().replace("\\", "/").lstrip("./")
+            strip_current_directory_prefix(str(path).strip().replace("\\", "/"))
             for path in (accepted_creation_paths or ())
             if str(path).strip()
         }

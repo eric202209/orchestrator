@@ -134,7 +134,7 @@ def _production_normalization(plan, root: Path, materialization, *, convert=True
             project_dir=root,
             source_materialization=materialization,
         )
-    plan = PlannerService.sanitize_common_plan_issues(plan, task_prompt=TASK)
+    plan = PlannerService.sanitize_common_plan_issues(plan)
     plan = _strengthen_weak_expected_file_verifications(plan)
     plan, _ = normalize_existing_file_target_plan(plan, project_dir=str(root))
     plan, _ = normalize_blank_line_divergent_replace_anchors(

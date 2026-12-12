@@ -82,7 +82,7 @@ def _semantic_plan(target_id: str, *, compact: bool) -> list[dict]:
 
 
 def _canonicalize(plan: list[dict], task: str = "") -> list[dict]:
-    return sanitize_common_plan_issues(plan, task_prompt=task)
+    return sanitize_common_plan_issues(plan)
 
 
 def test_compact_provider_step_normalizes_to_existing_canonical_shape(tmp_path):

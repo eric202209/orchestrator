@@ -12,6 +12,9 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Collection, Iterable, Mapping
 
+from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
 from app.services.orchestration.planning.planner_contract_registry import (
     planner_contract_source_paths,
     planner_contract_test_paths,
@@ -326,7 +329,7 @@ def _safe_relative_path(value: Any) -> str:
     path = Path(raw)
     if path.is_absolute() or ".." in path.parts:
         return ""
-    normalized = path.as_posix().lstrip("./")
+    normalized = path.as_posix()
     return normalized if normalized and normalized != "." else ""
 
 
@@ -3442,8 +3445,8 @@ def plan_source_materialization_paths(plan: Any) -> set[str]:
                 "replace_in_file",
             }:
                 continue
-            path_text = (
-                str(operation.get("path") or "").strip().rstrip("/").lstrip("./")
+            path_text = strip_current_directory_prefix(
+                str(operation.get("path") or "").strip().rstrip("/")
             )
             if not path_text:
                 continue
@@ -3482,7 +3485,9 @@ def top_level_package_roots(project_dir: Path) -> set[str]:
 
 
 def is_concrete_source_materialization_path(path_text: str, project_dir: Path) -> bool:
-    normalized = str(path_text or "").strip().rstrip("/").lstrip("./")
+    normalized = strip_current_directory_prefix(
+        str(path_text or "").strip().rstrip("/")
+    )
     if not normalized:
         return False
     path = Path(normalized)
@@ -3518,7 +3523,7 @@ def plan_has_concrete_source_materialization(
         parsed_path = Path(raw_path)
         if not raw_path or parsed_path.is_absolute() or ".." in parsed_path.parts:
             return ""
-        return raw_path.rstrip("/").lstrip("./")
+        return strip_current_directory_prefix(raw_path.rstrip("/"))
 
     contract_paths = {
         normalized

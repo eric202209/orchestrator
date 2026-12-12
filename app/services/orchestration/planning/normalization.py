@@ -8,6 +8,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Tuple
 
 from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
+from app.services.orchestration.operations.file_ops_contract import (
     REPLACE_IN_FILE_OLD_ALIASES,
     ReplaceOperationMode,
     classify_replace_operation,
@@ -34,7 +37,7 @@ _WORKSPACE_TARGET_EXCLUDE_DIRS = {
 
 
 def _path_text(value: Any) -> str:
-    return str(value or "").strip().lstrip("./")
+    return strip_current_directory_prefix(value)
 
 
 def _safe_relative_file_path(path: str) -> bool:

@@ -129,8 +129,9 @@ def build_selection_prompt(task: str, outline: str) -> str:
     return "\n".join(
         [
             "## PLAN TARGET SELECTION",
-            "Your Plan's replace_in_file old text does not occur in the "
-            "current source of the files below, and you have not seen them.",
+            "Your Plan's replace_in_file old text does not match exactly one "
+            "place in the current source of the files below, which you have "
+            "not seen.",
             "Choose the functions or classes whose current source you need "
             "to write a correct change. This turn is read-only.",
             "## TASK",

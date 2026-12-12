@@ -45,12 +45,17 @@ from app.services.orchestration.phases.planning_guidance_enforcement import (
     collect_repair_guidance_block as _collect_repair_guidance,
 )
 from app.services.orchestration.phases.post_plan_source_grounding import (
+    DETAIL_REPLACE_OLD_TEXT_ABSENT,
     FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE,
+    POST_PLAN_GROUNDING_CAPACITY_EXCEEDED,
     ground_post_plan_source_materialization,
 )
 from app.services.orchestration.run_state import mark_task_attempt_failed
 from app.services.orchestration.state.persistence import append_orchestration_event
 from app.services.orchestration.types import OrchestrationRunContext, ReasoningArtifact
+from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
 from app.services.orchestration.validation.validator import (
     MAX_PLANNING_COMMAND_CHARS,
     ValidatorService,
@@ -1380,10 +1385,24 @@ def _post_plan_grounding_repair_reasons(plan: Any, grounding: Any) -> list[str]:
         }
     )
     proposed = "/".join(operations) if operations else "mutation"
-    # Each line stays within the compact repair prompt's 100-char reason cut.
-    return [
-        f"{grounding.failure_code}: Plan mutates {path}",
-        f"That existing file has no complete authoritative source; {proposed} cannot be admitted",
+    # P48-ARCH-03: the second line states the producer's own failure fact.
+    # Each line stays within 100 chars (the compact prompt cuts at 180).
+    if grounding.failure_code == POST_PLAN_GROUNDING_CAPACITY_EXCEEDED:
+        facts = [
+            f"{grounding.failure_code}: Plan mutates existing files not yet shown",
+            grounding.failure_detail or "grounding exceeds a source bound",
+        ]
+    elif grounding.failure_detail == DETAIL_REPLACE_OLD_TEXT_ABSENT:
+        facts = [
+            f"{grounding.failure_code}: Plan mutates {path}",
+            "Its replace_in_file old text does not occur in that file's current source",
+        ]
+    else:
+        facts = [
+            f"{grounding.failure_code}: Plan mutates {path}",
+            f"That existing file has no complete authoritative source; {proposed} cannot be admitted",
+        ]
+    return facts + [
         "Use a Plan supported by the supplied source evidence, or meet existing grounding requirements",
     ]
 
@@ -2343,8 +2362,8 @@ def _extract_stale_replace_evidence_from_plan(
             new_text = operation.get("new")
             if new_text is None and "new_text" in operation:
                 new_text = operation.get("new_text")
-            path = (
-                str(operation.get("path") or "").strip().replace("\\", "/").lstrip("./")
+            path = strip_current_directory_prefix(
+                str(operation.get("path") or "").strip().replace("\\", "/")
             )
             record = materialized_source_file(source_materialization, path)
             old_fields = _bounded_stale_replace_text(old_text)
@@ -3023,7 +3042,7 @@ def _post_repair_argparse_framework_mismatch_reason(
         return None
     details = getattr(plan_verdict, "details", None) or {}
     paths = [
-        str(path or "").strip().lstrip("./")
+        strip_current_directory_prefix(path)
         for path in (details.get("undefined_python_decorator_materializations") or [])
         if str(path or "").strip()
     ]
