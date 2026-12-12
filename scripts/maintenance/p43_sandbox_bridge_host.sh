@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# P43-PRODUCT-22-C1 one-time Host Launcher bootstrap. Run on the GX10 Host as root.
+# P43-PRODUCT-22-C1 one-time Host Launcher bootstrap. Run on the Docker Host as root.
+# AI_AGENT names the container that runs the Orchestrator (default ai-agent).
 #   source-check                   read-only: this checkout must be a root-only copy ai-agent cannot write
 #   preflight                      read-only checks; changes nothing
 #   install --operator-approved    create service user, root-owned code copy, key (if absent),
@@ -23,7 +24,7 @@ KEY=$KEY_DIR/bridge.key
 STATE=/var/lib/p43-sandbox-bridge
 SOCK=$STATE/socket/launcher.sock
 UNIT_DST=/etc/systemd/system/$SERVICE
-AI_AGENT=ai-agent
+AI_AGENT=${AI_AGENT:-ai-agent}
 AI_AGENT_REPO=${AI_AGENT_REPO:-/root/.openclaw/workspace/vault/orchestrator}
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 SRC=$REPO/app/services/sandbox_bridge
@@ -338,9 +339,15 @@ rollback() {
 }
 
 # Image-build preparation stage (unpinned) is reported, not failed; a pinned image
-# must be the immutable, locally present linux/arm64 build FROM the pinned base.
+# must be the immutable, locally present build for this Host's Docker
+# architecture, FROM the pinned base.
 pytest_image_check() {
-  local identity base_layers layers
+  local identity base_layers layers arch
+  case "$(docker info --format '{{.Architecture}}' 2>/dev/null)" in
+    aarch64|arm64) arch=arm64 ;;
+    x86_64|amd64) arch=amd64 ;;
+    *) arch=unknown ;;
+  esac
   if [[ -z "$PYTEST_IMAGE" ]]; then
     info "pytest image unpinned: image-build preparation stage; the pytest profile fails closed"
     echo "C2_PYTEST_IMAGE=UNPINNED"
@@ -350,7 +357,7 @@ pytest_image_check() {
     bad "pytest image pin is not an immutable local image ID: $PYTEST_IMAGE"
   elif ! identity=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$PYTEST_IMAGE" 2>/dev/null); then
     bad "pinned pytest image absent locally (never pulled): $PYTEST_IMAGE"
-  elif [[ "$identity" != "$PYTEST_IMAGE linux/arm64" ]]; then
+  elif [[ "$identity" != "$PYTEST_IMAGE linux/$arch" ]]; then
     bad "pinned pytest image identity mismatch: $identity"
   elif ! base_layers=$(docker image inspect --format '{{range .RootFS.Layers}}{{.}} {{end}}' "$IMAGE" 2>/dev/null) ||
        ! layers=$(docker image inspect --format '{{range .RootFS.Layers}}{{.}} {{end}}' "$PYTEST_IMAGE" 2>/dev/null) ||

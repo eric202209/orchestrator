@@ -118,6 +118,7 @@ from app.services.orchestration.phases.planning_phase_persistence import (
     emit_planning_phase_finished as _emit_planning_phase_finished,
 )
 from app.services.orchestration.phases.planning_support import (
+    refuse_without_generated_code_execution,  # noqa: F401 - Worker entry point
     BLOCKING_IMMEDIATE_REPAIR_ISSUE_KEYS,
     MAX_PLANNING_RETRIES,
     PROVIDER_OUTPUT_LENGTH_LIMITED,

@@ -344,6 +344,7 @@ from app.services.orchestration.phases.execution_loop import (
 )
 from app.services.orchestration.phases.planning_flow import (
     execute_planning_phase as _execute_planning_phase,
+    refuse_without_generated_code_execution as _refuse_without_generated_code_execution,
 )
 from app.services.orchestration.error_handler import error_handler
 from app.services.workspace.checkpoint_service import CheckpointService
@@ -3430,6 +3431,11 @@ def execute_orchestration_task(
                 )
 
         if not resumed_from_checkpoint and not orchestration_state.plan:
+            # P48-ARCH-02: no Discovery or Planning request when the Task
+            # needs generated-code execution this deployment cannot provide.
+            _refuse_without_generated_code_execution(
+                execution_profile, emit_live=emit_live
+            )
             _inject_progress_notes_into_context(
                 orchestration_state=orchestration_state,
                 logger=logger,

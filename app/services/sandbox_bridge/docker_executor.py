@@ -22,7 +22,9 @@ from .staging import StagedWorkspace
 IMAGE = "python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b"
 # P43-PRODUCT-23A: local image ID (``sha256:<64 hex>``) of the image built from
 # scripts/sandbox/pytest-image/ on the Host. PRODUCT-23B Stage Y pins the GX10
-# build of Stage X (0d2d297); a missing or different local image fails closed.
+# (linux/arm64) build of Stage X (0d2d297); a missing or different local image
+# fails closed. P48-ARCH-02: no ``--platform`` is forced; the immutable image
+# identity fixes the architecture, so another Host pins its own build here.
 PYTEST_IMAGE: str | None = (
     "sha256:4fe5ac69330c35161326f6737210c24163ed525a230a24d894b1cb3b1b2fd42b"
 )
@@ -74,8 +76,6 @@ class DockerExecutor:
             self.docker,
             "run",
             "--pull=never",
-            "--platform",
-            "linux/arm64",
             "--rm",
             "--name",
             name,
@@ -120,8 +120,6 @@ class DockerExecutor:
             self.docker,
             "run",
             "--pull=never",
-            "--platform",
-            "linux/arm64",
             "--rm",
             "--name",
             name,

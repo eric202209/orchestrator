@@ -942,7 +942,27 @@ class SandboxExecutionGateway:
         return SandboxGatewayOutcome(True, None, result, authorization)
 
 
+def generated_code_execution_unavailable_reason() -> str | None:
+    """P48-ARCH-02: why generated code cannot run here, when already known.
+
+    Configuration only: no Launcher request is made. ``None`` means a route is
+    selected and configured, not that a later execution will succeed; the
+    execution route still enforces containment and types any later failure.
+    """
+
+    if local_workspace_execution_admitted():
+        return None
+    if not sandbox_c2_mode_enabled():
+        return LOCAL_EXECUTION_CONTAINMENT_UNAVAILABLE
+    try:
+        SandboxExecutionGateway.from_environment()
+    except SandboxAuthorityError as exc:
+        return exc.reason
+    return None
+
+
 __all__ = [
+    "generated_code_execution_unavailable_reason",
     "bound_sandbox_execution_context",
     "current_sandbox_execution_context",
     "execute_candidate_command_in_sandbox",

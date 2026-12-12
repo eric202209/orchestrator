@@ -362,10 +362,21 @@ def plan_steps_with_unsupported_verification(
 def local_executor_command_examples(project_dir: Path) -> tuple[list[str], list[str]]:
     """Return representative inspection and verification forms admitted locally."""
 
+    from app.services.orchestration.execution.sandbox_gateway import (
+        local_workspace_execution_admitted,
+        sandbox_c2_mode_enabled,
+    )
     from app.services.orchestration.phases.execution_local_steps import (
         _is_read_only_inspection_command,
         _is_simple_verification_command,
         local_step_commands_are_executable,
+    )
+
+    # P48-ARCH-02: every verification candidate runs workspace code. Without a
+    # contained route (or the trusted test grant) none can run, so none is
+    # advertised; only inspection-only Tasks reach Planning there.
+    executes_generated_code = (
+        sandbox_c2_mode_enabled() or local_workspace_execution_admitted()
     )
 
     inspection_candidates = (
@@ -397,7 +408,8 @@ def local_executor_command_examples(project_dir: Path) -> tuple[list[str], list[
     verifications = [
         command
         for command in verification_candidates
-        if _is_simple_verification_command(command, project_dir=Path(project_dir))
+        if executes_generated_code
+        and _is_simple_verification_command(command, project_dir=Path(project_dir))
         and c2_sandbox_route_admits_verification(command, Path(project_dir))
         and local_step_commands_are_executable(
             project_dir=Path(project_dir),

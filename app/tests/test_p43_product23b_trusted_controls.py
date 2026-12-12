@@ -524,9 +524,12 @@ PINNED = "sha256:" + "c" * 64
         (PINNED, "ok", [f"C2_PYTEST_IMAGE={PINNED}", "failures=0"]),
     ],
 )
-def test_pytest_image_preflight_distinguishes_stages(pin, inspect, expected):
+def test_pytest_image_preflight_distinguishes_stages(
+    pin, inspect, expected, host_arch="aarch64"
+):
     docker = (
         "docker() {\n"
+        f"  [[ $1 == info ]] && {{ echo {host_arch}; return; }}\n"
         '  local target="${@: -1}" fmt="$4"\n'
         f"  case {inspect or 'none'} in absent) [[ $target == $IMAGE ]] || return 1;; esac\n"
         "  if [[ $fmt == *RootFS* ]]; then\n"
@@ -548,6 +551,22 @@ def test_pytest_image_preflight_distinguishes_stages(pin, inspect, expected):
     out = _run_bash(body)
     for text in expected:
         assert text in out, out
+
+
+def test_pytest_image_preflight_follows_the_host_architecture():
+    # P48-ARCH-02: an x86_64 Host accepts its own amd64 pin, and refuses arm64.
+    test_pytest_image_preflight_distinguishes_stages(
+        PINNED,
+        "amd64",
+        [f"C2_PYTEST_IMAGE={PINNED}", "failures=0"],
+        host_arch="x86_64",
+    )
+    test_pytest_image_preflight_distinguishes_stages(
+        PINNED,
+        "ok",
+        ["FAIL pinned pytest image identity mismatch", "failures=1"],
+        host_arch="x86_64",
+    )
 
 
 def test_pytest_image_pin_is_read_from_black_wrapped_source(tmp_path):

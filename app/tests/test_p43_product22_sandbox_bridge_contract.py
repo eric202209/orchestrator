@@ -272,7 +272,6 @@ def test_fixed_docker_profile_has_no_request_controlled_arguments(tmp_path):
     joined = " ".join(argv)
     for required in (
         "--pull=never",
-        "linux/arm64",
         "--network=none",
         "--ipc=none",
         "--read-only",
@@ -290,6 +289,9 @@ def test_fixed_docker_profile_has_no_request_controlled_arguments(tmp_path):
         assert required in joined
     assert "--pid=private" not in joined and "--privileged" not in joined
     assert argv[-3:] == ["python3", "-I", "/ws/input.py"]
+    # P48-ARCH-02: the immutable image identity, not a forced platform,
+    # fixes the architecture.
+    assert "--platform" not in argv
 
 
 def test_host_paths_and_artifact_traversal_are_rejected():

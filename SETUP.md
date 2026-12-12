@@ -251,7 +251,8 @@ Limitations of both profiles:
 - **Planning first.** The settings below cover planning. Execution and repair need
   a model server with at least 16,000 tokens of context and the role settings from
   [Model Configuration](#model-configuration).
-- **No contained execution.** Steps that run generated code or tests fail.
+- **No contained execution.** Tasks that need generated code or tests are refused
+  before Planning, with no model request. Inspection-only (`review_only`) Tasks run.
 - **No Celery Beat.** [Periodic recovery and cleanup](OPERATIONS.md#wsl2-and-docker) do not run.
 
 ### 1. Prepare Windows and WSL2
@@ -415,7 +416,8 @@ docker compose -f docker-compose.windows.yml ps
 curl -fsS http://localhost:8080/health
 ```
 
-`generated_code_execution` is `unavailable` here, as expected.
+`generated_code_execution` is `unavailable` here, as expected, so coding Tasks are
+refused before Planning.
 
 ### 5. Open the dashboard and register
 
@@ -458,6 +460,12 @@ The container has no network, runs as a non-root user with a read-only
 filesystem, and receives only a copy of the Task workspace. If any part is
 missing or refuses a request, the step fails. Nothing runs locally instead.
 
+Without a configured route, the worker refuses every Task that needs generated
+code (any profile except `review_only`) before Discovery and Planning, so no
+model request is spent. A configured route is admitted without contacting the
+Launcher. If the Launcher is down, the first check fails as an infrastructure
+refusal, which is not retried or repaired.
+
 **What it protects.** The sandbox contains generated code only. The API, worker,
 database, Redis, model server and Host remain trusted. Anyone who controls the
 worker can use its key. The Launcher has Docker access, which is equivalent to
@@ -465,21 +473,31 @@ root on the Host.
 
 ### Host requirements
 
-**There is no portable installer.** The included script,
-`scripts/maintenance/p43_sandbox_bridge_host.sh`, was written for one deployment.
-It requires:
+The included script, `scripts/maintenance/p43_sandbox_bridge_host.sh`, installs
+the Launcher for the normal product with `preflight`, `install --operator-approved`
+and `verify`. It requires:
 
-- Linux arm64, systemd 250 or later, and Docker, with root access on the Host
-- the Orchestrator running as root in a container named `ai-agent`, without access
-  to the Docker socket
+- Linux with systemd 250 or later and Docker, with root access on the Host
+- the Orchestrator running as root in one container, without access to the
+  Docker socket. Set `AI_AGENT` to its name if it is not `ai-agent`
 - a root-owned copy of the source that this container cannot write
 - two sandbox images with the exact identities pinned in
-  `app/services/sandbox_bridge/docker_executor.py`; one is built locally, so a new
-  build has a different identity and is refused until the pin is reviewed and
-  changed
+  `app/services/sandbox_bridge/docker_executor.py`; the pytest image is built
+  locally from `scripts/sandbox/pytest-image/`, so a new build has a different
+  identity and is refused until the pin is reviewed and changed
 
-Read the script before you use it. Its `preflight` command only checks the Host
-and changes nothing.
+Platform support:
+
+| Platform | Status |
+|---|---|
+| Linux arm64 (one GX10 deployment) | Live-verified; the pinned pytest image is this build |
+| Linux x86_64 | Compatible in code (no architecture is forced), not verified. Needs its own reviewed pytest image pin |
+| WSL2 | Not supported for contained execution |
+
+The `c2-*` commands, the protected release and `WORKER_ISOLATION_MODE` belong to
+the separate protected and evaluation deployments. The normal product needs none
+of them. Read the script before you use it. Its `preflight` command only checks
+the Host and changes nothing.
 
 ### Settings
 

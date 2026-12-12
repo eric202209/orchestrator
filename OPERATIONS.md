@@ -107,7 +107,7 @@ In `/health`, read `details.capabilities.generated_code_execution.status`:
 | Status | Meaning |
 |---|---|
 | `disabled` | Execution is turned off |
-| `unavailable` | No sandbox route; steps that run generated code fail |
+| `unavailable` | No sandbox route; Tasks that need generated code are refused before Planning |
 | `configured` | Settings are complete, but the Launcher was not tested |
 
 `live_verified` is always `false` here. To confirm a `configured` route, run
@@ -120,7 +120,9 @@ Launcher; there is no local fallback.
 
 | Error | Cause |
 |---|---|
+| `generated_code_execution_unavailable:<reason>` | The Task needs generated code and the route is missing (`generated_code_containment_unavailable`) or its socket and key settings are unusable (`sandbox_bridge_unconfigured`, `sandbox_bridge_key_unavailable`). Refused before Discovery and Planning |
 | `generated_code_containment_unavailable` | No sandbox route is configured |
+| `verification_infrastructure_unavailable` | The route is configured but the Launcher did not answer or failed |
 | `generated_code_containment_required` | The backend would use its own tools outside the sandbox, as OpenClaw does |
 
 ## Runtime Identity and Upgrades

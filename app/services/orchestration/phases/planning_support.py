@@ -3522,6 +3522,45 @@ def _terminalize_open_planning_circuit(
     }
 
 
+def refuse_without_generated_code_execution(
+    execution_profile: str, *, emit_live: Callable[..., Any]
+) -> None:
+    """P48-ARCH-02: refuse before Discovery or Planning sends a request.
+
+    A Task whose profile needs generated-code execution is refused when this
+    deployment is already known to lack a contained route. ``review_only`` is
+    the inspection-only profile and needs none. The refusal is the existing
+    typed containment terminal (no retry, recovery or repair); the execution
+    route still enforces containment on its own.
+    """
+
+    if execution_profile == "review_only":
+        return
+    from app.services.orchestration.execution.sandbox_gateway import (
+        SandboxLocalExecutionRefused,
+        generated_code_execution_unavailable_reason,
+    )
+
+    reason = generated_code_execution_unavailable_reason()
+    if reason is None:
+        return
+    emit_live(
+        "ERROR",
+        "[ORCHESTRATION] Task refused before Planning: this deployment cannot "
+        f"run generated code ({reason})",
+        metadata={
+            "event_type": "execution_capability_refused",
+            "phase": "admission",
+            "reason": reason,
+            "execution_profile": execution_profile,
+        },
+    )
+    raise SandboxLocalExecutionRefused(
+        f"generated_code_execution_unavailable:{reason}:"
+        f"execution_profile={execution_profile}"
+    )
+
+
 def _attempt_failed_in_planning(records: list[dict[str, Any]]) -> bool:
     """Whether one FAILED attempt's structured log evidence is a Planning failure.
 
@@ -3542,7 +3581,11 @@ def _attempt_failed_in_planning(records: list[dict[str, Any]]) -> bool:
             if isinstance(grounding, dict)
             else None
         )
-        if record.get("event_type") == "planner_execution_start":
+        if record.get("event_type") in {
+            "planner_execution_start",
+            # P48-ARCH-02: refused before Planning; no Planning request ran.
+            "execution_capability_refused",
+        }:
             qualifies = False
         elif (
             isinstance(runtime_context, dict)
