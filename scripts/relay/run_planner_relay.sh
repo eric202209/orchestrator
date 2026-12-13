@@ -164,5 +164,4 @@ chmod a+rw "$NEXT_PROMPT" 2>/dev/null || true
 
 echo ""
 echo "=== Done ==="
-echo "Review NEXT_PROMPT.md, then run:"
-echo "  scripts/developer_utilities/run_executor_subtask.sh"
+echo "Review NEXT_PROMPT.md before handing it to the executor."

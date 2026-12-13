@@ -22,8 +22,8 @@ TRANSITION_SERVICE = "app.services.execution.execution_task_transition_service"
 WORKER = "app.tasks.worker"
 PLANNING_SESSION = "app.services.planning.planning_session_service"
 PLANNING_TASK = "app.tasks.planning_tasks"
-BRIEF_STAGE = "app.services.planning.planning_brief_stage"
-STRUCTURED_STAGE = "app.services.planning.structured_task_plan_stage"
+BRIEF_STAGE = "app.services.orchestration.planning.planning_brief_stage"
+STRUCTURED_STAGE = "app.services.orchestration.planning.structured_task_plan_stage"
 
 DEFERRED_EXECUTION_SCCS = frozenset()
 FORBIDDEN_ORCHESTRATION_PREFIXES = (
@@ -223,21 +223,9 @@ def test_review_contract_imports_are_execution_safe() -> None:
         ), module
 
 
-def test_existing_planning_cycles_and_compatibility_shims_remain_stable() -> None:
+def test_existing_planning_cycles_and_canonical_stages_remain_stable() -> None:
     assert PLANNING_TASK not in _imports(PLANNING_SESSION)
     assert "app.services.planning.planning_brief_stage_support" in _imports(BRIEF_STAGE)
     assert "app.services.planning.structured_task_plan_stage_support" in _imports(
         STRUCTURED_STAGE
     )
-    assert "app.services.orchestration.planning.planning_brief_stage" in _imports(
-        BRIEF_STAGE
-    )
-    assert "app.services.orchestration.planning.structured_task_plan_stage" in _imports(
-        STRUCTURED_STAGE
-    )
-    for module in (BRIEF_STAGE, STRUCTURED_STAGE):
-        assert not [
-            node
-            for node in _tree(module).body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        ]

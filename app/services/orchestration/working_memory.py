@@ -38,7 +38,6 @@ def _empty_schema(project_dir: str) -> Dict[str, Any]:
         "project_dir": project_dir,
         "last_updated": "",
         "files_by_task": {},
-        "known_good_commands": [],
         "active_constraints": [],
         "human_guidance": [],
         "implementation_strategy": [],
@@ -58,20 +57,6 @@ def _load(openclaw_dir: Path, project_dir: str) -> Dict[str, Any]:
         except Exception:
             pass
     return _empty_schema(project_dir)
-
-
-def _extract_known_good_commands(orchestration_state: Any) -> List[Dict[str, Any]]:
-    """Return per-step command lists from the completed plan."""
-    entries = []
-    for step in getattr(orchestration_state, "plan", None) or []:
-        if not isinstance(step, dict):
-            continue
-        cmds = [
-            c for c in (step.get("commands") or []) if isinstance(c, str) and c.strip()
-        ]
-        if cmds:
-            entries.append({"step": step.get("description", ""), "commands": cmds})
-    return entries
 
 
 def _extract_active_constraints(orchestration_state: Any) -> List[str]:
@@ -210,10 +195,12 @@ def _render_content(wm: Dict[str, Any]) -> str:
 
     Section order: Operator Guidance first (highest planning priority — must
     survive the 400-char planning context trim), Implementation Strategy second
-    (API Contract rendered first within IS section), Constraints last. Known
-    Good Commands and Recent Files are stored in working_memory.json but omitted
-    from render — they are redundant with workspace truth and progress_notes
-    already injected into the planning prompt.
+    (API Contract rendered first within IS section), Constraints last. Recent
+    Files are stored in working_memory.json but omitted from render — they are
+    redundant with workspace truth. Commands that succeeded are recorded only in
+    progress_notes, which correlates them with successful step results;
+    working memory does not record Plan commands. A ``known_good_commands`` key
+    in an older file is left as written and never read.
 
     When the summary contains an 'API Contract:' section, that block is extracted
     and rendered before the prose so critical API keys (failure return, code,
@@ -454,13 +441,6 @@ def write_working_memory(
                 "modified": [],
                 "deleted": [],
             }
-
-            # known_good_commands
-            steps = _extract_known_good_commands(orchestration_state)
-            if steps:
-                wm["known_good_commands"].append(
-                    {"task_id": task_id, "task_title": task_title, "steps": steps}
-                )
 
             # active_constraints — deduplicate against existing
             existing_constraints = {

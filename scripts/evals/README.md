@@ -2,15 +2,21 @@
 
 This folder holds lightweight orchestrator evaluation manifests.
 
-2026-07: removed 18 one-off completed eval runners (`run_e*_post_e*_validation.py`,
-`run_arm_b_*.py`, `analyze_phase12i_debug_budget.py`,
-`run_recovery_opportunity_analysis.py`, `run_recovery_productionization_report.py`,
-`run_recovery_validation_s4.py`) — each was a dated, slice-specific historical
-run with no `app/tests/` reference and no dependency from any remaining
-script; their findings remain in `docs/roadmap/done/` and
-`docs/roadmap/reports/`. `run_orchestrator_eval_slice.py`,
-`check_phase12c_gates.py`, and `analyze_phase12e_debug_repair_failures.py`
-remain — all three are imported by `app/tests/`.
+Retention: a script here stays because it supports the current evaluation
+path (`run_orchestrator_eval_slice.py`, `scenario_contract.py`, the v1
+manifest and fixtures, and `scripts/maintenance/score_orchestrator_eval_case.py`)
+or a still-supported runtime check. A dedicated test does not by itself keep a
+completed experiment. Completed one-off runners were retired in 2026-07, and
+P48-ARCH-06 retired the POST33 MODEL2-4 discovery experiments and the Phase
+12C gate simulation and Phase 12E debug-repair attribution analyzers with
+their dedicated tests; their findings remain in `docs/roadmap/done/` and
+Git history.
+
+Remaining read-only reports: `run_recovery_inspection_report.py` (recovery
+events for recent sessions) and `dogfood_metrics_report.py` (dogfood metrics
+from the database and event journals). `runtime3_serializer_regression.py`
+checks the installed OpenClaw serializer patch applied by
+`scripts/maintenance/apply_openclaw_c1_patch.py`.
 
 The v1 manifest is intentionally not a runner. It defines deterministic cases
 for backend resilience and controlled eval expansion:
@@ -124,7 +130,8 @@ Supported case IDs are only:
 - `fake_verification_artifact_guard`
 
 The runner copies `scripts/evals/fixtures/<case-id>` into a fresh workspace
-under `/home/eric/projects`, creates project/session/task records through the
+under the workspace root (`--workspace-root`, else `OPENCLAW_WORKSPACE_ROOT`,
+`WORKSPACE_ROOT` or `HOST_WORKSPACE_ROOT`), creates project/session/task records through the
 API, queues the task via `/sessions/{session_id}/tasks/{task_id}/run`, waits for
 a terminal session state, and writes the JSON score report under
 `docs/roadmap/reports/evals/`.
@@ -172,44 +179,7 @@ Use repeated runs to decide whether the next fix is a stable path bug or model
 variance. Do not add new benchmark cases or medium/large project runs for this
 first-slice stability loop.
 
-## Phase 12C Gate Simulation
-
-`scripts/evals/check_phase12c_gates.py` evaluates aggregate reports against the
-Phase 12C-A simulation policy in `scripts/evals/phase12c-gate-policy.json`.
-This command does not launch sessions, call model APIs, or make CI fail when a
-simulated gate misses its threshold.
-
-Example:
-
-```bash
-venv/bin/python scripts/evals/check_phase12c_gates.py \
-  --summary-output docs/roadmap/reports/evals/phase12c-gate-simulation-summary.json \
-  docs/roadmap/reports/evals/orchestrator-eval-v1-debug-import-error-repair-queue-20260601-010627-aggregate.json \
-  docs/roadmap/reports/evals/orchestrator-eval-v1-missing-report-artifact-queue-20260601-005610-aggregate.json \
-  docs/roadmap/reports/evals/orchestrator-eval-v1-fake-verification-artifact-guard-queue-20260601-010941-aggregate.json \
-  docs/roadmap/reports/evals/orchestrator-eval-v1-stale-replace-repair-queue-20260601-005610-aggregate.json
-```
-
-The summary separates `simulated_hard_gate`, `simulated_negative_gate`, and
-`diagnostic_only` cases. Phase 12C-A emits `would_pass` and `would_fail`, but
-threshold misses remain advisory. Parse or schema errors still exit non-zero
-because CI must be able to trust the generated artifact.
-
-Phase 12C-B stability fields are included in the same summary. Use
-`--min-evidence-sets` to control how many aggregate reports per case are needed
-before a repeated pass is reported as an optional warning candidate:
-
-```bash
-venv/bin/python scripts/evals/check_phase12c_gates.py \
-  --min-evidence-sets 3 \
-  --summary-output docs/roadmap/reports/evals/phase12c-gate-simulation-summary.json \
-  <aggregate-report> ...
-```
-
-The stability section remains warning-only. It can report
-`optional_warning_candidate=true` or `flaky=true`, but it always keeps
-`promotion_ready=false` and `blocking=false`. Real blocking gates require a
-separate Phase 12C-C promotion decision.
+## Prompt Selection
 
 For task creation, the runner prefers fixture-specific prompt text over the
 manifest's generic `operator_prompt`. It first checks

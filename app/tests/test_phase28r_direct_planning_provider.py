@@ -9,7 +9,9 @@ import httpx
 import pytest
 
 from app.config import settings
-from app.services.planning.planning_brief_stage import build_planning_brief_request
+from app.services.planning.planning_brief_stage_support import (
+    build_planning_brief_request,
+)
 from app.services.planning.providers.base import (
     PlanningArtifactKind,
     PlanningProviderExecutionError,
@@ -23,7 +25,7 @@ from app.services.planning.providers.direct_openai_compatible import (
     DirectProviderConfigurationError,
 )
 from app.services.planning.providers.selection import create_planning_provider
-from app.services.planning.structured_task_plan_stage import (
+from app.services.planning.structured_task_plan_stage_support import (
     build_structured_task_plan_request,
 )
 

@@ -93,7 +93,7 @@ def test_openclaw_planning_provider_forwards_runtime_timeout(monkeypatch):
         fake_invoke,
     )
     request = PlanningRequest(
-        artifact_kind=PlanningArtifactKind.GROUNDING,
+        artifact_kind=PlanningArtifactKind.PLANNING_BRIEF,
         prompt="Find the implementation.",
         protocol_input={},
         runtime_options=PlanningRuntimeOptions(timeout_seconds=180),

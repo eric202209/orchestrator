@@ -8,7 +8,7 @@ import pytest
 
 from app.services.planning.input_manifest import build_input_manifest
 from app.services.planning.planning_brief import validate_planning_brief
-from app.services.planning.planning_brief_stage import (
+from app.services.planning.planning_brief_stage_support import (
     PlanningBriefProviderInput,
     PlanningBriefProviderOutputError,
     build_planning_brief_request,

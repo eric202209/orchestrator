@@ -38,7 +38,9 @@ FIXTURES = Path(__file__).parent / "fixtures" / "p48_arch05_r1"
 CASE_B_COMMAND = "python -m pytest -q tests"
 
 
-def _out(*failures: tuple[str, str], passed: int = 0) -> str:
+def _out(
+    *failures: tuple[str, str], passed: int = 0, path: str = "tests/test_demo.py"
+) -> str:
     """Pytest ``-q`` output with one failure block per ``(test, E line)``."""
 
     lines = ["." * passed + "F" * len(failures)]
@@ -52,7 +54,7 @@ def _out(*failures: tuple[str, str], passed: int = 0) -> str:
             ">       raise_it()",
             f"E       {error}",
             "",
-            "tests/test_demo.py:5: Error",
+            f"{path}:5: Error",
         ]
     totals = ", ".join(
         part
@@ -123,7 +125,14 @@ def test_admission_records_observed_failures_and_its_binding(
     entry = record["commands"][0]
     assert (entry["outcome"], entry["cause"]) == ("tests_failed", "exit_1")
     assert (
-        entry["failures"] == [{"test": "test_value", "error": "AssertionError"}]
+        entry["failures"]
+        == [
+            {
+                "file": "tests/test_demo.py",
+                "test": "test_value",
+                "error": "AssertionError",
+            }
+        ]
         and entry["failure_count"] == 1
     )
     assert record["unusable"] == [] and len(gateway.calls) == 1
@@ -143,7 +152,37 @@ def _compare(baseline_output, candidate_output, **kwargs):
 def test_comparable_pre_existing_failure_is_attributed():
     result = _compare(SAME, SAME.replace("0.01s", "0.30s"))
     assert result["relation"] == "same_failures"
-    assert result["failures"] == [["test_value", "AssertionError"]]
+    assert result["failures"] == [
+        ["tests/test_demo.py", "test_value", "AssertionError"]
+    ]
+
+
+def test_same_test_name_in_another_file_is_not_the_same_failure():
+    """P48-ARCH-06: name and exception type alone are not a failure identity."""
+
+    candidate = _out(
+        ("test_value", "AssertionError: assert 3 == 1"),
+        passed=4,
+        path="tests/other/test_demo.py",
+    )
+    result = _compare(SAME, candidate)
+    assert result["relation"] == "changed_failures"
+    assert result["new"] == [
+        ["tests/other/test_demo.py", "test_value", "AssertionError"]
+    ]
+    assert result["resolved"] == [
+        ["tests/test_demo.py", "test_value", "AssertionError"]
+    ]
+
+
+def test_a_record_without_failure_files_is_indeterminate():
+    """A baseline observed without file identity cannot support "same"."""
+
+    record = _record(PYTEST, SAME)
+    for item in record["commands"][0]["failures"]:
+        item.pop("file")
+    result = compare_with_baseline(record, failed_command=PYTEST, output=SAME)
+    assert result["relation"] == "indeterminate"
 
 
 def test_new_regression_is_not_concealed_by_a_baseline_failure():
@@ -154,7 +193,7 @@ def test_new_regression_is_not_concealed_by_a_baseline_failure():
     )
     result = _compare(SAME, candidate)
     assert result["relation"] == "changed_failures"
-    assert result["new"] == [["test_other", "KeyError"]]
+    assert result["new"] == [["tests/test_demo.py", "test_other", "KeyError"]]
     assert result["resolved"] == []
 
 
@@ -463,7 +502,7 @@ def test_case_b_with_observed_baseline_is_the_same_failure_and_still_repairable(
     envelope = _case_b_envelope(admission)
     assert envelope.baseline_comparison["relation"] == "same_failures"
     assert envelope.baseline_comparison["failures"] == [
-        ["test_light_imports", "json.decoder.JSONDecodeError"]
+        ["tests/test_imports.py", "test_light_imports", "json.decoder.JSONDecodeError"]
     ]
     assert envelope.eligible_for_debug_repair
 
@@ -475,6 +514,7 @@ def test_case_b_with_observed_baseline_is_the_same_failure_and_still_repairable(
     ).prompt
     assert "Baseline comparison" not in before
     assert (
-        "test_light_imports (json.decoder.JSONDecodeError)" in after
+        "tests/test_imports.py::test_light_imports (json.decoder.JSONDecodeError)"
+        in after
         and len(after) - len(before) < 400
     )

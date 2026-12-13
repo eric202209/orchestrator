@@ -19,7 +19,7 @@ from app.services.planning.providers import (
     list_planning_provider_names,
 )
 from app.services.planning.providers.openclaw import OpenClawPlanningProvider
-from app.services.planning.structured_task_plan_stage import (
+from app.services.orchestration.planning.stage_sequence import (
     build_protocol_v2_stage_definitions,
 )
 
@@ -96,8 +96,8 @@ def test_default_v2_graph_injects_one_provider_into_both_stages(db_session):
 def test_planning_stages_do_not_import_openclaw_or_runtime_transport():
     root = Path(__file__).resolve().parents[2]
     for relative in (
-        "app/services/planning/planning_brief_stage.py",
-        "app/services/planning/structured_task_plan_stage.py",
+        "app/services/planning/planning_brief_stage_support.py",
+        "app/services/planning/structured_task_plan_stage_support.py",
     ):
         source = (root / relative).read_text(encoding="utf-8")
         assert "openclaw" not in source.lower()

@@ -22,7 +22,7 @@ from app.services.planning.planning_brief import (
     Goal,
     ImplementationStrategy,
 )
-from app.services.planning.planning_brief_stage import PlanningBriefStage
+from app.services.orchestration.planning.planning_brief_stage import PlanningBriefStage
 from app.services.planning.protocol_persistence import (
     PlanningProtocolPersistenceService,
 )
@@ -32,12 +32,16 @@ from app.services.planning.providers import (
     PlanningResponse,
     ProviderDiagnostics,
 )
-from app.services.planning.structured_task_plan_stage import (
+from app.services.planning.structured_task_plan_stage_support import (
     DEFAULT_TASK_PLAN_CANDIDATE_BYTES,
     StructuredTaskPlanProviderOutputError,
-    StructuredTaskPlanStage,
-    build_protocol_v2_stage_definitions,
     parse_structured_task_plan_candidate,
+)
+from app.services.orchestration.planning.structured_task_plan_stage import (
+    StructuredTaskPlanStage,
+)
+from app.services.orchestration.planning.stage_sequence import (
+    build_protocol_v2_stage_definitions,
 )
 
 

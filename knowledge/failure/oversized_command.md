@@ -16,4 +16,4 @@ Error patterns:
 
 Root cause: Qwen inlines large file content directly into `printf` or `python3 -c` arguments — full source code in a single shell argument. Even when heredoc is banned, oversized `printf` bodies hit this limit.
 
-Fix: split large content into smaller writes. Keep each command under 700 characters. For files with more than ~200 characters of content, break into multiple `printf >> file` append steps, or write a short seed file and patch it with subsequent sed/python commands. Never inline an entire source file as a shell argument.
+Fix: move file content out of the command into the step's `ops` (`write_file`, `append_file` or `replace_in_file`). Keep each command under 700 characters. Never inline an entire source file as a shell argument.

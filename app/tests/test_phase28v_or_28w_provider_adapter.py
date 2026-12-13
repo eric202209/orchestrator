@@ -12,12 +12,12 @@ from app.services.agents.runtime_adapters.openclaw_adapter import (
     OpenClawProviderContractError,
     parse_openclaw_provider_result,
 )
-from app.services.planning.planning_brief_stage import (
+from app.services.planning.planning_brief_stage_support import (
     PlanningBriefProviderInput,
     build_planning_brief_request,
 )
 from app.services.planning.providers.openclaw import OpenClawPlanningProvider
-from app.services.planning.structured_task_plan_stage import (
+from app.services.planning.structured_task_plan_stage_support import (
     build_structured_task_plan_request,
 )
 

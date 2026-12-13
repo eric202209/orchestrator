@@ -102,7 +102,7 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
       with:
-        fetch-depth: 0  # benchmark tests resolve historical commit times via git log
+        fetch-depth: 0  # some tests read historical git objects
 
     - name: Set up Python
       uses: actions/setup-python@v5

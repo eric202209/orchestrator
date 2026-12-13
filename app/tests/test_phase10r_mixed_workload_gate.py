@@ -594,6 +594,83 @@ def test_stale_replace_fallback_does_not_convert_large_or_unrelated_file(tmp_pat
     assert normalized[0]["ops"][0]["op"] == "replace_in_file"
 
 
+def _stale_replace_plan(old: str, new: str) -> list[dict]:
+    return [
+        {
+            "step_number": 1,
+            "description": "Fix calculator conversion",
+            "commands": [],
+            "verification": "python -m pytest tests/test_calculator.py -q",
+            "rollback": None,
+            "expected_files": ["app/calculator.py"],
+            "ops": [
+                {
+                    "op": "replace_in_file",
+                    "path": "app/calculator.py",
+                    "old": old,
+                    "new": new,
+                }
+            ],
+        }
+    ]
+
+
+_STALE_OLD = "def cents_to_dollars(cents):\n    return cents / 100\n"
+_STALE_NEW = "def cents_to_dollars(cents):\n    return cents / 100\n"
+
+
+def _write_calculator(tmp_path, content: str) -> None:
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "calculator.py").write_text(content, encoding="utf-8")
+
+
+def test_stale_replace_fallback_does_not_fire_for_large_files(tmp_path):
+    # Same single function as the positive case, padded past the 80-line bound.
+    padding = "".join(f"# note {index}\n" for index in range(90))
+    _write_calculator(
+        tmp_path, padding + "def cents_to_dollars(cents):\n    return cents\n"
+    )
+
+    normalized, details = normalize_stale_replace_ops_to_small_file_writes(
+        _stale_replace_plan(_STALE_OLD, _STALE_NEW), project_dir=tmp_path
+    )
+
+    assert details["changed"] is False
+    assert normalized[0]["ops"][0]["op"] == "replace_in_file"
+
+
+def test_stale_replace_fallback_does_not_fire_for_multi_function_modules(tmp_path):
+    _write_calculator(
+        tmp_path,
+        "def cents_to_dollars(cents):\n    return cents\n\n\n"
+        "def dollars_to_cents(dollars):\n    return dollars\n",
+    )
+
+    normalized, details = normalize_stale_replace_ops_to_small_file_writes(
+        _stale_replace_plan(_STALE_OLD, _STALE_NEW), project_dir=tmp_path
+    )
+
+    assert details["changed"] is False
+    assert normalized[0]["ops"][0]["op"] == "replace_in_file"
+
+
+def test_stale_replace_fallback_does_not_fire_when_old_text_present(tmp_path):
+    _write_calculator(tmp_path, "def cents_to_dollars(cents):\n    return cents\n")
+    present_old = "    return cents\n"
+
+    normalized, details = normalize_stale_replace_ops_to_small_file_writes(
+        _stale_replace_plan(present_old, _STALE_NEW), project_dir=tmp_path
+    )
+
+    assert details["changed"] is False
+    assert normalized[0]["ops"][0] == {
+        "op": "replace_in_file",
+        "path": "app/calculator.py",
+        "old": present_old,
+        "new": _STALE_NEW,
+    }
+
+
 def test_stale_replace_fallback_can_synthesize_single_return_change(tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "formatStatus.js").write_text(

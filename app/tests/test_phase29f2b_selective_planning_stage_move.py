@@ -47,23 +47,11 @@ def test_canonical_adapters_are_one_way_and_support_stays_planning_owned():
     assert {BRIEF_ADAPTER, STRUCTURED_ADAPTER} <= _imports(STAGE_SEQUENCE)
 
 
-def test_compatibility_modules_have_no_implementation_bodies():
-    for module_name in (
-        "app.services.planning.planning_brief_stage",
-        "app.services.planning.structured_task_plan_stage",
-    ):
-        assert not [
-            node
-            for node in _tree(module_name).body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        ], module_name
-
-
 def test_each_stage_class_has_one_canonical_implementation():
-    brief_class_modules = (BRIEF_ADAPTER, "app.services.planning.planning_brief_stage")
+    brief_class_modules = (BRIEF_ADAPTER, PLANNING_BRIEF_SUPPORT)
     task_class_modules = (
         STRUCTURED_ADAPTER,
-        "app.services.planning.structured_task_plan_stage",
+        STRUCTURED_SUPPORT,
     )
     assert (
         sum(
@@ -83,54 +71,6 @@ def test_each_stage_class_has_one_canonical_implementation():
         )
         == 1
     )
-
-
-def test_old_and_new_paths_preserve_stage_and_helper_identity():
-    from app.services.orchestration.planning import planning_brief_stage as new_brief
-    from app.services.orchestration.planning import (
-        structured_task_plan_stage as new_task,
-    )
-    from app.services.orchestration.planning.stage_sequence import (
-        build_protocol_v2_stage_configuration,
-        build_protocol_v2_stage_definitions,
-    )
-    from app.services.planning import planning_brief_stage as old_brief
-    from app.services.planning import structured_task_plan_stage as old_task
-    from app.services.planning import planning_brief_stage_support as brief_support
-    from app.services.planning import (
-        structured_task_plan_stage_support as task_support,
-    )
-
-    assert old_brief.PlanningBriefStage is new_brief.PlanningBriefStage
-    assert old_task.StructuredTaskPlanStage is new_task.StructuredTaskPlanStage
-    assert (
-        old_brief.build_protocol_v2_stage_definitions
-        is build_protocol_v2_stage_definitions
-    )
-    assert (
-        old_task.build_protocol_v2_stage_definitions
-        is build_protocol_v2_stage_definitions
-    )
-    assert (
-        old_task.build_protocol_v2_stage_configuration
-        is build_protocol_v2_stage_configuration
-    )
-    for name in (
-        "PlanningBriefProviderInput",
-        "build_planning_brief_request",
-        "parse_planning_brief_candidate",
-        "canonicalize_planning_brief_candidate",
-        "PlanningBriefProviderOutputError",
-    ):
-        assert getattr(old_brief, name) is getattr(brief_support, name), name
-    for name in (
-        "StructuredTaskPlanProviderInput",
-        "build_structured_task_plan_request",
-        "parse_structured_task_plan_candidate",
-        "canonicalize_structured_task_plan_candidate",
-        "StructuredTaskPlanProviderOutputError",
-    ):
-        assert getattr(old_task, name) is getattr(task_support, name), name
 
 
 def test_planning_stage_sequence_preserves_order_prerequisites_and_fingerprint():
@@ -181,3 +121,13 @@ def test_planning_session_and_task_cycle_remains_absent():
     assert "app.tasks.planning_tasks" not in _imports(
         "app.services.planning.planning_session_service"
     )
+
+
+def test_retired_compatibility_paths_stay_retired():
+    """P48-ARCH-06 retired the two Planning re-export modules."""
+
+    for module_name in (
+        "app.services.planning.planning_brief_stage",
+        "app.services.planning.structured_task_plan_stage",
+    ):
+        assert not _path(module_name).exists(), module_name

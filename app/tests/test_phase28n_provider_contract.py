@@ -1,6 +1,6 @@
 from dataclasses import fields
 
-from app.services.planning.planning_brief_stage import (
+from app.services.planning.planning_brief_stage_support import (
     PLANNING_BRIEF_CANDIDATE_FIELDS,
     PLANNING_BRIEF_CANDIDATE_RECORD_TYPES,
     parse_planning_brief_candidate,
@@ -21,7 +21,7 @@ from app.services.planning.structured_task_plan import (
     Traceability,
     WorkItem,
 )
-from app.services.planning.structured_task_plan_stage import (
+from app.services.planning.structured_task_plan_stage_support import (
     STRUCTURED_TASK_PLAN_CANDIDATE_FIELDS,
     parse_structured_task_plan_candidate,
 )

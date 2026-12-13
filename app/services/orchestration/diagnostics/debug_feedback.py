@@ -415,8 +415,9 @@ _OBSERVED_FAILURE_LIMIT = 20
 def observed_pytest_failures(output: str) -> dict[str, Any]:
     """P48-ARCH-05-R1: the failures one pytest run reported, as observed.
 
-    ``failures`` lists each failure block's test name and exception type (its
-    first ``E`` line), at most 20; ``failure_count`` is the failed + error
+    ``failures`` lists each failure block's file (its first, outermost
+    location; ``""`` when the block shows none), test name and exception type
+    (its first ``E`` line), at most 20; ``failure_count`` is the failed + error
     total of pytest's own totals line, or None when the output has none (cut,
     or not pytest). Nothing is inferred from the exit code.
     """
@@ -427,7 +428,12 @@ def observed_pytest_failures(output: str) -> dict[str, Any]:
             (text[1:].strip() for _p, text in failure.lines if text[:1] == "E"), ""
         )
         error = re.match(r"[A-Za-z_][\w.]*", first_error)
-        item = {"test": failure.name, "error": error.group(0) if error else ""}
+        locations = failure.locations
+        item = {
+            "file": locations[0][0] if locations else "",
+            "test": failure.name,
+            "error": error.group(0) if error else "",
+        }
         if item not in failures:
             failures.append(item)
     count: Optional[int] = None
@@ -446,7 +452,15 @@ def _complete_failures(observed: Mapping[str, Any]) -> Optional[set[tuple]]:
         return None
     if len(failures) != count:
         return None
-    return {(str(item.get("test")), str(item.get("error"))) for item in failures}
+    # P48-ARCH-06: a test name alone does not identify a failure; the same
+    # name can fail in another file.  A failure without its file (cut block,
+    # or a record made before files were observed) makes the report incomplete.
+    if not all(isinstance(item, Mapping) and item.get("file") for item in failures):
+        return None
+    return {
+        (str(item["file"]), str(item.get("test")), str(item.get("error")))
+        for item in failures
+    }
 
 
 def accepted_baseline_admission(
@@ -493,8 +507,9 @@ def compare_with_baseline(
     ``relation`` is one of: ``no_comparable_baseline`` (the baseline did not
     run this command to a pass/fail result), ``candidate_passed``,
     ``baseline_passed`` (the failure was not there before mutation),
-    ``same_failures`` (the same failing tests with the same exception types,
-    both reports complete), ``changed_failures`` (``new``/``resolved`` tests),
+    ``same_failures`` (the same failing tests, by file and name, with the same
+    exception types, both reports complete), ``changed_failures``
+    (``new``/``resolved`` tests),
     or ``indeterminate`` (a report is cut or unparsable). A same failure says
     nothing about whether the candidate is correct or the cause environmental.
     """
@@ -549,7 +564,10 @@ def render_baseline_comparison(envelope: "DebugFeedbackEnvelope") -> str:
     relation = comparison.get("relation")
 
     def tests(rows: Iterable[Any]) -> str:
-        shown = [f"{test} ({error or 'no exception line'})" for test, error in rows]
+        shown = [
+            f"{file}::{test} ({error or 'no exception line'})"
+            for file, test, error in rows
+        ]
         return ", ".join(shown[:5]) + (" ..." if len(shown) > 5 else "") or "none"
 
     text = {

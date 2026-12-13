@@ -29,8 +29,8 @@ TARGET_FILES = {
 
 PLANNING_SESSION = "app.services.planning.planning_session_service"
 PLANNING_TASK = "app.tasks.planning_tasks"
-PLANNING_BRIEF_STAGE = "app.services.planning.planning_brief_stage"
-STRUCTURED_TASK_STAGE = "app.services.planning.structured_task_plan_stage"
+PLANNING_BRIEF_STAGE = "app.services.planning.planning_brief_stage_support"
+STRUCTURED_TASK_STAGE = "app.services.planning.structured_task_plan_stage_support"
 OPERATOR_REVIEW = "app.services.planning.operator_review"
 OPERATOR_REVIEW_PERSISTENCE = "app.services.planning.operator_review_persistence"
 PROTOCOL_PERSISTENCE = "app.services.planning.protocol_persistence"

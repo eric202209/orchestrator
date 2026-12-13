@@ -18,11 +18,12 @@ Do not use heredoc syntax in planning output or repair output. The planner
 validator rejects heredoc shapes such as `cat > file <<EOF`, `<<'PY'`, and
 looped heredocs because they are brittle in the workspace isolation layer.
 
-If the code is longer than a few lines, write it to a file and run the file.
+If the code is longer than a few lines, put it in a file with a `write_file` operation and run that file.
 
 For planning output and verification commands:
-- prefer short `printf` writes, package-manager/editor-friendly commands, or
-  script-file execution for Python snippets
+- put file bodies in `ops` (`write_file`, `append_file`, `replace_in_file`),
+  not in `printf` or `python -c` commands
+- prefer package-manager commands or script-file execution for Python snippets
 - avoid nested shell quoting inside `python -c`
 - reject commands that rely on partially escaped quotes or unfinished string literals
 

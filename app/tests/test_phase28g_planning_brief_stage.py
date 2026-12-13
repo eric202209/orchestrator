@@ -14,14 +14,16 @@ from app.services.orchestration.stage_engine import (
     StageStatus,
 )
 from app.services.planning.input_manifest import build_input_manifest
-from app.services.planning.planning_brief_stage import (
+from app.services.planning.planning_brief_stage_support import (
     PlanningBriefApplicationError,
-    PlanningBriefStage,
     PlanningBriefTransportError,
     PlanningBriefProviderOutputError,
-    build_protocol_v2_stage_definitions,
     canonicalize_planning_brief_candidate,
     parse_planning_brief_candidate,
+)
+from app.services.orchestration.planning.planning_brief_stage import PlanningBriefStage
+from app.services.orchestration.planning.stage_sequence import (
+    build_protocol_v2_stage_definitions,
 )
 from app.services.planning.providers import (
     PlanningRequest,

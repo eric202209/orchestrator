@@ -2,45 +2,7 @@
 
 from __future__ import annotations
 
-import inspect
 from unittest.mock import MagicMock
-
-# --------------------------------------------------------------------------- #
-# D1/D2 — Registry completeness and labeling                                  #
-# --------------------------------------------------------------------------- #
-
-
-def _public_normalizer_function_names() -> list[str]:
-    from app.services.orchestration.planning import normalization
-
-    return [
-        name
-        for name, obj in inspect.getmembers(normalization, inspect.isfunction)
-        if not name.startswith("_") and obj.__module__ == normalization.__name__
-    ]
-
-
-def test_rule_registry_has_no_unlabeled_normalizer():
-    from app.services.orchestration.rule_registry import RULE_REGISTRY
-
-    public_normalizers = _public_normalizer_function_names()
-
-    for fn_name in public_normalizers:
-        matching = [r for r in RULE_REGISTRY.values() if fn_name in r.source_location]
-        assert matching, (
-            f"Public normalizer '{fn_name}' has no entry in RULE_REGISTRY. "
-            "Add an entry before modifying this function."
-        )
-
-
-def test_runtime_registry_has_no_deprecated_planning_artifacts():
-    from app.services.orchestration.rule_registry import RULE_REGISTRY
-
-    deprecated = [
-        r for r in RULE_REGISTRY.values() if r.owner_layer == "deprecated_artifact"
-    ]
-    assert deprecated == []
-
 
 # --------------------------------------------------------------------------- #
 # D3 — DB schema and repair governor                                           #

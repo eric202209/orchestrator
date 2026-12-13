@@ -28,10 +28,6 @@ from app.services.agents.interfaces import (  # noqa: F401
     AgentRuntime,
     UnsupportedCapabilityError,
 )
-from app.services.agents.provider_deadline import (
-    ProviderDeadline,
-    invoke_with_provider_deadline,
-)
 from app.services.agents.providers import get_runtime_factory
 from app.services.agents.runtime_configuration import (
     BackendRole,
@@ -1436,22 +1432,7 @@ def invoke_runtime_prompt(
     if no_output_timeout_seconds is not None:
         invoke_kwargs["no_output_timeout_seconds"] = no_output_timeout_seconds
     try:
-        logical_deadline = (
-            ProviderDeadline.start(timeout_seconds)
-            if session_prefix in {"grounding", "reflection"}
-            else None
-        )
-        if logical_deadline is not None:
-            diagnostics_context.update(logical_deadline.diagnostics())
-        if logical_deadline is None:
-            result = asyncio.run(runtime.invoke_prompt(prompt, **invoke_kwargs))
-        else:
-            result = asyncio.run(
-                invoke_with_provider_deadline(
-                    lambda: runtime.invoke_prompt(prompt, **invoke_kwargs),
-                    deadline=logical_deadline,
-                )
-            )
+        result = asyncio.run(runtime.invoke_prompt(prompt, **invoke_kwargs))
         result = dict(result or {})
         runtime_diagnostics = dict(result.get("runtime_diagnostics") or {})
         runtime_diagnostics.update(diagnostics_context)

@@ -22,4 +22,4 @@ Required patterns:
 
 The validator subcode `nested_project_folder_command` fires when a step creates and changes into a subdirectory. This applies in both initial planning and repair output.
 
-If a library's scaffold command does not support `.` as the target, use its init flags to write into the current directory, or manually create the files with `printf`/`python3 -c`.
+If a library's scaffold command does not support `.` as the target, use its init flags to write into the current directory, or create the files with `write_file` operations.

@@ -3,57 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from types import SimpleNamespace
 
 import httpx
-import pytest
 
-from app.services.agents import agent_runtime
 from app.services.agents.interfaces import AgentRuntimeError
 from app.services.agents.providers import openai_chat_adapter
 from app.services.agents.providers.openai_chat_adapter import (
     OpenAIChatCompletionsRuntime,
 )
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
-
-
-class _SlowRuntime:
-    backend_descriptor = SimpleNamespace(name="pt2-fake-runtime")
-
-    def __init__(self, *, wait_seconds: float = 0.2, emit_output: bool = False):
-        self.wait_seconds = wait_seconds
-        self.emit_output = emit_output
-        self.output_count = 0
-
-    async def invoke_prompt(self, _prompt, **_kwargs):
-        if self.emit_output:
-            interval = self.wait_seconds / 10
-            for _ in range(10):
-                self.output_count += 1
-                await asyncio.sleep(interval)
-        else:
-            await asyncio.sleep(self.wait_seconds)
-        return {"status": "completed", "output": "late"}
-
-
-class _FastRuntime:
-    backend_descriptor = SimpleNamespace(name="pt2-fast-runtime")
-
-    async def invoke_prompt(self, _prompt, **_kwargs):
-        return {"status": "completed", "output": "fast"}
-
-
-def _invoke_runtime_with_fake(monkeypatch, runtime, *, timeout_seconds=0.05):
-    monkeypatch.setattr(
-        agent_runtime, "create_agent_runtime", lambda *_a, **_k: runtime
-    )
-    return agent_runtime.invoke_runtime_prompt(
-        None,
-        "provider-free probe",
-        timeout_seconds=timeout_seconds,
-        session_prefix="grounding",
-    )
 
 
 class _ImmediateTimeoutClient:
@@ -106,41 +65,6 @@ def _timeout_runtime_diagnostics(*, logical=1, transport=31):
         "effective_logical_deadline_seconds": logical,
         "effective_transport_timeout_seconds": transport,
     }
-
-
-def test_grounding_logical_deadline_wins_over_underlying_wait(monkeypatch):
-    started_at = time.monotonic()
-    with pytest.raises(AgentRuntimeError) as caught:
-        _invoke_runtime_with_fake(monkeypatch, _SlowRuntime(), timeout_seconds=0.05)
-    elapsed = time.monotonic() - started_at
-
-    assert 0.03 <= elapsed < 0.15
-    assert caught.value.provider_failure_classification == "provider_timeout"
-    diagnostics = caught.value.runtime_diagnostics
-    assert diagnostics["timed_out"] is True
-    assert diagnostics["timeout_classification"] == "provider_timeout"
-    assert diagnostics["configured_logical_timeout_seconds"] == 0.05
-    assert diagnostics["effective_logical_deadline_seconds"] == 0.05
-    assert diagnostics["effective_transport_timeout_seconds"] == 30.05
-
-
-def test_grounding_deadline_is_total_and_not_reset_by_output(monkeypatch):
-    runtime = _SlowRuntime(wait_seconds=0.2, emit_output=True)
-    started_at = time.monotonic()
-    with pytest.raises(AgentRuntimeError, match="logical deadline"):
-        _invoke_runtime_with_fake(monkeypatch, runtime, timeout_seconds=0.05)
-
-    assert time.monotonic() - started_at < 0.15
-    assert runtime.output_count >= 2
-
-
-def test_grounding_fast_provider_success_is_preserved(monkeypatch):
-    result = _invoke_runtime_with_fake(
-        monkeypatch, _FastRuntime(), timeout_seconds=0.05
-    )
-
-    assert result["status"] == "completed"
-    assert result["output"] == "fast"
 
 
 def test_openai_chat_transport_margin_and_timeout_classification(monkeypatch):

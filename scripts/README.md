@@ -15,7 +15,6 @@ handled by `../start.sh`; service logs are written directly to `../logs/`.
 - `diagnose_planning_stuck.py` - diagnose planning/session stalls.
 - `session_outcome_report.py` - summarize recent session outcomes.
 - `workspace_evidence_report.py` - summarize workspace/change-set evidence for recent task executions.
-- `planning_contract_report.py` - summarize recent planning contract violations.
 - `failure_taxonomy.py` - classify recent failures into reusable failure buckets.
 - `phase18e_collect_real_session_validator_evidence.py` - read-only aggregation of Phase 18B/18C validator/recovery telemetry from persisted sessions and their event journals.
 
@@ -40,21 +39,12 @@ handled by `../start.sh`; service logs are written directly to `../logs/`.
 
 ## Maintenance
 
-See `scripts/maintenance/README.md` for the removal policy. Current contents:
-
-- `check_openai_compatible_endpoint.py` - verify an OpenAI-compatible endpoint is reachable and responding correctly.
-- `score_orchestrator_eval_case.py` - score a single orchestrator eval case against expected outcomes.
-- `planning_contract_report.py` - summarize recent planning contract violations (also listed under Session And Replay).
-- `phase10k_p2_live_pilot_runner.py` - Phase 10K-P2 live evidence pilot runner (imported by `app/tests/`).
-- `reflection_replay.py` - Phase 17B-V offline reflection replay tool: replays `ReflectionRetryStrategy` against a synthetic failure corpus (no runtime mutation, no database).
-
-Retired historical scripts: `phase18f_seed_real_session_evidence.py` and
-`phase18i_machine_a_limited_validation.py` were removed by P44-MAINT-02 after
-their Phase 18 results were retained under `docs/roadmap/done/` and
-`docs/roadmap/reports/`. Git history at the entering maintenance commit is
-the recovery mechanism. Other removed obsolete scripts include old `/tmp`
-log sync/status/cleanup helpers (current
-startup no longer writes logs to `/tmp`), and (2026-07) 45 one-off T1/WorkingMemory
-confirmation and pilot runners superseded by their own findings already captured
-under `docs/roadmap/done/` and `docs/roadmap/reports/` — see
-`scripts/maintenance/README.md` for the full list and removal criteria.
+See `scripts/maintenance/README.md` for the current contents and the
+retention policy. A dedicated test does not by itself keep a historical
+script: completed or superseded scripts are retired together with their
+dedicated tests and exclusive fixtures, and Git history is the recovery
+mechanism. P48-ARCH-06 retired the RR1 research harness, the POST33 MODEL2-4
+discovery experiments, the Phase 12C/12E evaluation analyzers, the Phase 40
+benchmark framework, the Phase 10K pilot runner, the Phase 36 BR2/ER4 and
+Phase 37 G6 certification runners, the PRODUCT-23C U1 procedure, the
+P43-CAPABILITY-04B Host preflight and the headless executor helper.

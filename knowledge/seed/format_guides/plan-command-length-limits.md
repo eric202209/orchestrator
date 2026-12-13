@@ -18,7 +18,6 @@ Validator subcodes triggered when limits are exceeded:
 
 To stay within limits:
 - Never inline full file content as a shell argument
-- For content over 200 chars, split into multiple append steps (`printf >> file`)
-- For content over 400 chars, write via a short python3 -c with a compact string
+- Put file content in `ops` (`write_file`, `append_file`, `replace_in_file`), not in commands
 - Break multi-file writes into separate steps, one file per step
 - Prefer short setup commands (`npm init -y`, `pip install fastapi`) over inline dependency specification

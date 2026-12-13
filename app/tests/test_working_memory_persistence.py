@@ -24,7 +24,6 @@ from app.services.orchestration.working_memory import (
     _empty_schema,
     _extract_active_constraints,
     _extract_api_contract,
-    _extract_known_good_commands,
     _extract_operator_guidance,
     _render_content,
     _render_working_memory_content,
@@ -139,7 +138,10 @@ def test_write_working_memory_creates_file(tmp_path, monkeypatch):
     assert "foo.py" in data["files_by_task"]["42"]["added"]
 
 
-def test_write_working_memory_appends_known_good_commands(tmp_path, monkeypatch):
+def test_write_working_memory_does_not_record_plan_commands_as_known_good(
+    tmp_path, monkeypatch
+):
+    """Plan commands are not evidence that they ran or succeeded (P48-ARCH-06)."""
     monkeypatch.setattr("app.config.settings.WORKING_MEMORY_PERSISTENCE_ENABLED", True)
     state = _make_orchestration_state(
         str(tmp_path),
@@ -155,13 +157,9 @@ def test_write_working_memory_appends_known_good_commands(tmp_path, monkeypatch)
         summary="Tests passed",
         logger=_make_logger(),
     )
-    data = json.loads((tmp_path / ".agent" / _FILENAME).read_text())
-    assert len(data["known_good_commands"]) == 1
-    entry = data["known_good_commands"][0]
-    assert entry["task_id"] == 10
-    assert len(entry["steps"]) == 2
-    assert "npm install" in entry["steps"][0]["commands"]
-    assert "node -e \"require('./app')\"" in entry["steps"][1]["commands"]
+    raw = (tmp_path / ".agent" / _FILENAME).read_text()
+    assert "known_good_commands" not in json.loads(raw)
+    assert "npm install" not in raw
 
 
 def test_write_working_memory_records_implementation_strategy(tmp_path, monkeypatch):
@@ -195,7 +193,6 @@ def test_write_working_memory_accumulates_across_tasks(tmp_path, monkeypatch):
     data = json.loads((tmp_path / ".agent" / _FILENAME).read_text())
     assert "1" in data["files_by_task"]
     assert "2" in data["files_by_task"]
-    assert len(data["known_good_commands"]) == 2
     assert len(data["implementation_strategy"]) == 2
 
 
@@ -253,24 +250,6 @@ def test_write_working_memory_corrupted_file_is_replaced(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 # Internal extraction helpers
 # ---------------------------------------------------------------------------
-
-
-def test_extract_known_good_commands_empty_plan():
-    state = _make_orchestration_state("/tmp/x", plan=[])
-    assert _extract_known_good_commands(state) == []
-
-
-def test_extract_known_good_commands_skips_empty_commands():
-    state = _make_orchestration_state(
-        "/tmp/x",
-        plan=[
-            {"description": "Step", "commands": []},
-            {"description": "Step 2", "commands": ["echo hi"]},
-        ],
-    )
-    result = _extract_known_good_commands(state)
-    assert len(result) == 1
-    assert result[0]["commands"] == ["echo hi"]
 
 
 def test_extract_active_constraints_deduplicates():
@@ -669,7 +648,7 @@ class TestStage6Visibility:
             impl_pos < constraints_pos
         ), "Implementation Strategy must appear before Constraints in rendered block"
 
-    def test_known_good_commands_stored_but_not_rendered(self, tmp_path, monkeypatch):
+    def test_plan_commands_neither_stored_nor_rendered(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
             "app.config.settings.WORKING_MEMORY_PERSISTENCE_ENABLED", True
         )
@@ -685,12 +664,10 @@ class TestStage6Visibility:
             summary="Implemented parser.",
             logger=_make_logger(),
         )
-        # Stored in JSON
-        data = json.loads((tmp_path / ".agent" / _FILENAME).read_text())
-        assert len(data["known_good_commands"]) == 1
-        assert (
-            "pytest tests/ -v" in data["known_good_commands"][0]["steps"][0]["commands"]
-        )
+        # Not stored as known-good: a Plan command is not execution evidence
+        raw = (tmp_path / ".agent" / _FILENAME).read_text()
+        assert "known_good_commands" not in json.loads(raw)
+        assert "pytest tests/ -v" not in raw
         # Not in rendered block
         rendered = render_working_memory(tmp_path, _make_logger())
         assert "pytest tests/ -v" not in rendered
@@ -963,7 +940,7 @@ class TestApiContractRenderFirst:
         c_pos = collapsed.find("use PYTHONPATH=src for pytest")
         assert c_pos < 600, f"Constraint at char {c_pos} — should be within 600 chars"
 
-    def test_known_good_commands_stored_not_rendered_with_api_contract(
+    def test_plan_commands_not_stored_or_rendered_with_api_contract(
         self, tmp_path, monkeypatch
     ):
         monkeypatch.setattr(
@@ -981,8 +958,7 @@ class TestApiContractRenderFirst:
             logger=_make_logger(),
         )
         data = json.loads((tmp_path / ".agent" / _FILENAME).read_text())
-        # known_good_commands are stored
-        assert len(data["known_good_commands"]) == 1
+        assert "known_good_commands" not in data
         # API contract is in stored summary
         assert "API Contract:" in data["implementation_strategy"][0]["summary"]
         # Rendered block: API Contract first, commands not rendered
@@ -1387,7 +1363,7 @@ class TestHumanGuidance:
         )
         data = json.loads((tmp_path / ".agent" / _FILENAME).read_text())
         assert "3" in data["files_by_task"]
-        assert len(data["known_good_commands"]) == 1
+        assert "known_good_commands" not in data
         assert len(data["implementation_strategy"]) == 1
         assert len(data["active_constraints"]) == 1
         assert data["human_guidance"] == []
