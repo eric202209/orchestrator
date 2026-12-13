@@ -20,12 +20,12 @@ FORMER_EXPORT_TARGETS = (
     "plan_commit_service",
     "planner_service",
     "planning_brief",
-    "planning_brief_stage",
+    "planning_brief_stage_support",
     "planning_session_service",
     "protocol_persistence",
     "providers",
     "structured_task_plan",
-    "structured_task_plan_stage",
+    "structured_task_plan_stage_support",
 )
 
 
