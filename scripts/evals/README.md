@@ -1,5 +1,24 @@
 # Orchestrator Eval Manifests
 
+## Canonical evidence collection
+
+For a provider-free or later operator-authorized canonical case, collect only
+the case's explicit evidence paths with
+`collect_canonical_evidence.py`. It selects the event journal and
+`state_snapshots` JSONL for the supplied Session and Task, filters JSONL rows
+by both IDs, and accepts response/Change Set/verifier artifacts only as
+explicit `--artifact` paths. It does not enumerate projects or control-state
+directories. Supply the repository SHA and Project, Task, Session, and
+TaskExecution identities. Output must be outside the model workspace.
+
+The collector uses a 10 MiB bundle cap and 64-artifact ceiling, with private
+0700 directories and 0600 files. Any missing, mismatched, uninspectable, or
+cap-limited input makes `bundle_complete` false in `manifest.json`. Operator
+cleanup owns removal of this protected case bundle after independent scoring
+and architect review. Do not delete frozen Phase 48 evidence. This policy is
+bounded per invocation; operators must use a fresh case-specific output path
+and remove prior bundles through the stated cleanup procedure.
+
 This folder holds lightweight orchestrator evaluation manifests.
 
 Retention: a script here stays because it supports the current evaluation

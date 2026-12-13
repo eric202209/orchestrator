@@ -183,6 +183,16 @@ def _behavior(run):
     for event in _behavior_events(run.events):
         event = _scrub(dict(event))
         event.pop("project_dir", None)
+        details = event.get("details")
+        if isinstance(details, dict):
+            for key in (
+                "accepted_plan_identity",
+                "authority_identity",
+                "operation_trace",
+                "operation_result",
+                "workspace_transition",
+            ):
+                details.pop(key, None)
         events.append(event)
     result = _scrub(run.result)
     return {
@@ -342,7 +352,7 @@ def test_persistence_failure_is_visible_and_never_success(
     def _fail(*_args, **_kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr(planning_provider_evidence, "_write_json", _fail)
+    monkeypatch.setattr(planning_provider_evidence, "_write_private_json", _fail)
     on = _run(
         db_session,
         tmp_path,
@@ -495,6 +505,7 @@ def test_planning_repair_capture_scope_is_unchanged(tmp_path, monkeypatch):
     )
     assert document["capture_scope"] == "planning_repair"
     assistant = document["representations"]["assistant_content"]
-    assert "truncated" not in assistant
-    assert assistant["value"] == content
+    assert assistant["truncated"] is True
+    assert len(assistant["value"]) == MAX_RETAINED_VISIBLE_CHARS
+    assert document["completeness"]["status"] == "incomplete"
     assert "debug_repair" not in document

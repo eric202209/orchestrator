@@ -20,6 +20,7 @@ re-grounded and validated exactly as before.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -184,13 +185,19 @@ def parse_selection_response(
 
 def _request_selection(
     ctx: Any, prompt: str, planning_timeout_seconds: int
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, str | None]:
     """One bounded request over the existing Discovery transport and capture."""
 
     from app.services.orchestration.planning.planner import PlannerService
 
     capture = None
-    capture_path = _default_discovery_capture_path(ctx)
+    # When the normal adapter's private evidence is enabled, it owns the exact
+    # request/response. Avoid a duplicate raw-body Discovery capture.
+    capture_path = (
+        None
+        if settings.PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE
+        else _default_discovery_capture_path(ctx)
+    )
     if capture_path is not None:
         capture_path = capture_path.with_name(
             capture_path.stem + f"_{SELECTION_STAGE}.json"
@@ -245,15 +252,30 @@ def _request_selection(
     except Exception as exc:  # provider failure keeps the existing repair path
         if capture is not None:
             capture.record_error(layer="provider", reason=str(exc))
-        return None, "selection_provider_failed"
+        return None, "selection_provider_failed", None
     output = result.get("output") if isinstance(result, dict) else None
+    diagnostics = (
+        result.get("runtime_diagnostics") or result.get("diagnostics")
+        if isinstance(result, dict)
+        else None
+    )
+    response_evidence = (
+        diagnostics.get("provider_response_evidence")
+        if isinstance(diagnostics, dict)
+        else None
+    )
+    evidence_path = (
+        str(response_evidence.get("path"))
+        if isinstance(response_evidence, dict) and response_evidence.get("path")
+        else None
+    )
     if capture is not None:
         try:
             capture.record_runtime_output(output)
         except (OSError, TypeError, ValueError):
             capture = None
     if not isinstance(result, dict) or result.get("status") != "completed":
-        return None, "selection_provider_failed"
+        return None, "selection_provider_failed", evidence_path
     text = output if isinstance(output, str) else None
     if isinstance(output, dict):
         # A structured transport may already have decoded the JSON object.
@@ -267,7 +289,40 @@ def _request_selection(
             capture.record_parser_input(str(text or ""))
         except (OSError, TypeError, ValueError):
             pass
-    return text, None
+    return text, None, evidence_path
+
+
+def _record_selection_parse_evidence(
+    evidence_path: str | None,
+    *,
+    status: str,
+    reason: str | None,
+    selected: tuple[tuple[str, str], ...] = (),
+    output: str | None = None,
+) -> None:
+    if not evidence_path:
+        return
+    try:
+        from app.services.observability.planning_provider_evidence import (
+            PlanningRepairResponseEvidence,
+        )
+
+        evidence = PlanningRepairResponseEvidence.load(evidence_path)
+        evidence.record_stage_outcome(
+            "target_selection_parse",
+            {
+                "status": status,
+                "reason": reason,
+                "selected_count": len(selected),
+                "output_chars": len(output or ""),
+                "output_sha256": hashlib.sha256(
+                    (output or "").encode("utf-8")
+                ).hexdigest(),
+            },
+        )
+    except Exception:
+        # Capture is best-effort; selection decisions retain their existing path.
+        return
 
 
 def _refit_visible_materialization(
@@ -424,10 +479,23 @@ def refine_plan_target_evidence(
             report.update(outline_meta, selection_prompt_bytes=len(prompt.encode()))
             retry_state.plan_target_selection_used = True
             report["requests"] = 1
-            text, failure = _request_selection(ctx, prompt, planning_timeout_seconds)
+            text, failure, evidence_path = _request_selection(
+                ctx, prompt, planning_timeout_seconds
+            )
             selected: tuple[tuple[str, str], ...] = ()
             if failure is None:
                 selected, failure = parse_selection_response(text, set(selectable))
+            _record_selection_parse_evidence(
+                evidence_path,
+                status=(
+                    "accepted"
+                    if failure is None
+                    else "provider_failed" if text is None else "rejected"
+                ),
+                reason=failure,
+                selected=selected,
+                output=text,
+            )
             report["selection"] = failure or "selection_parsed"
             report["selected"] = [list(item) for item in selected]
             for path, symbol in selected:

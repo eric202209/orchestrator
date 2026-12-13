@@ -45,6 +45,7 @@ from app.services.orchestration.planning.discovery_contract_capture import (
 from app.services.observability.planning_provider_evidence import (
     PlanningRepairResponseEvidence,
     inspect_chat_completion_response,
+    task_execution_attempt_number,
 )
 
 
@@ -479,6 +480,11 @@ class OpenAIChatCompletionsRuntime:
                 error.runtime_diagnostics = {
                     **provider_diagnostics,
                     "request_id": request_id,
+                    "logical_request_id": (
+                        diagnostic_metadata.get("request_id")
+                        if isinstance(diagnostic_metadata, dict)
+                        else None
+                    ),
                     "routing_policy": InferenceRoutingPolicy.SINGLE_MODEL.value,
                     "provider_adapter": self.backend_descriptor.name,
                     "identity_status": "mismatch_before_dispatch",
@@ -619,6 +625,20 @@ class OpenAIChatCompletionsRuntime:
             invocation_options is not None
             and invocation_options.provider_response_evidence_path
         ):
+            evidence_execution_id = (
+                diagnostic_metadata.get("task_execution_id")
+                if isinstance(diagnostic_metadata, dict)
+                else getattr(self, "task_execution_id", None)
+            )
+            evidence_attempt = (
+                diagnostic_metadata.get("attempt")
+                if isinstance(diagnostic_metadata, dict)
+                else None
+            )
+            if not isinstance(evidence_attempt, int):
+                evidence_attempt = task_execution_attempt_number(
+                    getattr(self, "db", None), evidence_execution_id
+                )
             repair_response_evidence = PlanningRepairResponseEvidence(
                 invocation_options.provider_response_evidence_path,
                 correlation_id=invocation_options.provider_response_evidence_correlation_id,
@@ -633,6 +653,7 @@ class OpenAIChatCompletionsRuntime:
                 capture_scope={
                     _PLANNING_ROLE: "planning_generation",
                     _DEBUG_REPAIR_ROLE: "debug_repair",
+                    BackendRole.COMPLETION_REPAIR.value: "completion_repair",
                 }.get(
                     str(getattr(self.backend_role, "value", self.backend_role)),
                     "planning_repair",
@@ -641,6 +662,49 @@ class OpenAIChatCompletionsRuntime:
             repair_response_evidence.start(
                 prompt=user,
                 payload_keys=sorted(payload),
+                wire_payload=payload,
+                identity={
+                    "project_id": (
+                        (
+                            diagnostic_metadata.get("project_id")
+                            if isinstance(diagnostic_metadata, dict)
+                            else None
+                        )
+                        or getattr(self, "project_id", None)
+                    ),
+                    "task_id": (
+                        (
+                            diagnostic_metadata.get("task_id")
+                            if isinstance(diagnostic_metadata, dict)
+                            else None
+                        )
+                        or getattr(self, "task_id", None)
+                    ),
+                    "session_id": (
+                        (
+                            diagnostic_metadata.get("session_id")
+                            if isinstance(diagnostic_metadata, dict)
+                            else None
+                        )
+                        or self.session_id
+                    ),
+                    "task_execution_id": evidence_execution_id,
+                    "attempt": evidence_attempt,
+                    "stage": (
+                        diagnostic_metadata.get("stage")
+                        if isinstance(diagnostic_metadata, dict)
+                        else diagnostic_label
+                    ),
+                    "role": str(
+                        getattr(self.backend_role, "value", self.backend_role) or ""
+                    ),
+                    "request_id": request_id,
+                    "logical_request_id": (
+                        diagnostic_metadata.get("request_id")
+                        if isinstance(diagnostic_metadata, dict)
+                        else None
+                    ),
+                },
                 response_format=payload.get("response_format"),
             )
             provider_diagnostics["provider_response_evidence"] = (
@@ -684,7 +748,18 @@ class OpenAIChatCompletionsRuntime:
                     "effective_transport_timeout_seconds": transport_timeout,
                 }
             )
-            async with httpx.AsyncClient(timeout=transport_timeout) as client:
+            client_options: dict[str, Any] = {"timeout": transport_timeout}
+            if repair_response_evidence is not None:
+
+                async def _capture_serialized_request(request: Any) -> None:
+                    repair_response_evidence.record_serialized_request(
+                        request.content, request.headers
+                    )
+
+                client_options["event_hooks"] = {
+                    "request": [_capture_serialized_request]
+                }
+            async with httpx.AsyncClient(**client_options) as client:
                 provider_diagnostics["provider_invocation_started"] = True
                 async with asyncio.timeout(effective_timeout):
                     response = await client.post(

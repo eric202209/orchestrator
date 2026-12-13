@@ -394,7 +394,10 @@ def test_planning_response_evidence_retains_contract_parse_and_validation(
     assert document["request"]["execution_capability_contract"]["present"] is True
     assert document["request"]["response_format"]["type"] == "json_schema"
     assert len(document["request"]["response_format"]["schema_sha256"]) == 64
-    assert document["representations"]["planner_visible_content"]["value"] == response
+    planner_visible = document["representations"]["planner_visible_content"]
+    if planner_visible.get("same_as"):
+        planner_visible = document["representations"][planner_visible["same_as"]]
+    assert planner_visible["value"] == response
     assert document["planning_parse"]["serialization_normalization_applied"] is True
     assert document["plan_validation"]["schema_validation"]["status"] == "passed"
     assert document["plan_validation"]["final_plan_validation"]["status"] == "accepted"

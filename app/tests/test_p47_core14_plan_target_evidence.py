@@ -54,6 +54,10 @@ from app.services.orchestration.planning.source_materialization import (
 from app.services.orchestration.types import OrchestrationRunContext
 from app.services.orchestration.validation.parsing import extract_structured_text
 from app.services.orchestration.validation.validator import ValidatorService
+from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+from app.services.observability.planning_provider_evidence import (
+    PlanningRepairResponseEvidence,
+)
 from app.services.session.execution_policy import (
     classify_failure,
     is_retry_exempt_category,
@@ -903,3 +907,88 @@ def test_flow_omitted_record_is_replaced_not_duplicated(tmp_path):
     paths = [item.relative_path for item in result.materialization.files]
     assert paths.count(TARGET) == 1
     assert result.materialization.file_map()[TARGET].status == SOURCE_STATUS_EXISTING
+
+
+def test_opt_in_target_selection_uses_private_provider_capture_without_raw_duplicate(
+    tmp_path, monkeypatch
+):
+    evidence_path = tmp_path / "planning-evidence" / "selection" / "provider.json"
+    evidence = PlanningRepairResponseEvidence(
+        evidence_path,
+        correlation_id="selection-call",
+        backend="openai_chat_completions",
+        model="synthetic-model",
+        role="planning",
+        endpoint="http://provider.test/v1/chat/completions",
+        logical_timeout_seconds=30,
+        transport_timeout_seconds=30,
+        capture_scope="planning_generation",
+    )
+    evidence.start(
+        prompt="synthetic selection prompt",
+        payload_keys=["model", "messages"],
+        wire_payload={
+            "model": "synthetic-model",
+            "messages": [{"role": "user", "content": "synthetic"}],
+        },
+        identity={
+            "project_id": 1,
+            "task_id": 2,
+            "session_id": 3,
+            "task_execution_id": 4,
+            "attempt": 1,
+            "stage": "plan_target_selection",
+        },
+    )
+    evidence.complete()
+    discovery_capture_path = tmp_path / "discovery" / "raw.json"
+    seen = {}
+
+    async def lock(cls, runtime_service, prompt, **kwargs):
+        seen.update(kwargs)
+        return {
+            "status": "completed",
+            "output": json.dumps(
+                {"regions": [{"path": TARGET, "symbol": "Option.help_record"}]}
+            ),
+            "diagnostics": {"provider_response_evidence": {"path": str(evidence_path)}},
+        }
+
+    monkeypatch.setattr(
+        ptr.settings, "PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE", True
+    )
+    monkeypatch.setattr(
+        ptr, "_default_discovery_capture_path", lambda _ctx: discovery_capture_path
+    )
+    monkeypatch.setattr(
+        PlannerService,
+        "planning_generation_invocation_options",
+        staticmethod(
+            lambda _runtime: RuntimeInvocationOptions(
+                provider_response_evidence_path=str(evidence_path),
+                provider_response_evidence_correlation_id="selection-call",
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        PlannerService, "_execute_task_with_planning_lock", classmethod(lock)
+    )
+
+    ctx = _refine_ctx(tmp_path, SimpleNamespace(files=(), file_map=lambda: {}), [])
+    text, failure, returned_path = ptr._request_selection(ctx, "synthetic prompt", 30)
+    selected, parse_failure = ptr.parse_selection_response(text, {TARGET})
+    ptr._record_selection_parse_evidence(
+        returned_path,
+        status="accepted" if parse_failure is None else "rejected",
+        reason=parse_failure,
+        selected=selected,
+        output=text,
+    )
+
+    document = PlanningRepairResponseEvidence.load(evidence_path).document
+    assert failure is None and parse_failure is None
+    assert returned_path == str(evidence_path)
+    assert seen["diagnostic_metadata"]["stage"] == "plan_target_selection"
+    assert "invocation_options" in seen
+    assert not discovery_capture_path.exists()
+    assert document["stage_outcomes"]["target_selection_parse"]["status"] == "accepted"

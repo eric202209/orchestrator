@@ -1920,11 +1920,76 @@ def execute_step_loop(
             )
         step_finished_event = None
         try:
+            post_step_checksum = compute_workspace_checksum(
+                orchestration_state.project_dir
+            )
+            pre_workspace_digest = hashlib.sha256(
+                json.dumps(pre_step_checksum, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            post_workspace_digest = hashlib.sha256(
+                json.dumps(post_step_checksum, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            operation_trace = [
+                {
+                    "operation_index": index,
+                    "operation": str(operation.get("op") or "")[:80],
+                    "path": str(operation.get("path") or "")[:500],
+                    "path_truncated": len(str(operation.get("path") or "")) > 500,
+                }
+                for index, operation in enumerate(step_ops or [], start=1)
+                if isinstance(operation, dict)
+            ][:100]
+            raw_authority_error = ops_result.get("authority_error")
+            bounded_authority_error = None
+            if isinstance(raw_authority_error, dict):
+                bounded_authority_error = {
+                    "code": str(raw_authority_error.get("code") or "")[:120],
+                    "message": str(raw_authority_error.get("message") or "")[:500],
+                    "path": str(raw_authority_error.get("path") or "")[:500],
+                }
             step_finished_details = {
                 "step_index": step_index + 1,
                 "step_total": len(orchestration_state.plan),
                 "status": step_status,
                 "error": step_record.error_message[:240],
+                "accepted_plan_identity": execution_plan_identity,
+                "authority_identity": accepted_path_authority.authority_identity,
+                "operation_trace": operation_trace,
+                "operation_trace_total_count": len(step_ops or []),
+                "operation_trace_truncated": len(step_ops or []) > len(operation_trace),
+                "operation_result": {
+                    "success": bool(ops_result.get("success", False)),
+                    "failure_category": str(ops_result.get("failure_category") or "")[
+                        :120
+                    ]
+                    or None,
+                    "files_changed": [
+                        str(path)[:500]
+                        for path in (ops_result.get("files_changed") or [])[:100]
+                    ],
+                    "files_changed_total_count": len(
+                        ops_result.get("files_changed") or []
+                    ),
+                    "files_changed_truncated": len(
+                        ops_result.get("files_changed") or []
+                    )
+                    > 100,
+                    "authority_error": bounded_authority_error,
+                    "resolver_status": str(ops_result.get("resolver_status") or "")[
+                        :120
+                    ]
+                    or None,
+                    "output_excerpt": str(ops_result.get("output") or "")[:500],
+                    "output_excerpt_truncated": len(str(ops_result.get("output") or ""))
+                    > 500,
+                },
+                "workspace_transition": {
+                    "pre_hash": pre_workspace_digest,
+                    "post_hash": post_workspace_digest,
+                    "net_changed": pre_workspace_digest != post_workspace_digest,
+                    "pre_file_count": len(pre_step_checksum),
+                    "post_file_count": len(post_step_checksum),
+                },
             }
             if verification_evidence_ref:
                 step_finished_details["verification_evidence_ref"] = (

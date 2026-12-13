@@ -36,6 +36,9 @@ from app.services.orchestration.types import (
     OrchestrationRunContext,
 )
 from app.services.orchestration.prompt_templates import OrchestrationState, StepResult
+from app.services.observability.planning_provider_evidence import (
+    PlanningRepairResponseEvidence,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +215,139 @@ def test_telemetry_emitted_on_successful_repair_response(db_session, tmp_path):
     assert "completion_repair_output_chars" in t
     assert t["completion_repair_fast_profile_selected"] is False
     assert t["completion_repair_fast_profile_fallback"] is False
+
+
+def test_completion_capture_marks_unsupported_runtime_without_changing_call(
+    db_session, tmp_path, monkeypatch
+):
+    emitted = []
+    ctx, runtime = _seed_ctx(db_session, tmp_path, default_runtime_output="not json")
+    object.__setattr__(
+        ctx,
+        "emit_live",
+        lambda level, msg, *, metadata=None: emitted.append(metadata or {}),
+    )
+    monkeypatch.setattr(
+        "app.services.observability.planning_provider_evidence.planning_response_evidence_target_from_runtime",
+        lambda _runtime: ("/synthetic/private/provider-response.json", "call-1"),
+        raising=False,
+    )
+    with patch("app.config.settings.COMPLETION_REPAIR_BACKEND", None), patch(
+        "app.config.settings.PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE", True
+    ):
+        result = _attempt_completion_repair(
+            ctx=ctx,
+            completion_validation=_completion_validation(),
+            save_orchestration_checkpoint_fn=lambda *a, **k: None,
+        )
+
+    telemetry = next(
+        item for item in emitted if "completion_repair_provider_evidence" in item
+    )
+    assert (
+        telemetry["completion_repair_provider_evidence"]
+        == "unsupported_runtime_boundary"
+    )
+    assert runtime.prompts
+    assert result["status"] == "failed"
+    assert result["reason"].startswith("repair_step_parse_failed:")
+
+
+def test_completion_capture_attaches_parser_outcome_to_existing_response_owner(
+    db_session, tmp_path, monkeypatch
+):
+    evidence_path = tmp_path / "planning-evidence" / "completion" / "provider.json"
+    evidence = PlanningRepairResponseEvidence(
+        evidence_path,
+        correlation_id="completion-call",
+        backend="openai_chat_completions",
+        model="synthetic-model",
+        role="completion_repair",
+        endpoint="http://provider.test/v1/chat/completions",
+        logical_timeout_seconds=30,
+        transport_timeout_seconds=30,
+        capture_scope="completion_repair",
+    )
+    evidence.start(
+        prompt="synthetic completion prompt",
+        payload_keys=["model", "messages", "max_tokens"],
+        wire_payload={
+            "model": "synthetic-model",
+            "messages": [{"role": "user", "content": "synthetic"}],
+            "max_tokens": 64,
+        },
+        identity={
+            "project_id": 1,
+            "task_id": 2,
+            "session_id": 3,
+            "task_execution_id": 4,
+            "attempt": 1,
+            "stage": "completion_repair",
+        },
+    )
+    evidence.record_content_stages(
+        assistant_content="not json",
+        extracted_content="not json",
+        adapter_normalized_content="not json",
+        planner_visible_content="not json",
+        transformed=False,
+        classification="unchanged",
+    )
+    evidence.complete()
+
+    class _SupportedRuntime:
+        def __init__(self):
+            self.invocation_options = None
+
+        def get_backend_metadata(self):
+            return {
+                "backend": "openai_chat_completions",
+                "model_family": "synthetic-model",
+            }
+
+        async def execute_task(
+            self,
+            prompt,
+            timeout_seconds=None,
+            *,
+            diagnostic_label=None,
+            diagnostic_metadata=None,
+            invocation_options=None,
+        ):
+            self.invocation_options = invocation_options
+            assert diagnostic_label == "COMPLETION_REPAIR"
+            assert diagnostic_metadata["stage"] == "completion_repair"
+            return {
+                "output": "not json",
+                "diagnostics": {
+                    "provider_response_evidence": {"path": str(evidence_path)}
+                },
+            }
+
+    runtime = _SupportedRuntime()
+    ctx, _ = _seed_ctx(db_session, tmp_path, default_runtime_output="not json")
+    object.__setattr__(ctx, "runtime_service", runtime)
+    monkeypatch.setattr(
+        "app.services.observability.planning_provider_evidence.planning_response_evidence_target_from_runtime",
+        lambda _runtime: (str(evidence_path), "completion-call"),
+    )
+    with patch("app.config.settings.COMPLETION_REPAIR_BACKEND", None), patch(
+        "app.config.settings.PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE", True
+    ):
+        _attempt_completion_repair(
+            ctx=ctx,
+            completion_validation=_completion_validation(),
+            save_orchestration_checkpoint_fn=lambda *a, **k: None,
+        )
+
+    result_doc = PlanningRepairResponseEvidence.load(evidence_path).document
+    assert runtime.invocation_options.provider_response_evidence_path == str(
+        evidence_path
+    )
+    assert (
+        result_doc["stage_outcomes"]["completion_repair_parse"]["parse_status"]
+        == "failed"
+    )
 
 
 # ---------------------------------------------------------------------------

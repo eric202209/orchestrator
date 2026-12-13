@@ -695,11 +695,61 @@ def _attempt_completion_repair(
 
     _cr_active_runtime = _cr_fast_runtime if _cr_fast_runtime else ctx.runtime_service
     _cr_active_profile = _cr_fast_profile if _cr_fast_profile else "default"
+    completion_evidence_status = "disabled"
 
     try:
+        invocation_kwargs: dict[str, Any] = {}
+        if settings.PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE:
+            from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+            from app.services.observability.planning_provider_evidence import (
+                planning_response_evidence_target_from_runtime,
+            )
+
+            try:
+                target = planning_response_evidence_target_from_runtime(
+                    _cr_active_runtime
+                )
+            except Exception:
+                target = None
+            try:
+                execute_parameters = inspect.signature(
+                    _cr_active_runtime.execute_task
+                ).parameters
+            except (TypeError, ValueError, AttributeError):
+                execute_parameters = {}
+            try:
+                active_metadata = _cr_active_runtime.get_backend_metadata() or {}
+            except Exception:
+                active_metadata = runtime_metadata or {}
+            backend_name = str((active_metadata or {}).get("backend") or "")
+            supports_adapter_capture = (
+                "invocation_options" in execute_parameters
+                and backend_name == "openai_chat_completions"
+            )
+            if target is not None and supports_adapter_capture:
+                invocation_kwargs = {
+                    "diagnostic_label": "COMPLETION_REPAIR",
+                    "diagnostic_metadata": {
+                        "session_id": ctx.session_id,
+                        "task_id": ctx.task_id,
+                        "task_execution_id": ctx.task_execution_id,
+                        "stage": "completion_repair",
+                    },
+                    "invocation_options": RuntimeInvocationOptions(
+                        provider_response_evidence_path=target[0],
+                        provider_response_evidence_correlation_id=target[1],
+                    ),
+                }
+                completion_evidence_status = "enabled"
+            else:
+                completion_evidence_status = (
+                    "unavailable" if target is None else "unsupported_runtime_boundary"
+                )
         repair_plan_result = asyncio.run(
             _cr_active_runtime.execute_task(
-                repair_prompt, timeout_seconds=COMPLETION_REPAIR_TIMEOUT_SECONDS
+                repair_prompt,
+                timeout_seconds=COMPLETION_REPAIR_TIMEOUT_SECONDS,
+                **invocation_kwargs,
             )
         )
         _cr_duration = round(time.monotonic() - _cr_start_mono, 2)
@@ -713,6 +763,7 @@ def _attempt_completion_repair(
                 "completion_repair_timeout_seconds": COMPLETION_REPAIR_TIMEOUT_SECONDS,
                 "completion_repair_runtime_profile": _cr_active_profile,
                 "completion_repair_started_at": _cr_started_at,
+                "completion_repair_provider_evidence": completion_evidence_status,
                 "completion_repair_duration_seconds": _cr_duration,
                 "completion_repair_timed_out": False,
                 "completion_repair_output_chars": _cr_output_chars,
@@ -736,6 +787,7 @@ def _attempt_completion_repair(
                 "completion_repair_timeout_seconds": COMPLETION_REPAIR_TIMEOUT_SECONDS,
                 "completion_repair_runtime_profile": _cr_active_profile,
                 "completion_repair_started_at": _cr_started_at,
+                "completion_repair_provider_evidence": completion_evidence_status,
                 "completion_repair_duration_seconds": _cr_duration,
                 "completion_repair_timed_out": _cr_timed_out,
                 "completion_repair_exception_type": _cr_exc_type,
@@ -758,6 +810,28 @@ def _attempt_completion_repair(
         repair_plan_result.get("output", "{}")
     )
     success, repair_data, strategy_info = _parse_completion_repair_json(repair_output)
+    completion_evidence_path = None
+    response_evidence = (repair_plan_result.get("diagnostics") or {}).get(
+        "provider_response_evidence"
+    )
+    if isinstance(response_evidence, dict):
+        completion_evidence_path = response_evidence.get("path")
+
+    def _record_completion_parse_outcome(**values: Any) -> None:
+        if not completion_evidence_path:
+            return
+        try:
+            from app.services.observability.planning_provider_evidence import (
+                PlanningRepairResponseEvidence,
+            )
+
+            evidence = PlanningRepairResponseEvidence.load(completion_evidence_path)
+            evidence.record_stage_outcome("completion_repair_parse", values)
+        except Exception:
+            # Evidence persistence is best effort and does not change the
+            # Completion Repair result.
+            return
+
     if not success:
         fallback_output = _extract_completion_repair_json_text(repair_plan_result)
         if fallback_output and fallback_output != repair_output:
@@ -765,6 +839,14 @@ def _attempt_completion_repair(
             success, repair_data, strategy_info = _parse_completion_repair_json(
                 fallback_output
             )
+
+    _record_completion_parse_outcome(
+        extraction_status="present" if repair_output else "empty",
+        parse_status="accepted" if success else "failed",
+        strategy=strategy_info,
+        output_chars=len(repair_output),
+        output_sha256=hashlib.sha256(repair_output.encode("utf-8")).hexdigest(),
+    )
 
     if not success:
         repair_generated_details["repair_contract_summary"] = (
@@ -798,6 +880,15 @@ def _attempt_completion_repair(
         _extract_completion_repair_step(canonical_repair_data, next_step_number)
         if canonical_repair_data is not None
         else None
+    )
+    _record_completion_parse_outcome(
+        extraction_status="present" if repair_output else "empty",
+        parse_status="accepted",
+        canonical_contract_status="accepted" if repair_step is not None else "rejected",
+        canonical_contract_reason=(
+            None if repair_step is not None else "repair_step_invalid_contract"
+        ),
+        repair_step_index=next_step_number if repair_step is not None else None,
     )
     if repair_step is None:
         repair_generated_details["repair_contract_summary"] = (

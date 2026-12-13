@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import json
+import asyncio
+from dataclasses import replace
+import os
+import stat
+import time
+import tracemalloc
 from pathlib import Path
 
 import httpx
@@ -50,7 +56,7 @@ class _AsyncClient:
     calls: list[dict[str, object]] = []
 
     def __init__(self, **kwargs) -> None:
-        del kwargs
+        self.event_hooks = kwargs.get("event_hooks") or {}
 
     async def __aenter__(self):
         return self
@@ -60,6 +66,11 @@ class _AsyncClient:
 
     async def post(self, url, *, headers, json):
         self.calls.append({"url": url, "headers": headers, "json": json})
+        request = httpx.Request("POST", url, headers=headers, json=json)
+        for hook in self.event_hooks.get("request", []):
+            result = hook(request)
+            if asyncio.iscoroutine(result):
+                await result
         if self.failure is not None:
             raise self.failure
         return _Response(self.body)
@@ -108,6 +119,14 @@ def _body(content: object, **extra: object) -> dict[str, object]:
     }
 
 
+def _representation_value(artifact: dict[str, object], stage: str):
+    representations = artifact["representations"]
+    representation = representations[stage]
+    while representation.get("same_as"):
+        representation = representations[representation["same_as"]]
+    return representation.get("value")
+
+
 @pytest.mark.asyncio
 async def test_capture_on_off_returns_identical_planner_visible_value(
     tmp_path, monkeypatch
@@ -134,6 +153,48 @@ async def test_capture_on_off_returns_identical_planner_visible_value(
 
 
 @pytest.mark.asyncio
+async def test_interleaved_requests_keep_distinct_correlation_and_payloads(
+    tmp_path, monkeypatch
+):
+    runtime = _runtime(monkeypatch, _body("ok"))
+    paths = [
+        tmp_path / "planning-evidence" / f"request-{index}" / "provider.json"
+        for index in range(2)
+    ]
+    results = await asyncio.gather(
+        *(
+            runtime._chat(
+                system=f"system {index}",
+                user=f"request marker {index}",
+                timeout_seconds=30,
+                invocation_options=replace(
+                    _options(path),
+                    provider_response_evidence_correlation_id=f"request-{index}",
+                ),
+                diagnostic_label="PLANNING",
+                diagnostic_metadata={
+                    "task_execution_id": 90 + index,
+                    "stage": "initial_planning",
+                },
+            )
+            for index, path in enumerate(paths)
+        )
+    )
+
+    artifacts = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+    assert results == ["ok", "ok"]
+    assert (
+        artifacts[0]["correlation"]["provider_call_id"]
+        != artifacts[1]["correlation"]["provider_call_id"]
+    )
+    assert artifacts[0]["identity"]["task_execution_id"] == 90
+    assert artifacts[1]["identity"]["task_execution_id"] == 91
+    for index, artifact in enumerate(artifacts):
+        messages = artifact["request"]["wire_payload"]["value"]["messages"]
+        assert messages[-1]["content"] == f"request marker {index}"
+
+
+@pytest.mark.asyncio
 async def test_capture_retains_distinct_assistant_and_normalized_content(
     tmp_path, monkeypatch
 ):
@@ -157,13 +218,95 @@ async def test_capture_retains_distinct_assistant_and_normalized_content(
         artifact["representations"]["assistant_content"]["source_representation"]
         == "RAW_ASSISTANT_CONTENT"
     )
-    assert (
-        artifact["representations"]["adapter_normalized_content"]["value"]
-        == "alpha beta"
+    assert _representation_value(artifact, "adapter_normalized_content") == "alpha beta"
+    assert _representation_value(artifact, "planner_visible_content") == "alpha beta"
+    assert artifact["representations"]["planner_visible_content"].get("same_as")
+
+
+@pytest.mark.asyncio
+async def test_capture_retains_bounded_wire_request_and_identity_privately(
+    tmp_path, monkeypatch
+):
+    evidence_path = tmp_path / "planning-evidence" / "call-1" / "request.json"
+    options = _options(evidence_path)
+    runtime = _runtime(monkeypatch, _body("ok"))
+    await runtime._chat(
+        system="system marker",
+        user="user marker",
+        timeout_seconds=30,
+        invocation_options=options,
+        diagnostic_label="PLANNING",
+        diagnostic_metadata={
+            "project_id": 7,
+            "task_id": 11,
+            "session_id": 13,
+            "task_execution_id": 17,
+            "attempt": 2,
+            "stage": "initial_planning",
+            "request_id": "request-abc",
+        },
     )
-    assert (
-        artifact["representations"]["planner_visible_content"]["value"] == "alpha beta"
+    artifact = json.loads(evidence_path.read_text(encoding="utf-8"))
+    expected_payload = _AsyncClient.calls[-1]["json"]
+
+    assert stat.S_IMODE(evidence_path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(evidence_path.parent.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(evidence_path.stat().st_mode) == 0o600
+    assert artifact["request"]["wire_payload"]["value"] == expected_payload
+    assert artifact["request"]["wire_payload"]["truncated"] is False
+    assert artifact["request"]["serialized_request"]["observed"] is True
+    assert artifact["request"]["serialized_request"]["matches_adapter_payload"] is True
+    assert artifact["request"]["serialized_request"]["length_bytes"] > 0
+    assert artifact["identity"] == {
+        "project_id": 7,
+        "task_id": 11,
+        "session_id": 13,
+        "task_execution_id": 17,
+        "attempt": 2,
+        "stage": "initial_planning",
+        "role": "repair",
+        "request_id": artifact["identity"]["request_id"],
+        "logical_request_id": "request-abc",
+    }
+    assert artifact["identity"]["request_id"]
+
+
+@pytest.mark.asyncio
+async def test_over_bound_capture_is_explicitly_incomplete_without_changing_output(
+    tmp_path, monkeypatch
+):
+    prompt = "synthetic prompt " * 7000
+    response = "synthetic output " * 7000
+    evidence_path = tmp_path / "planning-evidence" / "oversized" / "provider.json"
+    result = await _runtime(monkeypatch, _body(response)).invoke_prompt(
+        prompt, invocation_options=_options(evidence_path)
     )
+    artifact = json.loads(evidence_path.read_text(encoding="utf-8"))
+
+    assert result["output"] == response
+    assert artifact["request"]["wire_payload"]["truncated"] is True
+    assert artifact["request"]["wire_payload"]["value"] is None
+    assert artifact["completeness"]["status"] == "incomplete"
+    assert artifact["representations"]["assistant_content"]["truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_large_structured_response_content_is_not_retained_unbounded(
+    tmp_path, monkeypatch
+):
+    content = "x" * 100_001
+    evidence_path = tmp_path / "planning-evidence" / "blocks" / "provider.json"
+    result = await _runtime(
+        monkeypatch, _body([{"type": "text", "text": content}])
+    ).invoke_prompt("small prompt", invocation_options=_options(evidence_path))
+    artifact = json.loads(evidence_path.read_text(encoding="utf-8"))
+
+    assistant = artifact["representations"]["assistant_content"]
+    assert result["output"] == content
+    assert assistant["retained"] is False
+    assert assistant.get("value") is None
+    assert assistant["truncated"] is True
+    assert artifact["completeness"]["status"] == "incomplete"
 
 
 @pytest.mark.asyncio
@@ -230,7 +373,7 @@ async def test_fenced_output_retains_adapter_value_and_planner_normalization(
     artifact = json.loads(evidence_path.read_text(encoding="utf-8"))
 
     assert result["output"] == "[{}]"
-    assert artifact["representations"]["planner_visible_content"]["value"] == fenced
+    assert _representation_value(artifact, "planner_visible_content") == fenced
     assert artifact["planner_output_contract"]["status"] == "accepted"
     assert artifact["planner_output_contract"]["normalized"]["value"] == "[{}]"
 
@@ -294,7 +437,7 @@ async def test_capture_covers_non_successful_content_shapes(
     assert artifact["capture_enabled"] is True
     assert artifact["provider"]["http_status"] == 200
     assert artifact["representations"]["assistant_content"]["retained"] is True
-    assert artifact["representations"]["planner_visible_content"]["retained"] is True
+    assert artifact["representations"]["planner_visible_content"].get("same_as")
     assert result["output"] == ("" if content is None else content)
 
 
@@ -305,7 +448,7 @@ async def test_persistence_failure_is_visible_without_changing_runtime_value(
     def fail_write(*_args, **_kwargs):
         raise OSError("synthetic evidence sink failure")
 
-    monkeypatch.setattr(planning_provider_evidence, "_write_json", fail_write)
+    monkeypatch.setattr(planning_provider_evidence, "_write_private_json", fail_write)
     result = await _runtime(monkeypatch, _body("[{}]")).invoke_prompt(
         "repair prompt",
         invocation_options=_options(tmp_path / "unwritable.json"),
@@ -315,3 +458,65 @@ async def test_persistence_failure_is_visible_without_changing_runtime_value(
     assert result["output"] == "[{}]"
     assert evidence_diagnostics["persistence_status"] == "incomplete"
     assert "OSError" in evidence_diagnostics["persistence_errors"][0]
+
+
+@pytest.mark.asyncio
+async def test_provider_free_capture_resource_measurement(tmp_path, monkeypatch):
+    request_text = "synthetic request content. " * 1500
+    response_text = "synthetic response content. " * 1200
+    body = _body(response_text)
+    original_write = planning_provider_evidence._write_private_json
+    writes = 0
+
+    def counted_write(path, payload):
+        nonlocal writes
+        writes += 1
+        return original_write(path, payload)
+
+    monkeypatch.setattr(
+        planning_provider_evidence, "_write_private_json", counted_write
+    )
+    measurements = {}
+    for enabled in (False, True):
+        writes_before = writes
+        start = time.perf_counter()
+        tracemalloc.start()
+        for index in range(12):
+            path = (
+                tmp_path
+                / f"scope-{enabled}"
+                / "planning-evidence"
+                / f"call-{index}"
+                / "provider-response.json"
+                if enabled
+                else None
+            )
+            await _runtime(monkeypatch, body).invoke_prompt(
+                request_text, invocation_options=_options(path)
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        elapsed = time.perf_counter() - start
+        artifact_bytes = (
+            sum(
+                item.stat().st_size
+                for item in (tmp_path / f"scope-{enabled}").rglob("*.json")
+            )
+            if enabled
+            else 0
+        )
+        measurements[str(enabled).lower()] = {
+            "elapsed_seconds_12_calls": round(elapsed, 6),
+            "peak_traced_bytes": peak,
+            "artifact_bytes": artifact_bytes,
+            "evidence_writes": writes - writes_before,
+        }
+    print(
+        {
+            "synthetic_request_chars": len(request_text),
+            "synthetic_response_chars": len(response_text),
+            "measurements": measurements,
+        }
+    )
+    assert measurements["false"]["evidence_writes"] == 0
+    assert measurements["true"]["evidence_writes"] > 0

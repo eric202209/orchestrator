@@ -36,6 +36,7 @@ MAX_RETAINED_PROMPT_CHARS = 100_000
 MAX_RETAINED_VISIBLE_CHARS = 100_000
 MAX_RETAINED_REASONING_CHARS = 20_000
 MAX_RETAINED_PARTIAL_CHARS = 8_000
+MAX_RETAINED_WIRE_PAYLOAD_CHARS = 100_000
 
 
 def append_orchestration_event(**kwargs: Any) -> dict[str, Any]:
@@ -162,7 +163,7 @@ def _runtime_identity(runtime_service: Any) -> dict[str, Any]:
     }
 
 
-def _task_attempt_number(db: Any, task_execution_id: Any) -> int | None:
+def task_execution_attempt_number(db: Any, task_execution_id: Any) -> int | None:
     if db is None or task_execution_id is None:
         return None
     try:
@@ -308,7 +309,9 @@ def begin_planning_provider_evidence_from_runtime(
         task_id=identity["task_id"],
         session_id=identity["session_id"],
         task_execution_id=identity["task_execution_id"],
-        attempt=_task_attempt_number(identity["db"], identity["task_execution_id"]),
+        attempt=task_execution_attempt_number(
+            identity["db"], identity["task_execution_id"]
+        ),
         model=model,
         provider_endpoint_class=provider_endpoint_class,
         effective_timeout_seconds=effective_timeout_seconds,
@@ -579,9 +582,43 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
     _write_text(path, json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
 
 
+def _write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically persist opt-in evaluation evidence with owner-only access."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    # Evidence paths are rooted at a per-invocation directory beneath one of
+    # these named owners. Tighten that directory too, without changing the
+    # shared control-state root itself.
+    if path.parent.parent.name in {
+        PLANNING_EVIDENCE_DIRECTORY,
+        DEBUG_REPAIR_EVIDENCE_DIRECTORY,
+    }:
+        os.chmod(path.parent.parent, 0o700)
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            delete=False,
+        ) as handle:
+            temporary_path = Path(handle.name)
+            os.chmod(temporary_path, 0o600)
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary_path.replace(path)
+        os.chmod(path, 0o600)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
 _EVIDENCE_SECRET_KEY_RE = re.compile(
     r"(?:api[_-]?key|access[_-]?token|authorization|bearer|cookie|credential|"
-    r"password|secret|token)",
+    r"password|secret|(?:^|[_-])token(?:$|[_-]))",
     re.IGNORECASE,
 )
 _EVIDENCE_SECRET_TEXT_PATTERNS = (
@@ -654,8 +691,15 @@ def _evidence_representation(
     serialized = _evidence_serialized(value)
     safe_value, redacted = _redact_evidence_value(value)
     truncated = False
-    if limit is not None and isinstance(safe_value, str) and len(safe_value) > limit:
-        safe_value, truncated = safe_value[:limit], True
+    if limit is not None:
+        safe_length = len(_evidence_serialized(safe_value))
+        if safe_length > limit:
+            truncated = True
+            if isinstance(safe_value, str):
+                safe_value = safe_value[:limit]
+            else:
+                safe_value = None
+                retained = False
     safe_serialized = _evidence_serialized(safe_value)
     representation = {
         "retained": retained,
@@ -701,6 +745,7 @@ class PlanningRepairResponseEvidence:
     ) -> None:
         self.path = Path(path)
         self._persistence_errors: list[str] = []
+        self._wire_payload_original: Mapping[str, Any] | None = None
         self.document: dict[str, Any] = {
             "schema_version": (
                 "planning_provider_response_evidence.v1"
@@ -708,7 +753,11 @@ class PlanningRepairResponseEvidence:
                 else (
                     "debug_repair_provider_response_evidence.v1"
                     if capture_scope == "debug_repair"
-                    else "planning_repair_provider_response_evidence.v1"
+                    else (
+                        "completion_repair_provider_response_evidence.v1"
+                        if capture_scope == "completion_repair"
+                        else "planning_repair_provider_response_evidence.v1"
+                    )
                 )
             ),
             "capture_enabled": True,
@@ -786,6 +835,7 @@ class PlanningRepairResponseEvidence:
                 "status": "pending",
                 "errors": [],
             },
+            "completeness": {"status": "complete", "limitations": []},
         }
 
     @classmethod
@@ -795,6 +845,7 @@ class PlanningRepairResponseEvidence:
         instance = cls.__new__(cls)
         instance.path = Path(path)
         instance._persistence_errors = []
+        instance._wire_payload_original = None
         instance.document = json.loads(instance.path.read_text(encoding="utf-8"))
         return instance
 
@@ -812,17 +863,28 @@ class PlanningRepairResponseEvidence:
             "errors": list(self._persistence_errors),
         }
         try:
-            _write_json(self.path, self.document)
+            _write_private_json(self.path, self.document)
         except Exception as exc:  # pragma: no cover - exercised through callers
             message = f"{type(exc).__name__}: {str(exc)[:240]}"
             if message not in self._persistence_errors:
                 self._persistence_errors.append(message)
+
+    def _mark_incomplete(self, limitation: str) -> None:
+        completeness = self.document.setdefault(
+            "completeness", {"status": "complete", "limitations": []}
+        )
+        completeness["status"] = "incomplete"
+        limitations = completeness.setdefault("limitations", [])
+        if limitation not in limitations:
+            limitations.append(limitation)
 
     def start(
         self,
         *,
         prompt: str,
         payload_keys: list[str],
+        wire_payload: Mapping[str, Any] | None = None,
+        identity: Mapping[str, Any] | None = None,
         response_format: Any = None,
     ) -> None:
         capability_contract = None
@@ -852,13 +914,107 @@ class PlanningRepairResponseEvidence:
                 response_format_evidence["schema_sha256"] = hashlib.sha256(
                     canonical_schema.encode("utf-8")
                 ).hexdigest()
-        self.document["request"] = {
+        request: dict[str, Any] = {
             "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
             "prompt_chars": len(prompt),
             "payload_keys": sorted(str(key) for key in payload_keys),
             "response_format": response_format_evidence,
             "execution_capability_contract": capability_contract or {"present": False},
         }
+        if wire_payload is not None:
+            self._wire_payload_original = wire_payload
+            serialized_payload = _evidence_serialized(wire_payload)
+            safe_payload, redacted = _redact_evidence_value(wire_payload)
+            complete = len(serialized_payload) <= MAX_RETAINED_WIRE_PAYLOAD_CHARS
+            request["wire_payload"] = {
+                "retained": complete,
+                "redacted": redacted,
+                "truncated": not complete,
+                "length": len(serialized_payload),
+                "sha256": hashlib.sha256(
+                    serialized_payload.encode("utf-8")
+                ).hexdigest(),
+                "value": safe_payload if complete else None,
+                "limitation": (
+                    None
+                    if complete
+                    else "wire payload exceeds per-request capture bound"
+                ),
+                "inference_settings_visibility": "serialized fields observed at adapter boundary; provider defaults and internal settings are not observable",
+            }
+            if not complete:
+                self._mark_incomplete(
+                    "serialized wire payload was over the capture bound"
+                )
+            if redacted:
+                self._mark_incomplete("secret-like request values were redacted")
+        self.document["request"] = request
+        self.document["identity"] = _redact_evidence_value(dict(identity or {}))[0]
+        if wire_payload is None:
+            self._persist()
+
+    def record_serialized_request(
+        self, body: bytes, headers: Mapping[str, Any]
+    ) -> None:
+        """Retain the parsed JSON passed at the HTTPX serialized request seam."""
+        request = self.document.setdefault("request", {})
+        try:
+            parsed = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+            request["serialized_request"] = {
+                "observed": True,
+                "retained": False,
+                "length_bytes": len(body),
+                "sha256": hashlib.sha256(body).hexdigest(),
+                "parse_status": "invalid_json",
+            }
+            self._mark_incomplete(
+                "HTTPX serialized request body was not parseable JSON"
+            )
+            self._persist()
+            return
+        safe_payload, redacted = _redact_evidence_value(parsed)
+        encoded_length = len(body)
+        retained = encoded_length <= MAX_RETAINED_WIRE_PAYLOAD_CHARS
+        wire = request.setdefault("wire_payload", {})
+        wire.update(
+            {
+                "retained": retained,
+                "redacted": redacted,
+                "truncated": not retained,
+                "length": encoded_length,
+                "sha256": hashlib.sha256(body).hexdigest(),
+                "value": safe_payload if retained else None,
+                "limitation": (
+                    None
+                    if retained
+                    else "serialized request body exceeds per-request capture bound"
+                ),
+            }
+        )
+        matches = self._wire_payload_original is None or parsed == dict(
+            self._wire_payload_original
+        )
+        request["serialized_request"] = {
+            "observed": True,
+            "retained": False,
+            "length_bytes": encoded_length,
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "parse_status": "parsed",
+            "matches_adapter_payload": matches,
+            "content_type": str(headers.get("content-type") or "")[:100] or None,
+            "header_names": sorted(str(name).lower()[:100] for name in headers),
+            "authorization_header_present": "authorization" in headers,
+            "inference_settings_visibility": "serialized provider request observed at HTTPX request boundary; provider defaults and internal settings are not observable",
+        }
+        if not retained:
+            self._mark_incomplete("serialized wire payload was over the capture bound")
+        if redacted:
+            self._mark_incomplete("secret-like request values were redacted")
+        if not matches:
+            self._mark_incomplete(
+                "serialized HTTPX request differed from adapter payload object"
+            )
         self._persist()
 
     def record_http_response(
@@ -936,12 +1092,8 @@ class PlanningRepairResponseEvidence:
         classification: str,
     ) -> None:
         representations = self.document["representations"]
-        # DEBUG retention is bounded; Planning capture keeps its shape.
-        limit = (
-            MAX_RETAINED_VISIBLE_CHARS
-            if self.document.get("capture_scope") == "debug_repair"
-            else None
-        )
+        # All normal adapter roles share the same per-representation bound.
+        limit = MAX_RETAINED_VISIBLE_CHARS
         representations["assistant_content"] = {
             **_evidence_representation(assistant_content, limit=limit),
             "source_representation": "RAW_ASSISTANT_CONTENT",
@@ -962,6 +1114,49 @@ class PlanningRepairResponseEvidence:
             "source_representation": "PLANNER_VISIBLE_CONTENT",
             "representation": "REDACTED_PLANNER_VISIBLE_CONTENT",
         }
+        for stage in (
+            "extracted_content",
+            "adapter_normalized_content",
+            "planner_visible_content",
+        ):
+            current = representations[stage]
+            if not current.get("retained"):
+                continue
+            canonical_stage = None
+            for earlier in (
+                "assistant_content",
+                "extracted_content",
+                "adapter_normalized_content",
+            ):
+                if earlier == stage:
+                    break
+                prior = representations[earlier]
+                if prior.get("retained") and current.get(
+                    "retained_sha256"
+                ) == prior.get("retained_sha256"):
+                    canonical_stage = earlier
+                    break
+            if canonical_stage is not None:
+                current.update(
+                    {
+                        "retained": False,
+                        "retained_length": 0,
+                        "value": None,
+                        "same_as": canonical_stage,
+                    }
+                )
+            else:
+                canonical_stage = stage
+        if any(
+            isinstance(item, Mapping) and item.get("truncated")
+            for item in representations.values()
+        ):
+            self._mark_incomplete("one or more response representations were truncated")
+        if any(
+            isinstance(item, Mapping) and item.get("redacted")
+            for item in representations.values()
+        ):
+            self._mark_incomplete("secret-like response values were redacted")
         self.document["normalization"] = {
             "transformed": bool(transformed),
             "classification": str(classification),
@@ -1073,6 +1268,22 @@ class PlanningRepairResponseEvidence:
         )
         self._persist()
 
+    def record_stage_outcome(self, stage: str, values: Mapping[str, Any]) -> None:
+        """Attach a bounded downstream parser/contract decision to this call."""
+        bounded = {
+            str(key)[:80]: (
+                str(value)[:1000]
+                if value is not None and not isinstance(value, (bool, int, float))
+                else value
+            )
+            for key, value in values.items()
+        }
+        outcomes = self.document.setdefault("stage_outcomes", {})
+        outcomes.setdefault(str(stage)[:100], {}).update(
+            _redact_evidence_value(bounded)[0]
+        )
+        self._persist()
+
     def complete(self) -> None:
         self.document["timing"]["request_finished_utc"] = _utc_now()
         if not self._persistence_errors:
@@ -1097,6 +1308,11 @@ class PlanningRepairResponseEvidence:
                 "incomplete" if self._persistence_errors else "complete"
             ),
             "persistence_errors": list(self._persistence_errors),
+            "completeness_status": (
+                "incomplete"
+                if self._persistence_errors
+                else self.document.get("completeness", {}).get("status", "incomplete")
+            ),
         }
 
 
@@ -1110,4 +1326,5 @@ __all__ = [
     "begin_planning_provider_evidence_from_runtime",
     "inspect_chat_completion_response",
     "safe_endpoint_class",
+    "task_execution_attempt_number",
 ]
