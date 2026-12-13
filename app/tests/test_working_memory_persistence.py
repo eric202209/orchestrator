@@ -198,6 +198,7 @@ def test_write_working_memory_accumulates_across_tasks(tmp_path, monkeypatch):
 
 def test_write_working_memory_records_validation_observations(tmp_path, monkeypatch):
     monkeypatch.setattr("app.config.settings.WORKING_MEMORY_PERSISTENCE_ENABLED", True)
+    monkeypatch.setattr("app.config.settings.WORKING_MEMORY_RENDER_ENABLED", True)
     state = _make_orchestration_state(
         str(tmp_path),
         validation_history=[
