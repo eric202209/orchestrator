@@ -15,6 +15,13 @@ from typing import Optional
 from app.services.project.source_imports import (
     imported_source_excerpts_from_tests,
 )
+from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
+from app.services.orchestration.validation.path_authority import (
+    PathAuthorityError,
+    declare,
+)
 
 _TOTAL_BUDGET = 1500
 _PER_CMD_CHARS = 350
@@ -263,9 +270,13 @@ def collect_workspace_evidence(
         for line in capped.splitlines():
             stripped = line.strip()
             if stripped and not stripped.startswith("#"):
-                p = Path(stripped.lstrip("./"))
+                try:
+                    rel_path = declare(strip_current_directory_prefix(stripped)).value
+                except PathAuthorityError:
+                    continue
+                p = Path(rel_path)
                 if p.suffix in (".py", ".txt", ".json", ".toml", ".cfg", ".ini"):
-                    capsule.files_inspected.append(stripped)
+                    capsule.files_inspected.append(rel_path)
                     capsule.matched_line_count += 1
 
     if (

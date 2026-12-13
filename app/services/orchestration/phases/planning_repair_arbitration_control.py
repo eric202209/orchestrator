@@ -42,6 +42,11 @@ from app.services.orchestration.planning.planner import (
 from app.services.orchestration.operations.file_ops_contract import (
     preserve_replace_operation_modes,
     replace_mode_transitions,
+    strip_current_directory_prefix,
+)
+from app.services.orchestration.validation.path_authority import (
+    PathAuthorityError,
+    declare,
 )
 from app.services.orchestration.phases.planning_support import (
     BLOCKING_IMMEDIATE_REPAIR_ISSUE_KEYS,
@@ -62,6 +67,16 @@ from app.services.orchestration.state.persistence import append_orchestration_ev
 from app.services.orchestration.types import OrchestrationRunContext, ValidationVerdict
 from app.services.orchestration.validation.validator import ValidatorService
 from app.services.orchestration.prompt_templates import OrchestrationStatus
+
+
+def _declared_plan_path(raw_path: Any) -> str:
+    raw = str(raw_path or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    try:
+        return declare(strip_current_directory_prefix(raw)).value
+    except PathAuthorityError:
+        return ""
 
 
 def handle_initial_truncated_multistep_plan(
@@ -359,6 +374,7 @@ def arbitrate_planning_repair_candidate(
             _preserve_bootstrap_source_materialization_plan(
                 previous_plan,
                 ctx.orchestration_state.plan,
+                required_paths=materialization_regression_paths,
             )
         )
         if preserved_materialization_plan is not None:
@@ -868,12 +884,17 @@ def _preserve_regressed_weak_verification_plan(
 def _preserve_bootstrap_source_materialization_plan(
     previous_plan: Any,
     candidate_plan: Any,
+    *,
+    required_paths: Any = (),
 ) -> list[dict[str, Any]] | None:
-    """Restore only source-write obligations lost by a first-task repair."""
+    """Restore only independently required source-write obligations."""
 
     if not isinstance(previous_plan, list) or not isinstance(candidate_plan, list):
         return None
-    previous_paths = plan_source_materialization_paths(previous_plan)
+    required = {str(path).strip() for path in required_paths if str(path).strip()}
+    if not required:
+        return None
+    previous_paths = plan_source_materialization_paths(previous_plan) & required
     candidate_paths = plan_source_materialization_paths(candidate_plan)
     missing_paths = previous_paths - candidate_paths
     if not missing_paths:
@@ -889,7 +910,9 @@ def _preserve_bootstrap_source_materialization_plan(
             if isinstance(operation, dict)
             and str(operation.get("op") or "")
             in {"write_file", "append_file", "replace_in_file"}
-            and str(operation.get("path") or "").strip().rstrip("/").lstrip("./")
+            and strip_current_directory_prefix(
+                str(operation.get("path") or "").strip().rstrip("/")
+            )
             in missing_paths
         ]
         if not missing_operations:
@@ -909,25 +932,25 @@ def _preserve_bootstrap_source_materialization_plan(
             return None
         existing_ops = list(target_step.get("ops") or [])
         existing_paths = {
-            str(operation.get("path") or "").strip().rstrip("/").lstrip("./")
+            _declared_plan_path(operation.get("path"))
             for operation in existing_ops
             if isinstance(operation, dict)
         }
         target_step["ops"] = existing_ops + [
             operation
             for operation in missing_operations
-            if str(operation.get("path") or "").strip().rstrip("/").lstrip("./")
-            not in existing_paths
+            if (
+                (path := _declared_plan_path(operation.get("path")))
+                and path not in existing_paths
+            )
         ]
         expected_files = list(target_step.get("expected_files") or [])
         expected_paths = {
-            str(path).strip().rstrip("/").lstrip("./")
-            for path in expected_files
-            if str(path).strip()
+            _declared_plan_path(path) for path in expected_files if str(path).strip()
         }
         for path in previous_step.get("expected_files") or []:
-            normalized = str(path).strip().rstrip("/").lstrip("./")
-            if normalized and normalized not in expected_paths:
+            normalized = _declared_plan_path(path)
+            if normalized in required and normalized not in expected_paths:
                 expected_files.append(path)
                 expected_paths.add(normalized)
         target_step["expected_files"] = expected_files
@@ -943,11 +966,11 @@ def _repair_drops_bootstrap_obligations(
 
     def _expected_files(plan: list[Any]) -> set[str]:
         return {
-            str(path).strip().lstrip("./")
+            normalized
             for step in plan
             if isinstance(step, dict)
             for path in (step.get("expected_files") or [])
-            if str(path).strip()
+            if (normalized := _declared_plan_path(path))
         }
 
     def _lifecycle_obligations(plan: list[Any]) -> set[str]:

@@ -9,9 +9,7 @@ from app.services.orchestration.recovery.recovery_policy import (
     STRATEGY_TERMINAL,
     PolicyTable,
     _DEFAULT_TERMINAL_RULE,
-)
-from app.services.orchestration.recovery.execution_recovery_service import (
-    ELIGIBLE_RECOVERY_FAILURE_CLASSES,
+    HISTORICAL_RECOVERY_ROUTED_FAILURE_CLASSES,
 )
 
 
@@ -26,7 +24,7 @@ def test_wrapper_timeout_noise_consumes_no_budget():
 
 
 def test_all_eligible_recovery_classes_route_to_existing_recovery():
-    for fc in ELIGIBLE_RECOVERY_FAILURE_CLASSES:
+    for fc in HISTORICAL_RECOVERY_ROUTED_FAILURE_CLASSES:
         rule = PolicyTable.lookup(fc)
         assert (
             rule.strategy == STRATEGY_EXISTING_RECOVERY
@@ -34,7 +32,7 @@ def test_all_eligible_recovery_classes_route_to_existing_recovery():
 
 
 def test_all_eligible_recovery_classes_consume_budget():
-    for fc in ELIGIBLE_RECOVERY_FAILURE_CLASSES:
+    for fc in HISTORICAL_RECOVERY_ROUTED_FAILURE_CLASSES:
         rule = PolicyTable.lookup(fc)
         assert rule.consumes_budget is True, f"{fc!r} should consume budget"
 
@@ -74,7 +72,7 @@ def test_policy_table_version_is_string():
 
 
 def test_policy_v1_contains_all_eligible_recovery_classes():
-    for fc in ELIGIBLE_RECOVERY_FAILURE_CLASSES:
+    for fc in HISTORICAL_RECOVERY_ROUTED_FAILURE_CLASSES:
         assert fc in RECOVERY_POLICY_V1, f"{fc!r} missing from RECOVERY_POLICY_V1"
 
 

@@ -379,10 +379,10 @@ def test_r15_debug_ops_fix_guard_covers_old_new_but_not_selector_ops(tmp_path):
         project_dir=root, ops=[broken_old_new]
     )
     assert [v.violation_type for v in violations] == ["post_parse_error"]
-    # Carried gap: the ops_fix guard does not simulate selector replacements.
-    assert (
-        check_bounded_debug_repair_signature_contract(
+    # Selector previews are unsupported; the guard must report uncertainty.
+    assert [
+        violation.violation_type
+        for violation in check_bounded_debug_repair_signature_contract(
             project_dir=root, ops=[broken_selector]
         )
-        == []
-    )
+    ] == ["candidate_unavailable"]

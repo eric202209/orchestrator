@@ -127,6 +127,44 @@ def test_read_bounded_rejects_path_traversal(tmp_path):
     assert contents == {}
 
 
+def test_debug_repair_source_path_does_not_strip_traversal_characters():
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        _normalize_source_excerpt_path,
+    )
+
+    assert _normalize_source_excerpt_path("../src/api.py") == ""
+    assert _normalize_source_excerpt_path("./src/api.py") == "src/api.py"
+    assert _normalize_source_excerpt_path("./.env.py") == ".env.py"
+
+
+def test_repair_path_consumers_keep_invalid_traversal_invalid(tmp_path):
+    from app.services.orchestration.diagnostics.diff_capsule import (
+        _declared_relative_path as normalize_diff_path,
+    )
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        _targets_from_evidence,
+    )
+    from app.services.orchestration.phases.completion_repair_capsule import (
+        _workspace_existing_files,
+    )
+    from app.services.orchestration.phases.execution_debug_repair import (
+        _is_source_or_test_path,
+    )
+
+    _write(tmp_path / "src/api.py", "def api(): return 1\n")
+    assert normalize_diff_path("../src/api.py") == ""
+    assert normalize_diff_path("./src/api.py") == "src/api.py"
+    assert not _is_source_or_test_path("../src/api.py")
+    assert _workspace_existing_files(tmp_path, ["../src/api.py"]) == []
+    assert _workspace_existing_files(tmp_path, ["./src/api.py"]) == ["src/api.py"]
+    evidence = type(
+        "Evidence",
+        (),
+        {"results": {}, "files_inspected": ["../src/api.py", "./src/api.py"]},
+    )()
+    assert _targets_from_evidence(evidence) == ["src/api.py"]
+
+
 # ---------------------------------------------------------------------------
 # CompletionRepairCapsule — source_file_contents default
 # ---------------------------------------------------------------------------
@@ -274,3 +312,44 @@ def test_apply_replace_old_not_found_preview_truncated(tmp_path):
     assert "ZZZZZ" in error_msg
     # The error must not include all 500 Z chars
     assert error_msg.count("Z") <= 200
+
+
+def test_apply_replace_rejects_ambiguous_literal_without_mutation(tmp_path):
+    source = "def first():\n    return value\n\ndef second():\n    return value\n"
+    _write(tmp_path / "src/f.py", source)
+    result = _apply_completion_repair_ops_direct(
+        [
+            {
+                "op": "replace_in_file",
+                "path": "src/f.py",
+                "old": "return value",
+                "new": "return 1",
+            }
+        ],
+        tmp_path,
+    )
+    assert not result["success"]
+    assert "found 2" in result["errors"][0]
+    assert (tmp_path / "src/f.py").read_text() == source
+
+
+def test_apply_replace_accepts_one_literal_match(tmp_path):
+    _write(
+        tmp_path / "src/f.py",
+        "def first():\n    return value\n\ndef second():\n    return other\n",
+    )
+    result = _apply_completion_repair_ops_direct(
+        [
+            {
+                "op": "replace_in_file",
+                "path": "src/f.py",
+                "old": "return value",
+                "new": "return 1",
+            }
+        ],
+        tmp_path,
+    )
+    assert result["success"]
+    source = (tmp_path / "src/f.py").read_text()
+    assert source.count("return 1") == 1
+    assert "def second():\n    return other" in source

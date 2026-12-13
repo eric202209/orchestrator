@@ -137,9 +137,9 @@ def test_reconstruction_matches_retained_r2_manifest(tmp_path):
     # filesystem directory order; with per-command truncation its char total
     # varies by host (445 in R2, 444 on CI). Pin only order-independent facts.
     assert sorted(evidence.files_inspected) == [
-        "./tests/test_pagekit_acceptance.py",
-        "./tests/test_pagination_regression.py",
-        "./tests/test_paging.py",
+        "tests/test_pagekit_acceptance.py",
+        "tests/test_pagination_regression.py",
+        "tests/test_paging.py",
     ]
     assert evidence.matched_line_count == 3
     assert capsule.diff_line_count == metrics["diff_capsule_line_count"]

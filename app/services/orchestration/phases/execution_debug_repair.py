@@ -52,7 +52,11 @@ from app.services.workspace.workspace_paths import AUTO_SNAPSHOT_ROOT
 
 
 def _is_source_or_test_path(path: Any) -> bool:
-    normalized = str(path or "").strip().replace("\\", "/").lstrip("./")
+    raw = str(path or "").strip().replace("\\", "/")
+    try:
+        normalized = declare(strip_current_directory_prefix(raw)).value
+    except PathAuthorityError:
+        return False
     return normalized.startswith(("src/", "tests/", "test/")) or "/tests/" in normalized
 
 

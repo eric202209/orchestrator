@@ -34,8 +34,10 @@ Ownership of the committed `worker-import-graph.json` (P48-ARCH-05):
   current between reviews. No dependency decision reads it from the committed
   file, and dynamic-import targets are checked against a fresh graph.
 - `runtime_resolution_approval_packet` regenerates the graph and refuses a
-  committed graph that is not byte-identical (`import_graph_stale`). Before
-  building or validating a current approval packet, regenerate the graph:
+  committed review surface that differs (`import_graph_stale`). The packet's
+  semantic binding covers that review surface, not incidental internal
+  topology bytes. Regenerate the graph when a reviewed root, dependency,
+  dynamic-import, or external-command observation changes:
 
   ```bash
   venv/bin/python3 -c "from pathlib import Path; from scripts.maintenance.phase39_p0b.worker_dependency_resolution import build_import_graph, canonical_json_bytes; Path('scripts/maintenance/phase39_p0b/worker-import-graph.json').write_bytes(canonical_json_bytes(build_import_graph(Path('.')).as_dict()))"

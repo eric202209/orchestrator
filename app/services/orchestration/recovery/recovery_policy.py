@@ -26,9 +26,10 @@ class PolicyRule:
     note: str
 
 
-# Mirrors ELIGIBLE_RECOVERY_FAILURE_CLASSES in execution_recovery_service.py.
-# These failure classes are routed to the existing ExecutionRecoveryService pipeline.
-_EXISTING_RECOVERY_CLASSES = (
+# These legacy failure classes keep their historical audit routing label.
+# FailureCoordinator still owns retries/terminal handling; this does not
+# dispatch the retired model-patch Execution Recovery route.
+HISTORICAL_RECOVERY_ROUTED_FAILURE_CLASSES = (
     "pytest_failure",
     "import_error",
     "module_not_found",
@@ -49,7 +50,7 @@ RECOVERY_POLICY_V1: dict[str, PolicyRule] = {
             consumes_budget=True,
             note="eligible for ExecutionRecoveryService (Phase 13B)",
         )
-        for fc in _EXISTING_RECOVERY_CLASSES
+        for fc in HISTORICAL_RECOVERY_ROUTED_FAILURE_CLASSES
     },
     # ── New in 17A: wrapper timeout noise ────────────────────────────────────
     "wrapper_timeout_noise": PolicyRule(

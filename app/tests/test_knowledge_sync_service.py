@@ -355,6 +355,92 @@ def test_sync_passes_through_syncing_state(db):
     assert "syncing" in captured_status
 
 
+def test_ingestion_retries_failed_index_for_identical_content_then_skips(
+    db, tmp_path, monkeypatch, capsys
+):
+    from types import SimpleNamespace
+    from scripts.planning_and_knowledge import ingest_knowledge
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "guide.md").write_text(
+        "---\ntype: format_guide\ntitle: Guide\napplies_to: [planning]\n---\nUseful content.\n",
+        encoding="utf-8",
+    )
+    state = {"fail": True, "calls": 0}
+
+    class FakeKnowledgeService:
+        def __init__(self, **_kwargs):
+            pass
+
+        def ingest(self, _item):
+            state["calls"] += 1
+            if state["fail"]:
+                raise RuntimeError("vector unavailable")
+
+    monkeypatch.setattr(
+        ingest_knowledge,
+        "_runtime_dependencies",
+        lambda: (
+            SimpleNamespace(QDRANT_COLLECTION_NAME="test"),
+            lambda: db,
+            KnowledgeItem,
+            FakeKnowledgeService,
+            KnowledgeSyncService,
+        ),
+    )
+
+    (docs / "guide.md").write_text(
+        "---\ntype: format_guide\ntitle: Guide\napplies_to: [planning]\n---\nUseful content.\n",
+        encoding="utf-8",
+    )
+    ingest_knowledge.run(tmp_path, "unused", "unused")
+    item = db.query(KnowledgeItem).filter_by(source_path="docs/guide.md").one()
+    assert item.sync_status == "failed"
+    assert item.last_sync_error == "vector unavailable"
+    assert item.version == 1
+    assert "persisted=1 indexed=0 skipped=0 failed=1" in capsys.readouterr().out
+
+    state["fail"] = False
+    ingest_knowledge.run(tmp_path, "unused", "unused")
+    item = db.query(KnowledgeItem).filter_by(source_path="docs/guide.md").one()
+    assert item.sync_status == "synced"
+    assert item.last_synced_at is not None
+    assert item.version == 1
+    assert state["calls"] == 2
+    assert "persisted=1 indexed=1 skipped=0 failed=0" in capsys.readouterr().out
+
+    (docs / "guide.md").write_text(
+        "---\ntype: format_guide\ntitle: Guide\napplies_to: [planning]\n---\nChanged content.\n",
+        encoding="utf-8",
+    )
+    ingest_knowledge.run(tmp_path, "unused", "unused")
+    item = db.query(KnowledgeItem).filter_by(source_path="docs/guide.md").one()
+    # The schema cannot prove that this same-path row is importer-owned, so a
+    # changed seed is refused rather than overwriting operator-authored data.
+    assert item.version == 1
+    assert item.sync_status == "synced"
+    assert item.content == "Useful content."
+    assert state["calls"] == 2
+    assert "persisted=0 indexed=0 skipped=0 failed=1" in capsys.readouterr().out
+
+    ingest_knowledge.run(
+        tmp_path,
+        "unused",
+        "unused",
+        allow_existing_source_paths={"docs/guide.md"},
+    )
+    item = db.query(KnowledgeItem).filter_by(source_path="docs/guide.md").one()
+    assert item.version == 2
+    assert item.content == "Changed content."
+    assert state["calls"] == 3
+    assert "persisted=1 indexed=1 skipped=0 failed=0" in capsys.readouterr().out
+
+    ingest_knowledge.run(tmp_path, "unused", "unused")
+    assert state["calls"] == 3
+    assert "persisted=0 indexed=0 skipped=1 failed=0" in capsys.readouterr().out
+
+
 # ---------------------------------------------------------------------------
 # Endpoint smoke tests
 # ---------------------------------------------------------------------------

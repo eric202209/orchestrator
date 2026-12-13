@@ -864,6 +864,137 @@ def test_rejected_completion_publishes_no_success_event_or_follow_on(
         engine.dispose()
 
 
+def test_completion_repair_late_provider_result_is_fenced_before_workspace_write(
+    tmp_path,
+):
+    """A provider may return late, but its attempt must reserve before mutation."""
+    from app.services.orchestration.run_state.transitions import (
+        TaskCompletionRejected,
+        mark_task_attempt_cancelled,
+        reserve_task_completion,
+    )
+
+    session_factory, engine = _file_backed_session_factory(
+        tmp_path / "completion-repair-late-result.sqlite3"
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "answer.txt"
+    target.write_text("owner A", encoding="utf-8")
+    provider_entered = threading.Event()
+    provider_release = threading.Event()
+    outcome = {}
+    try:
+        setup = session_factory()
+        task_id, link_id, execution_id = _create_running_attempt(setup)
+        setup.close()
+
+        def late_provider_and_mutation():
+            db = session_factory()
+            try:
+                provider_entered.set()
+                assert provider_release.wait(10)
+                try:
+                    reserve_task_completion(db, task_id, task_execution_id=execution_id)
+                    target.write_text("stale repair", encoding="utf-8")
+                    db.commit()
+                    outcome["result"] = "mutated"
+                except TaskCompletionRejected as exc:
+                    db.rollback()
+                    outcome["result"] = exc.reason
+            except BaseException as exc:
+                outcome["error"] = exc
+            finally:
+                db.close()
+
+        thread = threading.Thread(target=late_provider_and_mutation)
+        thread.start()
+        assert provider_entered.wait(10)
+        cancel = session_factory()
+        mark_task_attempt_cancelled(
+            task=cancel.get(Task, task_id),
+            session_task_link=cancel.get(SessionTask, link_id),
+            task_execution=cancel.get(TaskExecution, execution_id),
+        )
+        cancel.commit()
+        cancel.close()
+        provider_release.set()
+        thread.join(15)
+        assert not thread.is_alive()
+        assert "error" not in outcome, outcome
+        assert outcome["result"] == "task_completion_not_active"
+        assert target.read_text(encoding="utf-8") == "owner A"
+        verify = session_factory()
+        assert verify.get(Task, task_id).status == TaskStatus.CANCELLED
+        verify.close()
+    finally:
+        provider_release.set()
+        engine.dispose()
+
+
+def test_completion_repair_reserved_batch_precedes_concurrent_cancellation(tmp_path):
+    """An admitted bounded batch finishes before cancellation can commit."""
+    from app.services.orchestration.run_state.transitions import (
+        mark_task_attempt_cancelled,
+        reserve_task_completion,
+    )
+
+    session_factory, engine = _file_backed_session_factory(
+        tmp_path / "completion-repair-batch-order.sqlite3"
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "answer.txt"
+    target.write_text("before", encoding="utf-8")
+    reservation_acquired = threading.Event()
+    cancellation_attempting = threading.Event()
+    cancellation_done = threading.Event()
+    errors = []
+    try:
+        setup = session_factory()
+        task_id, link_id, execution_id = _create_running_attempt(setup)
+        setup.close()
+
+        def cancel():
+            db = session_factory()
+            try:
+                assert reservation_acquired.wait(10)
+                cancellation_attempting.set()
+                mark_task_attempt_cancelled(
+                    task=db.get(Task, task_id),
+                    session_task_link=db.get(SessionTask, link_id),
+                    task_execution=db.get(TaskExecution, execution_id),
+                )
+                db.commit()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                cancellation_done.set()
+                db.close()
+
+        cancel_thread = threading.Thread(target=cancel)
+        cancel_thread.start()
+        mutation = session_factory()
+        reserve_task_completion(mutation, task_id, task_execution_id=execution_id)
+        reservation_acquired.set()
+        assert cancellation_attempting.wait(10)
+        # This write is the bounded admitted operation; the cancellation writer
+        # cannot commit until the reservation transaction releases its lock.
+        target.write_text("authorized batch", encoding="utf-8")
+        mutation.commit()
+        mutation.close()
+        cancel_thread.join(15)
+        assert not cancel_thread.is_alive()
+        assert not errors, errors
+        assert cancellation_done.is_set()
+        assert target.read_text(encoding="utf-8") == "authorized batch"
+        verify = session_factory()
+        assert verify.get(Task, task_id).status == TaskStatus.CANCELLED
+        verify.close()
+    finally:
+        engine.dispose()
+
+
 class _FakeAsyncResult:
     id = "celery-123"
 

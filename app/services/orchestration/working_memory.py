@@ -39,6 +39,7 @@ def _empty_schema(project_dir: str) -> Dict[str, Any]:
         "last_updated": "",
         "files_by_task": {},
         "active_constraints": [],
+        "validation_observations": [],
         "human_guidance": [],
         "implementation_strategy": [],
         "unresolved_failures": [],
@@ -53,6 +54,23 @@ def _load(openclaw_dir: Path, project_dir: str) -> Dict[str, Any]:
             with open(path, encoding="utf-8") as fh:
                 data = json.loads(fh.read())
             if isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION:
+                legacy_constraints = list(data.get("active_constraints") or [])
+                observations = list(data.get("validation_observations") or [])
+                for constraint in legacy_constraints:
+                    if (
+                        isinstance(constraint, dict)
+                        and constraint.get("source") == "validation_rejection"
+                    ):
+                        observations.append(constraint)
+                data["active_constraints"] = [
+                    constraint
+                    for constraint in legacy_constraints
+                    if not (
+                        isinstance(constraint, dict)
+                        and constraint.get("source") == "validation_rejection"
+                    )
+                ]
+                data["validation_observations"] = observations[-20:]
                 return data
         except Exception:
             pass
@@ -250,6 +268,23 @@ def _render_content(wm: Dict[str, Any]) -> str:
                 lines.append(f"  - {c[:100]}")
         lines.append("")
 
+    observations: List = wm.get("validation_observations") or []
+    if not observations:
+        observations = [
+            item
+            for item in (wm.get("active_constraints") or [])
+            if isinstance(item, dict) and item.get("source") == "validation_rejection"
+        ]
+    if observations:
+        lines.append(
+            "Earlier Validation Observations (historical; recheck current source)"
+        )
+        for item in observations[-3:]:
+            reason = item.get("constraint", "") if isinstance(item, dict) else str(item)
+            if reason:
+                lines.append(f"  - {reason[:90]}")
+        lines.append("")
+
     lines.append("=== END WORKING MEMORY ===")
     return "\n".join(lines)
 
@@ -442,21 +477,24 @@ def write_working_memory(
                 "deleted": [],
             }
 
-            # active_constraints — deduplicate against existing
-            existing_constraints = {
-                c.get("constraint", "") if isinstance(c, dict) else str(c)
-                for c in (wm.get("active_constraints") or [])
+            # Validation rejections are retained as observations from earlier
+            # attempts. They do not become standing constraints on current code.
+            observations = wm.setdefault("validation_observations", [])
+            seen_observations = {
+                item.get("constraint", "") if isinstance(item, dict) else str(item)
+                for item in observations
             }
             for reason in _extract_active_constraints(orchestration_state):
-                if reason not in existing_constraints:
-                    existing_constraints.add(reason)
-                    wm["active_constraints"].append(
+                if reason not in seen_observations:
+                    observations.append(
                         {
                             "task_id": task_id,
                             "constraint": reason,
                             "source": "validation_rejection",
                         }
                     )
+                    seen_observations.add(reason)
+            wm["validation_observations"] = observations[-20:]
 
             # human_guidance — two paths gated by HUMAN_GUIDANCE_TABLE_ENABLED + P1f activation
             # P1f: resolve project_id for activation check
@@ -568,6 +606,7 @@ def _render_working_memory_content(project_dir: Any, logger: Any) -> str:
         if (
             not wm.get("implementation_strategy")
             and not wm.get("active_constraints")
+            and not wm.get("validation_observations")
             and not wm.get("human_guidance")
         ):
             return ""

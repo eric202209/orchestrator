@@ -56,7 +56,6 @@ from app.services.orchestration.execution.runtime import (
 from app.services.orchestration.execution.step_support import (
     coerce_execution_step_result,
 )
-from app.services.orchestration.execution.repair_governor import check_repair_churn
 from app.services.orchestration.lifecycle.completion import TaskCompletionFinalizer
 from app.services.orchestration.state.persistence import (
     append_orchestration_event,
@@ -91,6 +90,10 @@ from app.services.orchestration.validation.parsing import (
 )
 from app.services.orchestration.validation.validator import ValidatorService
 from app.services.orchestration.validation.candidate_checks import _run_command
+from app.services.orchestration.validation.path_authority import (
+    PathAuthorityError,
+    declare,
+)
 from app.services.orchestration.validation.integrity import (
     capture_baseline_result,
     compare_baseline,
@@ -119,12 +122,6 @@ from app.services.orchestration.phases.completion_workspace import (
 )
 from app.services.orchestration.phases.execution_local_steps import (
     _is_simple_verification_command,
-)
-from app.services.orchestration.recovery.execution_recovery_evidence import (
-    build_completion_recovery_evidence,
-)
-from app.services.orchestration.recovery.execution_recovery_service import (
-    ExecutionRecoveryService,
 )
 from app.services.workspace.control_state_paths import control_state_of
 
@@ -377,6 +374,7 @@ def _attempt_completion_repair(
     completion_validation: Any,
     save_orchestration_checkpoint_fn: Callable[..., None],
     accepted_path_authority: Any = None,
+    require_active_attempt: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     from app.services.agents.agent_runtime import execution_topology_for_runtime
 
@@ -461,42 +459,6 @@ def _attempt_completion_repair(
     next_attempt = orchestration_state.completion_repair_attempts + 1
     if next_attempt > ctx.completion_repair_budget:
         return {"status": "skipped", "reason": "repair_attempt_limit_reached"}
-
-    churn_stop, churn_trigger = check_repair_churn(
-        db,
-        session_id=ctx.session_id,
-        task_id=ctx.task_id,
-        completion_repair_attempts=orchestration_state.completion_repair_attempts,
-        model_lane_label=getattr(session, "model_lane_label", None),
-    )
-    if churn_stop:
-        session.repair_churn_stopped = True
-        session.repair_churn_trigger = churn_trigger
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
-        emit_live(
-            "ERROR",
-            f"[ORCHESTRATION] Repair churn limit reached ({churn_trigger}); routing to operator review",
-            metadata={
-                "phase": OrchestrationPhase.COMPLETION_REPAIR,
-                "repair_churn_trigger": churn_trigger,
-                "completion_repair_attempts": orchestration_state.completion_repair_attempts,
-            },
-        )
-        emit_phase_event(
-            ctx.orchestration_state,
-            ctx.emit_live,
-            level="ERROR",
-            phase=OrchestrationPhase.COMPLETION_REPAIR,
-            message="Repair churn limit reached — operator review required",
-            details={"repair_churn_trigger": churn_trigger},
-        )
-        return {
-            "status": "failed",
-            "reason": TerminalReason.COMPLETION_REPAIR_CHURN_LIMIT,
-        }
 
     if (
         orchestration_state.completion_repair_attempts > 0
@@ -788,6 +750,10 @@ def _attempt_completion_repair(
         ):
             _cr_fast_runtime.release_runtime_workspace_binding()
 
+    # Generation can outlive Stop or a Session-generation handoff.
+    if require_active_attempt is not None:
+        require_active_attempt()
+
     repair_output = _extract_completion_repair_json_text(
         repair_plan_result.get("output", "{}")
     )
@@ -1050,6 +1016,10 @@ def _attempt_completion_repair(
     _pre_sig_snapshot: dict = {}
     if repair_step.get("ops"):
         # Direct ops application: apply structured file ops in-process, bypass OpenClaw.
+        # Hold the existing completion reservation only during this bounded
+        # atomic batch, preventing Stop or a new generation from racing mutation.
+        if require_active_attempt is not None:
+            require_active_attempt()
         _ops_result = _apply_completion_repair_ops_direct(
             repair_step["ops"],
             Path(orchestration_state.project_dir),
@@ -1072,13 +1042,21 @@ def _attempt_completion_repair(
         }
         if not _ops_result["success"]:
             repair_exec_result["error"] = "; ".join(_ops_result["errors"][:5])
+        if require_active_attempt is not None:
+            db.commit()
     else:
         # Command-only path: pre-snapshot Python signatures for post-diff guard.
-        _post_diff_py_paths = [
-            str(f or "").strip().lstrip("./")
-            for f in (repair_step.get("expected_files") or [])
-            if str(f or "").strip().endswith(".py")
-        ]
+        _post_diff_py_paths = []
+        for expected_file in repair_step.get("expected_files") or []:
+            raw_path = str(expected_file or "").strip()
+            if not raw_path.endswith(".py"):
+                continue
+            try:
+                _post_diff_py_paths.append(declare(raw_path).value)
+            except PathAuthorityError:
+                # Preserve an invalid declaration; the snapshot guard will not
+                # retarget it into a different, apparently valid source path.
+                _post_diff_py_paths.append(raw_path)
         if signature_guard_result.candidate_unavailable and _post_diff_py_paths:
             _pre_sig_snapshot = snapshot_public_python_signatures(
                 Path(orchestration_state.project_dir), _post_diff_py_paths

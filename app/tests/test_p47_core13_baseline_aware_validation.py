@@ -21,9 +21,6 @@ from app.services.orchestration.execution.runtime import (
 from app.services.orchestration.phases.execution_local_steps import (
     _debug_ops_have_placeholder_content,
 )
-from app.services.orchestration.recovery.recovery_patch import (
-    post_recovery_step_validation,
-)
 from app.services.orchestration.validation.validator import ValidatorService
 from app.services.workspace.workspace_snapshot_service import WorkspaceSnapshotService
 from app.tests import test_p46c01_c2_candidate_diff_check as c2
@@ -422,22 +419,6 @@ def test_repair_rewrite_may_repeat_baseline_markers_only(workspace):
     assert gate([{"op": "append_file", "path": MODULE, "content": "# TODO\n"}])
     # Without a baseline the whole content is judged, as before.
     assert _debug_ops_have_placeholder_content(_write_op(FIXED))
-
-
-def test_recovery_patch_uses_the_same_baseline(workspace):
-    workspace.write(FIXED)
-    assert post_recovery_step_validation(
-        MODULE, workspace.root, workspace.evidence
-    ) == (
-        True,
-        "",
-    )
-    assert not post_recovery_step_validation(MODULE, workspace.root)[0]
-    workspace.write(FIXED + "\n\ndef new():\n    pass\n")
-    accepted, reason = post_recovery_step_validation(
-        MODULE, workspace.root, workspace.evidence
-    )
-    assert not accepted and "`new`" in reason
 
 
 def test_baseline_markers_do_not_admit_debug_repair_in_the_worker(attempt, monkeypatch):

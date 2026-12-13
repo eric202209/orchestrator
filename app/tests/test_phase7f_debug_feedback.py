@@ -1018,7 +1018,7 @@ def test_import_error_evidence_does_not_invent_symbol_file_under_module(tmp_path
     rendered = "\n".join(capsule.results.values())
     assert "src/small_cli/cli/build_parser.py" not in rendered
     assert "./src/small_cli/cli/build_parser.py" not in capsule.files_inspected
-    assert "./src/small_cli/cli.py" in capsule.files_inspected
+    assert "src/small_cli/cli.py" in capsule.files_inspected
 
 
 def test_diff_capsule_skips_changed_init_when_missing_submodule_target_is_elsewhere(

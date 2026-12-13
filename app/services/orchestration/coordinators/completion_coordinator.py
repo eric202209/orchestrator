@@ -838,6 +838,7 @@ class CompletionCoordinator:
                     completion_validation=completion_validation,
                     save_orchestration_checkpoint_fn=save_orchestration_checkpoint_fn,
                     accepted_path_authority=candidate_authority,
+                    require_active_attempt=_require_active_attempt,
                 )
                 if repair_result.get("status") != "success":
                     break

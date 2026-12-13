@@ -784,9 +784,9 @@ def import_graph_review_surface(graph: Mapping[str, Any]) -> dict[str, Any]:
     sites and external-command sites. Internal topology (``local_modules`` and
     ``local_edges``) is left out: no dependency decision reads it from the
     committed graph, dynamic targets are checked against a fresh graph by
-    ``validate_reviewed_dependency_contract``, and the approval packet refuses
-    a committed graph that is not byte-identical to a fresh one. Site order
-    follows source locations, so sites are compared as multisets.
+    ``validate_reviewed_dependency_contract``, and the approval packet compares
+    this surface with a fresh graph. Site order follows source locations, so
+    sites are compared as multisets.
     """
 
     def ordered(rows: Any) -> list[Any]:

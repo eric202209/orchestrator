@@ -185,19 +185,20 @@ print(json.dumps({
         )
         self.assertEqual(self.ledger["decision"], "OFFLINE_RESOLUTION_BLOCKED")
 
-    def test_historical_source_and_packet_digests_remain_attributable(self) -> None:
+    def test_current_packet_is_distinct_from_historical_ledger_binding(self) -> None:
         for relative_path, expected in self.ledger["source_bindings"].items():
             self.assertRegex(expected, r"[0-9a-f]{64}", relative_path)
 
-        packet_bytes = PACKET_PATH.read_bytes()
-        packet = json.loads(packet_bytes)
+        packet = json.loads(PACKET_PATH.read_bytes())
         binding = self.ledger["approval_packet_binding"]
-        self.assertEqual(
-            binding["file_sha256"], hashlib.sha256(packet_bytes).hexdigest()
-        )
-        self.assertEqual(binding["packet_sha256"], packet["packet_sha256"])
+        # The retained ledger binds the prior review packet. The current
+        # packet is regenerated when its reviewed command surface changes.
+        self.assertNotEqual(binding["packet_sha256"], packet["packet_sha256"])
+        self.assertRegex(binding["file_sha256"], r"[0-9a-f]{64}")
         self.assertEqual(packet_identity(packet), packet["packet_sha256"])
         validate_packet(packet)
+        self.assertFalse(packet["operator_authorization"]["signed"])
+        self.assertFalse(packet["operator_authorization"]["packet_is_authorization"])
 
         self.assertIn("requirements.txt", self.ledger["source_bindings"])
 

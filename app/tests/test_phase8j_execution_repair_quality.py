@@ -168,6 +168,22 @@ def test_public_api_guard_ignores_command_fix_without_source_ops(tmp_path):
     assert removals == []
 
 
+def test_public_api_guard_does_not_retarget_traversal_path(tmp_path):
+    from app.services.orchestration.diagnostics.public_api_guard import (
+        _candidate_python_source_contents,
+    )
+
+    src_dir, _tests_dir = _write_public_api_fixture(tmp_path)
+    (src_dir / "cli.py").write_text("def main(): return 1\n", encoding="utf-8")
+    assert (
+        _candidate_python_source_contents(
+            tmp_path,
+            [{"op": "write_file", "path": "../src/medium_cli/cli.py", "content": ""}],
+        )
+        == {}
+    )
+
+
 @pytest.mark.parametrize(
     "cmd,expected",
     [

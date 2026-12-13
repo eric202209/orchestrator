@@ -144,23 +144,17 @@ class RuntimeResolutionApprovalPacketTests(unittest.TestCase):
         ):
             validate_packet(_rehash(earlier), repository_root=self.root)
 
-    def test_stale_import_graph_is_refused_at_the_review_boundary(self) -> None:
+    def test_internal_import_topology_does_not_stale_review_packet(self) -> None:
         relative = SOURCE_PATHS["import_graph"]
         generated = build_packet(self.root)
         temporary, root = self._copy_sources()
         with temporary:
             path = root / relative
             value = json.loads(path.read_text())
-            # Only internal topology is stale: ordinary CI accepts this graph,
-            # the approval packet must not.
+            # Internal-only topology is not a dependency review surface.
             module = sorted(value["local_edges"])[0]
             value["local_edges"][module] = value["local_edges"][module][:-1]
             path.write_bytes(canonical_json_bytes(value))
-            with self.assertRaisesRegex(ApprovalPacketError, "import_graph_stale"):
-                build_packet(root)
-            with self.assertRaisesRegex(ApprovalPacketError, "import_graph_stale"):
-                validate_packet(generated, repository_root=root)
-            shutil.copyfile(self.root / relative, path)
             self.assertEqual(build_packet(root), generated)
             validate_packet(generated, repository_root=root)
 

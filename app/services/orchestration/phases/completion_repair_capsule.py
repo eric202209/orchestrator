@@ -15,6 +15,13 @@ from app.services.orchestration.planning.source_materialization import (
     current_source_version_identity,
 )
 from app.services.orchestration.prompt_templates import StepResult
+from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
+from app.services.orchestration.validation.path_authority import (
+    PathAuthorityError,
+    declare,
+)
 from app.services.workspace.path_display import render_workspace_path_for_prompt
 
 MAX_RELEVANT_FILES = 25
@@ -41,6 +48,16 @@ _REPAIR_EVIDENCE_KEYS = (
     "delta_evidence",
 )
 _MAX_REPAIR_EVIDENCE_OUTPUT_CHARS = 1200
+
+
+def _declared_relative_path(raw_path: Any) -> str:
+    raw = str(raw_path or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    try:
+        return declare(strip_current_directory_prefix(raw)).value
+    except PathAuthorityError:
+        return ""
 
 
 class CompletionRepairProgress(StrEnum):
@@ -177,7 +194,7 @@ def _candidate_paths_for_finding(finding: Any) -> list[str]:
     )
     paths: list[str] = []
     for raw_path in raw_paths:
-        path = str(raw_path or "").strip().lstrip("./")
+        path = _declared_relative_path(raw_path)
         if _is_plausible_relative_file(path) and path not in paths:
             paths.append(path)
     return paths
@@ -364,7 +381,7 @@ def _workspace_existing_files(project_dir: Path, candidates: list[str]) -> list[
     seen: set[str] = set()
     root = project_dir.resolve()
     for candidate in candidates:
-        rel_path = str(candidate or "").strip().lstrip("./")
+        rel_path = _declared_relative_path(candidate)
         if not _is_plausible_relative_file(rel_path) or rel_path in seen:
             continue
         path = (root / rel_path).resolve()

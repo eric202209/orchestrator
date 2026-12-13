@@ -196,7 +196,7 @@ def test_write_working_memory_accumulates_across_tasks(tmp_path, monkeypatch):
     assert len(data["implementation_strategy"]) == 2
 
 
-def test_write_working_memory_records_active_constraints(tmp_path, monkeypatch):
+def test_write_working_memory_records_validation_observations(tmp_path, monkeypatch):
     monkeypatch.setattr("app.config.settings.WORKING_MEMORY_PERSISTENCE_ENABLED", True)
     state = _make_orchestration_state(
         str(tmp_path),
@@ -212,10 +212,14 @@ def test_write_working_memory_records_active_constraints(tmp_path, monkeypatch):
         orchestration_state=state, task=task, summary="", logger=_make_logger()
     )
     data = json.loads((tmp_path / ".agent" / _FILENAME).read_text())
-    constraints = [c["constraint"] for c in data["active_constraints"]]
-    assert "heredoc syntax not allowed" in constraints
-    assert "use node -e for verification" in constraints
-    assert constraints.count("heredoc syntax not allowed") == 1  # no duplicate
+    observations = [c["constraint"] for c in data["validation_observations"]]
+    assert "heredoc syntax not allowed" in observations
+    assert "use node -e for verification" in observations
+    assert observations.count("heredoc syntax not allowed") == 1
+    assert data["active_constraints"] == []
+    rendered = render_working_memory(tmp_path, _make_logger())
+    assert "Earlier Validation Observations" in rendered
+    assert "Constraints\n  - heredoc" not in rendered
 
 
 def test_write_working_memory_no_project_dir_is_safe(monkeypatch):
@@ -906,7 +910,7 @@ class TestApiContractRenderFirst:
         assert "Used incremental approach for speed" in rendered
         assert "Implementation Strategy" in rendered
 
-    def test_active_constraints_visible_near_top(self):
+    def test_legacy_validation_rejection_renders_as_historical_observation(self):
         from app.services.orchestration.working_memory import _render_content
 
         wm = {
@@ -932,10 +936,9 @@ class TestApiContractRenderFirst:
         rendered = _render_content(wm)
         impl_pos = rendered.find("Implementation Strategy")
         constraints_pos = rendered.find("use PYTHONPATH=src for pytest")
-        assert constraints_pos != -1, "Constraint missing from rendered block"
-        # Constraints render after Implementation Strategy (which contains API Contract)
+        assert constraints_pos != -1, "Historical observation missing from render"
+        assert "Earlier Validation Observations" in rendered
         assert impl_pos < constraints_pos
-        # Constraint is visible within 600 chars of collapsed block
         collapsed = " ".join(rendered.split())
         c_pos = collapsed.find("use PYTHONPATH=src for pytest")
         assert c_pos < 600, f"Constraint at char {c_pos} — should be within 600 chars"
@@ -1123,7 +1126,7 @@ class TestHumanGuidance:
         data = json.loads((tmp_path / ".agent" / _FILENAME).read_text())
         assert len(data["human_guidance"]) == _HUMAN_GUIDANCE_LIMIT
 
-    # 6. human_guidance renders before Implementation Strategy and active_constraints
+    # 6. operator guidance renders before strategy and historical observations
     def test_human_guidance_renders_before_constraints(self):
         wm = {
             "schema_version": SCHEMA_VERSION,
@@ -1365,10 +1368,10 @@ class TestHumanGuidance:
         assert "3" in data["files_by_task"]
         assert "known_good_commands" not in data
         assert len(data["implementation_strategy"]) == 1
-        assert len(data["active_constraints"]) == 1
+        assert len(data["validation_observations"]) == 1
         assert data["human_guidance"] == []
         rendered = render_working_memory(tmp_path, _make_logger())
         assert "Implementation Strategy" in rendered
-        assert "Constraints" in rendered
+        assert "Earlier Validation Observations" in rendered
         assert "Done with pytest" in rendered
         assert "use PYTHONPATH=src" in rendered

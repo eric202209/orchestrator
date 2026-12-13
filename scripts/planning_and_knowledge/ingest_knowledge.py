@@ -17,6 +17,7 @@ import hashlib
 import json
 import sys
 import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -26,13 +27,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+
 def _runtime_dependencies():
     from app.config import settings
     from app.database import SessionLocal
     from app.models import KnowledgeItem
     from app.services.knowledge.knowledge_service import KnowledgeService
+    from app.services.knowledge.knowledge_sync_service import KnowledgeSyncService
 
-    return settings, SessionLocal, KnowledgeItem, KnowledgeService
+    return settings, SessionLocal, KnowledgeItem, KnowledgeService, KnowledgeSyncService
 
 
 # ---------------------------------------------------------------------------
@@ -159,8 +162,16 @@ def _process_json(path: Path, source_dir: Path) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 
-def run(source_dir: Path, db_url: str, qdrant_url: str) -> None:
-    settings, SessionLocal, KnowledgeItem, KnowledgeService = _runtime_dependencies()
+def run(
+    source_dir: Path,
+    db_url: str,
+    qdrant_url: str,
+    *,
+    allow_existing_source_paths: set[str] | None = None,
+) -> None:
+    settings, SessionLocal, KnowledgeItem, KnowledgeService, KnowledgeSyncService = (
+        _runtime_dependencies()
+    )
     svc = KnowledgeService(
         qdrant_url=qdrant_url,
         collection_name=settings.QDRANT_COLLECTION_NAME,
@@ -168,7 +179,8 @@ def run(source_dir: Path, db_url: str, qdrant_url: str) -> None:
     db = SessionLocal()
 
     files = _collect_files(source_dir)
-    ingested = skipped = errors = 0
+    persisted = indexed = skipped = errors = 0
+    sync = KnowledgeSyncService(svc)
 
     try:
         for path in files:
@@ -187,43 +199,74 @@ def run(source_dir: Path, db_url: str, qdrant_url: str) -> None:
                 checksum = _sha256(content)
                 source_path = data["source_path"]
 
-                existing = (
+                matches = (
                     db.query(KnowledgeItem)
-                    .filter(
-                        KnowledgeItem.source_path == source_path,
-                        KnowledgeItem.checksum == checksum,
-                    )
-                    .first()
+                    .filter(KnowledgeItem.source_path == source_path)
+                    .all()
                 )
-                if existing:
+                if len(matches) > 1:
+                    warnings.warn(
+                        f"REFUSE {rel}: multiple Knowledge records share source_path; ownership is ambiguous"
+                    )
+                    errors += 1
+                    continue
+                existing = matches[0] if matches else None
+                if (
+                    existing
+                    and existing.checksum != checksum
+                    and existing.checksum is not None
+                    and source_path not in (allow_existing_source_paths or set())
+                ):
+                    warnings.warn(
+                        f"REFUSE {rel}: existing Knowledge record ownership cannot be established; changed seed was not applied"
+                    )
+                    errors += 1
+                    continue
+                if (
+                    existing
+                    and existing.checksum == checksum
+                    and existing.sync_status == "synced"
+                    and existing.last_synced_at is not None
+                ):
                     print(f"  unchanged  {rel}")
                     skipped += 1
                     continue
 
                 # New or changed — upsert SQLite record
-                stale = (
-                    db.query(KnowledgeItem)
-                    .filter(KnowledgeItem.source_path == source_path)
-                    .first()
-                )
+                stale = existing
+                content_changed = stale is None or stale.checksum != checksum
                 if stale:
-                    # Update in place
-                    for k, v in data.items():
-                        setattr(stale, k, v)
-                    stale.checksum = checksum
-                    stale.version = (stale.version or 1) + 1
+                    if content_changed:
+                        for k, v in data.items():
+                            setattr(stale, k, v)
+                        stale.checksum = checksum
+                        stale.version = (stale.version or 1) + 1
                     item = stale
                 else:
                     item = KnowledgeItem(**data, checksum=checksum)
                     db.add(item)
 
+                # Persist content and retry state atomically before touching
+                # vectors. An identical but incomplete item remains retryable.
+                if (
+                    content_changed
+                    or item.sync_status != "synced"
+                    or item.last_synced_at is None
+                ):
+                    item.sync_status = "dirty"
+                if content_changed or item.sync_required_at is None:
+                    item.sync_required_at = datetime.now(timezone.utc)
+                item.last_sync_error = None
                 db.commit()
+                persisted += 1
                 try:
-                    svc.ingest(item)
+                    sync.sync(db, item.id)
                 except Exception as embed_exc:
                     warnings.warn(f"WARN {rel}: vector embedding skipped: {embed_exc}")
-                print(f"  ingested   {rel}")
-                ingested += 1
+                    errors += 1
+                    continue
+                print(f"  indexed    {rel}")
+                indexed += 1
 
             except Exception as exc:
                 db.rollback()
@@ -232,7 +275,10 @@ def run(source_dir: Path, db_url: str, qdrant_url: str) -> None:
     finally:
         db.close()
 
-    print(f"\nDone. ingested={ingested} skipped={skipped} errors={errors}")
+    print(
+        f"\nDone. persisted={persisted} indexed={indexed} "
+        f"skipped={skipped} failed={errors}"
+    )
 
 
 def main() -> None:
@@ -253,12 +299,23 @@ def main() -> None:
         default=None,
         help="Qdrant URL or ':memory:' (default: from config)",
     )
+    parser.add_argument(
+        "--allow-existing-source-path",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help=(
+            "Explicitly permit changed content for one reviewed source_path. "
+            "Duplicate rows for that path remain refused."
+        ),
+    )
     args = parser.parse_args()
-    settings, _, _, _ = _runtime_dependencies()
+    settings, _, _, _, _ = _runtime_dependencies()
     run(
         source_dir=args.source_dir,
         db_url=args.db_url or settings.DATABASE_URL,
         qdrant_url=args.qdrant_url or settings.QDRANT_URL,
+        allow_existing_source_paths=set(args.allow_existing_source_path),
     )
 
 

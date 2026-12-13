@@ -22,12 +22,29 @@ from app.services.orchestration.diagnostics.debug_feedback import (
 from app.services.orchestration.diagnostics.evidence_capsule import (
     infer_missing_python_module_target,
 )
+from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
+from app.services.orchestration.validation.path_authority import (
+    PathAuthorityError,
+    declare,
+)
 from app.services.workspace.path_display import render_workspace_path_for_prompt
 
 DIFF_LINE_LIMIT = 120
 DIFF_REPAIR_FAILURE_CLASSES = frozenset(
     {"pytest_failure", "runtime_assertion_failure", "syntax_error", "import_error"}
 )
+
+
+def _declared_relative_path(raw_path: Any) -> str:
+    raw = str(raw_path or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    try:
+        return declare(strip_current_directory_prefix(raw)).value
+    except PathAuthorityError:
+        return ""
 
 
 @dataclass
@@ -54,8 +71,8 @@ def snapshot_file_contents(
 
     snapshots: Dict[str, str] = {}
     for raw_path in files or []:
-        rel_path = str(raw_path or "").strip().lstrip("./")
-        if not rel_path or rel_path.startswith("../"):
+        rel_path = _declared_relative_path(raw_path)
+        if not rel_path:
             continue
         path = (project_dir / rel_path).resolve()
         try:
@@ -98,8 +115,12 @@ def _failure_line(envelope: DebugFeedbackEnvelope) -> str:
 
 
 def _select_primary_file(changed_files: List[str], failure_line: str) -> Optional[str]:
-    normalized = [str(path or "").strip().lstrip("./") for path in changed_files]
-    normalized = [path for path in normalized if path and " (deleted)" not in path]
+    normalized = [
+        _declared_relative_path(path)
+        for path in changed_files
+        if " (deleted)" not in str(path or "")
+    ]
+    normalized = [path for path in normalized if path]
     if not normalized:
         return None
     lowered_failure = failure_line.lower()
@@ -149,9 +170,9 @@ def build_diff_capsule(
     )
     if missing_module_target:
         normalized_changed = {
-            str(path or "").strip().lstrip("./")
+            normalized
             for path in changed_files
-            if str(path or "").strip()
+            if (normalized := _declared_relative_path(path))
         }
         if missing_module_target not in normalized_changed:
             return None

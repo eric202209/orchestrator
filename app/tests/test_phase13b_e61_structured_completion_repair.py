@@ -409,3 +409,54 @@ def test_post_diff_violation_reason_constant():
     assert COMPLETION_REPAIR_POST_DIFF_VIOLATION_REASON == (
         "completion_repair_post_execution_signature_drift_violation"
     )
+
+
+def test_post_diff_preserves_existing_overload_and_property_families(tmp_path):
+    original = """from typing import overload
+@overload
+def render(value: int) -> str: ...
+@overload
+def render(value: str) -> str: ...
+def render(value): return str(value)
+class Item:
+    @property
+    def name(self) -> str: return self._name
+    @name.setter
+    def name(self, value: str) -> None: self._name = value
+"""
+    snapshot = _snap(tmp_path, "src/api.py", original)
+    _write(
+        tmp_path / "src/api.py",
+        original.replace("return str(value)", "return f'{value}'"),
+    )
+    result = check_post_execution_signature_drift(snapshot, tmp_path)
+    assert result.violations == []
+
+
+def test_post_diff_rejects_removed_overload_and_signature_change(tmp_path):
+    original = """from typing import overload
+@overload
+def render(value: int) -> str: ...
+@overload
+def render(value: str) -> str: ...
+def render(value): return str(value)
+def public(value=1): return value
+"""
+    snapshot = _snap(tmp_path, "src/api.py", original)
+    _write(
+        tmp_path / "src/api.py",
+        "@overload\ndef render(value: int) -> str: ...\ndef render(value): return str(value)\ndef public(value=2): return value\n",
+    )
+    result = check_post_execution_signature_drift(snapshot, tmp_path)
+    assert {v.qualified_name for v in result.violations} == {"render", "public"}
+    assert all(
+        v.violation_type == "missing_existing_definition"
+        for v in result.violations
+        if v.qualified_name == "render"
+    )
+    assert (
+        next(
+            v for v in result.violations if v.qualified_name == "public"
+        ).violation_type
+        == "signature_changed"
+    )

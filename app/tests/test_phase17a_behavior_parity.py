@@ -12,12 +12,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.services.orchestration.recovery.execution_recovery_service import (
-    ELIGIBLE_RECOVERY_FAILURE_CLASSES,
-    RECOVERY_BUDGET,
-)
 from app.services.orchestration.recovery.recovery_policy import (
     PolicyTable,
+    HISTORICAL_RECOVERY_ROUTED_FAILURE_CLASSES,
     STRATEGY_EXISTING_RECOVERY,
 )
 
@@ -64,14 +61,10 @@ def test_recovery_strategy_registry_importable():
     assert decision.strategy == "terminal"
 
 
-# ── 17A-2: Existing recovery constants unchanged ─────────────────────────────
+# ── 17A-2: Historical audit routing classification remains intact ────────────
 
 
-def test_recovery_budget_unchanged():
-    assert RECOVERY_BUDGET == 2
-
-
-def test_eligible_recovery_failure_classes_unchanged():
+def test_historical_recovery_routed_failure_classes_unchanged():
     expected = frozenset(
         {
             "pytest_failure",
@@ -85,14 +78,14 @@ def test_eligible_recovery_failure_classes_unchanged():
             "missing_requested_symbol",
         }
     )
-    assert ELIGIBLE_RECOVERY_FAILURE_CLASSES == expected
+    assert set(HISTORICAL_RECOVERY_ROUTED_FAILURE_CLASSES) == expected
 
 
 # ── 17A-3: Policy mirrors existing eligible classes ──────────────────────────
 
 
-def test_policy_maps_all_eligible_classes_to_existing_recovery():
-    for fc in ELIGIBLE_RECOVERY_FAILURE_CLASSES:
+def test_policy_maps_all_historical_classes_to_existing_recovery_audit_label():
+    for fc in HISTORICAL_RECOVERY_ROUTED_FAILURE_CLASSES:
         rule = PolicyTable.lookup(fc)
         assert (
             rule.strategy == STRATEGY_EXISTING_RECOVERY

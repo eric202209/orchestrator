@@ -13,10 +13,16 @@ from app.services.agents.agent_runtime import (
     validate_runtime_capabilities,
 )
 from app.services.orchestration.phases.planning_repair_arbitration_control import (
+    _declared_plan_path,
     _preserve_bootstrap_source_materialization_plan,
     _preserve_regressed_weak_verification_plan,
 )
 from app.services.orchestration.planning.planner import PlannerService
+
+
+def test_planning_repair_path_declaration_does_not_strip_traversal():
+    assert _declared_plan_path("../src/wrong.py") == ""
+    assert _declared_plan_path("./src/valid.py") == "src/valid.py"
 
 
 def test_repair_dispatch_rejects_effective_context_below_planning_requirement():
@@ -85,11 +91,49 @@ def test_bootstrap_repair_restores_removed_source_materialization():
         }
     ]
 
-    merged = _preserve_bootstrap_source_materialization_plan(previous, candidate)
+    merged = _preserve_bootstrap_source_materialization_plan(
+        previous, candidate, required_paths=["README-PILOT.md"]
+    )
 
     assert merged is not None
     assert merged[0]["ops"][0]["path"] == "README-PILOT.md"
     assert merged[0]["expected_files"] == ["README-PILOT.md"]
+
+
+def test_bootstrap_restoration_does_not_reintroduce_unrequired_rejected_target():
+    previous = [
+        {
+            "step_number": 1,
+            "ops": [
+                {"op": "write_file", "path": "src/required.py", "content": "required"},
+                {"op": "write_file", "path": "src/wrong_target.py", "content": "wrong"},
+            ],
+            "expected_files": ["src/required.py", "src/wrong_target.py"],
+        }
+    ]
+    candidate = [
+        {
+            "step_number": 1,
+            "ops": [
+                {
+                    "op": "write_file",
+                    "path": "src/correct_target.py",
+                    "content": "correct",
+                }
+            ],
+            "expected_files": ["src/correct_target.py"],
+        }
+    ]
+
+    merged = _preserve_bootstrap_source_materialization_plan(
+        previous, candidate, required_paths=["src/required.py"]
+    )
+
+    assert merged is not None
+    paths = [op["path"] for op in merged[0]["ops"]]
+    assert "src/required.py" in paths
+    assert "src/correct_target.py" in paths
+    assert "src/wrong_target.py" not in paths
 
 
 def test_stale_replace_repair_keeps_candidate_ops_and_restores_verification(

@@ -14,7 +14,6 @@ ended terminal and nothing consumed its output.  Historical
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Optional
@@ -23,13 +22,7 @@ from app.services.orchestration.events.event_types import EventType
 from app.services.workspace.control_state_paths import (
     control_state_location_for,
 )
-from app.services.orchestration.recovery.execution_recovery_service import (
-    ExecutionRecoveryService,
-)
 from app.services.orchestration.recovery.failure_event import FailureEvent
-from app.services.orchestration.recovery.recovery_context import RecoveryContext
-from app.services.orchestration.recovery.recovery_lifecycle import RecoveryLifecycle
-from app.services.orchestration.recovery.recovery_outcome import RecoveryOutcome
 from app.services.orchestration.recovery.recovery_policy import (
     PolicyRule,
     PolicyTable,
@@ -156,71 +149,3 @@ class RecoveryStrategyRegistry:
             effective_strategy,
         )
         return decision
-
-    @staticmethod
-    def execute_recovery(
-        *,
-        context: RecoveryContext,
-    ) -> RecoveryOutcome:
-        """Phase 17C-3: registry entry point for active execution recovery.
-
-        Emits a routing audit event, then delegates to
-        ExecutionRecoveryService.attempt_recovery() exactly once with context
-        values unpacked unchanged. ExecutionRecoveryService owns all recovery
-        behavior, budget, and its own EXECUTION_RECOVERY_* audit events; this
-        method owns the canonical registry-level lifecycle.
-        """
-        started_at = time.perf_counter()
-        strategy_name = "execution_recovery"
-        _emit(
-            EventType.RECOVERY_DECISION_ROUTED,
-            {
-                "failure_class": getattr(context.evidence, "failure_class", None),
-                "strategy": strategy_name,
-                "scope": context.scope,
-                "step_index": context.step_index,
-                "session_id": context.session_id,
-                "task_id": context.task_id,
-                "timestamp": datetime.now(UTC).isoformat(),
-            },
-            context.control_state_location,
-            context.session_id,
-            context.task_id,
-        )
-        lifecycle = RecoveryLifecycle(context=context, strategy_name=strategy_name)
-        lifecycle.started()
-        try:
-            result = ExecutionRecoveryService.attempt_recovery(
-                project_dir=context.project_dir,
-                session_id=context.session_id,
-                task_id=context.task_id,
-                evidence=context.evidence,
-                orchestration_state=context.orchestration_state,
-                scope=context.scope,
-                step_index=context.step_index,
-                parent_event_id=context.parent_event_id,
-                llm_callable=context.llm_callable,
-                command_runner=context.command_runner,
-                validator_callable=context.validator_callable,
-            )
-        except Exception as exc:
-            lifecycle.failed(error=str(exc))
-            raise
-
-        succeeded = result.get("status") == "success"
-        if succeeded:
-            lifecycle.completed(result=result)
-            lifecycle.resumed(result=result)
-        else:
-            lifecycle.failed(result=result)
-
-        return RecoveryOutcome(
-            succeeded=succeeded,
-            resumed_execution=succeeded,
-            strategy_name=strategy_name,
-            duration_ms=max(0, int((time.perf_counter() - started_at) * 1000)),
-            failure_class=str(getattr(context.evidence, "failure_class", "") or ""),
-            recovery_context=context,
-            audit_event_ids=lifecycle.audit_event_ids,
-            strategy_result=result,
-        )

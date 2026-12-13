@@ -287,6 +287,12 @@ def _apply_completion_repair_ops_direct(
                     + (f" (attempted: {old_preview!r})" if old_preview else "")
                 )
                 continue
+            matches = text.count(old)
+            if matches != 1:
+                errors.append(
+                    f"replace_in_file: expected one match in {path_str}, found {matches}"
+                )
+                continue
         prepared.append((op_name, path_str, abs_path, op))
 
     if errors:
@@ -445,11 +451,19 @@ def _normalize_completion_repair_step(
         normalized["ops"] = raw_step["ops"]
         # Derive expected_files from ops paths when not explicitly supplied.
         if not normalized["expected_files"]:
-            normalized["expected_files"] = [
-                str(op.get("path") or "").strip().lstrip("./")
-                for op in raw_step["ops"]
-                if isinstance(op, dict) and str(op.get("path") or "").strip()
-            ]
+            normalized_paths: list[str] = []
+            for op in raw_step["ops"]:
+                raw_path = (
+                    str(op.get("path") or "").strip() if isinstance(op, dict) else ""
+                )
+                if not raw_path:
+                    continue
+                try:
+                    normalized_paths.append(declare(raw_path).value)
+                except PathDeclarationError:
+                    # Keep invalid declarations visible to the downstream guard.
+                    normalized_paths.append(raw_path)
+            normalized["expected_files"] = normalized_paths
     return normalized
 
 

@@ -7,6 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
+from app.services.orchestration.validation.path_authority import (
+    PathAuthorityError,
+    declare,
+)
 
 DEBUG_REPAIR_PUBLIC_API_REMOVED_REASON = "debug_repair_public_api_removed"
 
@@ -95,7 +102,11 @@ def _candidate_python_source_contents(
         if not isinstance(op, dict):
             continue
         op_name = str(op.get("op") or "").strip()
-        rel_path = str(op.get("path") or "").strip().replace("\\", "/").lstrip("./")
+        raw_path = str(op.get("path") or "").strip().replace("\\", "/")
+        try:
+            rel_path = declare(strip_current_directory_prefix(raw_path)).value
+        except PathAuthorityError:
+            continue
         if not rel_path.startswith("src/") or not rel_path.endswith(".py"):
             continue
         current_content = contents.get(rel_path)
@@ -194,7 +205,11 @@ def _public_symbols_from_python(content: str) -> set[str]:
 
 
 def _module_name_for_source_path(path: str) -> str | None:
-    normalized = path.replace("\\", "/").lstrip("./")
+    raw = str(path or "").replace("\\", "/")
+    try:
+        normalized = declare(strip_current_directory_prefix(raw)).value
+    except PathAuthorityError:
+        return None
     if not normalized.startswith("src/") or not normalized.endswith(".py"):
         return None
     module_path = normalized[len("src/") : -len(".py")]

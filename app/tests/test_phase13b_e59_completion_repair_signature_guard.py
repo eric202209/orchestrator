@@ -223,6 +223,20 @@ def test_completion_guard_rejects_before_append_or_execution(db_session, tmp_pat
         status=TaskStatus.RUNNING,
     )
     db_session.add_all([link, execution])
+    # Three unrelated earlier failed attempts must not suppress the current
+    # Completion repair while its own repair budget is still available.
+    db_session.add_all(
+        [
+            TaskExecution(
+                session_id=session.id,
+                task_id=task.id,
+                attempt_number=attempt_number,
+                status=TaskStatus.FAILED,
+                failure_category=f"unrelated_failure_{attempt_number}",
+            )
+            for attempt_number in range(2, 5)
+        ]
+    )
     db_session.commit()
     state = OrchestrationState(
         session_id=str(session.id),
@@ -311,3 +325,68 @@ def test_completion_guard_rejects_before_append_or_execution(db_session, tmp_pat
         event.get("completion_repair_signature_violation_count") == 1
         for event in emitted
     )
+
+
+def test_existing_overload_family_and_property_pair_are_preserved(tmp_path):
+    before = """from typing import overload
+@overload
+def render(value: int) -> str: ...
+@overload
+def render(value: str) -> str: ...
+def render(value): return str(value)
+
+class Item:
+    @property
+    def name(self) -> str: return self._name
+    @name.setter
+    def name(self, value: str) -> None: self._name = value
+"""
+    after = before.replace("return str(value)", "return f'{value}'")
+    result = _guard(tmp_path, before, after)
+    assert result.violations == []
+
+
+def test_existing_property_setter_removal_is_rejected(tmp_path):
+    before = """class Item:
+    @property
+    def name(self) -> str: return self._name
+    @name.setter
+    def name(self, value: str) -> None: self._name = value
+"""
+    after = """class Item:
+    @property
+    def name(self) -> str: return self._name
+"""
+    result = _guard(tmp_path, before, after)
+    assert result.violations
+    assert result.violations[0].violation_type == "missing_existing_definition"
+
+
+def test_new_conflicting_duplicate_name_is_rejected(tmp_path):
+    result = _guard(
+        tmp_path,
+        "def original(): return 1\n",
+        "def original(): return 1\ndef helper(): return 1\ndef helper(): return 2\n",
+    )
+    assert any(
+        v.qualified_name == "helper" and v.violation_type == "duplicate_definition"
+        for v in result.violations
+    )
+
+
+def test_ambiguous_literal_preview_is_reported_unavailable(tmp_path):
+    before = "def first(): return 1\ndef second(): return 1\n"
+    _write(tmp_path / "src/api.py", before)
+    result = check_completion_repair_signature_contract(
+        project_dir=tmp_path,
+        ops=[
+            {
+                "op": "replace_in_file",
+                "path": "src/api.py",
+                "old": "return 1",
+                "new": "return 2",
+            }
+        ],
+    )
+    assert result.candidate_unavailable is True
+    assert result.violations == []

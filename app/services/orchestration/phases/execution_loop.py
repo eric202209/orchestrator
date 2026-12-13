@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import subprocess
 import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -63,7 +62,6 @@ from app.services.agents.agent_backends import ExecutionTopology
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.orchestration.execution.sandbox_gateway import (
     SandboxExecutionContext,
-    refuse_local_execution,
 )
 from app.services.orchestration.execution.path_guard import (
     detect_advisory_nested_scaffold,
@@ -204,13 +202,6 @@ from app.services.orchestration.phases.execution_debug_repair import (
 )
 from app.services.orchestration.prompt_templates import OrchestrationStatus, StepResult
 from app.schemas.knowledge import KnowledgeContext
-from app.services.orchestration.recovery.execution_recovery_evidence import (
-    build_step_recovery_evidence,
-)
-from app.services.orchestration.recovery.recovery_context import RecoveryContext
-from app.services.orchestration.recovery.recovery_strategy_registry import (
-    RecoveryStrategyRegistry,
-)
 from app.services.workspace.control_state_paths import control_state_of
 
 _DEBUG_KNOWLEDGE_MIN_CONFIDENCE = 0.85
@@ -2395,120 +2386,9 @@ def execute_step_loop(
             max_attempts = MAX_STEP_ATTEMPTS + 1
 
         if current_attempt >= max_attempts:
-            # Phase 13B-S2.5: bounded execution recovery — attempt before aborting.
-            # Build callables that the recovery service uses for LLM, subprocess, and validation.
-            _recovery_timeout = 90
-
-            def _recovery_llm_callable(_prompt_text: str) -> str:
-                _result = _run_coroutine(
-                    runtime_service.execute_task(
-                        _prompt_text,
-                        timeout_seconds=_recovery_timeout,
-                    )
-                )
-                return extract_structured_text(_result.get("output", ""))
-
-            def _recovery_command_runner(_cmd: str) -> tuple:
-                refuse_local_execution("recovery_command_runner")
-                try:
-                    _proc = subprocess.run(
-                        _cmd,
-                        shell=True,
-                        capture_output=True,
-                        text=True,
-                        cwd=str(orchestration_state.project_dir),
-                        timeout=120,
-                    )
-                    return _proc.returncode, _proc.stdout, _proc.stderr
-                except subprocess.TimeoutExpired:
-                    return -1, "", "Recovery rerun timed out"
-                except Exception as _exc:
-                    return -1, "", f"Recovery rerun error: {_exc}"
-
-            def _recovery_validator_callable(_patch_path: str) -> tuple:
-                from app.services.orchestration.recovery.recovery_patch import (
-                    post_recovery_step_validation,
-                )
-
-                return post_recovery_step_validation(
-                    _patch_path,
-                    orchestration_state.project_dir,
-                    pre_run_baseline(
-                        orchestration_state.project_dir, task_id, ctx.task_execution_id
-                    ),
-                )
-
-            _step_recovery_evidence = build_step_recovery_evidence(
-                failure_envelope=failure_envelope,
-                debug_feedback_envelope=debug_feedback_envelope,
-                step_record=step_record,
-                step_output=step_output,
-                task_title=getattr(task, "title", "") or "",
-                task_prompt=prompt,
-            )
-            _step_recovery_context = RecoveryContext(
-                project_dir=orchestration_state.project_dir,
-                session_id=session_id,
-                task_id=task_id,
-                evidence=_step_recovery_evidence,
-                orchestration_state=orchestration_state,
-                scope="step",
-                step_index=step_index + 1,
-                parent_event_id=(debugging_phase_event or {}).get("event_id"),
-                llm_callable=_recovery_llm_callable,
-                command_runner=_recovery_command_runner,
-                validator_callable=_recovery_validator_callable,
-            )
-            _step_recovery_result = RecoveryStrategyRegistry.execute_recovery(
-                context=_step_recovery_context,
-            )
-            if _step_recovery_result.get("status") == "success":
-                # Recovery patched the file, rerun passed, and validator accepted.
-                # Use the same success path as normal step completion.
-                _recovery_changed = list(step_record.files_changed or [])
-                _patch_path = _step_recovery_result.get("patch_path")
-                if _patch_path and _patch_path not in _recovery_changed:
-                    _recovery_changed.append(_patch_path)
-                if _restore_authority_bound_step(
-                    orchestration_state.plan,
-                    accepted_plan_snapshot,
-                    step_index=step_index,
-                ):
-                    task.steps = json.dumps(orchestration_state.plan)
-                orchestration_state.record_success(
-                    StepResult(
-                        step_number=step_index + 1,
-                        status="success",
-                        output=_step_recovery_result.get("rerun_stdout", ""),
-                        verification_output=_step_recovery_result.get(
-                            "rerun_stdout", ""
-                        ),
-                        files_changed=_recovery_changed,
-                        task_execution_id=ctx.task_execution_id,
-                        workspace_identity=execution_workspace_identity,
-                        accepted_plan_identity=execution_plan_identity,
-                        error_message="",
-                        attempt=current_attempt,
-                    )
-                )
-                save_orchestration_checkpoint(
-                    db, session_id, task_id, prompt, orchestration_state
-                )
-                db.commit()
-                emit_live(
-                    "INFO",
-                    (
-                        f"[ORCHESTRATION] Step {step_index + 1} recovered successfully"
-                        f" via patch to {_patch_path or 'unknown'}"
-                    ),
-                    metadata={
-                        "phase": "executing",
-                        "step_index": step_index + 1,
-                        "recovered": True,
-                    },
-                )
-                continue
-            # Existing ABORT path — unchanged:
+            # Independent Execution Recovery patches are retired. Existing
+            # bounded Debug Repair remains the only repair route for a failed
+            # execution attempt; the branch below owns terminal failure.
             emit_live(
                 "ERROR",
                 f"[ORCHESTRATION] Step {step_index + 1} failed after {current_attempt} attempts, marking as failed",

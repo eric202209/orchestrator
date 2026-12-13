@@ -8,6 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.services.orchestration.validation.path_authority import (
+    PathAuthorityError,
+    declare,
+)
+
 
 BOUNDED_DEBUG_REPAIR_SIGNATURE_VIOLATION_REASON = (
     "bounded_execution_debug_repair_signature_contract_violation"
@@ -48,6 +53,16 @@ def check_bounded_debug_repair_signature_contract(
     Checks for: signature_changed, duplicate_definition, post_parse_error,
     missing_existing_definition.  Does not mutate the workspace.
     """
+    if _has_unsimulatable_python_ops(ops, project_dir):
+        return [
+            SignatureViolation(
+                path="<preview>",
+                qualified_name="<candidate>",
+                violation_type="candidate_unavailable",
+                pre_signature=None,
+                post_signature=None,
+            )
+        ]
     candidate_contents = _candidate_python_contents(project_dir, ops)
     if not candidate_contents:
         return []
@@ -79,43 +94,29 @@ def check_bounded_debug_repair_signature_contract(
         except SyntaxError:
             continue
 
-        pre_sigs = _collect_function_sigs(pre_tree)
-        post_sigs = _collect_function_sigs(post_tree)
-
-        for qualified_name, pre_arglists in pre_sigs.items():
-            pre_args = pre_arglists[0]
-            post_arglists = post_sigs.get(qualified_name, [])
-
-            if not post_arglists:
-                violations.append(
-                    SignatureViolation(
-                        path=rel_path,
-                        qualified_name=qualified_name,
-                        violation_type="missing_existing_definition",
-                        pre_signature=_sig_str(pre_args),
-                        post_signature=None,
+        contract_violations = _compare_signature_contract(rel_path, pre_tree, post_tree)
+        pre_display = _collect_function_sigs(pre_tree)
+        post_display = _collect_function_sigs(post_tree)
+        violations.extend(
+            SignatureViolation(
+                path=violation.path,
+                qualified_name=violation.qualified_name,
+                violation_type=violation.violation_type,
+                pre_signature=(
+                    _sig_str(pre_display[violation.qualified_name][0])
+                    if pre_display.get(violation.qualified_name)
+                    else None
+                ),
+                post_signature=(
+                    " | ".join(
+                        _sig_str(args)
+                        for args in post_display.get(violation.qualified_name, [])
                     )
-                )
-            elif len(post_arglists) > 1:
-                violations.append(
-                    SignatureViolation(
-                        path=rel_path,
-                        qualified_name=qualified_name,
-                        violation_type="duplicate_definition",
-                        pre_signature=_sig_str(pre_args),
-                        post_signature=" | ".join(_sig_str(a) for a in post_arglists),
-                    )
-                )
-            elif post_arglists[0] != pre_args:
-                violations.append(
-                    SignatureViolation(
-                        path=rel_path,
-                        qualified_name=qualified_name,
-                        violation_type="signature_changed",
-                        pre_signature=_sig_str(pre_args),
-                        post_signature=_sig_str(post_arglists[0]),
-                    )
-                )
+                    or None
+                ),
+            )
+            for violation in contract_violations
+        )
 
     return violations
 
@@ -160,7 +161,7 @@ def check_completion_repair_signature_contract(
         )
 
     candidate_contents = _candidate_python_contents(project_dir, ops)
-    candidate_unavailable = _has_unsimulatable_python_ops(ops)
+    candidate_unavailable = _has_unsimulatable_python_ops(ops, project_dir)
     violations: list[SignatureViolation] = []
     for rel_path, post_content in candidate_contents.items():
         current_path = project_dir / rel_path
@@ -190,41 +191,7 @@ def check_completion_repair_signature_contract(
             # There is no reliable existing AST contract to compare.
             continue
 
-        pre_sigs = _collect_strict_function_sigs(pre_tree)
-        post_sigs = _collect_strict_function_sigs(post_tree)
-        for qualified_name, pre_fingerprints in pre_sigs.items():
-            pre_fingerprint = pre_fingerprints[0]
-            post_fingerprints = post_sigs.get(qualified_name, [])
-            if not post_fingerprints:
-                violations.append(
-                    SignatureViolation(
-                        path=rel_path,
-                        qualified_name=qualified_name,
-                        violation_type="missing_existing_definition",
-                        pre_signature=pre_fingerprint,
-                        post_signature=None,
-                    )
-                )
-            elif len(post_fingerprints) > 1:
-                violations.append(
-                    SignatureViolation(
-                        path=rel_path,
-                        qualified_name=qualified_name,
-                        violation_type="duplicate_definition",
-                        pre_signature=pre_fingerprint,
-                        post_signature=" | ".join(post_fingerprints),
-                    )
-                )
-            elif post_fingerprints[0] != pre_fingerprint:
-                violations.append(
-                    SignatureViolation(
-                        path=rel_path,
-                        qualified_name=qualified_name,
-                        violation_type="signature_changed",
-                        pre_signature=pre_fingerprint,
-                        post_signature=post_fingerprints[0],
-                    )
-                )
+        violations.extend(_compare_signature_contract(rel_path, pre_tree, post_tree))
 
     return CompletionRepairSignatureGuardResult(
         checked=True,
@@ -314,7 +281,11 @@ def _candidate_python_contents(
         if not isinstance(op, dict):
             continue
         op_name = str(op.get("op") or "").strip()
-        rel_path = str(op.get("path") or "").strip().replace("\\", "/").lstrip("./")
+        raw_path = str(op.get("path") or "").strip()
+        try:
+            rel_path = declare(raw_path).value
+        except PathAuthorityError:
+            continue
         if not rel_path.endswith(".py"):
             continue
         current_content = contents.get(rel_path)
@@ -328,22 +299,47 @@ def _candidate_python_contents(
         elif op_name == "replace_in_file":
             old = str(op.get("old") or "")
             new = str(op.get("new") or "")
-            contents[rel_path] = (
-                current_content.replace(old, new, 1) if old else current_content
-            )
+            if old and current_content.count(old) == 1:
+                contents[rel_path] = current_content.replace(old, new, 1)
         elif op_name == "append_file":
             contents[rel_path] = current_content + str(op.get("content") or "")
     return contents
 
 
-def _has_unsimulatable_python_ops(ops: list[Any]) -> bool:
+def _has_unsimulatable_python_ops(ops: list[Any], project_dir: Path) -> bool:
+    if not isinstance(ops, list):
+        return True
     supported = {"write_file", "replace_in_file", "append_file"}
+    contents: dict[str, str] = {}
     for op in ops:
         if not isinstance(op, dict):
             continue
-        path = str(op.get("path") or "").strip().replace("\\", "/")
-        if path.lstrip("./").endswith(".py") and op.get("op") not in supported:
+        raw_path = str(op.get("path") or "").strip()
+        if not raw_path.replace("\\", "/").endswith(".py"):
+            continue
+        try:
+            path = declare(raw_path).value
+        except PathAuthorityError:
             return True
+        if op.get("op") not in supported or "selector" in op or op.get("regex"):
+            return True
+        if op.get("op") == "replace_in_file":
+            old = op.get("old")
+            if not isinstance(old, str) or not old:
+                return True
+            if path not in contents:
+                try:
+                    contents[path] = (project_dir / path).read_text(encoding="utf-8")
+                except OSError:
+                    return True
+            count = contents[path].count(old)
+            if count != 1:
+                return True
+            contents[path] = contents[path].replace(old, str(op.get("new") or ""), 1)
+        elif op.get("op") == "write_file":
+            contents[path] = str(op.get("content") or "")
+        elif op.get("op") == "append_file":
+            contents[path] = contents.get(path, "") + str(op.get("content") or "")
     return False
 
 
@@ -389,6 +385,104 @@ def _collect_strict_function_sigs(tree: ast.Module) -> dict[str, list[str]]:
                         _strict_signature_fingerprint(child)
                     )
     return result
+
+
+def _collect_contract_signatures(tree: ast.Module) -> dict[str, list[tuple[str, str]]]:
+    result: dict[str, list[tuple[str, str]]] = {}
+
+    def add(qualified_name: str, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        role = "function"
+        for decorator in node.decorator_list:
+            if isinstance(decorator, ast.Name) and decorator.id == "overload":
+                role = "overload"
+            elif isinstance(decorator, ast.Name) and decorator.id == "property":
+                role = "property_getter"
+            elif isinstance(decorator, ast.Attribute) and decorator.attr in {
+                "setter",
+                "deleter",
+            }:
+                role = f"property_{decorator.attr}"
+        result.setdefault(qualified_name, []).append(
+            (role, _strict_signature_fingerprint(node))
+        )
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            add(node.name, node)
+        elif isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    add(f"{node.name}.{child.name}", child)
+    return result
+
+
+def _valid_definition_family(definitions: list[tuple[str, str]]) -> bool:
+    roles = [role for role, _ in definitions]
+    if len(roles) == 1:
+        return True
+    if set(roles).issubset({"overload", "function"}):
+        return roles.count("function") == 1 and roles.count("overload") >= 1
+    return (
+        roles.count("property_getter") == 1
+        and set(roles).issubset(
+            {"property_getter", "property_setter", "property_deleter"}
+        )
+        and roles.count("property_setter") <= 1
+        and roles.count("property_deleter") <= 1
+    )
+
+
+def _compare_signature_contract(
+    path: str, before: ast.Module, after: ast.Module
+) -> list[SignatureViolation]:
+    return _compare_signature_maps(
+        path, _collect_contract_signatures(before), _collect_contract_signatures(after)
+    )
+
+
+def _compare_signature_maps(
+    path: str,
+    pre: dict[str, list[tuple[str, str]]],
+    post: dict[str, list[tuple[str, str]]],
+) -> list[SignatureViolation]:
+    """Compare the same role-aware contract for previews and post-edit checks."""
+    violations: list[SignatureViolation] = []
+    for name in sorted(set(pre) | set(post)):
+        old, new = pre.get(name, []), post.get(name, [])
+        if not old:
+            if len(new) > 1 and not _valid_definition_family(new):
+                violations.append(
+                    SignatureViolation(
+                        path, name, "duplicate_definition", None, str(new)
+                    )
+                )
+            continue
+        if sorted(old) == sorted(new):
+            continue
+        violation_type = "signature_changed"
+        if not new or (len(new) < len(old) and len(old) > 1):
+            violation_type = "missing_existing_definition"
+        elif len(new) > 1 and not _valid_definition_family(new):
+            violation_type = "duplicate_definition"
+        elif _valid_definition_family(old) and _valid_definition_family(new):
+            old_roles = sorted(role for role, _ in old)
+            new_roles = sorted(role for role, _ in new)
+            if old_roles != new_roles:
+                violation_type = (
+                    "missing_existing_definition"
+                    if len(new_roles) < len(old_roles)
+                    else "signature_changed"
+                )
+        violations.append(
+            SignatureViolation(
+                path,
+                name,
+                violation_type,
+                " | ".join(f"{role}:{sig}" for role, sig in old),
+                " | ".join(f"{role}:{sig}" for role, sig in new) if new else None,
+            )
+        )
+    return violations
 
 
 def _strict_signature_fingerprint(
@@ -467,7 +561,10 @@ def snapshot_public_python_signatures(
     """
     snapshot: dict[str, dict[str, list[str]]] = {}
     for raw in rel_paths:
-        clean = str(raw or "").strip().replace("\\", "/").lstrip("./")
+        try:
+            clean = declare(str(raw or "").strip()).value
+        except PathAuthorityError:
+            continue
         if not clean.endswith(".py"):
             continue
         abs_path = project_dir / clean
@@ -479,7 +576,10 @@ def snapshot_public_python_signatures(
             tree = ast.parse(content)
         except SyntaxError:
             continue
-        sigs = _collect_strict_function_sigs(tree)
+        sigs = {
+            name: [f"{role}:{fingerprint}" for role, fingerprint in definitions]
+            for name, definitions in _collect_contract_signatures(tree).items()
+        }
         if sigs:
             snapshot[clean] = sigs
     return snapshot
@@ -508,40 +608,12 @@ def check_post_execution_signature_drift(
         except SyntaxError:
             continue
         files_checked += 1
-        post_sigs = _collect_strict_function_sigs(tree)
-        for qualified_name, pre_fingerprints in pre_sigs.items():
-            pre_fingerprint = pre_fingerprints[0]
-            post_fingerprints = post_sigs.get(qualified_name, [])
-            if not post_fingerprints:
-                violations.append(
-                    SignatureViolation(
-                        path=rel_path,
-                        qualified_name=qualified_name,
-                        violation_type="missing_existing_definition",
-                        pre_signature=pre_fingerprint,
-                        post_signature=None,
-                    )
-                )
-            elif len(post_fingerprints) > 1:
-                violations.append(
-                    SignatureViolation(
-                        path=rel_path,
-                        qualified_name=qualified_name,
-                        violation_type="duplicate_definition",
-                        pre_signature=pre_fingerprint,
-                        post_signature=" | ".join(post_fingerprints),
-                    )
-                )
-            elif post_fingerprints[0] != pre_fingerprint:
-                violations.append(
-                    SignatureViolation(
-                        path=rel_path,
-                        qualified_name=qualified_name,
-                        violation_type="signature_changed",
-                        pre_signature=pre_fingerprint,
-                        post_signature=post_fingerprints[0],
-                    )
-                )
+        post_sigs = _collect_contract_signatures(tree)
+        pre_contract = {
+            name: [(item.split(":", 1)[0], item.split(":", 1)[1]) for item in values]
+            for name, values in pre_sigs.items()
+        }
+        violations.extend(_compare_signature_maps(rel_path, pre_contract, post_sigs))
     return CompletionRepairSignatureGuardResult(
         checked=files_checked > 0,
         candidate_unavailable=False,

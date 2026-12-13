@@ -27,6 +27,9 @@ from app.services.orchestration.execution.structured_op_repair import (
 from app.services.orchestration.execution.step_support import (
     is_runnable_shell_command_fix,
 )
+from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
 from app.services.orchestration.state.persistence import append_orchestration_event
 from app.services.orchestration.planning.orientation_import_facts import (
     is_import_fact_source,
@@ -2462,7 +2465,7 @@ def build_source_step_validation_excerpt_section(
 
 
 def _normalize_source_excerpt_path(path: Any) -> str:
-    normalized = str(path or "").strip().replace("\\", "/").lstrip("./")
+    normalized = _declared_repair_path(path)
     if (
         not normalized
         or normalized.startswith("/")
@@ -2474,6 +2477,17 @@ def _normalize_source_excerpt_path(path: Any) -> str:
     ):
         return ""
     return normalized
+
+
+def _declared_repair_path(path: Any) -> str:
+    """Normalize only a literal ``./`` prefix, then use canonical declaration."""
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    try:
+        return declare(strip_current_directory_prefix(raw)).value
+    except PathAuthorityError:
+        return ""
 
 
 def build_debug_source_contract(
@@ -2773,7 +2787,7 @@ def _targets_from_evidence(evidence_capsule: Optional[Any]) -> list[str]:
         for match in re.finditer(r"(?:^|\s)(src/[A-Za-z0-9_./-]+\.py)\b", text):
             _append_unique(targets, match.group(1), limit=3)
     for path in getattr(evidence_capsule, "files_inspected", []) or []:
-        cleaned = str(path or "").strip().lstrip("./")
+        cleaned = _declared_repair_path(path)
         if cleaned.startswith("src/") and cleaned.endswith(".py"):
             _append_unique(targets, cleaned, limit=3)
     return targets
@@ -3750,16 +3764,16 @@ def _zero_test_repair_creates_semantic_test(
     normalized_command = str(command or "").replace("\\", "/")
     semantic_command = str(command or "").replace("\\n", "\n")
     test_paths = {
-        match.lstrip("./")
+        match
         for match in re.findall(
             r"(?:^|[\s'\"=])(tests/test_[A-Za-z0-9_.-]+\.py)\b",
             normalized_command,
         )
     }
     normalized_expected = {
-        str(path or "").strip().replace("\\", "/").lstrip("./")
+        normalized
         for path in (expected_files or [])
-        if str(path or "").strip()
+        if (normalized := _declared_repair_path(path))
     }
     declared_test_paths = test_paths.intersection(normalized_expected)
     if not declared_test_paths:
@@ -3801,7 +3815,7 @@ def _derive_zero_test_expected_files(
     normalized_command = str(command or "").replace("\\", "/")
     semantic_command = str(command or "").replace("\\n", "\n")
     test_paths = {
-        match.lstrip("./")
+        match
         for match in re.findall(
             r"(?:^|[\s'\"=])(tests/test_[A-Za-z0-9_.-]+\.py)\b",
             normalized_command,
