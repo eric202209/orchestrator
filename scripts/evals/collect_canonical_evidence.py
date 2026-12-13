@@ -70,6 +70,125 @@ def _filter_jsonl(
     return len(content), hashlib.sha256(content).hexdigest(), len(selected)
 
 
+def _selection_requests(
+    path: Path, *, session_id: int, task_id: int
+) -> tuple[int, str]:
+    """Sum Target Selection requests from an exported log_entries JSON list."""
+
+    content = path.read_bytes()
+    total = 0
+    for row in json.loads(content):
+        if not isinstance(row, dict):
+            continue
+        if row.get("session_id") != session_id or row.get("task_id") != task_id:
+            continue
+        metadata = row.get("log_metadata")
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except json.JSONDecodeError:
+                continue
+        if not isinstance(metadata, dict):
+            continue
+        requests = metadata.get("requests")
+        if metadata.get("stage") == "plan_target_selection" and isinstance(
+            requests, int
+        ):
+            total += max(requests, 0)
+    return total, hashlib.sha256(content).hexdigest()
+
+
+def _reconcile_inference(
+    events_path: Path | None,
+    supplied: list[dict[str, Any]],
+    *,
+    completion_reached: bool,
+    selection_requests: int | None,
+) -> dict[str, Any]:
+    """Compare provider calls the journal shows as reached with supplied artifacts.
+
+    Reach comes only from existing journal identities. Debug Repair is matched
+    by its logical request id; the other stages are lower-bound counts.
+    Target Selection reach is recorded only in log entries, so it is
+    unobservable unless their export is supplied. Discovery has its own
+    capture owner and is not reconciled here.
+    """
+
+    reached = {"planning": 0, "plan_target_selection": 0, "completion_repair": 0}
+    debug_request_ids: list[str] = []
+    observable = events_path is not None and events_path.is_file()
+    if observable:
+        plan_validated = False
+        for line in events_path.read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            details = event.get("details") if isinstance(event, dict) else None
+            if not isinstance(details, dict):
+                continue
+            event_type = event.get("event_type")
+            if event_type == "validation_result" and details.get("stage") == "plan":
+                plan_validated = True
+            elif event_type == "planning_repair_arbitration":
+                reached["planning"] += 1
+            for request_id in details.get("debug_repair_request_ids") or []:
+                if str(request_id) not in debug_request_ids:
+                    debug_request_ids.append(str(request_id))
+        reached["planning"] += 1 if plan_validated else 0
+        reached["completion_repair"] = 1 if completion_reached else 0
+        reached["plan_target_selection"] = selection_requests or 0
+
+    supplied_counts = dict.fromkeys(reached, 0)
+    supplied_debug: set[str] = set()
+    for call in supplied:
+        if call["scope"] == "debug_repair":
+            supplied_debug.add(call["provider_call_id"].removeprefix("debug-repair-"))
+        elif call["scope"] == "completion_repair":
+            supplied_counts["completion_repair"] += 1
+        elif call["stage"] == "plan_target_selection":
+            supplied_counts["plan_target_selection"] += 1
+        else:
+            supplied_counts["planning"] += 1
+
+    def _status(expected: int, count: int, *, visible: bool = True) -> str:
+        if not observable or not visible:
+            return "reach_unobservable"
+        if expected == 0:
+            return "not_reached" if count == 0 else "supplied_without_journal_reach"
+        return "evidenced" if count >= expected else "reached_without_evidence"
+
+    stages: dict[str, dict[str, Any]] = {
+        name: {
+            "reached_lower_bound": reached[name],
+            "supplied": supplied_counts[name],
+            "status": _status(
+                reached[name],
+                supplied_counts[name],
+                visible=name != "plan_target_selection"
+                or selection_requests is not None,
+            ),
+        }
+        for name in reached
+    }
+    missing_debug = [item for item in debug_request_ids if item not in supplied_debug]
+    if missing_debug and observable:
+        debug_status = "reached_without_evidence"
+    else:
+        debug_status = _status(len(debug_request_ids), len(supplied_debug))
+    stages["debug_repair"] = {
+        "reached_request_ids": debug_request_ids,
+        "supplied": len(supplied_debug),
+        "missing_request_ids": missing_debug,
+        "status": debug_status,
+    }
+    return {
+        "reach_source": "session/task event journal; Target Selection: log entries",
+        "discovery": "not_reconciled: Discovery uses its own capture owner",
+        "stages": stages,
+    }
+
+
 def collect(args: argparse.Namespace) -> dict[str, Any]:
     if len(args.artifact) + 2 > MAX_ARTIFACTS:
         raise ValueError(f"at most {MAX_ARTIFACTS - 2} explicit artifacts may be selected")
@@ -102,6 +221,8 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     completion_reached = False
     completion_provider_enabled = False
     completion_parser_linked = False
+    supplied_provider_calls: list[dict[str, Any]] = []
+    events_retained: Path | None = None
     for source, relative, is_jsonl in selected_sources:
         entry: dict[str, Any] = {
             "source_name": source.name,
@@ -137,6 +258,8 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
             entry["selected_rows"] = rows
             if rows == 0:
                 limitations.append(f"no records matched session/task in {source.name}")
+            if relative == "events.jsonl":
+                events_retained = target
             if relative == "events.jsonl" and size:
                 for line in target.read_text(encoding="utf-8").splitlines():
                     try:
@@ -189,6 +312,18 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
                     "provider_response_evidence.v1"
                 ):
                     provider_evidence_count += 1
+                    supplied_provider_calls.append(
+                        {
+                            "scope": payload.get("capture_scope"),
+                            "stage": identity.get("stage"),
+                            "provider_call_id": str(
+                                (payload.get("correlation") or {}).get(
+                                    "provider_call_id"
+                                )
+                                or ""
+                            ),
+                        }
+                    )
                     request = payload.get("request") or {}
                     wire = request.get("wire_payload") if isinstance(request, dict) else None
                     if not isinstance(wire, dict) or not wire.get("retained") or wire.get("truncated"):
@@ -224,6 +359,31 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
 
     if provider_evidence_count == 0:
         limitations.append("no normal-adapter provider request/response artifact selected")
+    selection_requests = None
+    log_entries_sha256 = None
+    if getattr(args, "log_entries", None):
+        log_entries = Path(args.log_entries).resolve()
+        if not log_entries.is_file():
+            limitations.append("selected source missing: log entries export")
+        elif log_entries.stat().st_size > MAX_BUNDLE_BYTES:
+            limitations.append("source scan cap prevented inspecting log entries")
+        else:
+            try:
+                selection_requests, log_entries_sha256 = _selection_requests(
+                    log_entries, session_id=args.session_id, task_id=args.task_id
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+                limitations.append("log entries export is not a JSON list")
+    reconciliation = _reconcile_inference(
+        events_retained,
+        supplied_provider_calls,
+        completion_reached=completion_reached,
+        selection_requests=selection_requests,
+    )
+    reconciliation["log_entries_sha256"] = log_entries_sha256
+    for name, stage in reconciliation["stages"].items():
+        if stage["status"] in {"reached_without_evidence", "reach_unobservable"}:
+            limitations.append(f"inference boundary {name}: {stage['status']}")
     if completion_reached and not completion_provider_enabled:
         limitations.append("Completion Repair was reached without supported provider capture")
     if completion_reached and completion_provider_enabled and not completion_parser_linked:
@@ -246,6 +406,7 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
         "bundle_bytes": total_bytes,
         "bundle_complete": not limitations,
         "limitations": limitations,
+        "inference_reconciliation": reconciliation,
         "artifacts": entries,
     }
     manifest_path = output / "manifest.json"
@@ -266,6 +427,10 @@ def main() -> int:
     parser.add_argument("--events-dir", required=True, help="authoritative events family directory")
     parser.add_argument("--model-workspace", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument(
+        "--log-entries",
+        help="exported log_entries JSON list; Target Selection reach source",
+    )
     parser.add_argument("--artifact", action="append", default=[], help="explicit response, Change Set manifest, verifier result, or other selected artifact")
     args = parser.parse_args()
     result = collect(args)

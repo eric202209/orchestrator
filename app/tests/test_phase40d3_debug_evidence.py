@@ -509,3 +509,36 @@ def test_planning_repair_capture_scope_is_unchanged(tmp_path, monkeypatch):
     assert len(assistant["value"]) == MAX_RETAINED_VISIBLE_CHARS
     assert document["completeness"]["status"] == "incomplete"
     assert "debug_repair" not in document
+
+
+def test_step_finished_carries_plan_authority_and_workspace_identity(
+    db_session, tmp_path, monkeypatch
+):
+    """P49-VERIFY-03: the real step loop emits the correlated step evidence."""
+
+    run = _run(
+        db_session,
+        tmp_path,
+        monkeypatch,
+        capture=False,
+        debug_content=ADMITTED_REPAIR,
+        primary=[STEP_FAILURE],
+    )
+    finished = [
+        event["details"]
+        for event in run.events
+        if event["event_type"] == EventType.STEP_FINISHED
+    ]
+
+    assert finished
+    assert len({details["accepted_plan_identity"] for details in finished}) == 1
+    assert len({details["authority_identity"] for details in finished}) == 1
+    for details in finished:
+        assert details["accepted_plan_identity"]
+        assert details["authority_identity"]
+        assert details["operation_trace"] == []
+        assert details["operation_trace_total_count"] == 0
+        transition = details["workspace_transition"]
+        assert transition["net_changed"] is False
+        assert transition["pre_hash"] == transition["post_hash"]
+        assert transition["pre_file_count"] == transition["post_file_count"]

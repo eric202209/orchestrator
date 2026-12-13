@@ -13,7 +13,13 @@ TaskExecution identities. Output must be outside the model workspace.
 
 The collector uses a 10 MiB bundle cap and 64-artifact ceiling, with private
 0700 directories and 0600 files. Any missing, mismatched, uninspectable, or
-cap-limited input makes `bundle_complete` false in `manifest.json`. Operator
+cap-limited input makes `bundle_complete` false in `manifest.json`.
+`inference_reconciliation` compares provider calls the journal shows as reached
+with the supplied provider artifacts. Debug Repair is matched by request id.
+Planning (plan validation plus each `planning_repair_arbitration`), Target
+Selection and Completion Repair are lower-bound counts. Each stage is
+`not_reached`, `evidenced` or `reached_without_evidence`; the last makes the
+bundle incomplete. Discovery is not reconciled (separate capture owner). Operator
 cleanup owns removal of this protected case bundle after independent scoring
 and architect review. Do not delete frozen Phase 48 evidence. This policy is
 bounded per invocation; operators must use a fresh case-specific output path
