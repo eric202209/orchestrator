@@ -269,6 +269,7 @@ def test_enforced_openclaw_planning_refusal_keeps_unsupported_classification(
     budget_db, enforced, monkeypatch
 ):
     _, db = budget_db
+    monkeypatch.setattr(settings, "LOW_RESOURCE_SINGLE_MODEL", False)
     monkeypatch.setattr(settings, "PLANNING_BACKEND", "local_openclaw")
     monkeypatch.setattr(settings, "PLANNER_MODEL", "qwen-local")
     request = PlanningRequest(
