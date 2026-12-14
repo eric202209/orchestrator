@@ -603,7 +603,12 @@ class PlannerService:
                 backend_metadata = get_backend_metadata() or {}
             except Exception:
                 backend_metadata = {}
-        backend_name = str(backend_metadata.get("backend") or "").strip()
+        backend_descriptor = getattr(runtime_service, "backend_descriptor", None)
+        backend_name = str(
+            getattr(backend_descriptor, "name", "")
+            or backend_metadata.get("backend")
+            or ""
+        ).strip()
         if backend_name not in PLANNING_GENERATION_CONTRACT_BACKENDS:
             return None
         evidence_target = (

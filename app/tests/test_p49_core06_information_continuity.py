@@ -154,6 +154,11 @@ def test_capture_on_retains_correlated_selection_request_response_and_outcome(
 def test_capture_off_keeps_discovery_capture_and_identical_provider_request(
     selection_env, monkeypatch
 ):
+    # Backend metadata is diagnostic; the runtime descriptor still owns the
+    # canonical backend contract when metadata is unavailable.
+    monkeypatch.setattr(
+        selection_env.ctx.runtime_service, "get_backend_metadata", lambda: {}
+    )
     monkeypatch.setattr(
         ptr.settings, "PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE", False
     )
