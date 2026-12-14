@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import logging
 from typing import Any, Optional
@@ -17,6 +18,8 @@ from app.services.agents.interfaces import (
     ContextWindowPolicy,
     RetryStrategy,
 )
+from app.services.execution.workflow_budget import ReservationStatus
+from app.services.execution.workflow_lifecycle import admit_provider_request
 from app.services.agents.runtime_configuration import RuntimeConfiguration
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.agents.single_model_deployment import (
@@ -242,13 +245,27 @@ class OllamaRuntime:
             and invocation_options.timeout_seconds is not None
             else self._effective_timeout(timeout, planning=planning)
         )
+        lease = admit_provider_request(
+            self.db,
+            identity=getattr(self, "workflow_identity", None),
+            stage=("planning" if planning else "provider_invocation"),
+            runtime_role=str(self.backend_role or "legacy"),
+            timeout_seconds=effective_timeout,
+            task_execution_id=getattr(self, "task_execution_id", None),
+        )
+        if lease.timeout_seconds is not None:
+            effective_timeout = lease.timeout_seconds
         try:
             async with httpx.AsyncClient(timeout=effective_timeout) as client:
                 resp = await client.post(url, json=payload, headers=headers)
                 resp.raise_for_status()
                 content = _extract_ollama_chat_content(resp.json())
+                lease.finish(
+                    ReservationStatus.COMPLETED, outcome_code="provider_completed"
+                )
                 return content if exact_contract else _strip_thinking(content)
         except httpx.TimeoutException as exc:
+            lease.finish(ReservationStatus.TIMED_OUT, outcome_code="provider_timeout")
             logger.error(
                 "[OLLAMA] Timeout after %.0fs calling %s", effective_timeout, url
             )
@@ -259,7 +276,11 @@ class OllamaRuntime:
                 "timeout_seconds": effective_timeout,
             }
             raise error from exc
+        except asyncio.CancelledError:
+            lease.finish(ReservationStatus.CANCELLED, outcome_code="cancelled_locally")
+            raise
         except httpx.HTTPStatusError as exc:
+            lease.finish(ReservationStatus.FAILED, outcome_code="provider_http_failure")
             logger.error(
                 "[OLLAMA] HTTP %s: %s",
                 exc.response.status_code,
@@ -273,6 +294,7 @@ class OllamaRuntime:
             }
             raise error from exc
         except httpx.ConnectError as exc:
+            lease.finish(ReservationStatus.FAILED, outcome_code="transport_failed")
             logger.error("[OLLAMA] Cannot connect to %s", self._base_url)
             error = AgentRuntimeError(f"Cannot connect to Ollama at {self._base_url}")
             error.runtime_diagnostics = {
@@ -282,6 +304,7 @@ class OllamaRuntime:
             }
             raise error from exc
         except Exception as exc:
+            lease.finish(ReservationStatus.FAILED, outcome_code=type(exc).__name__)
             logger.error("[OLLAMA] Unexpected error: %s", exc)
             error = AgentRuntimeError(str(exc))
             error.runtime_diagnostics = {

@@ -25,6 +25,11 @@ from app.services.agents.interfaces import (
     UnsupportedCapabilityError,
 )
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+from app.services.execution.workflow_lifecycle import (
+    WorkflowResourceExhausted,
+    admit_provider_request,
+)
+from app.services.execution.workflow_budget import ReservationStatus
 from app.services.agents.runtime_configuration import (
     BackendRole,
     InferenceRoutingPolicy,
@@ -735,6 +740,22 @@ class OpenAIChatCompletionsRuntime:
                 adaptation_profile=adaptation_profile,
             )
 
+        lease = admit_provider_request(
+            getattr(self, "db", None),
+            identity=getattr(self, "workflow_identity", None),
+            stage=(
+                diagnostic_metadata.get("stage")
+                if isinstance(diagnostic_metadata, dict)
+                else diagnostic_label
+            )
+            or "provider_invocation",
+            runtime_role=str(self.backend_role or "legacy"),
+            timeout_seconds=effective_timeout,
+            task_execution_id=getattr(self, "task_execution_id", None),
+        )
+        if lease.timeout_seconds is not None:
+            effective_timeout = lease.timeout_seconds
+
         try:
             transport_timeout = (
                 effective_timeout if exact_contract else effective_timeout + 30
@@ -895,6 +916,7 @@ class OpenAIChatCompletionsRuntime:
                         ),
                     )
         except (httpx.TimeoutException, TimeoutError) as exc:
+            lease.finish(ReservationStatus.TIMED_OUT, outcome_code="provider_timeout")
             provider_diagnostics.update(
                 {
                     "request_duration_seconds": round(
@@ -936,6 +958,7 @@ class OpenAIChatCompletionsRuntime:
             }
             raise error from exc
         except asyncio.CancelledError as exc:
+            lease.finish(ReservationStatus.CANCELLED, outcome_code="cancelled_locally")
             provider_diagnostics.update(
                 {
                     "request_duration_seconds": round(
@@ -958,6 +981,7 @@ class OpenAIChatCompletionsRuntime:
             provider_diagnostics["caller_cancellation_observed"] = True
             raise
         except httpx.HTTPError as exc:
+            lease.finish(ReservationStatus.FAILED, outcome_code="transport_failed")
             provider_diagnostics.update(
                 {
                     "request_duration_seconds": round(
@@ -985,6 +1009,9 @@ class OpenAIChatCompletionsRuntime:
             }
             raise error from exc
         except Exception as exc:
+            if isinstance(exc, WorkflowResourceExhausted):
+                raise
+            lease.finish(ReservationStatus.FAILED, outcome_code=type(exc).__name__)
             provider_diagnostics.update(
                 {
                     "request_duration_seconds": round(
@@ -1030,6 +1057,7 @@ class OpenAIChatCompletionsRuntime:
                 self._last_response_shape_observability
             ),
         }
+        lease.finish(ReservationStatus.COMPLETED, outcome_code="provider_completed")
         return content if exact_contract else _strip_thinking(content)
 
     async def create_session(

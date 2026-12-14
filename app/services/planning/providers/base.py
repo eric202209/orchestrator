@@ -13,6 +13,7 @@ PROVIDER_RUNTIME_FAILURES = frozenset(
         "provider_process_failure",
         "provider_result_missing",
         "provider_result_ambiguous",
+        "workflow_resource_exhausted",
     }
 )
 PlanningCandidateText = str | bytes | Mapping[str, Any] | None

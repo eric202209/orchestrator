@@ -125,6 +125,8 @@ from app.services.orchestration.phases.execution_local_steps import (
 )
 from app.services.workspace.control_state_paths import control_state_of
 
+COMPLETION_REPAIR_MAX_OUTPUT_TOKENS = 2048
+
 __all__ = [
     "_attempt_completion_repair",
     "_run_evaluator",
@@ -736,6 +738,7 @@ def _attempt_completion_repair(
                         "stage": "completion_repair",
                     },
                     "invocation_options": RuntimeInvocationOptions(
+                        max_output_tokens=COMPLETION_REPAIR_MAX_OUTPUT_TOKENS,
                         provider_response_evidence_path=target[0],
                         provider_response_evidence_correlation_id=target[1],
                     ),
@@ -745,6 +748,26 @@ def _attempt_completion_repair(
                 completion_evidence_status = (
                     "unavailable" if target is None else "unsupported_runtime_boundary"
                 )
+        if not invocation_kwargs:
+            try:
+                active_metadata = _cr_active_runtime.get_backend_metadata() or {}
+            except Exception:
+                active_metadata = runtime_metadata or {}
+            backend_name = str((active_metadata or {}).get("backend") or "")
+            if backend_name in {
+                "openai_chat_completions",
+                "openai_responses_api",
+                "direct_ollama",
+            }:
+                from app.services.agents.runtime_invocation import (
+                    RuntimeInvocationOptions,
+                )
+
+                invocation_kwargs = {
+                    "invocation_options": RuntimeInvocationOptions(
+                        max_output_tokens=COMPLETION_REPAIR_MAX_OUTPUT_TOKENS,
+                    )
+                }
         repair_plan_result = asyncio.run(
             _cr_active_runtime.execute_task(
                 repair_prompt,

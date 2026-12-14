@@ -31,6 +31,11 @@ from ..policy import (
 )
 from app.config import settings
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+from app.services.execution.workflow_budget import ReservationStatus
+from app.services.execution.workflow_lifecycle import (
+    WorkflowResourceExhausted,
+    admit_provider_request,
+)
 from app.services.agents.single_model_deployment import (
     canonical_generation_api_key,
     canonical_generation_chat_base_url,
@@ -910,6 +915,21 @@ class PlannerService:
             "provider_request_correlation_id": None,
         }
 
+        lease = admit_provider_request(
+            getattr(runtime_service, "db", None),
+            identity=getattr(runtime_service, "workflow_identity", None),
+            stage="planning_direct",
+            runtime_role=str(
+                getattr(getattr(runtime_service, "backend_role", None), "value", None)
+                or getattr(runtime_service, "backend_role", None)
+                or "planning"
+            ),
+            timeout_seconds=direct_timeout,
+            task_execution_id=getattr(runtime_service, "task_execution_id", None),
+        )
+        if lease.timeout_seconds is not None:
+            direct_timeout = max(0.001, lease.timeout_seconds)
+
         async def _do_request() -> Optional[str]:
             async with httpx.AsyncClient(timeout=direct_timeout) as client:
                 resp = await client.post(
@@ -933,6 +953,7 @@ class PlannerService:
                 _do_request(), timeout=float(direct_timeout)
             )
         except asyncio.TimeoutError:
+            lease.finish(ReservationStatus.TIMED_OUT, outcome_code="provider_timeout")
             if evidence is not None:
                 provider_prompt_diagnostics.update(
                     evidence.fail(
@@ -949,7 +970,13 @@ class PlannerService:
                 "planning_direct": False,
                 "runtime_diagnostics": dict(provider_prompt_diagnostics),
             }
+        except asyncio.CancelledError:
+            lease.finish(ReservationStatus.CANCELLED, outcome_code="cancelled_locally")
+            raise
+        except WorkflowResourceExhausted:
+            raise
         except Exception as exc:
+            lease.finish(ReservationStatus.FAILED, outcome_code=type(exc).__name__)
             if evidence is not None:
                 observed = response_state.get("observed") or {}
                 provider_prompt_diagnostics.update(
@@ -980,6 +1007,9 @@ class PlannerService:
         provider_prompt_diagnostics["provider_response_received"] = True
         observed = response_state.get("observed") or {}
         if not output.strip():
+            lease.finish(
+                ReservationStatus.FAILED, outcome_code="invalid_provider_output"
+            )
             if evidence is not None:
                 provider_prompt_diagnostics.update(
                     evidence.fail(
@@ -1019,6 +1049,7 @@ class PlannerService:
                 )
             )
         duration_seconds = _time.monotonic() - started_at
+        lease.finish(ReservationStatus.COMPLETED, outcome_code="provider_completed")
         _logger.info(
             "[PLANNING_DIRECT] success planning_direct=True backend=direct_chat_completions"
             " duration=%.1fs output_chars=%d",

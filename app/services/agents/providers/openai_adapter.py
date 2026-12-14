@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any, Optional
 
@@ -22,6 +23,8 @@ from app.services.agents.interfaces import (
     RetryStrategy,
     UnsupportedCapabilityError,
 )
+from app.services.execution.workflow_budget import ReservationStatus
+from app.services.execution.workflow_lifecycle import admit_provider_request
 from app.services.agents.runtime_configuration import RuntimeConfiguration
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.model_adaptation import (
@@ -83,6 +86,7 @@ class OpenAIResponsesRuntime:
             timeout_seconds=timeout_seconds,
             source_brain="cloud",
             session_prefix="direct",
+            invocation_options=kwargs.get("invocation_options"),
         )
 
     async def invoke_prompt(
@@ -140,7 +144,6 @@ class OpenAIResponsesRuntime:
             if any(
                 value is not None
                 for value in (
-                    invocation_options.max_output_tokens,
                     invocation_options.temperature,
                     invocation_options.reasoning_enabled,
                 )
@@ -148,6 +151,8 @@ class OpenAIResponsesRuntime:
                 raise UnsupportedCapabilityError(
                     "OpenAI Responses repair invocation does not support the requested chat controls."
                 )
+            if invocation_options.max_output_tokens is not None:
+                payload["max_output_tokens"] = invocation_options.max_output_tokens
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -179,6 +184,17 @@ class OpenAIResponsesRuntime:
                     if invocation_options is not None
                     else effective_timeout + 30
                 )
+                lease = admit_provider_request(
+                    self.db,
+                    identity=getattr(self, "workflow_identity", None),
+                    stage=session_prefix,
+                    runtime_role=str(self.backend_role or "legacy"),
+                    timeout_seconds=effective_timeout,
+                    task_execution_id=getattr(self, "task_execution_id", None),
+                )
+                if lease.timeout_seconds is not None:
+                    effective_timeout = lease.timeout_seconds
+                    transport_timeout = effective_timeout
                 async with httpx.AsyncClient(timeout=transport_timeout) as client:
                     response = await client.post(
                         f"{base_url}/responses",
@@ -186,6 +202,9 @@ class OpenAIResponsesRuntime:
                         json=payload,
                     )
             except httpx.TimeoutException as exc:
+                lease.finish(
+                    ReservationStatus.TIMED_OUT, outcome_code="provider_timeout"
+                )
                 update_langfuse_observation(
                     observation,
                     level="ERROR",
@@ -201,7 +220,13 @@ class OpenAIResponsesRuntime:
                     "timeout_seconds": effective_timeout,
                 }
                 raise error from exc
+            except asyncio.CancelledError:
+                lease.finish(
+                    ReservationStatus.CANCELLED, outcome_code="cancelled_locally"
+                )
+                raise
             except httpx.HTTPError as exc:
+                lease.finish(ReservationStatus.FAILED, outcome_code="transport_failed")
                 update_langfuse_observation(
                     observation,
                     level="ERROR",
@@ -217,6 +242,9 @@ class OpenAIResponsesRuntime:
 
             body = response.json()
             if response.status_code >= 400:
+                lease.finish(
+                    ReservationStatus.FAILED, outcome_code="provider_http_failure"
+                )
                 error = body.get("error") if isinstance(body, dict) else None
                 message = (
                     error.get("message")
@@ -237,7 +265,13 @@ class OpenAIResponsesRuntime:
                 }
                 raise error
 
-            output_text = _extract_output_text(body)
+            try:
+                output_text = _extract_output_text(body)
+            except Exception:
+                lease.finish(
+                    ReservationStatus.FAILED, outcome_code="invalid_provider_output"
+                )
+                raise
             usage = body.get("usage") if isinstance(body, dict) else None
             usage_details = None
             if isinstance(usage, dict):
@@ -258,6 +292,7 @@ class OpenAIResponsesRuntime:
                 },
                 usage_details=usage_details,
             )
+            lease.finish(ReservationStatus.COMPLETED, outcome_code="provider_completed")
             return {
                 "status": "completed",
                 "output": output_text,

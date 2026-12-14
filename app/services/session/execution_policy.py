@@ -15,12 +15,14 @@ _RETRY_EXEMPT_CATEGORIES = {
     "planning_contract_violation",
     "backend_configuration_invalid",
     "workflow_identity_invalid",
+    "resource_exhaustion",
 }
 
 _CELERY_RETRY_EXEMPT_CATEGORIES = {
     "planning_source_missing",
     "backend_configuration_invalid",
     "workflow_identity_invalid",
+    "resource_exhaustion",
 }
 
 _MAX_RETRIES = 2
@@ -125,6 +127,11 @@ def classify_failure(exit_reason: str, backend_id: str, context: dict) -> str:
     # any provider request; a new attempt cannot repair a missing lineage.
     if failure_category == "workflow_identity_invalid":
         return "workflow_identity_invalid"
+    if (
+        failure_category == "resource_exhaustion"
+        or provider_classification == "workflow_resource_exhausted"
+    ):
+        return "resource_exhaustion"
     # Structured runtime capability codes take precedence over ambiguous
     # message words such as "capacity", which also describe model context.
     if runtime_error_code in {

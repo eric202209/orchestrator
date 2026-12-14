@@ -52,6 +52,7 @@ from app.services.execution.workflow_budget import (
     BudgetOutcome,
     EnforcementMode,
     InvalidBudgetPolicy,
+    ReservationStatus,
     WorkflowBudgetPolicy,
     WorkflowBudgetSchemaUnavailable,
     WorkflowKind,
@@ -60,9 +61,13 @@ from app.services.execution.workflow_budget import (
     create_planning_session_workflow,
     create_task_execution_workflow,
     open_session_workflow_uuids,
+    mark_dispatch_started,
+    new_idempotency_key,
+    record_reservation_outcome,
     resolve_planning_session_workflow,
     resolve_task_execution_binding,
     resolve_task_execution_workflow,
+    reserve_provider_request,
     trusted_utc_now,
     validate_budget_policy,
 )
@@ -100,6 +105,159 @@ class WorkflowLifecycleError(RuntimeError):
     def __init__(self, reason: str):
         super().__init__(f"{WORKFLOW_IDENTITY_INVALID}: {reason}")
         self.reason = reason
+
+
+WORKFLOW_RESOURCE_EXHAUSTED = "workflow_resource_exhausted"
+
+
+class WorkflowResourceExhausted(RuntimeError):
+    """A provider request was refused by the enforced workflow allowance."""
+
+    failure_category = "resource_exhaustion"
+    provider_failure_classification = WORKFLOW_RESOURCE_EXHAUSTED
+    code = WORKFLOW_RESOURCE_EXHAUSTED
+
+    def __init__(self, outcome: BudgetOutcome, *, stage: str, runtime_role: str):
+        self.outcome = outcome
+        self.stage = stage
+        self.runtime_role = runtime_role
+        super().__init__(
+            f"{WORKFLOW_RESOURCE_EXHAUSTED}: {outcome.value} "
+            f"stage={stage} role={runtime_role}"
+        )
+
+
+@dataclass
+class ProviderDispatchLease:
+    """The local authorization for one durable provider dispatch."""
+
+    reservation_uuid: str | None
+    timeout_seconds: float | None
+    db: Session | None
+    _finished: bool = False
+
+    @property
+    def enforced(self) -> bool:
+        return self.reservation_uuid is not None
+
+    def finish(
+        self, status: ReservationStatus, *, outcome_code: str | None = None
+    ) -> None:
+        """Record the terminal result without changing disabled-mode behavior."""
+
+        if self._finished or self.reservation_uuid is None or self.db is None:
+            return
+        self._finished = True
+        try:
+            record_reservation_outcome(
+                self.db,
+                self.reservation_uuid,
+                status,
+                outcome_code=outcome_code,
+            )
+        except Exception:
+            # A missing terminal transition is conservatively recoverable by the
+            # existing stale-reservation sweep; never turn a provider result into
+            # a second provider request while trying to report it.
+            logger.warning(
+                "[WORKFLOW_BUDGET] provider outcome transition uncertain reservation=%s",
+                self.reservation_uuid,
+            )
+
+
+def admit_provider_request(
+    db: Session | None,
+    *,
+    identity: WorkflowRuntimeIdentity | None,
+    stage: str,
+    runtime_role: str,
+    timeout_seconds: float | int | None,
+    task_execution_id: int | None = None,
+    retry_of_reservation_uuid: str | None = None,
+) -> ProviderDispatchLease:
+    """Authorize one outbound request at the provider dispatch boundary.
+
+    Disabled mode returns a no-op lease without touching the database. Enabled
+    mode consumes a fresh request allowance and commits the dispatch marker
+    before the caller sends bytes. An uncertain reservation or dispatch marker
+    fails closed; it is never treated as permission to send.
+    """
+
+    configured_timeout = (
+        float(timeout_seconds) if isinstance(timeout_seconds, (int, float)) else None
+    )
+    if not enforcement_enabled():
+        return ProviderDispatchLease(None, configured_timeout, None)
+    if db is None or not isinstance(identity, WorkflowRuntimeIdentity):
+        raise WorkflowLifecycleError("provider_workflow_identity_missing")
+
+    normalized_stage = str(stage or "provider_invocation").strip()[:120]
+    normalized_role = str(runtime_role or "legacy").strip()[:120]
+    reservation = reserve_provider_request(
+        db,
+        workflow_uuid=identity.workflow_uuid,
+        idempotency_key=new_idempotency_key(),
+        stage=normalized_stage,
+        runtime_role=normalized_role,
+        task_execution_id=(
+            task_execution_id
+            if task_execution_id is not None
+            else identity.task_execution_id
+        ),
+        retry_of_reservation_uuid=retry_of_reservation_uuid,
+    )
+    # A reconciled result proves that an allowance exists, but not that this
+    # process owns the send. The dispatch transition below must be fresh.
+    if (
+        not reservation.reserved
+        or reservation.reconciled
+        or reservation.reservation is None
+    ):
+        raise WorkflowResourceExhausted(
+            reservation.outcome,
+            stage=normalized_stage,
+            runtime_role=normalized_role,
+        )
+    transition = mark_dispatch_started(db, reservation.reservation.reservation_uuid)
+    if not transition.dispatch_permitted:
+        if (
+            transition.reservation is not None
+            and transition.reservation.status == ReservationStatus.RESERVED.value
+        ):
+            record_reservation_outcome(
+                db,
+                transition.reservation.reservation_uuid,
+                ReservationStatus.CANCELLED,
+                outcome_code=transition.outcome.value,
+            )
+        raise WorkflowResourceExhausted(
+            transition.outcome,
+            stage=normalized_stage,
+            runtime_role=normalized_role,
+        )
+    remaining = transition.remaining_seconds
+    effective_timeout = (
+        min(configured_timeout, remaining)
+        if configured_timeout is not None and remaining is not None
+        else remaining if configured_timeout is None else configured_timeout
+    )
+    if effective_timeout is not None and effective_timeout <= 0:
+        record_reservation_outcome(
+            db,
+            reservation.reservation.reservation_uuid,
+            ReservationStatus.CANCELLED,
+            outcome_code=BudgetOutcome.WORKFLOW_INFERENCE_DEADLINE_EXCEEDED.value,
+        )
+        raise WorkflowResourceExhausted(
+            BudgetOutcome.WORKFLOW_INFERENCE_DEADLINE_EXCEEDED,
+            stage=normalized_stage,
+            runtime_role=normalized_role,
+        )
+    return ProviderDispatchLease(
+        reservation.reservation.reservation_uuid,
+        effective_timeout,
+        db,
+    )
 
 
 RETAINED_EXECUTION_EVIDENCE_CONFLICT = "RETAINED_EXECUTION_EVIDENCE_CONFLICT"

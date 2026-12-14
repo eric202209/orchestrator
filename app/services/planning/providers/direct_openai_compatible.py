@@ -33,6 +33,12 @@ from app.services.planning.providers.base import (
     ProviderRuntimeInformation,
     ProviderTokenUsage,
 )
+from app.services.execution.workflow_budget import ReservationStatus
+from app.services.execution.workflow_lifecycle import (
+    WorkflowResourceExhausted,
+    admit_provider_request,
+    current_planning_identity,
+)
 
 
 DIRECT_PROVIDER_VERSION = "28r-1"
@@ -85,7 +91,7 @@ class DirectOpenAICompatiblePlanningProvider:
     """Generate semantic candidates through an application-owned HTTP body."""
 
     def __init__(self, db: Any):
-        del db
+        self.db = db
         self._configuration = _load_configuration()
         self._cancel_requested = threading.Event()
         self._active_client: httpx.Client | None = None
@@ -370,6 +376,20 @@ class DirectOpenAICompatiblePlanningProvider:
                 origin=ProviderFailureOrigin.INVOCATION,
                 details={**base_details, "exception_type": type(exc).__name__},
             ) from exc
+        except WorkflowResourceExhausted as exc:
+            raise _as_execution_error(
+                "workflow_resource_exhausted",
+                str(exc),
+                origin=ProviderFailureOrigin.INVOCATION,
+                details={
+                    **base_details,
+                    "failure_stage": "resource_admission",
+                    "resource_outcome": exc.outcome.value,
+                    "resource_stage": exc.stage,
+                    "resource_runtime_role": exc.runtime_role,
+                    "retryable": False,
+                },
+            ) from exc
         except _DirectProviderFailure as exc:
             classification = exc.classification
             if time.monotonic() >= deadline and classification != "provider_cancelled":
@@ -458,6 +478,23 @@ class DirectOpenAICompatiblePlanningProvider:
             write=remaining,
             pool=remaining,
         )
+        lease = admit_provider_request(
+            self.db,
+            identity=current_planning_identity(),
+            stage=request.artifact_kind.value,
+            runtime_role="planning",
+            timeout_seconds=remaining,
+        )
+        if lease.timeout_seconds is not None:
+            deadline = min(deadline, time.monotonic() + lease.timeout_seconds)
+            remaining = _remaining(deadline)
+            timeout = httpx.Timeout(
+                remaining,
+                connect=remaining,
+                read=remaining,
+                write=remaining,
+                pool=remaining,
+            )
         client = httpx.Client(timeout=timeout)
         with self._active_client_lock:
             self._active_client = client
@@ -476,6 +513,9 @@ class DirectOpenAICompatiblePlanningProvider:
                 content_type = str(response.headers.get("content-type", "")).strip()
                 body = _read_bounded_response(response, deadline, request, timings)
                 if not 200 <= status_code < 300:
+                    lease.finish(
+                        ReservationStatus.FAILED, outcome_code="provider_http_failure"
+                    )
                     raise _DirectProviderFailure(
                         "provider_http_failure",
                         f"direct provider returned HTTP {status_code}",
@@ -487,12 +527,42 @@ class DirectOpenAICompatiblePlanningProvider:
                             "retryable": status_code >= 500,
                         },
                     )
+                lease.finish(
+                    ReservationStatus.COMPLETED, outcome_code="provider_completed"
+                )
                 return _RawProviderResponse(
                     status_code,
                     content_type,
                     body,
                     dict(timings),
                 )
+        except httpx.TimeoutException:
+            lease.finish(ReservationStatus.TIMED_OUT, outcome_code="provider_timeout")
+            raise
+        except _DirectProviderFailure as exc:
+            lease.finish(
+                (
+                    ReservationStatus.CANCELLED
+                    if exc.classification == "provider_cancelled"
+                    else ReservationStatus.FAILED
+                ),
+                outcome_code=exc.classification,
+            )
+            raise
+        except httpx.HTTPError as exc:
+            lease.finish(
+                (
+                    ReservationStatus.CANCELLED
+                    if self._cancel_requested.is_set()
+                    else ReservationStatus.FAILED
+                ),
+                outcome_code=(
+                    "cancelled_locally"
+                    if self._cancel_requested.is_set()
+                    else "transport_failed"
+                ),
+            )
+            raise
         finally:
             with self._active_client_lock:
                 if self._active_client is client:
