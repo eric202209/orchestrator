@@ -87,6 +87,13 @@ class _AsyncClient:
 @pytest.fixture
 def selection_env(tmp_path, monkeypatch):
     _AsyncClient.calls = []
+    # Pin a local endpoint: without .env (CI) the base URL defaults to the
+    # official OpenAI host, whose payload uses max_completion_tokens.
+    monkeypatch.setattr(
+        openai_chat_adapter.settings,
+        "OPENAI_CHAT_COMPLETIONS_BASE_URL",
+        "http://127.0.0.1:9/v1",
+    )
     monkeypatch.setattr(
         openai_chat_adapter.httpx, "AsyncClient", lambda **kw: _AsyncClient(**kw)
     )
