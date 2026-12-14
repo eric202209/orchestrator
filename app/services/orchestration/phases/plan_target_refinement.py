@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -223,39 +222,21 @@ def _request_selection(
         options = RuntimeInvocationOptions(
             extra_provider_options={"response_format": {"type": "json_object"}}
         )
-    runtime_backend = str(
-        getattr(getattr(ctx.runtime_service, "backend_descriptor", None), "name", "")
-        or ""
-    ).strip()
-    try:
-        execute_task_parameters = inspect.signature(
-            ctx.runtime_service.execute_task
-        ).parameters
-    except (AttributeError, TypeError, ValueError):
-        execute_task_parameters = {}
-    supports_selection_options = (
-        runtime_backend == "openai_chat_completions"
-        or "invocation_options" in execute_task_parameters
+    # Target Selection owns its output budget. Planning contributes only the
+    # reasoning and evidence controls available for this request.
+    options = replace(
+        options or RuntimeInvocationOptions(),
+        reasoning_enabled=(
+            contract.reasoning_enabled if contract is not None else False
+        ),
+        max_output_tokens=DISCOVERY_MAX_OUTPUT_TOKENS,
+        provider_response_evidence_path=adapter_evidence_path,
+        provider_response_evidence_correlation_id=(
+            contract.provider_response_evidence_correlation_id
+            if contract is not None
+            else None
+        ),
     )
-    if contract is not None or options is not None or supports_selection_options:
-        # Target Selection owns its output budget even when Planning cannot
-        # provide its optional adapter contract. Borrow only reasoning and
-        # evidence correlation from Planning when that contract is available.
-        options = replace(
-            options or RuntimeInvocationOptions(),
-            reasoning_enabled=(
-                contract.reasoning_enabled
-                if contract is not None
-                else False if supports_selection_options else None
-            ),
-            max_output_tokens=DISCOVERY_MAX_OUTPUT_TOKENS,
-            provider_response_evidence_path=adapter_evidence_path,
-            provider_response_evidence_correlation_id=(
-                contract.provider_response_evidence_correlation_id
-                if contract is not None
-                else None
-            ),
-        )
     extra = {"invocation_options": options} if options is not None else {}
     try:
         result = asyncio.run(

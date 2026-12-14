@@ -7,6 +7,7 @@ import ast
 from contextlib import asynccontextmanager, contextmanager
 import errno
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -1105,7 +1106,37 @@ class PlannerService:
                     )
         async with cls._openclaw_planning_lock_async() as lock_diagnostics:
             try:
-                result = await runtime_service.execute_task(prompt, **kwargs)
+                runtime_kwargs = kwargs
+                if "invocation_options" in runtime_kwargs:
+                    try:
+                        runtime_parameters = inspect.signature(
+                            runtime_service.execute_task
+                        ).parameters
+                    except (AttributeError, TypeError, ValueError):
+                        runtime_parameters = None
+                    if runtime_parameters is None:
+                        descriptor = getattr(
+                            runtime_service, "backend_descriptor", None
+                        )
+                        accepts_options = getattr(
+                            descriptor, "name", ""
+                        ) == "openai_chat_completions" or (
+                            type(runtime_service).__module__
+                            == "app.services.agents.providers.openai_chat_adapter"
+                            and type(runtime_service).__name__
+                            == "OpenAIChatCompletionsRuntime"
+                        )
+                    else:
+                        accepts_options = "invocation_options" in runtime_parameters
+                        accepts_kwargs = any(
+                            parameter.kind is inspect.Parameter.VAR_KEYWORD
+                            for parameter in runtime_parameters.values()
+                        )
+                        accepts_options = accepts_options or accepts_kwargs
+                    if not accepts_options:
+                        runtime_kwargs = dict(runtime_kwargs)
+                        runtime_kwargs.pop("invocation_options", None)
+                result = await runtime_service.execute_task(prompt, **runtime_kwargs)
             except Exception as exc:
                 cls._attach_planning_lock_exception_diagnostics(exc, lock_diagnostics)
                 raise
