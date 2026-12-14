@@ -266,9 +266,15 @@ def test_enforced_openclaw_runtime_refuses_before_opaque_dispatch(
 
 
 def test_enforced_openclaw_planning_refusal_keeps_unsupported_classification(
-    budget_db, enforced, monkeypatch
+    budget_db, enforced, monkeypatch, tmp_path
 ):
     _, db = budget_db
+    # Backend readiness requires an OpenClaw CLI on the host; CI has none.
+    # The stub is never executed: enforcement refuses before dispatch.
+    cli_path = tmp_path / "openclaw"
+    cli_path.write_text("#!/bin/sh\n", encoding="utf-8")
+    cli_path.chmod(0o755)
+    monkeypatch.setattr(settings, "OPENCLAW_CLI_PATH", str(cli_path))
     monkeypatch.setattr(settings, "LOW_RESOURCE_SINGLE_MODEL", False)
     monkeypatch.setattr(settings, "PLANNING_BACKEND", "local_openclaw")
     monkeypatch.setattr(settings, "PLANNER_MODEL", "qwen-local")
