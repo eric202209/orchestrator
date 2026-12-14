@@ -31,8 +31,8 @@ from ..policy import (
 )
 from app.config import settings
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
-from app.services.execution.workflow_budget import ReservationStatus
 from app.services.execution.workflow_lifecycle import (
+    ReservationStatus,
     WorkflowResourceExhausted,
     admit_provider_request,
 )

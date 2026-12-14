@@ -33,8 +33,8 @@ from app.services.planning.providers.base import (
     ProviderRuntimeInformation,
     ProviderTokenUsage,
 )
-from app.services.execution.workflow_budget import ReservationStatus
 from app.services.execution.workflow_lifecycle import (
+    ReservationStatus,
     WorkflowResourceExhausted,
     admit_provider_request,
     current_planning_identity,

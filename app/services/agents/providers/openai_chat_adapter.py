@@ -26,10 +26,10 @@ from app.services.agents.interfaces import (
 )
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.execution.workflow_lifecycle import (
+    ReservationStatus,
     WorkflowResourceExhausted,
     admit_provider_request,
 )
-from app.services.execution.workflow_budget import ReservationStatus
 from app.services.agents.runtime_configuration import (
     BackendRole,
     InferenceRoutingPolicy,
@@ -942,8 +942,8 @@ class OpenAIChatCompletionsRuntime:
                 "total request deadline" if total_deadline else "logical deadline"
             )
             error = AgentRuntimeError(
-                f"OpenAI-compatible chat request timed out after {effective_timeout}s "
-                f"({timeout_description}; transport timeout {transport_timeout}s)."
+                f"OpenAI-compatible chat request timed out after {effective_timeout:g}s "
+                f"({timeout_description}; transport timeout {transport_timeout:g}s)."
             )
             error.provider_failure_classification = "provider_timeout"
             error.runtime_diagnostics = {
