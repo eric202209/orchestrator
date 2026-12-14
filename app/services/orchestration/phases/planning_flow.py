@@ -105,7 +105,6 @@ from app.services.orchestration.phases.planning_task1_bootstrap import (
     is_first_ordered_task as _is_first_ordered_task,
     apply_task1_brittle_inline_python_normalization as _apply_task1_brittle_inline_python_normalization,
     normalize_task1_bootstrap_plan_for_json_stability as _normalize_task1_bootstrap_plan_for_json_stability,
-    normalize_task1_python_src_layout_verification as _normalize_task1_python_src_layout_verification,
     plan_has_brittle_inline_python_verification as _plan_has_brittle_inline_python_verification,
     reconcile_task1_bootstrap_plan as _reconcile_task1_bootstrap_plan,
     task1_bootstrap_contract_passed as _task1_bootstrap_contract_passed,
@@ -1796,23 +1795,6 @@ def execute_planning_phase(
                         "[ORCHESTRATION] Normalized Task 1 bootstrap plan "
                         "before repair by preferring typed file ops over "
                         "malformed shell command text"
-                    ),
-                )
-                if reconciled_verdict is not None:
-                    plan_verdict = reconciled_verdict
-                    output_text = json.dumps(ctx.orchestration_state.plan)
-            if _is_first_ordered_task(ctx.task) and _task1_bootstrap_contract_passed(
-                plan_verdict
-            ):
-                reconciled_verdict = _reconcile_task1_bootstrap_plan(
-                    ctx,
-                    normalize=lambda current_plan: _normalize_task1_python_src_layout_verification(
-                        current_plan, plan_verdict
-                    ),
-                    reason="task1_bootstrap_src_layout_normalized",
-                    message=(
-                        "[ORCHESTRATION] Normalized Task 1 src-layout verification "
-                        "before the final accepted-plan checkpoint"
                     ),
                 )
                 if reconciled_verdict is not None:

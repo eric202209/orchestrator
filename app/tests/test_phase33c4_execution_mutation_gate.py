@@ -37,7 +37,7 @@ from app.services.orchestration.planning.source_materialization import (
     current_source_version_identity,
 )
 from app.services.orchestration.phases.planning_task1_bootstrap import (
-    normalize_task1_python_src_layout_verification,
+    normalize_task1_bootstrap_plan_for_json_stability,
     reconcile_task1_bootstrap_plan,
 )
 from app.services.orchestration.validation.accepted_path_authority import (
@@ -448,11 +448,13 @@ def test_delete_file_is_rejected_before_execution_without_deterministic_authorit
 
 
 def test_reproduce_post_verdict_task1_normalization_changes_accepted_identity():
+    # A surviving Task-1 normalizer (JSON-stability: typed ops replace stale
+    # shell writes) changes the Plan, so the verdict's identity is stale.
     plan = [
         {
             "step_number": 1,
-            "description": "Run the package tests",
-            "commands": ["pytest -q"],
+            "description": "Write the package module",
+            "commands": ["printf 'VALUE = 1\\n' > src/app.py"],
             "verification": "pytest -q",
             "rollback": None,
             "expected_files": ["src/app.py"],
@@ -461,16 +463,8 @@ def test_reproduce_post_verdict_task1_normalization_changes_accepted_identity():
             ],
         }
     ]
-    accepted_verdict = SimpleNamespace(
-        details={
-            "task1_bootstrap_contract": {
-                "python_package_markers": ["pyproject.toml"],
-                "python_import_targets": ["app"],
-            }
-        }
-    )
 
-    normalized = normalize_task1_python_src_layout_verification(plan, accepted_verdict)
+    normalized = normalize_task1_bootstrap_plan_for_json_stability(plan)
 
     assert normalized != plan
     assert accepted_plan_identity(normalized) != accepted_plan_identity(plan)
@@ -482,8 +476,8 @@ def test_task1_normalization_revalidates_the_plan_identity_before_checkpoint(
     plan = [
         {
             "step_number": 1,
-            "description": "Run the package tests",
-            "commands": ["pytest -q"],
+            "description": "Write the package module",
+            "commands": ["printf 'VALUE = 1\\n' > src/app.py"],
             "verification": "pytest -q",
             "rollback": None,
             "expected_files": ["src/app.py"],
@@ -522,25 +516,16 @@ def test_task1_normalization_revalidates_the_plan_identity_before_checkpoint(
         ),
         task=SimpleNamespace(title="Bootstrap", description="Bootstrap the package"),
     )
-    accepted_verdict = SimpleNamespace(
-        details={
-            "task1_bootstrap_contract": {
-                "python_package_markers": ["pyproject.toml"],
-                "python_import_targets": ["app"],
-            }
-        }
-    )
-
     revalidated = reconcile_task1_bootstrap_plan(
         ctx,
-        normalize=lambda current_plan: normalize_task1_python_src_layout_verification(
-            current_plan, accepted_verdict
-        ),
+        normalize=normalize_task1_bootstrap_plan_for_json_stability,
         reason="test_task1_normalization",
         message="test task1 normalization",
     )
 
     assert revalidated is not None
+    assert revalidated.accepted
+    assert ctx.orchestration_state.plan[0]["commands"] == []
     assert accepted_plan_identity(ctx.orchestration_state.plan) == (
         revalidated.verdict.details["accepted_path_authority"]["accepted_plan_identity"]
     )

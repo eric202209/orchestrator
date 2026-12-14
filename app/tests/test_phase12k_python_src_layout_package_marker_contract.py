@@ -1,6 +1,3 @@
-from app.services.orchestration.phases.planning_task1_bootstrap import (
-    normalize_task1_python_src_layout_verification,
-)
 from app.services.orchestration.validation.validator import ValidatorService
 
 
@@ -190,100 +187,11 @@ def test_task1_rejects_src_prefixed_test_import_for_src_layout_package(tmp_path)
     assert "task1_bootstrap_forbidden_python_src_import" in contract["violation_codes"]
 
 
-def test_task1_src_layout_verification_injects_src_import_path(tmp_path):
-    plan = [
-        _step(
-            ops=[
-                {
-                    "op": "write_file",
-                    "path": "src/phase12j_greeting/__init__.py",
-                    "content": "",
-                },
-                {
-                    "op": "write_file",
-                    "path": "src/phase12j_greeting/greeter.py",
-                    "content": "def greet(name: str) -> str:\n    return f'Hello, {name}!'\n",
-                },
-                {
-                    "op": "write_file",
-                    "path": "tests/test_greeter.py",
-                    "content": (
-                        "from phase12j_greeting.greeter import greet\n\n"
-                        "def test_greet():\n"
-                        "    assert greet('Ada') == 'Hello, Ada!'\n"
-                    ),
-                },
-            ],
-            expected_files=[
-                "src/phase12j_greeting/__init__.py",
-                "src/phase12j_greeting/greeter.py",
-                "tests/test_greeter.py",
-            ],
-            verification="pytest -q",
-        )
-    ]
-    verdict = _validate(plan, tmp_path)
-
-    normalized = normalize_task1_python_src_layout_verification(plan, verdict)
-
-    assert "sys.path.insert(0, 'src')" in normalized[0]["verification"]
-    assert "pytest.main" in normalized[0]["verification"]
-    assert "pytest.ini" in normalized[0]["expected_files"]
-    assert {
-        "op": "write_file",
-        "path": "pytest.ini",
-        "content": "[pytest]\npythonpath = src\n",
-    } in normalized[0]["ops"]
-
-
-def test_task1_src_layout_keeps_existing_pytest_config(tmp_path):
-    plan = [
-        _step(
-            ops=[
-                {
-                    "op": "write_file",
-                    "path": "pytest.ini",
-                    "content": "[pytest]\npythonpath = src\n",
-                },
-                {
-                    "op": "write_file",
-                    "path": "src/phase12j_greeting/__init__.py",
-                    "content": "",
-                },
-                {
-                    "op": "write_file",
-                    "path": "src/phase12j_greeting/greeter.py",
-                    "content": "def greet(name: str) -> str:\n    return f'Hello, {name}!'\n",
-                },
-                {
-                    "op": "write_file",
-                    "path": "tests/test_greeter.py",
-                    "content": (
-                        "from phase12j_greeting.greeter import greet\n\n"
-                        "def test_greet():\n"
-                        "    assert greet('Ada') == 'Hello, Ada!'\n"
-                    ),
-                },
-            ],
-            expected_files=[
-                "pytest.ini",
-                "src/phase12j_greeting/__init__.py",
-                "src/phase12j_greeting/greeter.py",
-                "tests/test_greeter.py",
-            ],
-            verification="pytest -q",
-        )
-    ]
-    verdict = _validate(plan, tmp_path)
-
-    normalized = normalize_task1_python_src_layout_verification(plan, verdict)
-
-    pytest_config_ops = [
-        operation
-        for operation in normalized[0]["ops"]
-        if operation.get("path") == "pytest.ini"
-    ]
-    assert len(pytest_config_ops) == 1
+# P49-CORE-04 retired the Phase 12K src-layout verification normalizer (inline
+# ``sys.path`` pytest rewrite + injected ``pytest.ini``). Its import-environment
+# responsibility is owned by the Sandbox Gateway src-layout option and the
+# Launcher child ``PYTHONPATH``; see
+# test_p49_core04_task1_src_layout_verification_responsibility.py.
 
 
 def test_task1_does_not_require_package_marker_for_standalone_script(tmp_path):

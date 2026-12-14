@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shlex
 from pathlib import Path
 from typing import Any, Callable
 
@@ -150,34 +149,6 @@ def normalize_task1_bootstrap_plan_for_json_stability(
     return normalized
 
 
-def normalize_task1_python_src_layout_verification(
-    plan: list[dict[str, Any]],
-    plan_verdict: Any,
-) -> list[dict[str, Any]]:
-    contract = (getattr(plan_verdict, "details", None) or {}).get(
-        "task1_bootstrap_contract"
-    )
-    if not contract or not contract.get("python_package_markers"):
-        return plan
-
-    has_pytest_config = _plan_has_path(
-        plan, {"pytest.ini", "pyproject.toml", "setup.cfg"}
-    )
-    normalized: list[dict[str, Any]] = []
-    for index, step in enumerate(plan):
-        updated = dict(step)
-        if index == 0 and not has_pytest_config:
-            updated = _with_src_layout_pytest_config(updated)
-        verification = _src_layout_verification_command(
-            updated.get("verification"),
-            contract.get("python_import_targets") or [],
-        )
-        if verification != updated.get("verification"):
-            updated["verification"] = verification
-        normalized.append(updated)
-    return normalized
-
-
 def plan_has_brittle_inline_python_verification(plan_verdict: Any) -> bool:
     details = getattr(plan_verdict, "details", None) or {}
     subcodes = set(details.get("brittle_command_subcodes") or [])
@@ -288,7 +259,7 @@ def reconcile_task1_bootstrap_plan(
     """Normalize + re-validate a first-task plan; None if normalize was a no-op.
 
     Shared by every Task-1 bootstrap plan-normalization pass (JSON-stability,
-    src-layout verification, brittle-inline-Python rewrite) so planning_flow.py
+    brittle-inline-Python rewrite) so planning_flow.py
     only needs a short guarded call instead of inlining the normalize/emit/
     re-validate sequence at each call site.
     """
@@ -348,59 +319,3 @@ def apply_task1_brittle_inline_python_normalization(
             "brittle inline Python verification into an ops-written script"
         ),
     )
-
-
-def _plan_has_path(plan: list[dict[str, Any]], paths: set[str]) -> bool:
-    for step in plan:
-        if any(path in paths for path in step.get("expected_files") or []):
-            return True
-        for operation in step.get("ops") or []:
-            if isinstance(operation, dict) and operation.get("path") in paths:
-                return True
-    return False
-
-
-def _with_src_layout_pytest_config(step: dict[str, Any]) -> dict[str, Any]:
-    updated = dict(step)
-    updated["expected_files"] = list(updated.get("expected_files") or []) + [
-        "pytest.ini"
-    ]
-    updated["ops"] = list(updated.get("ops") or []) + [
-        {
-            "op": "write_file",
-            "path": "pytest.ini",
-            "content": "[pytest]\npythonpath = src\n",
-        }
-    ]
-    return updated
-
-
-def _src_layout_verification_command(command: Any, import_targets: list[str]) -> Any:
-    text = str(command or "").strip()
-    if not text:
-        return command
-    if "sys.path.insert(0, 'src')" in text or 'sys.path.insert(0, "src")' in text:
-        return command
-
-    if text.startswith(("pytest", "python -m pytest", "python3 -m pytest")):
-        script = (
-            "import sys,pytest; "
-            "sys.path.insert(0, 'src'); "
-            "raise SystemExit(pytest.main(['-q']))"
-        )
-        return "python -c " + json.dumps(script)
-
-    if not text.startswith(("python -c ", "python3 -c ")):
-        return command
-
-    try:
-        parts = shlex.split(text)
-    except ValueError:
-        return command
-    if len(parts) < 3 or parts[1] != "-c":
-        return command
-    script = parts[2]
-    if import_targets and not any(target in script for target in import_targets):
-        return command
-    script = "import sys; sys.path.insert(0, 'src'); " + script
-    return f"{parts[0]} -c " + json.dumps(script)
