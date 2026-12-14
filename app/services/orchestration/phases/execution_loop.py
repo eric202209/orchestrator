@@ -91,6 +91,7 @@ from app.services.orchestration.execution.step_support import (
     repair_step_commands_with_self_correction,
     step_needs_command_repair,
 )
+from app.services.execution.workflow_lifecycle import is_workflow_dispatch_refusal
 from app.services.orchestration.prompt_optimization import optimize_prompt
 from app.services.orchestration.policy import (
     DEBUG_TIMEOUT_SECONDS,
@@ -3069,6 +3070,10 @@ def execute_step_loop(
                     or result.get("error")
                     or result.get("status") == "failed"
                 )
+                if primary_error is not None and is_workflow_dispatch_refusal(
+                    primary_error
+                ):
+                    needs_role_fallback = False
                 if needs_role_fallback:
                     try:
                         fallback_runtime = _ensure_role_owned_debug_repair_runtime()

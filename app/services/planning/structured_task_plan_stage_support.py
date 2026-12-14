@@ -148,6 +148,8 @@ class StructuredTaskPlanProviderRuntimeError(StructuredTaskPlanStageError):
             "provider_result_missing",
             "provider_result_ambiguous",
             "workflow_resource_exhausted",
+            "workflow_enforcement_unsupported",
+            "workflow_input_limit_exceeded",
         }
     )
 

@@ -35,15 +35,19 @@ from app.services.planning.providers.base import (
 )
 from app.services.execution.workflow_lifecycle import (
     ReservationStatus,
+    WorkflowInputLimitExceeded,
     WorkflowResourceExhausted,
     admit_provider_request,
     current_planning_identity,
+    enforcement_enabled,
+    require_provider_input_bound,
 )
 
 
 DIRECT_PROVIDER_VERSION = "28r-1"
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+ENFORCED_PLANNING_OUTPUT_TOKEN_BOUND = 4096
 HEALTH_TIMEOUT_SECONDS = 5.0
 logger = logging.getLogger(__name__)
 
@@ -262,6 +266,8 @@ class DirectOpenAICompatiblePlanningProvider:
             raise DirectProviderConfigurationError(
                 "max completion tokens must be positive"
             )
+        if enforcement_enabled():
+            max_tokens = min(max_tokens, ENFORCED_PLANNING_OUTPUT_TOKEN_BOUND)
         return {
             "model": configuration.model,
             "messages": list(build_application_owned_messages(request)),
@@ -390,6 +396,19 @@ class DirectOpenAICompatiblePlanningProvider:
                     "retryable": False,
                 },
             ) from exc
+        except WorkflowInputLimitExceeded as exc:
+            raise _as_execution_error(
+                "workflow_input_limit_exceeded",
+                str(exc),
+                origin=ProviderFailureOrigin.INVOCATION,
+                details={
+                    **base_details,
+                    "failure_stage": "input_bound",
+                    "input_bytes": exc.input_bytes,
+                    "max_input_bytes": exc.max_input_bytes,
+                    "retryable": False,
+                },
+            ) from exc
         except _DirectProviderFailure as exc:
             classification = exc.classification
             if time.monotonic() >= deadline and classification != "provider_cancelled":
@@ -470,6 +489,11 @@ class DirectOpenAICompatiblePlanningProvider:
         timings: dict[str, float],
     ) -> _RawProviderResponse:
         self._ensure_not_cancelled(request, deadline)
+        require_provider_input_bound(
+            encoded_body,
+            stage=request.artifact_kind.value,
+            runtime_role="planning",
+        )
         remaining = _remaining(deadline)
         timeout = httpx.Timeout(
             remaining,

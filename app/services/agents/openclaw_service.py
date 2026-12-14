@@ -569,6 +569,19 @@ class OpenClawSessionService:
             settings.AGENT_MODEL, db=self.db
         )
 
+    def _require_supported_enforcement_route(self) -> None:
+        """Refuse opaque OpenClaw provider work before process dispatch."""
+
+        from app.services.execution.workflow_lifecycle import (
+            require_supported_provider_route,
+        )
+
+        backend = str(getattr(self.backend_descriptor, "name", "") or "").strip()
+        require_supported_provider_route(
+            backend=backend,
+            runtime_role=str(self.backend_role or "legacy"),
+        )
+
     @staticmethod
     def _runtime_openclaw_model_ref_from_config(
         config: Dict[str, Any], model_family: str
@@ -2917,6 +2930,7 @@ class OpenClawSessionService:
         Raises:
             OpenClawSessionError: If execution fails
         """
+        self._require_supported_enforcement_route()
         with start_langfuse_observation(
             name="openclaw-agent-request",
             as_type="generation",
@@ -3282,6 +3296,7 @@ class OpenClawSessionService:
         diagnostic_metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Execute task via OpenClaw CLI with real-time log streaming (optimized)"""
+        self._require_supported_enforcement_route()
         self._require_protected_provider_execution()
         capture_evaluator_response = diagnostic_label == "EVALUATOR_RESPONSE_EVIDENCE"
 
@@ -4000,6 +4015,7 @@ class OpenClawSessionService:
         invocation_options: RuntimeInvocationOptions | None = None,
     ) -> Dict[str, Any]:
         """Run a one-shot prompt using the CLI request path."""
+        self._require_supported_enforcement_route()
         if invocation_options is not None:
             raise UnsupportedCapabilityError(
                 "The OpenClaw adapter cannot represent provider-specific invocation options."

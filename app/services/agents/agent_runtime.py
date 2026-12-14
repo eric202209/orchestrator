@@ -1406,6 +1406,21 @@ def invoke_runtime_prompt(
     attach_workflow_identity(runtime, current_planning_identity(), role)
     configuration = getattr(runtime, "runtime_configuration", None)
     descriptor = getattr(runtime, "backend_descriptor", None)
+    # OpenClaw may make one or more opaque nested provider calls. Hard workflow
+    # enforcement cannot account for those, so refuse at this application-owned
+    # boundary before invoking the runtime. Resolve the effective role runtime,
+    # never the unrelated global backend label.
+    from app.services.execution.workflow_lifecycle import (
+        require_supported_provider_route,
+    )
+
+    require_supported_provider_route(
+        backend=(
+            getattr(configuration, "backend_name", None)
+            or getattr(descriptor, "name", None)
+        ),
+        runtime_role=role_name,
+    )
     diagnostics_context = {
         "role": role_name,
         "backend": getattr(configuration, "backend_name", None)

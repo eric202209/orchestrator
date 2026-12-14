@@ -687,6 +687,12 @@ def _attempt_completion_repair(
                 "single_model" if _cr_single_model else "structured_repair_default"
             )
         except Exception as _cr_fast_err:
+            from app.services.execution.workflow_lifecycle import (
+                is_workflow_dispatch_refusal,
+            )
+
+            if is_workflow_dispatch_refusal(_cr_fast_err):
+                raise
             if _cr_single_model:
                 raise
             logger.warning(

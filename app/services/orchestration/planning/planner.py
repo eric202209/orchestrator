@@ -35,6 +35,8 @@ from app.services.execution.workflow_lifecycle import (
     ReservationStatus,
     WorkflowResourceExhausted,
     admit_provider_request,
+    is_workflow_dispatch_refusal,
+    require_provider_input_bound,
 )
 from app.services.agents.single_model_deployment import (
     canonical_generation_api_key,
@@ -864,6 +866,13 @@ class PlannerService:
             "enable_thinking": False,
             "chat_template_kwargs": {"enable_thinking": False},
         }
+        require_provider_input_bound(
+            json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode(
+                "utf-8"
+            ),
+            stage="planning_direct",
+            runtime_role="planning",
+        )
         headers: Dict[str, str] = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -976,6 +985,8 @@ class PlannerService:
         except WorkflowResourceExhausted:
             raise
         except Exception as exc:
+            if is_workflow_dispatch_refusal(exc):
+                raise
             lease.finish(ReservationStatus.FAILED, outcome_code=type(exc).__name__)
             if evidence is not None:
                 observed = response_state.get("observed") or {}
@@ -2386,6 +2397,8 @@ class PlannerService:
                 PlannerService._attach_planning_lock_exception_diagnostics(
                     exc, lock_diagnostics
                 )
+                if is_workflow_dispatch_refusal(exc):
+                    raise
                 if repair_runtime is None or not allow_registry_fallback:
                     raise
                 result = await _invoke_registry_fallback(exc)

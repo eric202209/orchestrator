@@ -24,6 +24,7 @@ from app.models import (
 )
 from app.services.planning.providers.base import (
     PlanningArtifactKind,
+    PlanningProviderExecutionError,
     PlanningRequest,
     PlanningRuntimeOptions,
     ReasoningControls,
@@ -32,15 +33,18 @@ from app.services.planning.providers.base import (
 from app.services.planning.providers.direct_openai_compatible import (
     DirectOpenAICompatiblePlanningProvider,
 )
+from app.services.planning.providers.openclaw import OpenClawPlanningProvider
 from app.services.agents.providers.ollama_adapter import OllamaRuntime
 from app.services.agents.providers.openai_adapter import OpenAIResponsesRuntime
 from app.services.agents.providers.openai_chat_adapter import (
     OpenAIChatCompletionsRuntime,
 )
+from app.services.agents.openclaw_service import OpenClawSessionService
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.execution import workflow_lifecycle as wl
 from app.services.execution import workflow_budget as wb
 from app.services.execution.workflow_lifecycle import planning_identity_scope
+from app.services.orchestration.planning.planner import PlannerService
 from app.services.execution.workflow_budget import ReservationStatus
 from app.tests.test_phase40e4r3a_workflow_budget import _engine, _raw, _session
 
@@ -234,6 +238,183 @@ def test_exhausted_request_is_refused_before_transport(
         "SELECT reserved_requests FROM workflow_budgets WHERE workflow_uuid = ?",
         (identity.workflow_uuid,),
     ) == [(1,)]
+
+
+def test_enforced_openclaw_runtime_refuses_before_opaque_dispatch(
+    budget_db, enforced, monkeypatch
+):
+    _, db = budget_db
+    _, identity = _managed_runtime(db)
+    monkeypatch.setattr(settings, "AGENT_BACKEND", "local_openclaw")
+    runtime = OpenClawSessionService(db, identity.session_id, identity.task_id)
+    runtime.workflow_identity = identity
+    runtime.task_execution_id = identity.task_execution_id
+    dispatched = []
+
+    async def unexpected_dispatch(*_args, **_kwargs):
+        dispatched.append(True)
+        raise AssertionError("opaque OpenClaw dispatch was reached")
+
+    monkeypatch.setattr(runtime, "execute_task_with_streaming", unexpected_dispatch)
+
+    with pytest.raises(wl.WorkflowEnforcementUnsupported) as exc_info:
+        asyncio.run(runtime.execute_task("opaque provider work"))
+
+    assert exc_info.value.backend == "local_openclaw"
+    assert exc_info.value.runtime_role == "legacy"
+    assert dispatched == []
+
+
+def test_enforced_openclaw_planning_refusal_keeps_unsupported_classification(
+    budget_db, enforced, monkeypatch
+):
+    _, db = budget_db
+    monkeypatch.setattr(settings, "PLANNING_BACKEND", "local_openclaw")
+    monkeypatch.setattr(settings, "PLANNER_MODEL", "qwen-local")
+    request = PlanningRequest(
+        artifact_kind=PlanningArtifactKind.PLANNING_BRIEF,
+        prompt="planning prompt",
+        protocol_input={"bounded": True},
+        runtime_options=PlanningRuntimeOptions(timeout_seconds=60),
+    )
+
+    with pytest.raises(PlanningProviderExecutionError) as exc_info:
+        OpenClawPlanningProvider(db).generate(request)
+
+    assert exc_info.value.classification == "workflow_enforcement_unsupported"
+    assert wl.is_workflow_dispatch_refusal(exc_info.value)
+
+
+def test_typed_enforcement_refusal_does_not_enter_planning_fallback(
+    budget_db, enforced, monkeypatch
+):
+    _, session_db = budget_db
+    fallback_calls = []
+
+    class ParentRuntime:
+        db = session_db
+        session_id = 1
+        task_id = 1
+        runtime_configuration = object()
+
+        @staticmethod
+        def get_backend_metadata():
+            fallback_calls.append("metadata")
+            return {"backend": "local_openclaw"}
+
+    class RefusingRuntime:
+        backend_descriptor = type("Descriptor", (), {"name": "local_openclaw"})()
+
+        async def invoke_prompt(self, *_args, **_kwargs):
+            raise wl.WorkflowEnforcementUnsupported(
+                runtime_role="repair", backend="local_openclaw"
+            )
+
+    created = []
+
+    def create_runtime(*_args, **_kwargs):
+        created.append(True)
+        return RefusingRuntime()
+
+    monkeypatch.setattr(
+        "app.services.agents.agent_runtime.create_agent_runtime", create_runtime
+    )
+
+    with pytest.raises(wl.WorkflowEnforcementUnsupported):
+        asyncio.run(
+            PlannerService._invoke_repair_prompt(
+                ParentRuntime(), "repair prompt", 5, allow_registry_fallback=True
+            )
+        )
+
+    assert created == [True]
+    assert fallback_calls == []
+
+
+def test_disabled_openclaw_runtime_keeps_legacy_dispatch_behavior(
+    budget_db, enforced, monkeypatch
+):
+    _, db = budget_db
+    _, identity = _managed_runtime(db)
+    monkeypatch.setattr(settings, "WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", False)
+    monkeypatch.setattr(settings, "AGENT_BACKEND", "local_openclaw")
+    runtime = OpenClawSessionService(db, identity.session_id, identity.task_id)
+    dispatched = []
+
+    async def legacy_dispatch(*_args, **_kwargs):
+        dispatched.append(True)
+        return {"status": "completed", "output": "legacy"}
+
+    monkeypatch.setattr(runtime, "execute_task_with_streaming", legacy_dispatch)
+
+    result = asyncio.run(runtime.execute_task("legacy provider work"))
+
+    assert result["output"] == "legacy"
+    assert dispatched == [True]
+
+
+def test_direct_runtime_is_not_refused_by_global_openclaw_label(
+    budget_db, enforced, monkeypatch
+):
+    _, db = budget_db
+    monkeypatch.setattr(
+        "app.services.agents.providers.openai_chat_adapter.httpx.AsyncClient",
+        _AsyncClient,
+    )
+    runtime, identity = _managed_runtime(db)
+    monkeypatch.setattr(settings, "AGENT_BACKEND", "local_openclaw")
+
+    assert _invoke(runtime)["output"] == "ok"
+    assert len(_AsyncClient.calls) == 1
+    assert _raw(
+        budget_db[0],
+        "SELECT status FROM provider_request_reservations WHERE workflow_uuid = ?",
+        (identity.workflow_uuid,),
+    ) == [(ReservationStatus.COMPLETED.value,)]
+
+
+def test_enforced_chat_payload_has_role_output_cap_and_input_bound(
+    budget_db, enforced, monkeypatch
+):
+    _, db = budget_db
+    monkeypatch.setattr(
+        "app.services.agents.providers.openai_chat_adapter.httpx.AsyncClient",
+        _AsyncClient,
+    )
+    runtime, identity = _managed_runtime(db)
+    runtime.backend_role = "execution"
+
+    with pytest.raises(wl.WorkflowInputLimitExceeded) as exc_info:
+        asyncio.run(
+            runtime.invoke_prompt(
+                "x" * 20_000,
+                timeout_seconds=60,
+            )
+        )
+
+    assert exc_info.value.input_bytes > exc_info.value.max_input_bytes
+    assert _AsyncClient.calls == []
+    assert _raw(
+        budget_db[0],
+        "SELECT reserved_requests FROM workflow_budgets WHERE workflow_uuid = ?",
+        (identity.workflow_uuid,),
+    ) == [(0,)]
+
+    assert (
+        asyncio.run(runtime.invoke_prompt("small", timeout_seconds=60))["output"]
+        == "ok"
+    )
+    assert _AsyncClient.calls[0]["kwargs"]["json"]["max_tokens"] == 2048
+
+    _AsyncClient.calls.clear()
+    asyncio.run(
+        runtime.invoke_prompt(
+            "small",
+            timeout_seconds=60,
+            invocation_options=RuntimeInvocationOptions(max_output_tokens=9999),
+        )
+    )
+    assert _AsyncClient.calls[0]["kwargs"]["json"]["max_tokens"] == 2048
 
 
 def test_concurrent_adapters_cannot_exceed_the_allowance(

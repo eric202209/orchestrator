@@ -16,6 +16,7 @@ _RETRY_EXEMPT_CATEGORIES = {
     "backend_configuration_invalid",
     "workflow_identity_invalid",
     "resource_exhaustion",
+    "unsupported_enforcement",
 }
 
 _CELERY_RETRY_EXEMPT_CATEGORIES = {
@@ -23,6 +24,7 @@ _CELERY_RETRY_EXEMPT_CATEGORIES = {
     "backend_configuration_invalid",
     "workflow_identity_invalid",
     "resource_exhaustion",
+    "unsupported_enforcement",
 }
 
 _MAX_RETRIES = 2
@@ -127,11 +129,16 @@ def classify_failure(exit_reason: str, backend_id: str, context: dict) -> str:
     # any provider request; a new attempt cannot repair a missing lineage.
     if failure_category == "workflow_identity_invalid":
         return "workflow_identity_invalid"
-    if (
-        failure_category == "resource_exhaustion"
-        or provider_classification == "workflow_resource_exhausted"
-    ):
+    if failure_category == "resource_exhaustion" or provider_classification in {
+        "workflow_resource_exhausted",
+        "workflow_input_limit_exceeded",
+    }:
         return "resource_exhaustion"
+    if (
+        failure_category == "unsupported_enforcement"
+        or provider_classification == "workflow_enforcement_unsupported"
+    ):
+        return "unsupported_enforcement"
     # Structured runtime capability codes take precedence over ambiguous
     # message words such as "capacity", which also describe model context.
     if runtime_error_code in {

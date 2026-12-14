@@ -157,6 +157,16 @@ def test_request_body_is_allowlisted_and_application_owned(monkeypatch):
     assert "AGENTS.md" not in json.dumps(body)
 
 
+def test_enforced_direct_provider_caps_generated_output(monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(settings, "WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", True)
+    provider = DirectOpenAICompatiblePlanningProvider(None)
+
+    body = provider.build_request_body(_request())
+
+    assert body["max_tokens"] == 4096
+
+
 def test_both_artifact_kinds_use_the_same_direct_adapter_path(monkeypatch):
     _configure(monkeypatch)
     provider = DirectOpenAICompatiblePlanningProvider(None)

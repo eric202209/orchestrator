@@ -29,6 +29,8 @@ from app.services.execution.workflow_lifecycle import (
     ReservationStatus,
     WorkflowResourceExhausted,
     admit_provider_request,
+    enforcement_enabled,
+    require_provider_input_bound,
 )
 from app.services.agents.runtime_configuration import (
     BackendRole,
@@ -75,6 +77,13 @@ _STEP_SHAPED_ROLES = frozenset(
         BackendRole.COMPLETION_REPAIR.value,
     }
 )
+_ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS = {
+    BackendRole.PLANNING.value: 4096,
+    BackendRole.EXECUTION.value: 2048,
+    BackendRole.REPAIR.value: 2048,
+    BackendRole.DEBUG_REPAIR.value: 2048,
+    BackendRole.COMPLETION_REPAIR.value: 2048,
+}
 
 
 def _safe_endpoint_identity(value: str) -> str:
@@ -408,6 +417,28 @@ class OpenAIChatCompletionsRuntime:
         diagnostic_label: str | None = None,
         diagnostic_metadata: Any = None,
     ) -> str:
+        if (
+            enforcement_enabled()
+            and self.backend_role in _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS
+        ):
+            output_bound = _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS[self.backend_role]
+            if invocation_options is None:
+                invocation_options = RuntimeInvocationOptions(
+                    max_output_tokens=output_bound,
+                    system_prompt=system,
+                )
+            elif invocation_options.max_output_tokens is None:
+                invocation_options = replace(
+                    invocation_options,
+                    max_output_tokens=output_bound,
+                    system_prompt=invocation_options.system_prompt or system,
+                )
+            elif invocation_options.max_output_tokens > output_bound:
+                invocation_options = replace(
+                    invocation_options,
+                    max_output_tokens=output_bound,
+                    system_prompt=invocation_options.system_prompt or system,
+                )
         request_id = uuid.uuid4().hex
         request_started_at = time.monotonic()
         provider_diagnostics = _provider_bound_prompt_diagnostics(
@@ -562,6 +593,16 @@ class OpenAIChatCompletionsRuntime:
                     settings.OPENAI_CHAT_COMPLETIONS_REPEAT_PENALTY
                 )
 
+        if (
+            enforcement_enabled()
+            and self.backend_role in _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS
+        ):
+            output_bound = _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS[self.backend_role]
+            for output_key in ("max_tokens", "max_completion_tokens"):
+                configured_output = payload.get(output_key)
+                if isinstance(configured_output, (int, float)):
+                    payload[output_key] = min(int(configured_output), output_bound)
+
         effective_timeout = int(
             invocation_options.timeout_seconds
             if invocation_options is not None
@@ -574,6 +615,18 @@ class OpenAIChatCompletionsRuntime:
         )
         if urlsplit(request_url).hostname == _OFFICIAL_OPENAI_HOSTNAME:
             payload = _official_openai_payload(payload)
+        require_provider_input_bound(
+            json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode(
+                "utf-8"
+            ),
+            stage=(
+                diagnostic_metadata.get("stage")
+                if isinstance(diagnostic_metadata, dict)
+                else diagnostic_label
+            )
+            or "provider_invocation",
+            runtime_role=str(self.backend_role or "legacy"),
+        )
         configured_policy = getattr(
             self.runtime_configuration,
             "routing_policy",

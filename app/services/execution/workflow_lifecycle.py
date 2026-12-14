@@ -108,6 +108,50 @@ class WorkflowLifecycleError(RuntimeError):
 
 
 WORKFLOW_RESOURCE_EXHAUSTED = "workflow_resource_exhausted"
+WORKFLOW_ENFORCEMENT_UNSUPPORTED = "workflow_enforcement_unsupported"
+WORKFLOW_INPUT_LIMIT_EXCEEDED = "workflow_input_limit_exceeded"
+MAX_ENFORCED_PROVIDER_INPUT_BYTES = 16_384
+OPAQUE_ENFORCEMENT_BACKENDS = frozenset({"local_openclaw", "remote_openclaw_gateway"})
+
+
+class WorkflowEnforcementUnsupported(RuntimeError):
+    """The selected opaque provider route cannot honor hard enforcement."""
+
+    failure_category = "unsupported_enforcement"
+    provider_failure_classification = WORKFLOW_ENFORCEMENT_UNSUPPORTED
+    code = WORKFLOW_ENFORCEMENT_UNSUPPORTED
+
+    def __init__(self, *, runtime_role: str, backend: str):
+        self.runtime_role = runtime_role
+        self.backend = backend
+        super().__init__(
+            f"{WORKFLOW_ENFORCEMENT_UNSUPPORTED}: {backend} for {runtime_role}"
+        )
+
+
+class WorkflowInputLimitExceeded(RuntimeError):
+    """A final serialized request exceeds the enforced input byte bound."""
+
+    failure_category = "resource_exhaustion"
+    provider_failure_classification = WORKFLOW_INPUT_LIMIT_EXCEEDED
+    code = WORKFLOW_INPUT_LIMIT_EXCEEDED
+
+    def __init__(
+        self,
+        *,
+        input_bytes: int,
+        max_input_bytes: int,
+        stage: str,
+        runtime_role: str,
+    ):
+        self.input_bytes = input_bytes
+        self.max_input_bytes = max_input_bytes
+        self.stage = stage
+        self.runtime_role = runtime_role
+        super().__init__(
+            f"{WORKFLOW_INPUT_LIMIT_EXCEEDED}: {input_bytes} > {max_input_bytes} "
+            f"wire bytes stage={stage} role={runtime_role}"
+        )
 
 
 class WorkflowResourceExhausted(RuntimeError):
@@ -125,6 +169,63 @@ class WorkflowResourceExhausted(RuntimeError):
             f"{WORKFLOW_RESOURCE_EXHAUSTED}: {outcome.value} "
             f"stage={stage} role={runtime_role}"
         )
+
+
+def require_supported_provider_route(*, backend: str, runtime_role: str) -> None:
+    """Refuse provider-mediated routes that cannot honor hard enforcement."""
+
+    if not enforcement_enabled():
+        return
+    normalized_backend = str(backend or "").strip()
+    if normalized_backend in OPAQUE_ENFORCEMENT_BACKENDS:
+        raise WorkflowEnforcementUnsupported(
+            runtime_role=str(runtime_role or "legacy"),
+            backend=normalized_backend,
+        )
+
+
+def is_workflow_dispatch_refusal(error: BaseException) -> bool:
+    """Identify typed resource/capability refusals that must not be retried."""
+
+    if isinstance(
+        error,
+        (
+            WorkflowResourceExhausted,
+            WorkflowEnforcementUnsupported,
+            WorkflowInputLimitExceeded,
+        ),
+    ):
+        return True
+    classification = getattr(error, "provider_failure_classification", None) or getattr(
+        error, "classification", None
+    )
+    return classification in {
+        WORKFLOW_RESOURCE_EXHAUSTED,
+        WORKFLOW_ENFORCEMENT_UNSUPPORTED,
+        WORKFLOW_INPUT_LIMIT_EXCEEDED,
+    }
+
+
+def require_provider_input_bound(
+    payload: bytes | bytearray | str,
+    *,
+    stage: str,
+    runtime_role: str,
+) -> int:
+    """Refuse an oversized final serialized request before admission/transport."""
+
+    if isinstance(payload, str):
+        size = len(payload.encode("utf-8"))
+    else:
+        size = len(payload)
+    if enforcement_enabled() and size > MAX_ENFORCED_PROVIDER_INPUT_BYTES:
+        raise WorkflowInputLimitExceeded(
+            input_bytes=size,
+            max_input_bytes=MAX_ENFORCED_PROVIDER_INPUT_BYTES,
+            stage=str(stage or "provider_invocation").strip()[:120],
+            runtime_role=str(runtime_role or "legacy").strip()[:120],
+        )
+    return size
 
 
 @dataclass
