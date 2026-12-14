@@ -649,12 +649,21 @@ def execute_verification_command(
             output_text=output,
             execution_kind="subprocess",
         )
+        from app.services.orchestration.phases.execution_local_steps import (
+            _is_read_only_inspection_command,
+        )
+
         return result_with_evidence(
             {
                 "success": success,
                 "command": raw_command,
                 "returncode": completed.returncode,
-                "output": output[:4000],
+                # Inspection output is file content, not a failure report.
+                "output": (
+                    output[:4000]
+                    if _is_read_only_inspection_command(raw_command)
+                    else project_verification_output(output)
+                ),
             },
             evidence,
         )
@@ -960,11 +969,99 @@ def _execute_verification_in_sandbox(
             "success": success,
             "command": raw_command,
             "returncode": returncode,
-            "output": output[:4000],
+            "output": project_verification_output(output),
             "sandbox_request_id": result.request_id,
         },
         evidence,
     )
+
+
+VERIFICATION_OUTPUT_MAX_CHARS = 4000
+_VERIFICATION_OUTPUT_HEAD_CHARS = 1200
+_PROJECTED_LINE_MAX_CHARS = 300
+_OMISSION_MARKER_COST = 32
+_PYTEST_RECORD_LINE = re.compile(r"^_{3,} .*[A-Za-z0-9].* _{3,}$")
+_INFORMATIVE_OUTPUT_LINES = (
+    # pytest sections and totals
+    re.compile(r"^=+ .+ =+$|^=* ?(?:\d+ [a-z]+(?:, )?)+ in [\d.]+s\b"),
+    # failure records and their exception text
+    re.compile(r"^_{3,} .*[A-Za-z0-9].* _{3,}$|^E\s+\S"),
+    # failure locations, exception lines and short-summary lines
+    re.compile(
+        r"^\S[^\s:]*\.py:\d+:|^\s*File \".+\", line \d+|^Traceback \(most recent"
+        r"|^\s*[\w.]*(?:Error|Exception)\b(?::|$)|^(?:FAILED|ERROR) \S"
+    ),
+    # failing statement
+    re.compile(r"^>"),
+)
+
+
+def project_verification_output(
+    output: str, limit: int = VERIFICATION_OUTPUT_MAX_CHARS
+) -> str:
+    """Bounded verification output for every consumer of a command result.
+
+    Output within ``limit`` is returned unchanged.  Longer output keeps its
+    first ``_VERIFICATION_OUTPUT_HEAD_CHARS`` characters verbatim (so the
+    existing head-based excerpts and failure classification see the same
+    text), then spends the rest of the same budget on pytest structure,
+    exception, location and failing-statement lines in output order, instead
+    of echoed source.  A line inside a pytest failure record is kept only with
+    its record header, so it is never attributed to another failure.  Every
+    omission is marked, and a closing line states what was projected.
+    Nothing is added except those markers.
+    """
+
+    text = str(output or "")
+    if len(text) <= limit:
+        return text
+    head_end = text.find("\n", _VERIFICATION_OUTPUT_HEAD_CHARS)
+    if head_end == -1 or head_end - _VERIFICATION_OUTPUT_HEAD_CHARS > 200:
+        head_end = _VERIFICATION_OUTPUT_HEAD_CHARS
+    head = text[:head_end]
+    lines = text[head_end:].removeprefix("\n").splitlines()
+    footer_reserve = 160
+    budget = limit - len(head) - footer_reserve - _OMISSION_MARKER_COST
+    ranked: list[tuple[int, int]] = []
+    record: dict[int, int] = {}
+    current_record: Optional[int] = None
+    for index, line in enumerate(lines):
+        if _PYTEST_RECORD_LINE.match(line):
+            current_record = index
+        elif line.startswith("="):
+            current_record = None
+        elif current_record is not None:
+            record[index] = current_record
+        for priority, pattern in enumerate(_INFORMATIVE_OUTPUT_LINES):
+            if pattern.search(line):
+                ranked.append((priority, index))
+                break
+    chosen: dict[int, str] = {}
+    for _priority, index in sorted(ranked):
+        if index in record and record[index] not in chosen:
+            continue
+        line = lines[index]
+        if len(line) > _PROJECTED_LINE_MAX_CHARS:
+            line = line[:_PROJECTED_LINE_MAX_CHARS] + " [line cut]"
+        cost = len(line) + 1 + _OMISSION_MARKER_COST
+        if cost <= budget:
+            budget -= cost
+            chosen[index] = line
+    rendered = [head]
+    previous = -1
+    for index in sorted(chosen):
+        if index - previous > 1:
+            rendered.append(f"[... {index - previous - 1} lines omitted ...]")
+        rendered.append(chosen[index])
+        previous = index
+    if len(lines) - previous > 1:
+        rendered.append(f"[... {len(lines) - previous - 1} lines omitted ...]")
+    rendered.append(
+        f"[verification output projected: first {len(head)} characters verbatim, "
+        f"then {len(chosen)} of {len(lines)} later lines; {len(text)} characters "
+        "in the captured output]"
+    )
+    return "\n".join(rendered)
 
 
 def _verification_evidence_record(

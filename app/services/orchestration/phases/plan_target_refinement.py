@@ -191,12 +191,16 @@ def _request_selection(
     from app.services.orchestration.planning.planner import PlannerService
 
     capture = None
+    contract = PlannerService.planning_generation_invocation_options(
+        ctx.runtime_service
+    )
+    adapter_evidence_path = (
+        contract.provider_response_evidence_path if contract is not None else None
+    )
     # When the normal adapter's private evidence is enabled, it owns the exact
     # request/response. Avoid a duplicate raw-body Discovery capture.
     capture_path = (
-        None
-        if settings.PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE
-        else _default_discovery_capture_path(ctx)
+        None if adapter_evidence_path else _default_discovery_capture_path(ctx)
     )
     if capture_path is not None:
         capture_path = capture_path.with_name(
@@ -218,14 +222,17 @@ def _request_selection(
         options = RuntimeInvocationOptions(
             extra_provider_options={"response_format": {"type": "json_object"}}
         )
-    contract = PlannerService.planning_generation_invocation_options(
-        ctx.runtime_service
-    )
     if contract is not None:
+        # Target Selection keeps its own inference contract; from Planning's
+        # contract it takes only reasoning and the adapter evidence target.
         options = replace(
             options or RuntimeInvocationOptions(),
             reasoning_enabled=contract.reasoning_enabled,
             max_output_tokens=DISCOVERY_MAX_OUTPUT_TOKENS,
+            provider_response_evidence_path=adapter_evidence_path,
+            provider_response_evidence_correlation_id=(
+                contract.provider_response_evidence_correlation_id
+            ),
         )
     extra = {"invocation_options": options} if options is not None else {}
     try:

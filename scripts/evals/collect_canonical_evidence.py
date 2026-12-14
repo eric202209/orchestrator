@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 from pathlib import Path
@@ -44,6 +45,98 @@ def _copy_private(source: Path, destination: Path) -> tuple[int, str]:
     os.chmod(destination, 0o600)
     digest = hashlib.sha256(destination.read_bytes()).hexdigest()
     return destination.stat().st_size, digest
+
+
+IDENTITY_KEYS = ("project_id", "task_id", "session_id", "task_execution_id")
+CHANGE_SET_MANIFEST_SCHEMA = "openclaw.task_execution_change_set_artifact.v1"
+_CONTROL_FILE_IDENTITY = re.compile(
+    r"^(?:verification_)?session_(?P<session_id>\d+)_task_(?P<task_id>\d+)"
+    r"(?:_execution_(?P<task_execution_id>\d+))?(?:_[a-z_]+)?\.jsonl?$"
+)
+
+
+def _control_path_identity(source: Path, control_root: Path | None) -> dict[str, int]:
+    """Identity encoded by the producers' control-state layout.
+
+    Only paths inside the control-state root of the supplied event journal
+    (``.../projects/<project_id>``) are recognized, using the existing owners'
+    directory and file names; anything else yields no identity.
+    """
+
+    if control_root is None or not control_root.name.isdigit():
+        return {}
+    try:
+        parts = source.resolve().relative_to(control_root).parts
+    except ValueError:
+        return {}
+    found = {"project_id": int(control_root.name)}
+    if len(parts) == 3 and parts[0] == "change-sets" and parts[2] == "manifest.json":
+        if parts[1].isdigit():
+            found["task_execution_id"] = int(parts[1])
+    elif len(parts) >= 3 and parts[0] == "debug-repair-evidence":
+        execution = parts[1].removeprefix("execution-")
+        if parts[1].startswith("execution-") and execution.isdigit():
+            found["task_execution_id"] = int(execution)
+    elif len(parts) == 2 and parts[0] in {"discovery-contract-capture", "events"}:
+        match = _CONTROL_FILE_IDENTITY.match(parts[1])
+        if match:
+            found.update(
+                {key: int(value) for key, value in match.groupdict().items() if value}
+            )
+    return found
+
+
+def _identity_observations(
+    source: Path,
+    payload: Any,
+    rows: list[dict[str, Any]] | None,
+    control_root: Path | None,
+) -> list[tuple[str, str, Any]]:
+    """(source label, key, value) for every recognized identity statement."""
+
+    observed: list[tuple[str, str, Any]] = []
+
+    def _take(label: str, mapping: Any) -> None:
+        if isinstance(mapping, dict):
+            for key in IDENTITY_KEYS:
+                if mapping.get(key) is not None:
+                    observed.append((label, key, mapping[key]))
+
+    if isinstance(payload, dict):
+        _take("artifact_identity", payload.get("identity"))
+        debug_repair = payload.get("debug_repair")
+        if isinstance(debug_repair, dict):
+            _take("debug_repair_identity", debug_repair.get("identity"))
+        if payload.get("schema") == CHANGE_SET_MANIFEST_SCHEMA:
+            _take("change_set_manifest", payload)
+    for row in rows or []:
+        _take("jsonl_rows", row)
+    for key, value in _control_path_identity(source, control_root).items():
+        observed.append(("control_path", key, value))
+    return observed
+
+
+def _reconcile_identity(
+    observed: list[tuple[str, str, Any]], expected: dict[str, int]
+) -> dict[str, Any]:
+    sources: dict[str, set[str]] = {key: set() for key in IDENTITY_KEYS}
+    conflicts: list[dict[str, Any]] = []
+    for label, key, value in observed:
+        if str(value) != str(expected[key]):
+            conflicts.append({"key": key, "source": label, "value": value})
+        else:
+            sources[key].add(label)
+    missing = [key for key in IDENTITY_KEYS if not sources[key]]
+    return {
+        "identity_status": (
+            "mismatch" if conflicts else "incomplete" if missing else "matched"
+        ),
+        "identity_confirmed_by": {
+            key: sorted(labels) for key, labels in sources.items() if labels
+        },
+        "identity_missing": missing,
+        "identity_conflicts": conflicts,
+    }
 
 
 def _filter_jsonl(
@@ -201,6 +294,15 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     _private_dir(output)
 
     events_dir = Path(args.events_dir).resolve()
+    # Path-derived identity is recognized only under the journal's own
+    # control-state root (``.../projects/<project_id>/events``).
+    control_root = events_dir.parent if events_dir.name == "events" else None
+    expected_identity = {
+        "project_id": args.project_id,
+        "task_id": args.task_id,
+        "session_id": args.session_id,
+        "task_execution_id": args.task_execution_id,
+    }
     selected_sources = [
         (events_dir / f"session_{args.session_id}_task_{args.task_id}.jsonl", "events.jsonl", True),
         (
@@ -276,32 +378,33 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
                         )
         else:
             size, digest = _copy_private(source, target)
+            payload: Any = None
+            rows: list[dict[str, Any]] | None = None
             try:
-                payload = json.loads(target.read_text(encoding="utf-8"))
+                text = target.read_text(encoding="utf-8")
+                if source.suffix == ".jsonl":
+                    rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+                    if not all(isinstance(row, dict) for row in rows):
+                        rows = None
+                else:
+                    payload = json.loads(text)
             except (UnicodeDecodeError, json.JSONDecodeError):
-                payload = None
+                payload, rows = None, None
+            if isinstance(payload, dict) or rows is not None:
+                reconciled = _reconcile_identity(
+                    _identity_observations(source, payload, rows, control_root),
+                    expected_identity,
+                )
+                entry.update(reconciled)
+                if reconciled["identity_conflicts"]:
+                    limitations.append(f"identity mismatch in explicit artifact {source.name}")
+                if reconciled["identity_missing"]:
+                    limitations.append(
+                        f"identity unverifiable in explicit artifact {source.name}: "
+                        + ", ".join(reconciled["identity_missing"])
+                    )
             if isinstance(payload, dict):
                 identity = payload.get("identity") or payload.get("correlation") or {}
-                expected = {
-                    "project_id": args.project_id,
-                    "task_id": args.task_id,
-                    "session_id": args.session_id,
-                    "task_execution_id": args.task_execution_id,
-                }
-                mismatches = [
-                    key
-                    for key, value in expected.items()
-                    if identity.get(key) is not None and identity.get(key) != value
-                ]
-                missing = [key for key in expected if identity.get(key) is None]
-                entry["identity_status"] = (
-                    "mismatch" if mismatches else "incomplete" if missing else "matched"
-                )
-                entry["identity_missing"] = missing
-                if mismatches:
-                    limitations.append(f"identity mismatch in explicit artifact {source.name}")
-                if missing:
-                    limitations.append(f"identity fields missing in explicit artifact {source.name}")
                 completeness = payload.get("completeness")
                 persistence = payload.get("evidence_persistence")
                 if isinstance(completeness, dict) and completeness.get("status") != "complete":
@@ -350,7 +453,7 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
                         completion_parser_linked = isinstance(
                             outcomes.get("completion_repair_parse"), dict
                         )
-            else:
+            elif rows is None:
                 entry["identity_status"] = "unavailable_non_json"
                 limitations.append(f"identity could not be inspected for {source.name}")
         total_bytes += size

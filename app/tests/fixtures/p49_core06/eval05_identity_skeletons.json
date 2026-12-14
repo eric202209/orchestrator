@@ -1,0 +1,502 @@
+{
+ "origin": "P49-EVAL-05 frozen artifacts (runtime/control/projects/260-262); identity-bearing skeletons only",
+ "cases": {
+  "a": {
+   "identity": {
+    "project_id": 260,
+    "task_id": 387,
+    "session_id": 336,
+    "task_execution_id": 483
+   },
+   "events": [
+    {
+     "event_type": "validation_result",
+     "session_id": 336,
+     "task_id": 387,
+     "details": {
+      "stage": "plan"
+     }
+    },
+    {
+     "event_type": "validation_result",
+     "session_id": 336,
+     "task_id": 387,
+     "details": {
+      "stage": "reasoning_artifact"
+     }
+    },
+    {
+     "event_type": "validation_result",
+     "session_id": 336,
+     "task_id": 387,
+     "details": {
+      "stage": "step_completion"
+     }
+    }
+   ],
+   "events_source_sha256": "5d3fc59f3a638d86f765407adeef5500684268dfbb92e9c9dc621e7c2f224db5",
+   "log_entries": [],
+   "artifacts": [
+    {
+     "relpath": "change-sets/483/manifest.json",
+     "source_sha256": "fc6a954aed0acb97fe55c6bd78035f5f48275f6f8b7535eda43d635c8e4ab121",
+     "payload": {
+      "schema": "openclaw.task_execution_change_set_artifact.v1",
+      "project_id": 260,
+      "task_id": 387,
+      "task_execution_id": 483
+     }
+    },
+    {
+     "relpath": "discovery-contract-capture/session_336_task_387_execution_483.json",
+     "source_sha256": "0d3722d84064f27a0d1b38c8aa6eecebd9332d58ec2bee4650aecf6ac2aa2629",
+     "payload": {
+      "schema_version": "phase34c5"
+     }
+    },
+    {
+     "relpath": "events/verification_session_336_task_387_execution_483.jsonl",
+     "source_sha256": "134d89c5d378eb1d60c8124d7287151575c766bb95cf5ce70625e3223330e183",
+     "rows": [
+      {
+       "project_id": 260,
+       "task_id": 387,
+       "session_id": 336,
+       "task_execution_id": 483,
+       "status": "completed"
+      }
+     ]
+    },
+    {
+     "relpath": "planning-evidence/planning-response-bed445c57ed446808b008dae1f4b38e2/provider-response.json",
+     "source_sha256": "0f7cf1f40ff849eda62de2a0adc380b6807518331f68cef34480eccd3237465a",
+     "payload": {
+      "schema_version": "planning_repair_provider_response_evidence.v1",
+      "capture_scope": "planning_repair",
+      "identity": {
+       "attempt": null,
+       "logical_request_id": null,
+       "project_id": null,
+       "request_id": "aab90f8eda2849d7807b9849625d5f1f",
+       "role": "execution",
+       "session_id": 336,
+       "stage": null,
+       "task_execution_id": null,
+       "task_id": 387
+      },
+      "correlation": {
+       "provider_call_id": "planning-response-bed445c57ed446808b008dae1f4b38e2"
+      },
+      "completeness": {
+       "limitations": [],
+       "status": "complete"
+      },
+      "evidence_persistence": {
+       "errors": [],
+       "status": "complete"
+      },
+      "planning_parse": {
+       "status": "accepted"
+      },
+      "request": {
+       "wire_payload": {
+        "retained": true,
+        "truncated": false
+       },
+       "serialized_request": {
+        "observed": true,
+        "matches_adapter_payload": true
+       }
+      }
+     }
+    }
+   ]
+  },
+  "g": {
+   "identity": {
+    "project_id": 261,
+    "task_id": 388,
+    "session_id": 337,
+    "task_execution_id": 484
+   },
+   "events": [
+    {
+     "event_type": "validation_result",
+     "session_id": 337,
+     "task_id": 388,
+     "details": {
+      "stage": "plan"
+     }
+    },
+    {
+     "event_type": "validation_result",
+     "session_id": 337,
+     "task_id": 388,
+     "details": {
+      "stage": "reasoning_artifact"
+     }
+    },
+    {
+     "event_type": "validation_result",
+     "session_id": 337,
+     "task_id": 388,
+     "details": {
+      "stage": "step_completion"
+     }
+    },
+    {
+     "event_type": "validation_result",
+     "session_id": 337,
+     "task_id": 388,
+     "details": {
+      "stage": "step_completion"
+     }
+    },
+    {
+     "event_type": "validation_result",
+     "session_id": 337,
+     "task_id": 388,
+     "details": {
+      "stage": "task_completion"
+     }
+    },
+    {
+     "event_type": "validation_result",
+     "session_id": 337,
+     "task_id": 388,
+     "details": {
+      "stage": "task_completion"
+     }
+    }
+   ],
+   "events_source_sha256": "aa1ee0bb5cd2fcba4b0c2a63080fb6122249179c55f1de3a826a08266a4b68b4",
+   "log_entries": [],
+   "artifacts": [
+    {
+     "relpath": "change-sets/484/manifest.json",
+     "source_sha256": "53172ea5dc0eca911d1d108131bf82febc1f767a3d6ec1fe918784d479ae475f",
+     "payload": {
+      "schema": "openclaw.task_execution_change_set_artifact.v1",
+      "project_id": 261,
+      "task_id": 388,
+      "task_execution_id": 484
+     }
+    },
+    {
+     "relpath": "discovery-contract-capture/session_337_task_388_execution_484.json",
+     "source_sha256": "5db32c871a507acda6b971a7cc504dd043b00ae88fa15cac15a83feb17d16313",
+     "payload": {
+      "schema_version": "phase34c5"
+     }
+    },
+    {
+     "relpath": "events/verification_session_337_task_388_execution_484.jsonl",
+     "source_sha256": "e8cf4dd0047b1d41ba84f050a6439cf0f74b1626a47e0c88f9a26b5d2cb16f54",
+     "rows": [
+      {
+       "project_id": 261,
+       "task_id": 388,
+       "session_id": 337,
+       "task_execution_id": 484,
+       "status": "completed"
+      },
+      {
+       "project_id": 261,
+       "task_id": 388,
+       "session_id": 337,
+       "task_execution_id": 484,
+       "status": "completed"
+      }
+     ]
+    },
+    {
+     "relpath": "planning-evidence/planning-response-401393339794400399ccd0c2837bece8/provider-response.json",
+     "source_sha256": "6a8a48e0829c8155f13ffa2aa57adaa955d14b28d318471448508d55d1fe39ff",
+     "payload": {
+      "schema_version": "planning_repair_provider_response_evidence.v1",
+      "capture_scope": "planning_repair",
+      "identity": {
+       "attempt": null,
+       "logical_request_id": null,
+       "project_id": null,
+       "request_id": "2bd62cd4298f48f79f2c5ea0540f9e7f",
+       "role": "execution",
+       "session_id": 337,
+       "stage": null,
+       "task_execution_id": null,
+       "task_id": 388
+      },
+      "correlation": {
+       "provider_call_id": "planning-response-401393339794400399ccd0c2837bece8"
+      },
+      "completeness": {
+       "limitations": [],
+       "status": "complete"
+      },
+      "evidence_persistence": {
+       "errors": [],
+       "status": "complete"
+      },
+      "planning_parse": {
+       "status": "accepted"
+      },
+      "request": {
+       "wire_payload": {
+        "retained": true,
+        "truncated": false
+       },
+       "serialized_request": {
+        "observed": true,
+        "matches_adapter_payload": true
+       }
+      }
+     }
+    }
+   ]
+  },
+  "h": {
+   "identity": {
+    "project_id": 262,
+    "task_id": 389,
+    "session_id": 338,
+    "task_execution_id": 485
+   },
+   "events": [
+    {
+     "event_type": "planning_repair_arbitration",
+     "session_id": 338,
+     "task_id": 389,
+     "details": {}
+    },
+    {
+     "event_type": "validation_result",
+     "session_id": 338,
+     "task_id": 389,
+     "details": {
+      "stage": "plan"
+     }
+    },
+    {
+     "event_type": "validation_result",
+     "session_id": 338,
+     "task_id": 389,
+     "details": {
+      "stage": "reasoning_artifact"
+     }
+    },
+    {
+     "event_type": "validation_result",
+     "session_id": 338,
+     "task_id": 389,
+     "details": {
+      "stage": "step_completion"
+     }
+    },
+    {
+     "event_type": "repair_rejected",
+     "session_id": 338,
+     "task_id": 389,
+     "details": {
+      "debug_repair_request_ids": [
+       "b8572730-c6db-4d9b-8ed4-da5b937a1829"
+      ]
+     }
+    }
+   ],
+   "events_source_sha256": "82b0869196efd6a418b8105c5240c35134a051f5ffbf1c52205ce4cfeb1377fc",
+   "log_entries": [
+    {
+     "session_id": 338,
+     "task_id": 389,
+     "log_metadata": "{\"phase\": \"planning\", \"stage\": \"plan_target_selection\", \"requests\": 1, \"targets\": [\"src/cachetools/__init__.py\"], \"outline_bytes\": 4050, \"symbols_shown\": 72, \"symbols_omitted\": 45, \"selection_prompt_bytes\": 5043, \"selection\": \"selection_parsed\", \"selected\": [[\"src/cachetools/__init__.py\", \"TTLCache.__setitem__\"]], \"resolution\": [{\"path\": \"src/cachetools/__init__.py\", \"symbol\": \"TTLCache.__setitem__\", \"status\": \"resolved\"}], \"regions\": [{\"path\": \"src/cachetools/__init__.py\", \"label\": \"read_file\", \"origin\": \"discovery_read_file\", \"region_lines\": [1, 145], \"status\": \"complete\", \"reason\": null, \"region_bytes\": 4096, \"shown_bytes\": 4096}, {\"path\": \"src/cachetools/__init__.py\", \"label\": \"TTLCache.__setitem__\", \"origin\": \"plan_target_selection\", \"region_lines\": [584, 597], \"status\": \"complete\", \"reason\": null, \"region_bytes\": 494, \"shown_bytes\": 494}], \"target_regions\": [{\"path\": \"src/cachetools/__init__.py\", \"label\": \"TTLCache.__setitem__\", \"origin\": \"plan_target_selection\", \"region_lines\": [584, 597], \"status\": \"complete\", \"reason\": null, \"region_bytes\": 494, \"shown_bytes\": 494}], \"resolution_regions\": [{\"path\": \"src/cachetools/__init__.py\", \"label\": \"TTLCache.__setitem__\", \"status\": \"complete\", \"region_lines\": [584, 597], \"region_bytes\": 494, \"shown_bytes\": 494, \"reason\": null}], \"outcome\": \"target_evidence_visible\", \"visible_source_bytes\": 4622, \"task_execution_id\": 485, \"invocation_provenance\": {\"schema_version\": 1, \"invocation_attempt_id\": \"f2be8e889c9a4f768c0c48a1a7c6f792\", \"projection_journal_reference\": \"f2be8e889c9a4f768c0c48a1a7c6f792\", \"worker_boot_manifest_id\": \"2f3faa37-6f5b-4c38-8d9f-2011e7151057-14430-811435\", \"worker_boot_manifest_digest\": \"5a9c2ed916718750f3bd7c59f1d66066e93bb3c21ec24b4e03cabac34ece7d91\", \"attempt_number\": 1, \"classification\": \"INCONCLUSIVE\"}}"
+    },
+    {
+     "session_id": 338,
+     "task_id": 389,
+     "log_metadata": "{\"phase\": \"planning\", \"retry\": \"repair_prompt\", \"reason\": \"POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE: Deterministic post-Plan source grounding failed for src/cachetools/__init__.py: replace_in_file old text is absent from the current source of a target whose complete source was not shown\", \"timeout_seconds\": 240.0, \"stale_replace_timeout_margin\": false, \"repair_timeout_margin_reason\": null, \"repair_prompt_chars\": 25031, \"malformed_output_chars\": 762, \"repair_prompt_build_seconds\": 0.26, \"repair_attempts\": 1, \"source_api_contract_available\": true, \"source_api_contract_included\": true, \"source_api_contract_chars\": 1600, \"source_api_contract_compacted\": false, \"source_api_contract_omitted_reason\": null, \"planner_source_materialization\": {\"workspace_identity\": \"/root/.openclaw/workspace/vault/orchestrator/runtime/tasks/262/485\", \"maximum_files\": 25, \"maximum_bytes_per_file\": 2000, \"maximum_total_source_bytes\": 5000, \"materialized_source_bytes\": 4622, \"hidden_verification_source_bytes\": 0, \"maximum_hidden_verification_source_bytes\": 5000, \"region_report\": [{\"path\": \"src/cachetools/__init__.py\", \"label\": \"read_file\", \"origin\": \"discovery_read_file\", \"region_lines\": [1, 145], \"status\": \"complete\", \"reason\": null, \"region_bytes\": 4096, \"shown_bytes\": 4096}, {\"path\": \"src/cachetools/__init__.py\", \"label\": \"TTLCache.__setitem__\", \"origin\": \"plan_target_selection\", \"region_lines\": [584, 597], \"status\": \"complete\", \"reason\": null, \"region_bytes\": 494, \"shown_bytes\": 494}], \"file_count\": 1, \"expected_file_count\": 0, \"materialized_file_count\": 1, \"target_materialized_file_count\": 0, \"unavailable_reasons\": [], \"files\": [{\"relative_path\": \"src/cachetools/__init__.py\", \"workspace_identity\": \"/root/.openclaw/workspace/vault/orchestrator/runtime/tasks/262/485\", \"content_hash\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"version_identity\": \"66306:31593845:28033:1797210456431155680\", \"status\": \"existing_file_with_materialized_source\", \"truncated\": true, \"source_length\": 28033, \"source_length_chars\": 28033, \"included_prompt_length\": 4622, \"expected\": false, \"creation_authorized\": false, \"omission_reason\": null, \"priority\": \"P2\", \"selection_strategy\": \"selected_regions\", \"full_source_bytes\": 28033, \"included_source_bytes\": 4622, \"start_byte\": 0, \"end_byte\": 4096, \"start_line\": 1, \"end_line\": 145, \"truncated_before\": false, \"truncated_after\": true, \"target_hint\": null, \"target_hint_type\": null, \"target_hint_authority\": null, \"target_hint_status\": \"no_target_hint\", \"target_match_count\": 0, \"target_match_start\": null, \"target_match_end\": null, \"target_region_eligibility_reason\": null, \"target_included\": false, \"spans\": [{\"kind\": \"selected_region\", \"start_byte\": 0, \"end_byte\": 4096, \"start_line\": 1, \"end_line\": 145, \"included_source_bytes\": 4096, \"label\": \"read_file\", \"origin\": \"discovery_read_file\"}, {\"kind\": \"selected_region\", \"start_byte\": 17293, \"end_byte\": 17787, \"start_line\": 584, \"end_line\": 597, \"included_source_bytes\": 494, \"label\": \"TTLCache.__setitem__\", \"origin\": \"plan_target_selection\"}], \"planning_visible\": true, \"provider_visible\": true, \"provider_rendering\": \"complete_record\", \"provider_rendered_bytes\": 4622, \"provider_rendered_sha256\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"provider_suppression_reason\": null}], \"role\": \"planning_attempt_materialization\", \"provider_visible_file_count\": 1}, \"read_only_observation_included\": true, \"prompt_stage\": \"P2_SELECTED_PROMPT\", \"repair_source_evidence\": {\"entering_materialization\": [{\"origin\": \"entering_planning_materialization\", \"relative_path\": \"src/cachetools/__init__.py\", \"status\": \"existing_file_with_materialized_source\", \"expected\": false, \"planning_visible\": true, \"version_identity\": \"66306:31593845:28033:1797210456431155680\", \"content_hash\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"start_byte\": 0, \"end_byte\": 4096, \"start_line\": 1, \"end_line\": 145, \"spans\": [[1, 145], [584, 597]], \"included_source_bytes\": 4622, \"truncated\": true, \"provider_visible\": true, \"provider_rendering\": \"complete_record\", \"provider_rendered_bytes\": 4622, \"provider_rendered_sha256\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"suppression_reason\": null}], \"builder_materialization\": [], \"provider_visible_source\": [{\"origin\": \"entering_planning_materialization\", \"relative_path\": \"src/cachetools/__init__.py\", \"status\": \"existing_file_with_materialized_source\", \"expected\": false, \"planning_visible\": true, \"version_identity\": \"66306:31593845:28033:1797210456431155680\", \"content_hash\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"start_byte\": 0, \"end_byte\": 4096, \"start_line\": 1, \"end_line\": 145, \"spans\": [[1, 145], [584, 597]], \"included_source_bytes\": 4622, \"truncated\": true, \"provider_visible\": true, \"provider_rendering\": \"complete_record\", \"provider_rendered_bytes\": 4622, \"provider_rendered_sha256\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"suppression_reason\": null}], \"provider_visible_source_paths\": [\"src/cachetools/__init__.py\"], \"provider_visible_advisory_observation\": {\"origin\": \"gr12_read_only_observation\", \"authority\": \"advisory\", \"provider_visible\": true, \"action\": \"recovery\", \"status\": \"completed\", \"paths\": [], \"truncated\": true, \"content_sha256\": null}}, \"planner_grounding\": {\"authoritative_contract_available\": false, \"registered_scenario_contract\": null, \"propagated_planner_contract\": null, \"source_expectations\": {\"source\": null, \"scenario_source\": null}, \"test_expectations\": {\"test\": null, \"scenario_test\": null}, \"review_expectations\": {\"review\": null, \"contract\": {}}, \"publication_expectations\": {\"publication\": null, \"contract\": {}}, \"required_source_inventory\": [], \"required_test_inventory\": [], \"runtime_planner_context\": {\"planning_attempt\": \"repair\", \"repair_attempt\": 1, \"session_id\": 338, \"task_id\": 389, \"project_dir\": \"/root/.openclaw/workspace/vault/orchestrator/runtime/tasks/262/485\", \"workflow_profile\": \"default\", \"knowledge_context_available\": false}, \"planner_prompt\": null, \"authority\": \"legacy_runtime_inference\"}, \"task_execution_id\": 485, \"invocation_provenance\": {\"schema_version\": 1, \"invocation_attempt_id\": \"f2be8e889c9a4f768c0c48a1a7c6f792\", \"projection_journal_reference\": \"f2be8e889c9a4f768c0c48a1a7c6f792\", \"worker_boot_manifest_id\": \"2f3faa37-6f5b-4c38-8d9f-2011e7151057-14430-811435\", \"worker_boot_manifest_digest\": \"5a9c2ed916718750f3bd7c59f1d66066e93bb3c21ec24b4e03cabac34ece7d91\", \"attempt_number\": 1, \"classification\": \"INCONCLUSIVE\"}}"
+    },
+    {
+     "session_id": 338,
+     "task_id": 389,
+     "log_metadata": "{\"phase\": \"planning\", \"attempt\": \"repair\", \"strategy\": \"repair_prompt\", \"compact_no_output_retry\": false, \"timeout_seconds\": 240.0, \"stale_replace_timeout_margin\": false, \"repair_timeout_margin_reason\": null, \"repair_prompt_chars\": 25031, \"malformed_output_chars\": 762, \"repair_prompt_build_seconds\": 0.26, \"repair_attempts\": 1, \"source_api_contract_available\": true, \"source_api_contract_included\": true, \"source_api_contract_chars\": 1600, \"source_api_contract_compacted\": false, \"source_api_contract_omitted_reason\": null, \"planner_source_materialization\": {\"workspace_identity\": \"/root/.openclaw/workspace/vault/orchestrator/runtime/tasks/262/485\", \"maximum_files\": 25, \"maximum_bytes_per_file\": 2000, \"maximum_total_source_bytes\": 5000, \"materialized_source_bytes\": 4622, \"hidden_verification_source_bytes\": 0, \"maximum_hidden_verification_source_bytes\": 5000, \"region_report\": [{\"path\": \"src/cachetools/__init__.py\", \"label\": \"read_file\", \"origin\": \"discovery_read_file\", \"region_lines\": [1, 145], \"status\": \"complete\", \"reason\": null, \"region_bytes\": 4096, \"shown_bytes\": 4096}, {\"path\": \"src/cachetools/__init__.py\", \"label\": \"TTLCache.__setitem__\", \"origin\": \"plan_target_selection\", \"region_lines\": [584, 597], \"status\": \"complete\", \"reason\": null, \"region_bytes\": 494, \"shown_bytes\": 494}], \"file_count\": 1, \"expected_file_count\": 0, \"materialized_file_count\": 1, \"target_materialized_file_count\": 0, \"unavailable_reasons\": [], \"files\": [{\"relative_path\": \"src/cachetools/__init__.py\", \"workspace_identity\": \"/root/.openclaw/workspace/vault/orchestrator/runtime/tasks/262/485\", \"content_hash\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"version_identity\": \"66306:31593845:28033:1797210456431155680\", \"status\": \"existing_file_with_materialized_source\", \"truncated\": true, \"source_length\": 28033, \"source_length_chars\": 28033, \"included_prompt_length\": 4622, \"expected\": false, \"creation_authorized\": false, \"omission_reason\": null, \"priority\": \"P2\", \"selection_strategy\": \"selected_regions\", \"full_source_bytes\": 28033, \"included_source_bytes\": 4622, \"start_byte\": 0, \"end_byte\": 4096, \"start_line\": 1, \"end_line\": 145, \"truncated_before\": false, \"truncated_after\": true, \"target_hint\": null, \"target_hint_type\": null, \"target_hint_authority\": null, \"target_hint_status\": \"no_target_hint\", \"target_match_count\": 0, \"target_match_start\": null, \"target_match_end\": null, \"target_region_eligibility_reason\": null, \"target_included\": false, \"spans\": [{\"kind\": \"selected_region\", \"start_byte\": 0, \"end_byte\": 4096, \"start_line\": 1, \"end_line\": 145, \"included_source_bytes\": 4096, \"label\": \"read_file\", \"origin\": \"discovery_read_file\"}, {\"kind\": \"selected_region\", \"start_byte\": 17293, \"end_byte\": 17787, \"start_line\": 584, \"end_line\": 597, \"included_source_bytes\": 494, \"label\": \"TTLCache.__setitem__\", \"origin\": \"plan_target_selection\"}], \"planning_visible\": true, \"provider_visible\": true, \"provider_rendering\": \"complete_record\", \"provider_rendered_bytes\": 4622, \"provider_rendered_sha256\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"provider_suppression_reason\": null}], \"role\": \"planning_attempt_materialization\", \"provider_visible_file_count\": 1}, \"read_only_observation_included\": true, \"prompt_stage\": \"P2_SELECTED_PROMPT\", \"repair_source_evidence\": {\"entering_materialization\": [{\"origin\": \"entering_planning_materialization\", \"relative_path\": \"src/cachetools/__init__.py\", \"status\": \"existing_file_with_materialized_source\", \"expected\": false, \"planning_visible\": true, \"version_identity\": \"66306:31593845:28033:1797210456431155680\", \"content_hash\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"start_byte\": 0, \"end_byte\": 4096, \"start_line\": 1, \"end_line\": 145, \"spans\": [[1, 145], [584, 597]], \"included_source_bytes\": 4622, \"truncated\": true, \"provider_visible\": true, \"provider_rendering\": \"complete_record\", \"provider_rendered_bytes\": 4622, \"provider_rendered_sha256\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"suppression_reason\": null}], \"builder_materialization\": [], \"provider_visible_source\": [{\"origin\": \"entering_planning_materialization\", \"relative_path\": \"src/cachetools/__init__.py\", \"status\": \"existing_file_with_materialized_source\", \"expected\": false, \"planning_visible\": true, \"version_identity\": \"66306:31593845:28033:1797210456431155680\", \"content_hash\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"start_byte\": 0, \"end_byte\": 4096, \"start_line\": 1, \"end_line\": 145, \"spans\": [[1, 145], [584, 597]], \"included_source_bytes\": 4622, \"truncated\": true, \"provider_visible\": true, \"provider_rendering\": \"complete_record\", \"provider_rendered_bytes\": 4622, \"provider_rendered_sha256\": \"d4e1174dc61639bb889710c9390f58293f1632d8acdaa0c9bef1297f46b1fd81\", \"suppression_reason\": null}], \"provider_visible_source_paths\": [\"src/cachetools/__init__.py\"], \"provider_visible_advisory_observation\": {\"origin\": \"gr12_read_only_observation\", \"authority\": \"advisory\", \"provider_visible\": true, \"action\": \"recovery\", \"status\": \"completed\", \"paths\": [], \"truncated\": true, \"content_sha256\": null}}, \"task_execution_id\": 485, \"invocation_provenance\": {\"schema_version\": 1, \"invocation_attempt_id\": \"f2be8e889c9a4f768c0c48a1a7c6f792\", \"projection_journal_reference\": \"f2be8e889c9a4f768c0c48a1a7c6f792\", \"worker_boot_manifest_id\": \"2f3faa37-6f5b-4c38-8d9f-2011e7151057-14430-811435\", \"worker_boot_manifest_digest\": \"5a9c2ed916718750f3bd7c59f1d66066e93bb3c21ec24b4e03cabac34ece7d91\", \"attempt_number\": 1, \"classification\": \"INCONCLUSIVE\"}}"
+    }
+   ],
+   "artifacts": [
+    {
+     "relpath": "change-sets/485/manifest.json",
+     "source_sha256": "0d706838dfb2e522183dabeac30e2971fd8cac8931e4a60fa0aea5b5c05c6408",
+     "payload": {
+      "schema": "openclaw.task_execution_change_set_artifact.v1",
+      "project_id": 262,
+      "task_id": 389,
+      "task_execution_id": 485
+     }
+    },
+    {
+     "relpath": "debug-repair-evidence/execution-485/b8572730-c6db-4d9b-8ed4-da5b937a1829/provider-response.json",
+     "source_sha256": "853bc152b16427b8a91795c919cd6b8c4c9f2a6cac6340b8a8c954dc438ed688",
+     "payload": {
+      "schema_version": "debug_repair_provider_response_evidence.v1",
+      "capture_scope": "debug_repair",
+      "identity": {
+       "attempt": null,
+       "logical_request_id": null,
+       "project_id": null,
+       "request_id": "99326a1618764c6b90db3f33b7deb7c8",
+       "role": "debug_repair",
+       "session_id": 338,
+       "stage": null,
+       "task_execution_id": null,
+       "task_id": 389
+      },
+      "correlation": {
+       "provider_call_id": "debug-repair-b8572730-c6db-4d9b-8ed4-da5b937a1829"
+      },
+      "completeness": {
+       "limitations": [],
+       "status": "complete"
+      },
+      "evidence_persistence": {
+       "errors": [],
+       "status": "complete"
+      },
+      "planning_parse": {
+       "status": "not_reached"
+      },
+      "request": {
+       "wire_payload": {
+        "retained": true,
+        "truncated": false
+       },
+       "serialized_request": {
+        "observed": true,
+        "matches_adapter_payload": true
+       }
+      },
+      "debug_repair": {
+       "identity": {
+        "attempt": 1,
+        "debug_repair_invocation_index": 1,
+        "debug_repair_request_id": "b8572730-c6db-4d9b-8ed4-da5b937a1829",
+        "project_id": 262,
+        "session_id": 338,
+        "step_index": 2,
+        "task_execution_id": 485,
+        "task_id": 389
+       },
+       "parse": {
+        "status": "rejected"
+       }
+      }
+     }
+    },
+    {
+     "relpath": "discovery-contract-capture/session_338_task_389_execution_485.json",
+     "source_sha256": "9ad640e1ff4998f055a308cf96aa3c47ed9cc2e10df7a02b619e6778332865c8",
+     "payload": {
+      "schema_version": "phase34c5"
+     }
+    },
+    {
+     "relpath": "events/verification_session_338_task_389_execution_485.jsonl",
+     "source_sha256": "6b295e426ee3e29848a2f8bff02bb74121ac98c33b9c95953c13d1a694dfecf9",
+     "rows": [
+      {
+       "project_id": 262,
+       "task_id": 389,
+       "session_id": 338,
+       "task_execution_id": 485,
+       "status": "completed"
+      }
+     ]
+    },
+    {
+     "relpath": "planning-evidence/planning-response-461463ef0c7d4ff3a07e76ada3b04f1d/provider-response.json",
+     "source_sha256": "8e5431e8d717f8509a9aaecb41f80f5914b3f73b2ec9990d1f9b069a15e81b48",
+     "payload": {
+      "schema_version": "planning_repair_provider_response_evidence.v1",
+      "capture_scope": "planning_repair",
+      "identity": {
+       "attempt": null,
+       "logical_request_id": null,
+       "project_id": null,
+       "request_id": "92c7b5721c134ed6a2c8c634269d8c64",
+       "role": "repair",
+       "session_id": 338,
+       "stage": null,
+       "task_execution_id": null,
+       "task_id": 389
+      },
+      "correlation": {
+       "provider_call_id": "planning-response-461463ef0c7d4ff3a07e76ada3b04f1d"
+      },
+      "completeness": {
+       "limitations": [],
+       "status": "complete"
+      },
+      "evidence_persistence": {
+       "errors": [],
+       "status": "complete"
+      },
+      "planning_parse": {
+       "status": "accepted"
+      },
+      "request": {
+       "wire_payload": {
+        "retained": true,
+        "truncated": false
+       },
+       "serialized_request": {
+        "observed": true,
+        "matches_adapter_payload": true
+       }
+      }
+     }
+    },
+    {
+     "relpath": "planning-evidence/planning-response-55dd002478a44bcba611b2661d781ceb/provider-response.json",
+     "source_sha256": "84dff2254908f5b08c2147d9a2e04e2d2101813dd9ff71e4ce5f7ebc6cd12839",
+     "payload": {
+      "schema_version": "planning_repair_provider_response_evidence.v1",
+      "capture_scope": "planning_repair",
+      "identity": {
+       "attempt": null,
+       "logical_request_id": null,
+       "project_id": null,
+       "request_id": "c85716b492de4fe08a6bf98f65fd4313",
+       "role": "execution",
+       "session_id": 338,
+       "stage": null,
+       "task_execution_id": null,
+       "task_id": 389
+      },
+      "correlation": {
+       "provider_call_id": "planning-response-55dd002478a44bcba611b2661d781ceb"
+      },
+      "completeness": {
+       "limitations": [],
+       "status": "complete"
+      },
+      "evidence_persistence": {
+       "errors": [],
+       "status": "complete"
+      },
+      "planning_parse": {
+       "status": "accepted"
+      },
+      "request": {
+       "wire_payload": {
+        "retained": true,
+        "truncated": false
+       },
+       "serialized_request": {
+        "observed": true,
+        "matches_adapter_payload": true
+       }
+      }
+     }
+    }
+   ]
+  }
+ }
+}
