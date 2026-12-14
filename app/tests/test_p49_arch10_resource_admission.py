@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 
-from app.config import settings
+from app.config import Settings, settings
 from app.db_migrations import MIGRATIONS, run_schema_migrations
 from app.models import (
     Base,
@@ -394,12 +394,13 @@ def test_enforced_chat_payload_has_role_output_cap_and_input_bound(
     with pytest.raises(wl.WorkflowInputLimitExceeded) as exc_info:
         asyncio.run(
             runtime.invoke_prompt(
-                "x" * 20_000,
+                "x" * 40_000,
                 timeout_seconds=60,
             )
         )
 
     assert exc_info.value.input_bytes > exc_info.value.max_input_bytes
+    assert exc_info.value.max_input_bytes == 32_768
     assert _AsyncClient.calls == []
     assert _raw(
         budget_db[0],
@@ -408,7 +409,7 @@ def test_enforced_chat_payload_has_role_output_cap_and_input_bound(
     ) == [(0,)]
 
     assert (
-        asyncio.run(runtime.invoke_prompt("small", timeout_seconds=60))["output"]
+        asyncio.run(runtime.invoke_prompt("x" * 20_000, timeout_seconds=60))["output"]
         == "ok"
     )
     first_payload = _AsyncClient.calls[0]["kwargs"]["json"]
@@ -434,6 +435,55 @@ def test_enforced_chat_payload_has_role_output_cap_and_input_bound(
         else "max_tokens"
     )
     assert second_payload[output_key] == 2048
+
+
+def test_admitted_workflow_rejects_live_input_policy_change_before_transport(
+    budget_db, enforced, monkeypatch
+):
+    _, db = budget_db
+    monkeypatch.setattr(
+        "app.services.agents.providers.openai_chat_adapter.httpx.AsyncClient",
+        _AsyncClient,
+    )
+    runtime, identity = _managed_runtime(db)
+    monkeypatch.setattr(settings, "WORKFLOW_BUDGET_MAX_INPUT_BYTES", 65_536)
+
+    with pytest.raises(wl.WorkflowLifecycleError) as exc_info:
+        asyncio.run(runtime.invoke_prompt("x" * 20_000, timeout_seconds=60))
+
+    assert exc_info.value.reason == "workflow_policy_changed"
+    assert _AsyncClient.calls == []
+    assert _raw(
+        budget_db[0],
+        "SELECT reserved_requests FROM workflow_budgets WHERE workflow_uuid = ?",
+        (identity.workflow_uuid,),
+    ) == [(0,)]
+
+
+def test_configured_input_policy_has_finite_validated_bounds():
+    assert (
+        Settings(
+            _env_file=None,
+            WORKFLOW_BUDGET_MAX_INPUT_BYTES=16_384,
+        ).WORKFLOW_BUDGET_MAX_INPUT_BYTES
+        == 16_384
+    )
+    with pytest.raises(ValueError, match="WORKFLOW_BUDGET_MAX_INPUT_BYTES"):
+        Settings(_env_file=None, WORKFLOW_BUDGET_MAX_INPUT_BYTES=65_537)
+
+
+def test_enforcement_disabled_keeps_input_bound_compatibility(monkeypatch):
+    monkeypatch.setattr(settings, "WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", False)
+    monkeypatch.setattr(settings, "WORKFLOW_BUDGET_MAX_INPUT_BYTES", 16_384)
+
+    assert (
+        wl.require_provider_input_bound(
+            b"x" * 20_000,
+            stage="planning",
+            runtime_role="planning",
+        )
+        == 20_000
+    )
 
 
 def test_concurrent_adapters_cannot_exceed_the_allowance(

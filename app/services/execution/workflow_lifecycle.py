@@ -30,7 +30,12 @@ import uuid
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from app.config import settings
+from app.config import (
+    WORKFLOW_INPUT_BYTES_DEFAULT,
+    WORKFLOW_INPUT_BYTES_MAX,
+    WORKFLOW_INPUT_BYTES_MIN,
+    settings,
+)
 from app.models import (
     ExecutorLaunchIntent,
     OneShotAuthorizationClaim,
@@ -110,7 +115,11 @@ class WorkflowLifecycleError(RuntimeError):
 WORKFLOW_RESOURCE_EXHAUSTED = "workflow_resource_exhausted"
 WORKFLOW_ENFORCEMENT_UNSUPPORTED = "workflow_enforcement_unsupported"
 WORKFLOW_INPUT_LIMIT_EXCEEDED = "workflow_input_limit_exceeded"
-MAX_ENFORCED_PROVIDER_INPUT_BYTES = 16_384
+# This is the immutable safety ceiling for the configurable policy. The
+# default is deliberately below it so a deployment can choose a sufficient
+# bounded allowance without turning the limit into an unbounded setting.
+MAX_ENFORCED_PROVIDER_INPUT_BYTES = WORKFLOW_INPUT_BYTES_MAX
+DEFAULT_ENFORCED_PROVIDER_INPUT_BYTES = WORKFLOW_INPUT_BYTES_DEFAULT
 OPAQUE_ENFORCEMENT_BACKENDS = frozenset({"local_openclaw", "remote_openclaw_gateway"})
 
 
@@ -218,14 +227,58 @@ def require_provider_input_bound(
         size = len(payload.encode("utf-8"))
     else:
         size = len(payload)
-    if enforcement_enabled() and size > MAX_ENFORCED_PROVIDER_INPUT_BYTES:
+    if not enforcement_enabled():
+        return size
+    max_input_bytes = configured_provider_input_limit()
+    if size > max_input_bytes:
         raise WorkflowInputLimitExceeded(
             input_bytes=size,
-            max_input_bytes=MAX_ENFORCED_PROVIDER_INPUT_BYTES,
+            max_input_bytes=max_input_bytes,
             stage=str(stage or "provider_invocation").strip()[:120],
             runtime_role=str(runtime_role or "legacy").strip()[:120],
         )
     return size
+
+
+def configured_provider_input_limit() -> int:
+    """Return the validated finite input bound for the current policy."""
+
+    value = getattr(settings, "WORKFLOW_BUDGET_MAX_INPUT_BYTES", None)
+    if type(value) is not int or not (
+        WORKFLOW_INPUT_BYTES_MIN <= value <= MAX_ENFORCED_PROVIDER_INPUT_BYTES
+    ):
+        raise WorkflowLifecycleError("provider_input_policy_invalid")
+    return value
+
+
+def _effective_policy_version() -> str:
+    """Bind the input bound into the durable policy identity."""
+
+    base = str(settings.WORKFLOW_BUDGET_POLICY_VERSION or "")
+    suffix = f".i{configured_provider_input_limit()}"
+    version = base if base.endswith(suffix) else f"{base}{suffix}"
+    if len(version) > 32:
+        raise WorkflowLifecycleError("policy_invalid")
+    return version
+
+
+def _require_current_policy_snapshot(workflow: Any) -> None:
+    """Reject live policy changes for an already admitted workflow."""
+
+    try:
+        kind = WorkflowKind(workflow.workflow_kind)
+    except (TypeError, ValueError) as exc:
+        raise WorkflowLifecycleError("workflow_policy_invalid") from exc
+    policy = active_policy(kind)
+    if policy is None or any(
+        (
+            workflow.policy_id != policy.policy_id,
+            workflow.policy_version != policy.policy_version,
+            workflow.max_requests != policy.max_requests,
+            workflow.max_duration_seconds != policy.max_duration_seconds,
+        )
+    ):
+        raise WorkflowLifecycleError("workflow_policy_changed")
 
 
 @dataclass
@@ -291,6 +344,14 @@ def admit_provider_request(
         return ProviderDispatchLease(None, configured_timeout, None)
     if db is None or not isinstance(identity, WorkflowRuntimeIdentity):
         raise WorkflowLifecycleError("provider_workflow_identity_missing")
+    workflow = (
+        db.query(WorkflowBudget)
+        .filter(WorkflowBudget.workflow_uuid == identity.workflow_uuid)
+        .first()
+    )
+    if workflow is None:
+        raise WorkflowLifecycleError("workflow_not_found")
+    _require_current_policy_snapshot(workflow)
 
     normalized_stage = str(stage or "provider_invocation").strip()[:120]
     normalized_role = str(runtime_role or "legacy").strip()[:120]
@@ -588,7 +649,7 @@ def active_policy(kind: WorkflowKind) -> WorkflowBudgetPolicy | None:
         return None
     policy = WorkflowBudgetPolicy(
         policy_id=str(settings.WORKFLOW_BUDGET_POLICY_ID or ""),
-        policy_version=str(settings.WORKFLOW_BUDGET_POLICY_VERSION or ""),
+        policy_version=_effective_policy_version(),
         workflow_kind=kind,
         max_requests=settings.WORKFLOW_BUDGET_MAX_REQUESTS,
         max_duration_seconds=settings.WORKFLOW_BUDGET_MAX_DURATION_SECONDS,
@@ -1712,6 +1773,7 @@ def require_dispatch_identity(
         raise WorkflowLifecycleError("schema_unavailable") from exc
     if binding is None or workflow is None:
         raise WorkflowLifecycleError("attempt_unbound")
+    _require_current_policy_snapshot(workflow)
     if workflow.status != "OPEN":
         raise WorkflowLifecycleError("workflow_closed")
     if workflow.deadline_at <= trusted_utc_now():
@@ -1875,6 +1937,7 @@ def require_planning_identity(
         raise WorkflowLifecycleError("schema_unavailable") from exc
     if workflow is None:
         raise WorkflowLifecycleError("planning_unbound")
+    _require_current_policy_snapshot(workflow)
     if workflow.status != "OPEN":
         raise WorkflowLifecycleError("workflow_closed")
     if workflow.deadline_at <= trusted_utc_now():

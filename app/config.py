@@ -18,6 +18,9 @@ SIMPLE_LOCAL_COMMAND_TIMEOUT_SECONDS = 60
 TASK_WIDE_EXECUTION_TIMEOUT_SECONDS = 1800
 CELERY_SOFT_TIME_LIMIT_SECONDS = 3300
 CELERY_HARD_TIME_LIMIT_SECONDS = 3600
+WORKFLOW_INPUT_BYTES_MIN = 16_384
+WORKFLOW_INPUT_BYTES_DEFAULT = 32_768
+WORKFLOW_INPUT_BYTES_MAX = 65_536
 
 # Legacy env var aliases kept for deployments using old ORCHESTRATOR_* names.
 # Retire individual entries only when: (1) all active deployments confirmed on
@@ -145,6 +148,9 @@ class Settings(BaseSettings):
     WORKFLOW_BUDGET_POLICY_VERSION: str = ""
     WORKFLOW_BUDGET_MAX_REQUESTS: int = 0
     WORKFLOW_BUDGET_MAX_DURATION_SECONDS: int = 0
+    # Final serialized provider-request bound. The lifecycle policy version
+    # snapshots this value for every admitted workflow.
+    WORKFLOW_BUDGET_MAX_INPUT_BYTES: int = WORKFLOW_INPUT_BYTES_DEFAULT
 
     @field_validator("DATABASE_URL")
     @classmethod
@@ -470,6 +476,18 @@ class Settings(BaseSettings):
             raise ValueError(
                 "COMPLETION_REPAIR_TIMEOUT_SECONDS must be between 1 and "
                 f"{TASK_WIDE_EXECUTION_TIMEOUT_SECONDS} seconds"
+            )
+        return value
+
+    @field_validator("WORKFLOW_BUDGET_MAX_INPUT_BYTES")
+    @classmethod
+    def validate_workflow_budget_max_input_bytes(cls, value: int) -> int:
+        if type(value) is not int or not (
+            WORKFLOW_INPUT_BYTES_MIN <= value <= WORKFLOW_INPUT_BYTES_MAX
+        ):
+            raise ValueError(
+                "WORKFLOW_BUDGET_MAX_INPUT_BYTES must be an integer in ["
+                f"{WORKFLOW_INPUT_BYTES_MIN}, {WORKFLOW_INPUT_BYTES_MAX}]"
             )
         return value
 
