@@ -115,6 +115,11 @@ class OpenClawPlanningProvider:
             classification = getattr(
                 exc, "provider_failure_classification", None
             ) or getattr(exc, "classification", None)
+            if (
+                classification not in PROVIDER_RUNTIME_FAILURES
+                and getattr(exc, "failure_category", None) == "unsupported_enforcement"
+            ):
+                classification = "workflow_enforcement_unsupported"
             invocation_diagnostics = _normalized_diagnostics(
                 getattr(exc, "runtime_diagnostics", None)
             )

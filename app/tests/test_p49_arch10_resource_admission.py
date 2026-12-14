@@ -404,7 +404,13 @@ def test_enforced_chat_payload_has_role_output_cap_and_input_bound(
         asyncio.run(runtime.invoke_prompt("small", timeout_seconds=60))["output"]
         == "ok"
     )
-    assert _AsyncClient.calls[0]["kwargs"]["json"]["max_tokens"] == 2048
+    first_payload = _AsyncClient.calls[0]["kwargs"]["json"]
+    output_key = (
+        "max_completion_tokens"
+        if "max_completion_tokens" in first_payload
+        else "max_tokens"
+    )
+    assert first_payload[output_key] == 2048
 
     _AsyncClient.calls.clear()
     asyncio.run(
@@ -414,7 +420,13 @@ def test_enforced_chat_payload_has_role_output_cap_and_input_bound(
             invocation_options=RuntimeInvocationOptions(max_output_tokens=9999),
         )
     )
-    assert _AsyncClient.calls[0]["kwargs"]["json"]["max_tokens"] == 2048
+    second_payload = _AsyncClient.calls[0]["kwargs"]["json"]
+    output_key = (
+        "max_completion_tokens"
+        if "max_completion_tokens" in second_payload
+        else "max_tokens"
+    )
+    assert second_payload[output_key] == 2048
 
 
 def test_concurrent_adapters_cannot_exceed_the_allowance(

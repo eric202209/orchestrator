@@ -573,13 +573,28 @@ class OpenClawSessionService:
         """Refuse opaque OpenClaw provider work before process dispatch."""
 
         from app.services.execution.workflow_lifecycle import (
+            WorkflowEnforcementUnsupported,
+            enforcement_enabled,
             require_supported_provider_route,
         )
 
-        backend = str(getattr(self.backend_descriptor, "name", "") or "").strip()
+        if not enforcement_enabled():
+            return
+        descriptor = getattr(self, "backend_descriptor", None)
+        configuration = getattr(self, "runtime_configuration", None)
+        backend = str(
+            getattr(descriptor, "name", None)
+            or getattr(configuration, "backend_name", None)
+            or ""
+        ).strip()
+        if not backend:
+            raise WorkflowEnforcementUnsupported(
+                runtime_role=str(getattr(self, "backend_role", None) or "legacy"),
+                backend="unresolved",
+            )
         require_supported_provider_route(
             backend=backend,
-            runtime_role=str(self.backend_role or "legacy"),
+            runtime_role=str(getattr(self, "backend_role", None) or "legacy"),
         )
 
     @staticmethod
@@ -4015,11 +4030,11 @@ class OpenClawSessionService:
         invocation_options: RuntimeInvocationOptions | None = None,
     ) -> Dict[str, Any]:
         """Run a one-shot prompt using the CLI request path."""
-        self._require_supported_enforcement_route()
         if invocation_options is not None:
             raise UnsupportedCapabilityError(
                 "The OpenClaw adapter cannot represent provider-specific invocation options."
             )
+        self._require_supported_enforcement_route()
         strict_provider_result = session_prefix in STRICT_PROVIDER_SESSION_PREFIXES
         planning_temp_dir = None
         previous_cwd_override = self.execution_cwd_override
