@@ -222,16 +222,28 @@ def _request_selection(
         options = RuntimeInvocationOptions(
             extra_provider_options={"response_format": {"type": "json_object"}}
         )
-    if contract is not None:
-        # Target Selection keeps its own inference contract; from Planning's
-        # contract it takes only reasoning and the adapter evidence target.
+    runtime_backend = str(
+        getattr(getattr(ctx.runtime_service, "backend_descriptor", None), "name", "")
+        or ""
+    ).strip()
+    supports_selection_options = runtime_backend == "openai_chat_completions"
+    if contract is not None or options is not None or supports_selection_options:
+        # Target Selection owns its output budget even when Planning cannot
+        # provide its optional adapter contract. Borrow only reasoning and
+        # evidence correlation from Planning when that contract is available.
         options = replace(
             options or RuntimeInvocationOptions(),
-            reasoning_enabled=contract.reasoning_enabled,
+            reasoning_enabled=(
+                contract.reasoning_enabled
+                if contract is not None
+                else False if supports_selection_options else None
+            ),
             max_output_tokens=DISCOVERY_MAX_OUTPUT_TOKENS,
             provider_response_evidence_path=adapter_evidence_path,
             provider_response_evidence_correlation_id=(
                 contract.provider_response_evidence_correlation_id
+                if contract is not None
+                else None
             ),
         )
     extra = {"invocation_options": options} if options is not None else {}
