@@ -13,6 +13,7 @@ C. Verification output keeps its exception lines inside the same 4,000
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import re
 from pathlib import Path
@@ -160,6 +161,13 @@ def test_capture_off_keeps_discovery_capture_and_identical_provider_request(
         planner_module.PlannerService,
         "planning_generation_invocation_options",
         staticmethod(lambda _runtime: None),
+    )
+    monkeypatch.setattr(
+        selection_env.ctx.runtime_service,
+        "backend_descriptor",
+        replace(
+            selection_env.ctx.runtime_service.backend_descriptor, name="provider-alias"
+        ),
     )
     monkeypatch.setattr(
         ptr.settings, "PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE", False

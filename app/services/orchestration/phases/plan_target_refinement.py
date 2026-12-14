@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -226,7 +227,16 @@ def _request_selection(
         getattr(getattr(ctx.runtime_service, "backend_descriptor", None), "name", "")
         or ""
     ).strip()
-    supports_selection_options = runtime_backend == "openai_chat_completions"
+    try:
+        execute_task_parameters = inspect.signature(
+            ctx.runtime_service.execute_task
+        ).parameters
+    except (AttributeError, TypeError, ValueError):
+        execute_task_parameters = {}
+    supports_selection_options = (
+        runtime_backend == "openai_chat_completions"
+        or "invocation_options" in execute_task_parameters
+    )
     if contract is not None or options is not None or supports_selection_options:
         # Target Selection owns its output budget even when Planning cannot
         # provide its optional adapter contract. Borrow only reasoning and
