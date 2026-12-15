@@ -35,6 +35,7 @@ TASK_CHANGE_SET_LOG_MESSAGE = (
     "[WORKSPACE_CHANGE_SET] Task execution change set captured"
 )
 EXECUTION_NOT_COMPLETED_OUTCOME = "execution_not_completed"
+VERIFICATION_ENVIRONMENT_REVIEW_OUTCOME = "verification_environment_review_required"
 DEPENDENCY_FILE_NAMES = {
     "package.json",
     "package-lock.json",
@@ -78,6 +79,21 @@ def project_execution_review_decision(
         or review_decision.get("outcome") == EXECUTION_NOT_COMPLETED_OUTCOME
     ):
         return review_decision
+    if (
+        review_decision.get("outcome") == VERIFICATION_ENVIRONMENT_REVIEW_OUTCOME
+        and review_decision.get("operator_action_required") is True
+        and isinstance(review_decision.get("verification_environment_recovery"), dict)
+    ):
+        # A trustworthy contained environment failure may retain a candidate
+        # for operator action even though the TaskExecution itself failed.
+        # Keep publication blocked and preserve the original obligation.
+        return {
+            **review_decision,
+            "held_for_review": True,
+            "review_required": True,
+            "publication_eligible": False,
+            "execution_status": str(status),
+        }
     return {
         **review_decision,
         "configured_outcome": review_decision.get("outcome"),
@@ -87,6 +103,73 @@ def project_execution_review_decision(
         "publication_eligible": False,
         "reason": "task_execution_not_completed",
         "execution_status": str(status),
+    }
+
+
+def project_verification_environment_review_decision(
+    review_decision: Optional[dict[str, Any]],
+    change_set: Optional[dict[str, Any]],
+    recovery: Optional[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """Project an evidence-bound environment failure into Review Hold.
+
+    This is a governance projection only. It never changes the Plan, APA or
+    candidate files, and it refuses to create a review state without a
+    non-empty candidate and the recovery record produced from actual
+    contained verification evidence.
+    """
+
+    if not isinstance(change_set, dict) or not isinstance(recovery, dict):
+        return None
+    if int(change_set.get("changed_count") or 0) <= 0:
+        return None
+    original_verification = recovery.get("original_verification")
+    refusal = recovery.get("refusal")
+    if (
+        recovery.get("schema") != "openclaw.verification_environment_recovery.v1"
+        or recovery.get("status") != "review_required"
+        or recovery.get("operator_action_required") is not True
+        or recovery.get("source_mutation_authorized") is not False
+        or recovery.get("promotion_authorized") is not False
+        or not isinstance(original_verification, dict)
+        or not original_verification.get("command")
+        or original_verification.get("status") != "failed"
+        or original_verification.get("execution_kind") != "host_sandbox"
+        or original_verification.get("process_exit_code") not in {2, 4}
+        or not original_verification.get("command_sha256")
+        or not original_verification.get("declared_command_sha256")
+        or not original_verification.get("output_sha256")
+        or not isinstance(refusal, dict)
+        or refusal.get("execution_kind") != "unsupported_environment"
+        or refusal.get("refusal_class") != "unsupported_operation"
+    ):
+        return None
+    from app.services.orchestration.validation.candidate_checks import (
+        candidate_delta_identity,
+    )
+
+    base = dict(review_decision or {})
+    alternative = recovery.get("alternative_verification")
+    return {
+        **base,
+        "configured_outcome": base.get("outcome"),
+        "configured_publication_eligible": base.get("publication_eligible"),
+        "outcome": VERIFICATION_ENVIRONMENT_REVIEW_OUTCOME,
+        "held_for_review": True,
+        "review_required": True,
+        "publication_eligible": False,
+        "automatic_promotion_blocked": True,
+        "operator_action_required": True,
+        "reason": "verification_environment_review_required",
+        "candidate_delta_identity": candidate_delta_identity(change_set),
+        "accepted_plan_identity": recovery.get("accepted_plan_identity"),
+        "accepted_path_authority_identity": recovery.get(
+            "accepted_path_authority_identity"
+        ),
+        "verification_environment_recovery": {
+            **recovery,
+            "alternative_verification": alternative,
+        },
     }
 
 
@@ -337,6 +420,16 @@ class ChangesetService:
             evaluator_evidence=evaluator_evidence,
             template_review_policy=template_review_policy,
             planner_contract=planner_contract,
+        )
+
+    def verification_environment_review_decision(
+        self,
+        review_decision: Optional[dict[str, Any]],
+        change_set: Optional[dict[str, Any]],
+        recovery: Optional[dict[str, Any]],
+    ) -> Optional[dict[str, Any]]:
+        return project_verification_environment_review_decision(
+            review_decision, change_set, recovery
         )
 
     def build_task_execution_change_set(

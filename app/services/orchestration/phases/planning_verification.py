@@ -252,6 +252,22 @@ def _planned_pytest_commands(
     return [(text, key, steps) for key, (text, steps) in found.items()]
 
 
+def _pytest_targets_exist(project_dir: Path, pytest_args: tuple[str, ...]) -> bool:
+    """Return whether every explicit pytest target exists on the baseline.
+
+    A directory target such as ``tests`` is useful for an environment probe
+    even when one file below it is planned.  An explicit new file is not: its
+    pre-mutation result cannot say anything about that target yet.
+    """
+
+    targets = [
+        argument.partition("::")[0] for argument in pytest_args if argument[:1] != "-"
+    ]
+    if not targets:
+        return True
+    return all((project_dir / target).resolve().exists() for target in targets)
+
+
 def _implicates_planned_path(text: str, planned: set[str]) -> bool:
     """Whether a collection traceback runs through something the Plan changes.
 
@@ -505,9 +521,12 @@ def admit_baseline_verification(
             entry.update(outcome="not_checked", cause=stop_reason)
         elif deferred_config:
             entry.update(outcome=BASELINE_DEFERRED, cause="planned_configuration")
-        elif any(_touches(path, planned) for path in targets):
+        elif any(
+            _touches(path, planned) for path in targets
+        ) and not _pytest_targets_exist(project_dir, args):
             entry.update(outcome=BASELINE_DEFERRED, cause="target_planned")
         else:
+            environment_probe = any(_touches(path, planned) for path in targets)
             reused = (digest, args) in results_cache
             if reused:
                 # P48-ARCH-05-R1: the cache holds the observed run; the
@@ -534,6 +553,21 @@ def admit_baseline_verification(
                 "excerpt": _baseline_excerpt(output) if output else "",
                 **(observed_pytest_failures(output) if output else {}),
             }
+            if environment_probe:
+                # A pre-mutation pass/failure can establish that the
+                # environment collected and executed the existing target, but
+                # it cannot establish post-mutation behavior. Preserve that
+                # distinction. A demonstrated missing sandbox module remains
+                # actionable before mutation and therefore stays unusable.
+                result["environment_probe"] = True
+                result["pre_mutation_outcome"] = outcome
+                result["pre_mutation_cause"] = cause
+                if outcome in {BASELINE_PASSED, BASELINE_TESTS_FAILED}:
+                    result["outcome"] = BASELINE_DEFERRED
+                    result["cause"] = "target_planned"
+                    result["environment_compatibility"] = "supported"
+                elif outcome == BASELINE_DEFERRED:
+                    result["environment_compatibility"] = "unknown"
             if outcome in {BASELINE_INFRASTRUCTURE, BASELINE_REFUSED}:
                 # The same Gateway answer applies to every later command.
                 stop_reason = f"{outcome}:{cause}"

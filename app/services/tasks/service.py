@@ -442,6 +442,16 @@ class TaskService:
             planner_contract=planner_contract,
         )
 
+    def verification_environment_review_decision(
+        self,
+        review_decision: Optional[dict[str, Any]],
+        change_set: Optional[dict[str, Any]],
+        recovery: Optional[dict[str, Any]],
+    ) -> Optional[dict[str, Any]]:
+        return self.changesets.verification_environment_review_decision(
+            review_decision, change_set, recovery
+        )
+
     def build_task_execution_change_set(
         self,
         project: Project,

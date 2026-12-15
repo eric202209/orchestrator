@@ -826,6 +826,85 @@ def _unsupported_environment_refusal(
     }
 
 
+def verification_environment_recovery_record(
+    *,
+    refusal: Optional[Dict[str, str]],
+    evidence_records: Any,
+    evidence_ref: Optional[str] = None,
+    accepted_plan_identity: Optional[str] = None,
+    accepted_path_authority_identity: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build a review-only recovery record from trustworthy contained evidence.
+
+    This is intentionally narrower than ``verification_refusal``.  A generic
+    unsupported-operation string is not enough: the command must have run in
+    the contained host sandbox, completed with a pytest collection exit, and
+    produced the hashes that bind the original obligation to the evidence.
+    The returned record never grants source mutation or promotion authority.
+    """
+
+    if not isinstance(refusal, dict):
+        return None
+    if (
+        refusal.get("execution_kind") != "unsupported_environment"
+        or refusal.get("refusal_class") != "unsupported_operation"
+        or not str(refusal.get("reason") or "").startswith(
+            "sandbox_module_unavailable:"
+        )
+    ):
+        return None
+    records = evidence_records if isinstance(evidence_records, list) else []
+    evidence = next(
+        (
+            item
+            for item in reversed(records)
+            if isinstance(item, dict) and item.get("execution_kind") == "host_sandbox"
+        ),
+        None,
+    )
+    if not isinstance(evidence, dict):
+        return None
+    declared_command = str(evidence.get("declared_command") or "")
+    executed_command = str(evidence.get("command") or "")
+    if (
+        evidence.get("status") != "completed"
+        or evidence.get("command_execution_status") != "completed"
+        or evidence.get("verification_status") != "failed"
+        or evidence.get("process_exit_code") not in {2, 4}
+        or not declared_command
+        or declared_command != str(refusal.get("command") or "")
+        or executed_command != declared_command
+        or not evidence.get("command_sha256")
+        or not evidence.get("declared_command_sha256")
+        or not evidence.get("output_sha256")
+    ):
+        return None
+
+    return {
+        "schema": "openclaw.verification_environment_recovery.v1",
+        "status": "review_required",
+        "reason": "verification_environment_review_required",
+        "operator_action_required": True,
+        "source_mutation_authorized": False,
+        "promotion_authorized": False,
+        "alternative_verification": None,
+        "accepted_plan_identity": accepted_plan_identity,
+        "accepted_path_authority_identity": accepted_path_authority_identity,
+        "evidence_ref": evidence_ref,
+        "refusal": dict(refusal),
+        "original_verification": {
+            "command": declared_command,
+            "declared_command_sha256": evidence.get("declared_command_sha256"),
+            "command_sha256": evidence.get("command_sha256"),
+            "status": evidence.get("verification_status"),
+            "execution_kind": evidence.get("execution_kind"),
+            "process_exit_code": evidence.get("process_exit_code"),
+            "output_sha256": evidence.get("output_sha256"),
+            "evidence_ref": evidence_ref,
+        },
+    }
+
+
 _MAX_VERIFICATION_OUTPUT_BYTES = 4096
 _MAX_VERIFICATION_COMMAND_BYTES = 4096
 

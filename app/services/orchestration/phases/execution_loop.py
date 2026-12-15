@@ -70,6 +70,7 @@ from app.services.orchestration.execution.execution_flow import (
     assess_step_execution,
     determine_step_timeout,
     repeated_tool_path_failure_decision,
+    verification_environment_recovery_record,
 )
 from app.services.orchestration.execution.runtime import pre_run_baseline
 from app.services.orchestration.execution.step_assessment import (
@@ -504,6 +505,9 @@ def _fail_verification_not_started(
     step_index: int,
     step_record: Any,
     refusal: dict[str, str],
+    verification_evidence_records: Any,
+    accepted_plan_identity: Optional[str],
+    accepted_path_authority_identity: Optional[str],
     emit_live: Any,
     restore_workspace_snapshot_if_needed: Any,
     write_project_state_snapshot_fn: Any,
@@ -535,6 +539,13 @@ def _fail_verification_not_started(
         f"({refusal_class}: {refusal.get('reason', '')}); no repair can run it"
     )
     step_record.error_message = terminal_message
+    recovery_record = verification_environment_recovery_record(
+        refusal=refusal,
+        evidence_records=verification_evidence_records,
+        evidence_ref=getattr(step_record, "verification_evidence_ref", None),
+        accepted_plan_identity=accepted_plan_identity,
+        accepted_path_authority_identity=accepted_path_authority_identity,
+    )
     orchestration_state.status = OrchestrationStatus.ABORTED
     orchestration_state.abort_reason = terminal_message
     orchestration_state.record_failure(step_record)
@@ -572,6 +583,11 @@ def _fail_verification_not_started(
                 "failure_category": failure_category,
                 "reason": reason,
                 "verification_refusal": dict(refusal),
+                **(
+                    {"verification_environment_recovery": recovery_record}
+                    if recovery_record is not None
+                    else {}
+                ),
             },
         )
     except Exception:
@@ -583,6 +599,11 @@ def _fail_verification_not_started(
         "reason": reason,
         "failure_category": failure_category,
         "verification_refusal": dict(refusal),
+        **(
+            {"verification_environment_recovery": recovery_record}
+            if recovery_record is not None
+            else {}
+        ),
     }
 
 
@@ -2107,6 +2128,11 @@ def execute_step_loop(
                 step_index=step_index,
                 step_record=step_record,
                 refusal=assessment.verification_refusal,
+                verification_evidence_records=step_result.get("_verification_evidence"),
+                accepted_plan_identity=execution_plan_identity,
+                accepted_path_authority_identity=(
+                    accepted_path_authority.authority_identity
+                ),
                 emit_live=emit_live,
                 restore_workspace_snapshot_if_needed=(
                     restore_workspace_snapshot_if_needed

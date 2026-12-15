@@ -4219,6 +4219,7 @@ def execute_orchestration_task(
                 # regressing GET /tasks/{id}/change-set to "not_recorded".
                 # The durable operator signal must land before any
                 # subsequent retry/checkpoint bookkeeping, committed or not.
+                captured_change_set = None
                 if (
                     runs_in_canonical_baseline
                     and settings.RUNTIME_WORKSPACE_ENABLED
@@ -4258,8 +4259,9 @@ def execute_orchestration_task(
                             "task_execution_id=%s during terminal sync",
                             task_execution_id,
                         )
+                        captured_change_set = existing_change_set_payload
                     else:
-                        task_service_for_change_set.persist_task_execution_change_set(
+                        captured_change_set = task_service_for_change_set.persist_task_execution_change_set(
                             project,
                             task,
                             session_id=session_id,
@@ -4275,6 +4277,30 @@ def execute_orchestration_task(
                             # Review projection for the same candidate (FPS).
                             preserve_review_decision=True,
                         )
+                recovery_record = (
+                    (locals().get("step_loop_result") or {}).get(
+                        "verification_environment_recovery"
+                    )
+                    if isinstance(locals().get("step_loop_result"), dict)
+                    else None
+                )
+                if (
+                    isinstance(captured_change_set, dict)
+                    and int(captured_change_set.get("changed_count") or 0) > 0
+                    and isinstance(recovery_record, dict)
+                ):
+                    review_decision = task_service_for_change_set.verification_environment_review_decision(
+                        captured_change_set.get("review_decision"),
+                        captured_change_set,
+                        recovery_record,
+                    )
+                    if review_decision is not None:
+                        task_service_for_change_set.update_task_execution_change_set_review_decision(
+                            task_execution_id=task_execution_id,
+                            review_decision=review_decision,
+                            commit=False,
+                        )
+                        db.commit()
             if not completion_rejected:
                 _sync_task_execution_from_task_state(
                     db,

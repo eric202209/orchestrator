@@ -498,11 +498,6 @@ def _plan_with(verification: str, ops: list[dict], expected=None) -> list[dict]:
             "target_planned",
         ),
         (
-            "python -m pytest -q test_six.py::test_new_symbol",
-            [{"op": "append_file", "path": "test_six.py", "content": "x"}],
-            "target_planned",
-        ),
-        (
             "python -m pytest -q test_six.py",
             [{"op": "write_file", "path": "conftest.py", "content": "x"}],
             "planned_configuration",
@@ -526,6 +521,81 @@ def test_e_f_planned_file_symbol_or_configuration_defers_without_a_run(
     assert [c["outcome"] for c in record["commands"]] == ["deferred_until_mutation"]
     assert record["commands"][0]["cause"] == cause
     assert record["unusable"] == [] and gateway.calls == []
+
+
+def test_existing_planned_target_probes_environment_without_using_behavior(
+    tmp_path, monkeypatch, c2_route
+):
+    """An existing planned test target can reveal an image limitation safely."""
+
+    command = "python -m pytest -q tests"
+    gateway = _install_gateway(
+        monkeypatch,
+        {
+            command: (
+                2,
+                "ERROR collecting tests/test_other.py\n"
+                "tests/test_other.py:1: in <module>\n"
+                "E   ModuleNotFoundError: No module named 'whatever'\n"
+                "1 error in 0.01s",
+            )
+        },
+    )
+    root = _workspace(tmp_path / "six")
+    (root / "tests").mkdir()
+    (root / "tests/test_existing.py").write_text("def test_existing(): pass\n")
+    (root / "tests/test_other.py").write_text("import whatever\n")
+    plan = _plan_with(
+        command,
+        [
+            {
+                "op": "append_file",
+                "path": "tests/test_existing.py",
+                "content": "\n",
+            }
+        ],
+    )
+
+    record = pv.admit_baseline_verification(
+        _admission_ctx(root), plan, results_cache={}
+    )
+
+    assert len(gateway.calls) == 1
+    entry = record["commands"][0]
+    assert (entry["outcome"], entry["cause"]) == (
+        "unusable",
+        "sandbox_module_unavailable",
+    )
+    assert entry["environment_probe"] is True
+    assert entry["pre_mutation_outcome"] == "unusable"
+    assert record["unusable"] == [entry]
+
+
+def test_existing_planned_target_defers_behavior_after_environment_probe(
+    tmp_path, monkeypatch, c2_route
+):
+    command = "python -m pytest -q test_six.py"
+    gateway = _install_gateway(monkeypatch, {command: (1, "1 failed")})
+    root = _workspace(tmp_path / "six")
+    plan = _plan_with(
+        command,
+        [{"op": "append_file", "path": "test_six.py", "content": "\n"}],
+    )
+
+    record = pv.admit_baseline_verification(
+        _admission_ctx(root), plan, results_cache={}
+    )
+
+    assert len(gateway.calls) == 1
+    entry = record["commands"][0]
+    assert (entry["outcome"], entry["cause"]) == (
+        "deferred_until_mutation",
+        "target_planned",
+    )
+    assert entry["environment_probe"] is True
+    assert entry["pre_mutation_outcome"] == "tests_failed"
+    assert entry["environment_compatibility"] == "supported"
+    assert record["unusable"] == []
 
 
 def test_d_baseline_test_failure_is_recorded_and_admissible(
