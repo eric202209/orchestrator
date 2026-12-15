@@ -499,7 +499,18 @@ def test_malformed_shell_quoting_workspace_guard_failure_routes_to_repair(
             "expected_files": ["src/App.jsx"],
         }
     ]
-    repaired_plan = _valid_three_step_plan()
+    # A quoting repair corrects the command and keeps the step's verification.
+    repaired_plan = [
+        {
+            **bad_plan[0],
+            "description": "Write App component",
+            "commands": [
+                "mkdir -p src",
+                "printf 'export default function App() { return <h2>Featured Games</h2>; }\\n' > src/App.jsx",
+            ],
+        },
+        *_valid_three_step_plan()[1:],
+    ]
     orchestration_state = MagicMock()
     orchestration_state.project_dir = tmp_path
     orchestration_state.project_context = ""
