@@ -236,7 +236,9 @@ class _Calls:
         self.repair_prompts: list[str] = []
 
 
-def _run_planning(tmp_path, monkeypatch, *, initial, repaired, answers):
+def _run_planning(
+    tmp_path, monkeypatch, *, initial, repaired, answers, root_setup=None
+):
     _patch_planning_flow_external_writes(monkeypatch)
     # Pin the runtime's declared repair context (32768) so the repair prompt
     # route does not depend on whether a local .env is loaded (CI has none
@@ -293,6 +295,8 @@ def _run_planning(tmp_path, monkeypatch, *, initial, repaired, answers):
     )
     gateway = _install_gateway(monkeypatch, answers)
     root = _workspace(tmp_path / "six")
+    if root_setup is not None:
+        root_setup(root)
     before = _digest(root)
     state = MagicMock()
     state.project_dir = root
@@ -523,7 +527,7 @@ def test_e_f_planned_file_symbol_or_configuration_defers_without_a_run(
     assert record["unusable"] == [] and gateway.calls == []
 
 
-def test_existing_planned_target_probes_environment_without_using_behavior(
+def test_existing_planned_target_records_environment_unknown_without_repairing(
     tmp_path, monkeypatch, c2_route
 ):
     """An existing planned test target can reveal an image limitation safely."""
@@ -563,12 +567,58 @@ def test_existing_planned_target_probes_environment_without_using_behavior(
     assert len(gateway.calls) == 1
     entry = record["commands"][0]
     assert (entry["outcome"], entry["cause"]) == (
-        "unusable",
-        "sandbox_module_unavailable",
+        "deferred_until_mutation",
+        "environment_compatibility_unknown",
     )
     assert entry["environment_probe"] is True
     assert entry["pre_mutation_outcome"] == "unusable"
-    assert record["unusable"] == [entry]
+    assert entry["environment_compatibility"] == "unknown"
+    assert record["unusable"] == []
+
+
+def test_existing_target_environment_probe_does_not_consume_planning_repair(
+    tmp_path, monkeypatch, c2_route
+):
+    command = "python -m pytest -q tests"
+    plan = json.loads(json.dumps(EVAL18_PLAN))
+    plan[1]["commands"] = [command]
+    plan[1]["verification"] = command
+    plan[0]["ops"].append(
+        {"op": "append_file", "path": "tests/test_existing.py", "content": "\n"}
+    )
+    plan[0]["expected_files"].append("tests/test_existing.py")
+
+    def prepare_root(root):
+        (root / "tests").mkdir()
+        (root / "tests/test_existing.py").write_text(
+            "def test_existing(): pass\n", encoding="utf-8"
+        )
+        (root / "tests/test_other.py").write_text("import whatever\n", encoding="utf-8")
+
+    run = _run_planning(
+        tmp_path,
+        monkeypatch,
+        initial=plan,
+        repaired=[],
+        answers={
+            command: (
+                2,
+                "ERROR collecting tests/test_other.py\n"
+                "tests/test_other.py:1: in <module>\n"
+                "E   ModuleNotFoundError: No module named 'whatever'\n",
+            )
+        },
+        root_setup=prepare_root,
+    )
+
+    assert run.result == {"status": "completed"}
+    assert run.calls.repair_prompts == []
+    assert run.recorded and run.recorded[-1].accepted
+    admission = run.recorded[-1].details["baseline_verification_admission"]
+    entry = admission["commands"][0]
+    assert entry["environment_compatibility"] == "unknown"
+    assert entry["pre_mutation_cause"] == "sandbox_module_unavailable"
+    assert admission["unusable"] == []
 
 
 def test_existing_planned_target_defers_behavior_after_environment_probe(

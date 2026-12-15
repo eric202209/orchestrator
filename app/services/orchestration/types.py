@@ -375,6 +375,9 @@ class OrchestrationRunContext:
     read_only_observations: tuple[Any, ...] = ()
     read_only_discovery_completed: bool = False
     read_only_discovery_turns_used: int = 0
+    # Request-local deterministic path orientation retained for a bounded
+    # no-match recovery prompt; it is advisory and never mutation authority.
+    read_only_discovery_orientation_paths: tuple[str, ...] = ()
     # PER1: one stable evidence identity per Planning repair generation, minted
     # by the single repair dispatcher and consumed by the arbitration writer.
     planning_repair_evidence_seq: int = 0

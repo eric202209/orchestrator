@@ -557,8 +557,12 @@ def admit_baseline_verification(
                 # A pre-mutation pass/failure can establish that the
                 # environment collected and executed the existing target, but
                 # it cannot establish post-mutation behavior. Preserve that
-                # distinction. A demonstrated missing sandbox module remains
-                # actionable before mutation and therefore stays unusable.
+                # distinction. Environment-only failures are also deferred:
+                # rejecting here would spend Planning Repair before the
+                # candidate reaches the existing post-mutation environment
+                # recovery/Review Hold route. The original classification is
+                # retained as compatibility evidence, never as verification
+                # success.
                 result["environment_probe"] = True
                 result["pre_mutation_outcome"] = outcome
                 result["pre_mutation_cause"] = cause
@@ -566,7 +570,9 @@ def admit_baseline_verification(
                     result["outcome"] = BASELINE_DEFERRED
                     result["cause"] = "target_planned"
                     result["environment_compatibility"] = "supported"
-                elif outcome == BASELINE_DEFERRED:
+                elif outcome in {BASELINE_DEFERRED, BASELINE_UNUSABLE}:
+                    result["outcome"] = BASELINE_DEFERRED
+                    result["cause"] = "environment_compatibility_unknown"
                     result["environment_compatibility"] = "unknown"
             if outcome in {BASELINE_INFRASTRUCTURE, BASELINE_REFUSED}:
                 # The same Gateway answer applies to every later command.
