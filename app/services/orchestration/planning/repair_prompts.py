@@ -1049,11 +1049,7 @@ def build_planning_repair_prompt_with_metadata(
     verification_preference = (
         "a bounded workspace-content assertion"
         if str(bootstrap_task_type).upper() == "ARTIFACT_ONLY"
-        else (
-            "python3 -m pytest -q or python3 -m py_compile <file>"
-            if route_admits_command_inspection()
-            else "python3 -m pytest -q"
-        )
+        else "an admitted task-relevant check"
     )
     json_content_contract = (
         "write_file.content and append_file.content must be JSON strings; "
@@ -1128,6 +1124,7 @@ def build_planning_repair_prompt_with_metadata(
     # operation from the supplied source; only the Task says which change to make.
     preserve_task_objective = (
         test_deliverable_rejected
+        or _is_execution_shape_rejection(rejection_reasons)
         or any(
             "python_write_file_drops_referenced_definitions" in str(reason).lower()
             or "POST_PLAN_GROUNDING_" in str(reason)
@@ -1177,7 +1174,7 @@ Strict output schema: description, commands, verification, expected_files;
 optional step_number, rollback, and ops. Array order is authoritative.
 
 Rules:
-1. Use 3 to 4 steps in array order.
+1. Use 2 to 4 steps; keep required actions and checks.
 2. {ops_contract}
 2x. {operation_choice_contract}
 {existing_file_mutation_rule}2a. Shell fallback limits: {shell_fallback_limits}
@@ -2162,7 +2159,7 @@ def _build_brittle_inline_python_repair_guidance(
             "- Do not use heredocs or multiline shell-generated file bodies; use ops.write_file or ops.replace_in_file for file content.",
             "- Keep commands short, single-purpose, and under the command length limit.",
             "- Replace nested quote-heavy `python -c` assertion commands with simple verification commands.",
-            "- Prefer `python3 -m pytest -q` for project verification or `python3 -m py_compile <changed source file>` for a changed Python source file.",
+            "- Use an admitted task-relevant check; preserve explicitly requested checks.",
             "- Do not use heredocs, shell assertion one-liners, or nested quote-heavy inline Python.",
         ]
     )
@@ -2547,9 +2544,7 @@ def _stale_repair_verification_guidance(bootstrap_task_type: Any) -> str:
         )
     return (
         '- REQUIRED: the final step MUST include a non-empty "verification" field '
-        "containing a real project test command. A missing, empty, or null "
-        "verification field will cause this repaired plan to be rejected. Use "
-        "`python3 -m pytest -q` or the equivalent project test command."
+        "with an admitted task-relevant check. Preserve explicitly requested verification."
     )
 
 
@@ -2622,7 +2617,7 @@ def build_compact_planning_repair_prompt(
     compact_verification_preference = (
         "a bounded workspace-content assertion"
         if str(bootstrap_task_type).upper() == "ARTIFACT_ONLY"
-        else "python3 -m pytest -q"
+        else "an admitted task-relevant check"
     )
     json_content_contract = (
         "write_file.content and append_file.content must be JSON strings; "
@@ -2691,6 +2686,7 @@ def build_compact_planning_repair_prompt(
     task_objective = _compact_task_objective(task_description)
     preserve_task_objective = (
         _is_test_deliverable_rejection(rejection_reasons)
+        or _is_execution_shape_rejection(rejection_reasons)
         or _is_stale_replace_repair(malformed_output, rejection_reasons)
         or any(
             "python_write_file_drops_referenced_definitions" in str(reason).lower()
@@ -2752,7 +2748,7 @@ No prose or markdown. Repair the plan.
 Validation errors:
 {reason_lines or '- malformed or non-runnable planning output'}
 
-Rules: output 3-4 JSON steps with description, commands, verification, expected_files, and optional ops. Use supplied evidence and relative paths only. Keep source materialization separate from the advisory observation. {"A whole-file write requires complete GR2-grounded source and complete replacement content. " if targeted_source_edit_repair else "Never fabricate whole-file replacements. "}Verify mutations. JSON only."""
+Rules: output 2-4 JSON steps with description, commands, verification, expected_files, and optional ops. Use supplied evidence and relative paths only. Keep source materialization separate from the advisory observation. {"A whole-file write requires complete GR2-grounded source and complete replacement content. " if targeted_source_edit_repair else "Never fabricate whole-file replacements. "}Verify mutations. JSON only."""
 
     if "## READ-ONLY OBSERVATION" in guidance_block:
         observation_guidance_candidates = [guidance_block]
@@ -2810,7 +2806,7 @@ Rules: output 3-4 JSON steps with description, commands, verification, expected_
         return f"""Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
 
-Repair this invalid plan into 3 to 4 executable steps.
+Repair into 2 to 4 executable steps.
 {task_objective_line}
 {guidance_block + chr(10) if guidance_block else ""}Validation errors:
 {reason_lines or "- malformed or non-runnable planning output"}
@@ -2929,6 +2925,18 @@ Required repair:
 - Return only valid JSON step objects with description, commands, verification, expected_files, and optional step_number, rollback, and ops.
 - Relative paths only; no heredocs, background processes, dev servers, absolute paths, prose, or markdown.
 """
+
+
+def _is_execution_shape_rejection(rejection_reasons: Optional[list[str]]) -> bool:
+    reasons = "\n".join(str(reason).lower() for reason in rejection_reasons or ())
+    return any(
+        marker in reasons
+        for marker in (
+            "unsupported_step_command",
+            "unsupported_verification_command",
+            "steps without runnable commands",
+        )
+    )
 
 
 def _is_test_deliverable_rejection(rejection_reasons: Optional[list[str]]) -> bool:

@@ -256,8 +256,30 @@ def test_local_prompts_keep_existing_inspection_and_shell_guidance(
         commands = [c for s in _example_steps(prompts[name]) for c in s["commands"]]
         assert "rg --files . | sort" in commands, name
         assert "npm run build" in commands, name
-    assert "python3 -m py_compile <file>" in prompts["repair"]
+    assert "an admitted task-relevant check" in prompts["repair"]
     syntax = _build_python_source_syntax_repair_guidance(
         ["python_source_syntax_invalid"]
     )
     assert "python3 -m py_compile <file>" in syntax
+
+
+def test_non_python_repair_keeps_task_check_without_python_preference(
+    local_mode, workspace
+):
+    task = "Update the JavaScript package and verify with npm run build."
+    malformed = '[{"description":"Edit","commands":["echo edit"],"verification":"echo ok","expected_files":[]}]'
+    reasons = ["unsupported_step_command in steps [1]"]
+    repair = PlannerService.build_planning_repair_prompt_with_metadata(
+        task, malformed, workspace, rejection_reasons=reasons
+    ).prompt
+    compact = PlannerService.build_compact_planning_repair_prompt(
+        malformed,
+        rejection_reasons=reasons,
+        task_description=task,
+        project_dir=workspace,
+    )
+    for prompt in (repair, compact):
+        assert "npm run build" in prompt
+        assert "an admitted task-relevant check" in prompt
+        assert "2 to 4" in prompt
+        assert "prefer python3 -m pytest" not in prompt.lower()

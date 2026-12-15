@@ -290,7 +290,7 @@ Rules:
 2. Use relative paths only in shell commands and expected_files
 3. If a step will later need file-read or file-write tools, keep the planned path relative; the executor will expand it to an absolute path under {display_project_dir}
 4. Do not use absolute paths, .., or ~
-5. Return 3 or 4 small sequential steps maximum
+5. Return 2 to 4 small sequential steps; preserve every required action and check
 6. Each step must include description, commands, verification, and expected_files; optional keys are step_number, rollback, and ops
 7. Array order is authoritative. If step_number is supplied, Orchestrator normalizes it to the positional sequence before execution.
 8. Do not invent extra keys inside step objects
@@ -326,7 +326,6 @@ Invalid outputs:
 Valid minimal JSON example:
 {render_valid_minimal_json_example()}
 
-Return only a JSON array matching this shape. No markdown. No prose.
 """
     prompt = _apply_profile(prompt, prompt_profile, apply_prompt_profile)
     if planner_contract:
@@ -471,7 +470,6 @@ Invalid outputs:
 Valid minimal JSON example:
 {render_valid_minimal_json_example()}
 
-Return only a JSON array matching this shape. No markdown. No prose.
 """
     prompt = _apply_profile(prompt, prompt_profile, apply_prompt_profile)
     if planner_contract:
