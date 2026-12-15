@@ -291,6 +291,7 @@ def preserve_repair_verification_obligations(
         return {
             "plan": candidate_plan,
             "restored_steps": [],
+            "relocated_steps": [],
             "unresolved_steps": [],
         }
 
@@ -301,7 +302,13 @@ def preserve_repair_verification_obligations(
         if isinstance(step, dict) and step.get("step_number") is not None
     }
     restored_steps: list[Any] = []
+    relocated_steps: list[Any] = []
     unresolved_steps: list[Any] = []
+    candidate_verifications = {
+        str(step.get("verification") or "").strip()
+        for step in preserved_plan
+        if isinstance(step, dict) and str(step.get("verification") or "").strip()
+    }
     for previous_step in previous_plan:
         if not isinstance(previous_step, dict):
             continue
@@ -311,6 +318,9 @@ def preserve_repair_verification_obligations(
         step_number = previous_step.get("step_number")
         candidate_step = candidate_steps.get(step_number)
         if candidate_step is None:
+            if verification in candidate_verifications:
+                relocated_steps.append(step_number)
+                continue
             unresolved_steps.append(step_number)
             continue
         if not str(candidate_step.get("verification") or "").strip():
@@ -320,6 +330,7 @@ def preserve_repair_verification_obligations(
     return {
         "plan": preserved_plan,
         "restored_steps": restored_steps,
+        "relocated_steps": relocated_steps,
         "unresolved_steps": unresolved_steps,
     }
 
@@ -368,14 +379,51 @@ def arbitrate_planning_repair_candidate(
     )
     arbitration["verification_obligation_preservation"] = {
         "restored_steps": list(verification_preservation["restored_steps"]),
+        "relocated_steps": list(verification_preservation["relocated_steps"]),
         "unresolved_steps": list(verification_preservation["unresolved_steps"]),
     }
     if verification_preservation["unresolved_steps"]:
+        # Existing bootstrap/weak-verification preservation can restore the
+        # complete prior Plan while upgrading its weak verification.  Give that
+        # established owner the chance to restore the missing step identities
+        # before treating the obligation loss as an unrecoverable repair drift.
+        preserved_obligation_plan = _preserve_regressed_weak_verification_plan(
+            ctx=ctx,
+            previous_plan=previous_plan,
+            arbitration=arbitration,
+        )
+        if preserved_obligation_plan is not None:
+            ctx.orchestration_state.plan = preserved_obligation_plan
+            verification_preservation = preserve_repair_verification_obligations(
+                previous_plan,
+                preserved_obligation_plan,
+            )
+            arbitration["verification_obligation_preservation"] = {
+                "restored_steps": list(verification_preservation["restored_steps"]),
+                "relocated_steps": list(verification_preservation["relocated_steps"]),
+                "unresolved_steps": list(verification_preservation["unresolved_steps"]),
+            }
+            if not verification_preservation["unresolved_steps"]:
+                arbitration["reason"] = (
+                    "regressed_weak_verification_repair_preserved_original"
+                )
+                arbitration["arbitration_action"] = (
+                    "preserve_original_replace_weak_verification"
+                )
+                _emit_planning_repair_arbitration(
+                    ctx,
+                    arbitration=arbitration,
+                    planning_phase_event=planning_phase_event,
+                )
+                return {
+                    "action": "replace",
+                    "plan": preserved_obligation_plan,
+                }
         arbitration["reason"] = "planning_repair_verification_obligation_removed"
         arbitration["arbitration_action"] = "reject_verification_obligation_loss"
         _record_repair_root_cause(
             retry_state,
-            "verification_obligation_loss",
+            root_cause="verification_obligation_loss",
             stage="planning_repair_arbitration",
         )
         _attach_failed_repair_triplet_evidence(

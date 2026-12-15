@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import re
@@ -611,6 +612,7 @@ def execute_planning_phase(
     # P47-CORE-22: baseline verification results for this Planning invocation
     # only, keyed by baseline snapshot digest and admitted pytest arguments.
     baseline_verification_results: dict[Any, dict[str, Any]] = {}
+    raw_plan_for_repair_arbitration: Any = None
 
     try:
         while True:
@@ -1236,12 +1238,21 @@ def execute_planning_phase(
                     "semantic_target_error": exc.code,
                 }
 
-            previous_plan_for_repair_arbitration = (
-                list(ctx.orchestration_state.plan or [])
-                if retry_state.repair_prompt_used
-                and isinstance(ctx.orchestration_state.plan, list)
-                else []
-            )
+            if retry_state.repair_prompt_used and isinstance(
+                raw_plan_for_repair_arbitration, list
+            ):
+                previous_plan_for_repair_arbitration = copy.deepcopy(
+                    raw_plan_for_repair_arbitration
+                )
+            else:
+                previous_plan_for_repair_arbitration = (
+                    copy.deepcopy(ctx.orchestration_state.plan)
+                    if retry_state.repair_prompt_used
+                    and isinstance(ctx.orchestration_state.plan, list)
+                    else []
+                )
+            if isinstance(extracted_plan, list):
+                raw_plan_for_repair_arbitration = copy.deepcopy(extracted_plan)
             sanitized_plan = PlannerService.sanitize_common_plan_issues(extracted_plan)
             sanitized_plan = _strengthen_weak_expected_file_verifications(
                 sanitized_plan
