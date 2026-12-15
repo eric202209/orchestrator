@@ -75,6 +75,7 @@ from .integrity import (
     check_test_preservation,
     classify_verification_command,
     is_product_source_path,
+    is_python_test_path,
     pre_existing_python_test_files,
     pre_existing_source_files,
     scan_test_file_changes,
@@ -1217,6 +1218,186 @@ READ_ONLY_WORKFLOW_STAGES = {
     "validation",
     "complete",
 }
+
+
+def _task_behavior_verification_continuity(
+    *,
+    requirement_present: bool,
+    candidate_source_mutation: bool,
+    validation_profile: str,
+    applicable_command_quality: str,
+    observed_scope: tuple[str, ...],
+    pre_existing_tests: list[str],
+    behavior_baseline_passed: bool,
+    candidate_checks: Any = None,
+    task_acceptance: Optional[Dict[str, Any]] = None,
+    step_verification_results: Any = None,
+    environment_blocked: Any = None,
+) -> Dict[str, Any]:
+    """Classify task-specific evidence without making a semantic oracle.
+
+    The original Task description is the requirement-presence fence.  A
+    passed pre-existing test suite is useful execution evidence, but it does
+    not become task-specific acceptance merely because a test file exists.
+    Candidate-declared tests and behavioral commands remain attributable to
+    the model; only explicit task acceptance or a recorded baseline transition
+    is classified as task-specific evidence here.
+    """
+
+    base = {
+        "schema": "task_behavior_verification/v1",
+        "requirement_present": bool(requirement_present),
+        "candidate_source_mutation": bool(candidate_source_mutation),
+        "task_specific": False,
+        "model_declared": False,
+        "status": "not_applicable",
+        "evidence_source": None,
+        "verification_command_quality": applicable_command_quality,
+        "executed_commands": [],
+        "changed_test_paths": [
+            path for path in observed_scope if is_python_test_path(path)
+        ],
+        "existing_test_paths": list(pre_existing_tests[:20]),
+        "limitation": None,
+    }
+    if not requirement_present or not candidate_source_mutation:
+        return base
+    if validation_profile not in {"implementation", "integration", "scaffold"}:
+        return base
+
+    if isinstance(environment_blocked, dict) and environment_blocked:
+        return {
+            **base,
+            "status": "environment_blocked",
+            "evidence_source": "contained_verification",
+            "limitation": "required verification was blocked by the execution environment",
+        }
+
+    candidate_findings = list(getattr(candidate_checks, "findings", ()) or ())
+    step_results = [
+        result
+        for result in (step_verification_results or [])
+        if isinstance(result, dict)
+    ]
+    base["step_verification_results"] = [
+        {
+            "step_number": result.get("step_number"),
+            "status": str(result.get("status") or ""),
+            "verification_output": str(result.get("verification_output") or "")[:800],
+            "error_message": str(result.get("error_message") or "")[:500],
+        }
+        for result in step_results[:20]
+    ]
+    if any(str(result.get("status") or "") == "failed" for result in step_results):
+        return {
+            **base,
+            "status": "verification_failed",
+            "evidence_source": "step_execution",
+            "limitation": "the declared verification command failed",
+        }
+    infrastructure_failure = any(
+        finding.severity == "error" and finding.category == "infrastructure"
+        for finding in candidate_findings
+    )
+    verification_failure = any(
+        finding.severity == "error" and finding.category in {"test", "task_contract"}
+        for finding in candidate_findings
+    )
+    executed_commands = list(getattr(candidate_checks, "commands_run", ()) or ())
+    base["executed_commands"] = executed_commands[:10]
+    if infrastructure_failure:
+        return {
+            **base,
+            "status": "environment_blocked",
+            "evidence_source": "candidate_checks",
+            "limitation": "candidate verification could not complete",
+        }
+    if verification_failure:
+        return {
+            **base,
+            "status": "verification_failed",
+            "evidence_source": "candidate_checks",
+            "limitation": "task-specific verification did not pass",
+        }
+
+    acceptance_results = list((task_acceptance or {}).get("results") or [])
+    if acceptance_results:
+        acceptance_outcomes = {
+            str(result.get("outcome") or "") for result in acceptance_results
+        }
+        if (
+            "infrastructure_failure" in acceptance_outcomes
+            or "not_run" in acceptance_outcomes
+        ):
+            return {
+                **base,
+                "status": "environment_blocked",
+                "evidence_source": "task_acceptance",
+                "limitation": "explicit task acceptance was not executable",
+            }
+        if "failed" in acceptance_outcomes:
+            return {
+                **base,
+                "status": "verification_failed",
+                "evidence_source": "task_acceptance",
+                "limitation": "explicit task acceptance failed",
+            }
+        if acceptance_outcomes == {"passed"}:
+            return {
+                **base,
+                "status": "explicit_acceptance_passed",
+                "evidence_source": "task_acceptance",
+                "task_specific": True,
+            }
+
+    if behavior_baseline_passed:
+        return {
+            **base,
+            "status": "behavior_baseline_passed",
+            "evidence_source": "behavior_baseline",
+            "task_specific": True,
+        }
+
+    if (
+        applicable_command_quality in {"behavioral", "regression_test"}
+        and not step_results
+        and not candidate_checks
+    ):
+        return {
+            **base,
+            "status": "task_specific_evidence_unavailable",
+            "evidence_source": "verification_continuity",
+            "limitation": "the declared verification outcome was not retained through Completion",
+        }
+
+    changed_test_paths = base["changed_test_paths"]
+    if applicable_command_quality == "behavioral":
+        return {
+            **base,
+            "status": "model_declared_behavioral_check_passed",
+            "evidence_source": "plan_verification",
+            "model_declared": True,
+        }
+    if applicable_command_quality == "regression_test" and changed_test_paths:
+        return {
+            **base,
+            "status": "model_declared_regression_test_passed",
+            "evidence_source": "candidate_changed_test_and_plan_verification",
+            "model_declared": True,
+        }
+    if applicable_command_quality == "regression_test" and pre_existing_tests:
+        return {
+            **base,
+            "status": "existing_tests_only",
+            "evidence_source": "pre_existing_tests",
+            "limitation": "passing existing tests does not establish task-specific behavior",
+        }
+    return {
+        **base,
+        "status": "task_specific_evidence_unavailable",
+        "evidence_source": "plan_verification",
+        "limitation": "no task-specific behavioral evidence was retained",
+    }
 
 
 class ValidatorService:
@@ -4219,6 +4400,7 @@ class ValidatorService:
                 )
             )
         candidate_identity = None
+        candidate_checks = None
         if completion_evidence.get("run_candidate_checks") and change_set is not None:
             candidate_identity = candidate_delta_identity(
                 change_set, project_dir=project_dir
@@ -4278,6 +4460,61 @@ class ValidatorService:
                     repairable.append(finding.message)
                 else:
                     rejected.append(finding.message)
+
+        task_behavior_verification = _task_behavior_verification_continuity(
+            requirement_present=acceptance_task_prompt is not None,
+            candidate_source_mutation=candidate_source_mutation,
+            validation_profile=profile,
+            applicable_command_quality=applicable_command_quality,
+            observed_scope=observed_scope,
+            pre_existing_tests=pre_existing_tests,
+            behavior_baseline_passed=behavior_baseline_passed,
+            candidate_checks=candidate_checks,
+            task_acceptance=details.get("task_acceptance_verification"),
+            step_verification_results=completion_evidence.get(
+                "step_verification_results"
+            ),
+            environment_blocked=completion_evidence.get(
+                "verification_environment_blocked"
+            ),
+        )
+        details["validation_evidence"][
+            "task_behavior_verification"
+        ] = task_behavior_verification
+        if (
+            task_behavior_verification["status"]
+            in {
+                "existing_tests_only",
+                "task_specific_evidence_unavailable",
+                "environment_blocked",
+            }
+            and not verification_insufficient
+        ):
+            verification_insufficient = True
+            limitation = task_behavior_verification.get("limitation") or (
+                "Task-specific behavioral verification remains unresolved"
+            )
+            message = (
+                f"Task-specific behavioral verification is insufficient: {limitation}"
+            )
+            warnings.append(message)
+            candidate_findings.append(
+                CandidateFinding(
+                    rule_id="task_specific_behavioral_verification_unresolved",
+                    source="task_requirement_continuity",
+                    category="task_contract",
+                    severity="warning",
+                    attribution="unknown",
+                    repairable=False,
+                    message=message,
+                    evidence={
+                        "task_behavior_verification": task_behavior_verification,
+                    },
+                )
+            )
+        details["validation_evidence"][
+            "verification_insufficient"
+        ] = verification_insufficient
 
         failure_signature = cls.build_failure_signature(
             rejected + repairable + warnings

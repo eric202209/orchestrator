@@ -273,6 +273,57 @@ def preserve_repair_replace_operation_modes(
     }
 
 
+def preserve_repair_verification_obligations(
+    previous_plan: Any,
+    candidate_plan: Any,
+) -> dict[str, Any]:
+    """Keep explicit step verification when a whole-plan repair drops it.
+
+    Planning Repair may regenerate the complete Plan for a narrow failure.  A
+    repaired step may change its verification strategy, but an empty
+    ``verification`` field is not a strategy change: it silently removes the
+    original obligation.  Restore only obligations whose step number still
+    exists in the repaired Plan; unresolved removed steps are reported for the
+    caller to fail closed rather than inventing a new verification command.
+    """
+
+    if not isinstance(previous_plan, list) or not isinstance(candidate_plan, list):
+        return {
+            "plan": candidate_plan,
+            "restored_steps": [],
+            "unresolved_steps": [],
+        }
+
+    preserved_plan = copy.deepcopy(candidate_plan)
+    candidate_steps = {
+        step.get("step_number"): step
+        for step in preserved_plan
+        if isinstance(step, dict) and step.get("step_number") is not None
+    }
+    restored_steps: list[Any] = []
+    unresolved_steps: list[Any] = []
+    for previous_step in previous_plan:
+        if not isinstance(previous_step, dict):
+            continue
+        verification = str(previous_step.get("verification") or "").strip()
+        if not verification:
+            continue
+        step_number = previous_step.get("step_number")
+        candidate_step = candidate_steps.get(step_number)
+        if candidate_step is None:
+            unresolved_steps.append(step_number)
+            continue
+        if not str(candidate_step.get("verification") or "").strip():
+            candidate_step["verification"] = previous_step.get("verification")
+            restored_steps.append(step_number)
+
+    return {
+        "plan": preserved_plan,
+        "restored_steps": restored_steps,
+        "unresolved_steps": unresolved_steps,
+    }
+
+
 def arbitrate_planning_repair_candidate(
     *,
     ctx: OrchestrationRunContext,
@@ -302,6 +353,12 @@ def arbitrate_planning_repair_candidate(
     preservation = preserve_repair_replace_operation_modes(
         ctx=ctx, previous_plan=previous_plan
     )
+    verification_preservation = preserve_repair_verification_obligations(
+        previous_plan,
+        ctx.orchestration_state.plan,
+    )
+    if verification_preservation["restored_steps"]:
+        ctx.orchestration_state.plan = verification_preservation["plan"]
     arbitration = classify_planning_repair_candidate(
         previous_plan=previous_plan,
         repaired_plan=ctx.orchestration_state.plan,
@@ -309,6 +366,55 @@ def arbitrate_planning_repair_candidate(
         source_api_capsule=source_api_capsule,
         immediate_repair_issues=immediate_repair_issues,
     )
+    arbitration["verification_obligation_preservation"] = {
+        "restored_steps": list(verification_preservation["restored_steps"]),
+        "unresolved_steps": list(verification_preservation["unresolved_steps"]),
+    }
+    if verification_preservation["unresolved_steps"]:
+        arbitration["reason"] = "planning_repair_verification_obligation_removed"
+        arbitration["arbitration_action"] = "reject_verification_obligation_loss"
+        _record_repair_root_cause(
+            retry_state,
+            "verification_obligation_loss",
+            stage="planning_repair_arbitration",
+        )
+        _attach_failed_repair_triplet_evidence(
+            ctx=ctx,
+            arbitration=arbitration,
+            previous_plan=previous_plan,
+            output_text=output_text,
+        )
+        _emit_planning_repair_arbitration(
+            ctx,
+            arbitration=arbitration,
+            planning_phase_event=planning_phase_event,
+        )
+        ctx.orchestration_state.status = OrchestrationStatus.ABORTED
+        ctx.orchestration_state.abort_reason = (
+            "Planning repair removed an explicit verification obligation"
+        )
+        _finalize_planning_terminal_failure(
+            ctx=ctx,
+            failure_type="planning_repair_verification_obligation_removed",
+            failure_reason=(
+                "Planning repair removed explicit verification for step(s): "
+                + ", ".join(
+                    str(step) for step in verification_preservation["unresolved_steps"]
+                )
+            ),
+            planning_root_cause=_terminal_planning_root_cause(retry_state),
+        )
+        if ctx.restore_workspace_snapshot_if_needed:
+            ctx.restore_workspace_snapshot_if_needed(
+                "planning repair verification obligation removed"
+            )
+        return {
+            "action": "return",
+            "result": {
+                "status": "failed",
+                "reason": "planning_repair_verification_obligation_removed",
+            },
+        }
     mode_transitions = replace_mode_transitions(
         previous_plan, ctx.orchestration_state.plan
     )

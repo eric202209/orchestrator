@@ -173,6 +173,22 @@ def _step_changed_files(orchestration_state: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _step_verification_results(orchestration_state: Any) -> list[dict[str, Any]]:
+    """Carry bounded per-step verification outcomes into Completion validation."""
+
+    return [
+        {
+            "step_number": getattr(result, "step_number", None),
+            "status": str(getattr(result, "status", "") or ""),
+            "verification_output": str(
+                getattr(result, "verification_output", "") or ""
+            )[:800],
+            "error_message": str(getattr(result, "error_message", "") or "")[:500],
+        }
+        for result in (orchestration_state.execution_results or [])
+    ]
+
+
 def _retain_completion_repair_verification_evidence(
     validation: Any, repair_result: dict[str, Any]
 ) -> None:
@@ -666,6 +682,9 @@ class CompletionCoordinator:
                 "execution_results_count": len(orchestration_state.execution_results),
                 "reported_changed_files": reported_changed_files,
                 "step_changed_files": _step_changed_files(orchestration_state),
+                "step_verification_results": _step_verification_results(
+                    orchestration_state
+                ),
                 "candidate_delta_required": True,
                 "run_candidate_checks": True,
                 "include_static_checks": True,
@@ -1114,6 +1133,9 @@ class CompletionCoordinator:
                         ),
                         "reported_changed_files": reported_changed_files,
                         "step_changed_files": _step_changed_files(orchestration_state),
+                        "step_verification_results": _step_verification_results(
+                            orchestration_state
+                        ),
                         "change_set": task_change_set,
                         "candidate_delta_required": True,
                         "run_candidate_checks": True,
@@ -1275,9 +1297,13 @@ class CompletionCoordinator:
                 (completion_validation.details or {}).get("validation_evidence") or {}
             ).get("verification_insufficient")
         )
+        task_behavior_verification = (
+            (completion_validation.details or {}).get("validation_evidence") or {}
+        ).get("task_behavior_verification")
         review_decision = {
             **review_decision,
             "verification_insufficient": verification_insufficient,
+            "task_behavior_verification": task_behavior_verification,
         }
 
         # A provider-free isolated runtime may execute directly in the
