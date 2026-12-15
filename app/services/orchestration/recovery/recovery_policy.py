@@ -66,6 +66,12 @@ RECOVERY_POLICY_V1: dict[str, PolicyRule] = {
         consumes_budget=False,
         note="bounded debug repair timeout — no recovery",
     ),
+    "provider_request_contract_rejected": PolicyRule(
+        failure_class="provider_request_contract_rejected",
+        strategy=STRATEGY_TERMINAL,
+        consumes_budget=False,
+        note="typed deterministic provider request rejection — no recovery",
+    ),
     "execution_route_refused": PolicyRule(
         failure_class="execution_route_refused",
         strategy=STRATEGY_TERMINAL,

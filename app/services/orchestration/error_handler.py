@@ -684,6 +684,19 @@ class EnhancedErrorHandler:
     def should_retry(self, error: Exception, step_name: str = "step") -> bool:
         """Determine if an error should be retried."""
         error_str = str(error).lower()
+        provider_classification = str(
+            getattr(error, "provider_failure_classification", "") or ""
+        ).lower()
+        if provider_classification in {
+            "provider_request_contract_rejected",
+            "provider_authentication_failed",
+            "provider_context_insufficient",
+        }:
+            logger.warning(
+                "[RETRY] Typed provider rejection is retry-exempt for %s",
+                step_name,
+            )
+            return False
 
         # Deterministic planning/plan contract rejections are refused before the
         # response is ever normalized, so an identical request is refused

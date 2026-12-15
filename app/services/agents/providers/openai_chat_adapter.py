@@ -9,7 +9,7 @@ import re
 import time
 import uuid
 from dataclasses import replace
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit
 
 import httpx
@@ -150,6 +150,79 @@ def _official_openai_payload(payload: dict[str, Any]) -> dict[str, Any]:
         translated["reasoning_effort"] = "low"
     translated["store"] = False
     return translated
+
+
+_PROVIDER_ERROR_MAX_CHARS = 500
+_PROVIDER_ERROR_SECRET_PATTERNS = (
+    re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/=-]+"),
+    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
+)
+
+
+def _bounded_provider_error_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    for pattern in _PROVIDER_ERROR_SECRET_PATTERNS:
+        text = pattern.sub(
+            lambda match: (
+                f"{match.group(1)}<redacted>" if match.lastindex else "<redacted>"
+            ),
+            text,
+        )
+    return text[:_PROVIDER_ERROR_MAX_CHARS]
+
+
+def _provider_error_details(body: Any) -> dict[str, Any]:
+    error = body.get("error") if isinstance(body, Mapping) else None
+    if not isinstance(error, Mapping):
+        return {}
+    return {
+        "provider_error_type": _bounded_provider_error_text(error.get("type")),
+        "provider_error_code": _bounded_provider_error_text(error.get("code")),
+        "provider_error_parameter": _bounded_provider_error_text(
+            error.get("param") or error.get("parameter")
+        ),
+        "provider_error_message": _bounded_provider_error_text(error.get("message")),
+    }
+
+
+def _classify_provider_http_error(
+    status_code: int, details: Mapping[str, Any]
+) -> str | None:
+    """Classify only typed provider outcomes; unknown 4xx remains observable."""
+
+    error_type = str(details.get("provider_error_type") or "").lower()
+    error_code = str(details.get("provider_error_code") or "").lower()
+    parameter = str(details.get("provider_error_parameter") or "").lower()
+    message = str(details.get("provider_error_message") or "").lower()
+    if status_code in {401, 403} or error_code in {
+        "invalid_api_key",
+        "authentication_error",
+        "permission_denied",
+    }:
+        return "provider_authentication_failed"
+    if status_code == 429 or error_code in {"rate_limit_exceeded", "rate_limited"}:
+        return "provider_rate_limited"
+    if (
+        error_code
+        in {
+            "context_length_exceeded",
+            "max_tokens_exceeded",
+            "context_window_exceeded",
+        }
+        or "context window" in message
+    ):
+        return "provider_context_insufficient"
+    if 400 <= status_code < 500 and (
+        error_type == "invalid_request_error"
+        or error_code in {"invalid_parameter", "invalid_value", "unsupported_parameter"}
+        or bool(parameter)
+        or any(marker in message for marker in ("unsupported", "invalid parameter"))
+    ):
+        return "provider_request_contract_rejected"
+    return None
 
 
 def _structured_response_format(schema: dict[str, Any]) -> dict[str, Any]:
@@ -613,12 +686,17 @@ class OpenAIChatCompletionsRuntime:
         request_url = (
             f"{self._invocation_base_url(invocation_options)}" "/chat/completions"
         )
-        if urlsplit(request_url).hostname == _OFFICIAL_OPENAI_HOSTNAME:
+        untransformed_payload = dict(payload)
+        official_translation_applied = (
+            urlsplit(request_url).hostname == _OFFICIAL_OPENAI_HOSTNAME
+        )
+        if official_translation_applied:
             payload = _official_openai_payload(payload)
+        serialized_payload = json.dumps(
+            payload, ensure_ascii=True, separators=(",", ":")
+        ).encode("utf-8")
         require_provider_input_bound(
-            json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode(
-                "utf-8"
-            ),
+            serialized_payload,
             stage=(
                 diagnostic_metadata.get("stage")
                 if isinstance(diagnostic_metadata, dict)
@@ -675,6 +753,19 @@ class OpenAIChatCompletionsRuntime:
                     else None
                 ),
                 "completion_status": "started",
+                "request_transformation_provenance": {
+                    "official_translation_applied": official_translation_applied,
+                    "pre_translation_keys": sorted(untransformed_payload),
+                    "wire_keys": sorted(payload),
+                    "pre_translation_response_format": bool(
+                        untransformed_payload.get("response_format")
+                    ),
+                    "wire_response_format": bool(payload.get("response_format")),
+                },
+                "serialized_request_bytes": len(serialized_payload),
+                "serialized_request_sha256": hashlib.sha256(
+                    serialized_payload
+                ).hexdigest(),
             }
         )
         capture = DiscoveryContractCapture.from_metadata(diagnostic_metadata)
@@ -806,6 +897,9 @@ class OpenAIChatCompletionsRuntime:
             timeout_seconds=effective_timeout,
             task_execution_id=getattr(self, "task_execution_id", None),
         )
+        provider_diagnostics["provider_reservation_uuid"] = lease.reservation_uuid
+        if capture is not None:
+            capture.record_provider_admission(reservation_uuid=lease.reservation_uuid)
         if lease.timeout_seconds is not None:
             effective_timeout = lease.timeout_seconds
 
@@ -871,6 +965,7 @@ class OpenAIChatCompletionsRuntime:
                         and isinstance(choices[0], dict)
                         else {}
                     )
+                    provider_error_details = _provider_error_details(body)
                     capture.record_response_metadata(
                         response_model=(
                             body.get("model") if isinstance(body, dict) else None
@@ -880,7 +975,13 @@ class OpenAIChatCompletionsRuntime:
                             if isinstance(first_choice, dict)
                             else None
                         ),
+                        usage=(body.get("usage") if isinstance(body, dict) else None),
+                        provider_error=(
+                            provider_error_details if provider_error_details else None
+                        ),
                     )
+                else:
+                    provider_error_details = _provider_error_details(body)
                 if repair_response_evidence is not None:
                     repair_response_evidence.record_envelope(
                         body,
@@ -889,7 +990,62 @@ class OpenAIChatCompletionsRuntime:
                             or response_headers.get("request-id")
                         ),
                     )
-                response.raise_for_status()
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    provider_classification = _classify_provider_http_error(
+                        response.status_code, provider_error_details
+                    )
+                    lease.finish(
+                        ReservationStatus.FAILED,
+                        outcome_code=(
+                            provider_classification or "provider_http_failure"
+                        ),
+                    )
+                    provider_diagnostics.update(
+                        {
+                            **provider_error_details,
+                            "provider_http_status": response.status_code,
+                            "provider_failure_classification": provider_classification,
+                            "completion_status": (
+                                "provider_request_rejected"
+                                if provider_classification
+                                == "provider_request_contract_rejected"
+                                else "provider_http_failed"
+                            ),
+                            "request_duration_seconds": round(
+                                time.monotonic() - request_started_at, 3
+                            ),
+                        }
+                    )
+                    if repair_response_evidence is not None:
+                        repair_response_evidence.fail(
+                            exc,
+                            response_received=True,
+                        )
+                        provider_diagnostics["provider_response_evidence"] = (
+                            repair_response_evidence.diagnostics()
+                        )
+                    error = AgentRuntimeError(
+                        "OpenAI-compatible provider HTTP "
+                        f"{response.status_code}: "
+                        f"{provider_error_details.get('provider_error_message') or str(exc)[:500]}"
+                    )
+                    if provider_classification is not None:
+                        error.provider_failure_classification = provider_classification
+                    if provider_classification in {
+                        "provider_authentication_failed",
+                        "provider_context_insufficient",
+                    }:
+                        error.code = provider_classification
+                    error.runtime_diagnostics = {
+                        **provider_diagnostics,
+                        "timed_out": False,
+                        "timeout_boundary": "runtime_invocation",
+                        "timeout_seconds": effective_timeout,
+                    }
+                    error._provider_lease_finished = True
+                    raise error from exc
                 response_model = (
                     str(body.get("model") or "").strip()
                     if isinstance(body, dict)
@@ -1063,6 +1219,8 @@ class OpenAIChatCompletionsRuntime:
             raise error from exc
         except Exception as exc:
             if isinstance(exc, WorkflowResourceExhausted):
+                raise
+            if getattr(exc, "_provider_lease_finished", False):
                 raise
             lease.finish(ReservationStatus.FAILED, outcome_code=type(exc).__name__)
             provider_diagnostics.update(

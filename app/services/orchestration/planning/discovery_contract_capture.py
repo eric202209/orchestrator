@@ -128,9 +128,13 @@ class DiscoveryContractCapture:
         *,
         run_id: str | None = None,
         action_sequence: int = 1,
+        invocation_id: str | None = None,
     ) -> None:
         self.path = Path(path)
         self.action_sequence = max(1, int(action_sequence or 1))
+        self.invocation_id = (
+            str(invocation_id).strip() or None if invocation_id else None
+        )
         self.document: dict[str, Any] = {
             "schema_version": "phase34c5",
             "run_id": run_id or uuid4().hex,
@@ -141,7 +145,7 @@ class DiscoveryContractCapture:
             "parser": {},
             "action": {},
         }
-        if self.action_sequence > 1 and self.path.exists():
+        if self.path.exists():
             try:
                 self.document = json.loads(self.path.read_text(encoding="utf-8"))
             except (OSError, TypeError, ValueError):
@@ -150,9 +154,17 @@ class DiscoveryContractCapture:
 
     @classmethod
     def load(
-        cls, path: str | Path, *, action_sequence: int = 1
+        cls,
+        path: str | Path,
+        *,
+        action_sequence: int = 1,
+        invocation_id: str | None = None,
     ) -> "DiscoveryContractCapture":
-        capture = cls(path, action_sequence=action_sequence)
+        capture = cls(
+            path,
+            action_sequence=action_sequence,
+            invocation_id=invocation_id,
+        )
         if capture.path.exists():
             try:
                 capture.document = json.loads(capture.path.read_text(encoding="utf-8"))
@@ -171,9 +183,39 @@ class DiscoveryContractCapture:
         return cls.load(
             path,
             action_sequence=int(metadata.get("discovery_action_sequence") or 1),
+            invocation_id=metadata.get("invocation_attempt_id"),
         )
 
     def _ensure_action_sequence(self) -> None:
+        if self.invocation_id is not None:
+            invocations = self.document.setdefault("invocations", [])
+            if not isinstance(invocations, list):
+                invocations = []
+                self.document["invocations"] = invocations
+            invocation = next(
+                (
+                    item
+                    for item in invocations
+                    if isinstance(item, dict)
+                    and item.get("invocation_attempt_id") == self.invocation_id
+                ),
+                None,
+            )
+            if invocation is None:
+                invocation = {
+                    "invocation_attempt_id": self.invocation_id,
+                    "actions": [],
+                }
+                invocations.append(invocation)
+            actions = invocation.setdefault("actions", [])
+            if not isinstance(actions, list):
+                actions = []
+                invocation["actions"] = actions
+            while len(actions) < self.action_sequence:
+                actions.append({"sequence": len(actions) + 1})
+            self.document["active_invocation_attempt_id"] = self.invocation_id
+            self.document["discovery_action_sequence"] = self.action_sequence
+            return
         if self.action_sequence <= 1:
             return
         actions = self.document.get("actions")
@@ -189,6 +231,16 @@ class DiscoveryContractCapture:
         self.document["discovery_action_sequence"] = self.action_sequence
 
     def _active_document(self) -> dict[str, Any]:
+        if self.invocation_id is not None:
+            self._ensure_action_sequence()
+            invocations = self.document.get("invocations") or []
+            invocation = next(
+                item
+                for item in invocations
+                if isinstance(item, dict)
+                and item.get("invocation_attempt_id") == self.invocation_id
+            )
+            return invocation["actions"][self.action_sequence - 1]
         if self.action_sequence <= 1:
             return self.document
         self._ensure_action_sequence()
@@ -196,7 +248,7 @@ class DiscoveryContractCapture:
 
     def _set_section(self, section: str, value: Any) -> None:
         self.document[section] = value
-        if self.action_sequence > 1:
+        if self.action_sequence > 1 or self.invocation_id is not None:
             self._active_document()[section] = copy.deepcopy(value)
 
     def _update_section(self, section: str, values: Mapping[str, Any]) -> None:
@@ -205,7 +257,7 @@ class DiscoveryContractCapture:
             target = {}
             self.document[section] = target
         target.update(values)
-        if self.action_sequence > 1:
+        if self.action_sequence > 1 or self.invocation_id is not None:
             active = self._active_document().setdefault(section, {})
             if not isinstance(active, dict):
                 active = {}
@@ -214,7 +266,7 @@ class DiscoveryContractCapture:
 
     def _append_error(self, value: Any) -> None:
         self.document.setdefault("errors", []).append(value)
-        if self.action_sequence > 1:
+        if self.action_sequence > 1 or self.invocation_id is not None:
             self._active_document().setdefault("errors", []).append(
                 copy.deepcopy(value)
             )
@@ -279,6 +331,8 @@ class DiscoveryContractCapture:
                 "http_headers": _redact_headers(headers),
                 "timeout_seconds": timeout_seconds,
                 "adaptation_profile": adaptation_profile,
+                "invocation_attempt_id": self.invocation_id,
+                "discovery_action_sequence": self.action_sequence,
             },
         )
         self._persist()
@@ -302,6 +356,8 @@ class DiscoveryContractCapture:
                 "session_id": session_id,
                 "task_id": task_id,
                 "task_execution_id": task_execution_id,
+                "invocation_attempt_id": self.invocation_id,
+                "discovery_action_sequence": self.action_sequence,
                 "user_prompt": _capture_text(user_prompt),
                 "expected_output_schema": _json_safe(DISCOVERY_ACTION_SCHEMA),
             },
@@ -315,29 +371,53 @@ class DiscoveryContractCapture:
         raw_body: bytes,
         content_type: str | None,
     ) -> None:
+        captured_body = _capture_text(raw_body)
+        retained_body = captured_body["value"].encode("utf-8")
         self._set_section(
             "response",
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "http_status": status_code,
                 "content_type": content_type,
-                "raw_body_text": raw_body.decode("utf-8", errors="replace"),
-                "raw_body_bytes_base64": base64.b64encode(raw_body).decode("ascii"),
-                "raw_body_sha256": hashlib.sha256(raw_body).hexdigest(),
+                "raw_body_text": captured_body["value"],
+                "raw_body_bytes_base64": base64.b64encode(retained_body).decode(
+                    "ascii"
+                ),
+                "raw_body_sha256": captured_body["sha256"],
                 "raw_body_byte_length": len(raw_body),
+                "raw_body_redacted": captured_body["redacted"],
+                "raw_body_truncated": captured_body["truncated"],
                 "raw_response_captured": True,
             },
         )
         self._persist()
 
     def record_response_metadata(
-        self, *, response_model: Any = None, finish_reason: Any = None
+        self,
+        *,
+        response_model: Any = None,
+        finish_reason: Any = None,
+        usage: Any = None,
+        provider_error: Mapping[str, Any] | None = None,
     ) -> None:
+        values = {
+            "response_model": _json_safe(response_model),
+            "finish_stop_reason": _json_safe(finish_reason),
+            "usage": _json_safe(usage),
+        }
+        if provider_error is not None:
+            values["provider_error"] = _json_safe(provider_error)
+        self._update_section("response", values)
+        self._persist()
+
+    def record_provider_admission(self, *, reservation_uuid: str | None) -> None:
+        """Bind the existing durable admission identity when one is available."""
+
         self._update_section(
-            "response",
+            "admission",
             {
-                "response_model": _json_safe(response_model),
-                "finish_stop_reason": _json_safe(finish_reason),
+                "reservation_uuid": str(reservation_uuid) if reservation_uuid else None,
+                "enforced": bool(reservation_uuid),
             },
         )
         self._persist()

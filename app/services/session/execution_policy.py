@@ -14,6 +14,7 @@ _RETRY_EXEMPT_CATEGORIES = {
     "backend_transport_error",
     "planning_contract_violation",
     "backend_configuration_invalid",
+    "provider_request_contract_rejected",
     "workflow_identity_invalid",
     "resource_exhaustion",
     "unsupported_enforcement",
@@ -22,6 +23,7 @@ _RETRY_EXEMPT_CATEGORIES = {
 _CELERY_RETRY_EXEMPT_CATEGORIES = {
     "planning_source_missing",
     "backend_configuration_invalid",
+    "provider_request_contract_rejected",
     "workflow_identity_invalid",
     "resource_exhaustion",
     "unsupported_enforcement",
@@ -134,6 +136,15 @@ def classify_failure(exit_reason: str, backend_id: str, context: dict) -> str:
         "workflow_input_limit_exceeded",
     }:
         return "resource_exhaustion"
+    if provider_classification == "provider_request_contract_rejected":
+        return "provider_request_contract_rejected"
+    if provider_classification in {
+        "provider_authentication_failed",
+        "provider_context_insufficient",
+    }:
+        return "backend_configuration_invalid"
+    if provider_classification == "provider_rate_limited":
+        return "backend_capacity_limit"
     if (
         failure_category == "unsupported_enforcement"
         or provider_classification == "workflow_enforcement_unsupported"

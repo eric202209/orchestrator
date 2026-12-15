@@ -12,6 +12,9 @@ from typing import Any, Callable, Iterable, Mapping
 
 from app.config import settings
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+from app.services.orchestration.invocation_provenance import (
+    current_invocation_reference,
+)
 from app.services.orchestration.planning.discovery_contract_capture import (
     DISCOVERY_ACTION_SCHEMA,
     DiscoveryContractCapture,
@@ -1344,10 +1347,18 @@ def run_discovery_stage(
         recovery_context=recovery_context,
     )
     capture_path = capture_path or _default_discovery_capture_path(ctx)
+    invocation_reference = current_invocation_reference()
+    invocation_attempt_id = (
+        invocation_reference.invocation_attempt_id
+        if invocation_reference is not None
+        else None
+    )
     if capture_path is not None:
         try:
             DiscoveryContractCapture(
-                capture_path, action_sequence=action_sequence
+                capture_path,
+                action_sequence=action_sequence,
+                invocation_id=invocation_attempt_id,
             ).record_discovery_request(
                 user_prompt=prompt,
                 diagnostic_label="PLANNING_DISCOVERY",
@@ -1408,6 +1419,7 @@ def run_discovery_stage(
         "max_discovery_turns": 1,
         "max_discovery_actions": MAX_DISCOVERY_ACTIONS,
         "discovery_action_sequence": action_sequence,
+        "invocation_attempt_id": invocation_attempt_id,
     }
     if capture_path is not None:
         diagnostic_metadata["discovery_contract_capture_path"] = str(capture_path)
@@ -1441,7 +1453,9 @@ def run_discovery_stage(
         if capture_path is not None:
             try:
                 capture = DiscoveryContractCapture.load(
-                    capture_path, action_sequence=action_sequence
+                    capture_path,
+                    action_sequence=action_sequence,
+                    invocation_id=invocation_attempt_id,
                 )
                 capture.record_runtime_output(result)
             except (OSError, TypeError, ValueError):
@@ -1465,14 +1479,20 @@ def run_discovery_stage(
                 error.provider_failure_classification = provider_classification
         raise error
     capture = (
-        DiscoveryContractCapture.load(capture_path, action_sequence=action_sequence)
+        DiscoveryContractCapture.load(
+            capture_path,
+            action_sequence=action_sequence,
+            invocation_id=invocation_attempt_id,
+        )
         if capture_path is not None
         else None
     )
     try:
         if capture_path is not None:
             capture = DiscoveryContractCapture.load(
-                capture_path, action_sequence=action_sequence
+                capture_path,
+                action_sequence=action_sequence,
+                invocation_id=invocation_attempt_id,
             )
             capture.record_runtime_output(result.get("output"))
         parser_input = discovery_output_text(result, extract_structured_text)

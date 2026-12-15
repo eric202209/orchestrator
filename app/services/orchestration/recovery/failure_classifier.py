@@ -68,6 +68,9 @@ class FailureClassifier:
         runtime_diagnostics = getattr(exc, "runtime_diagnostics", None) or {}
         exc_str = str(exc)
         exc_type = type(exc).__name__
+        provider_classification = str(
+            getattr(exc, "provider_failure_classification", "") or ""
+        ).lower()
         orch_status = _orchestration_status(orchestration_state)
         orch_phase = _orchestration_phase(orchestration_state)
 
@@ -80,6 +83,13 @@ class FailureClassifier:
             orchestration_status=orch_status,
             error_message=exc_str,
         )
+
+        if provider_classification == "provider_request_contract_rejected":
+            return make_failure_event(
+                failure_class="provider_request_contract_rejected",
+                source="planning",
+                **common,
+            )
 
         # Bounded read-only discovery owns a single request-local turn. Once
         # that stage fails, the result is terminal for this execution attempt;
