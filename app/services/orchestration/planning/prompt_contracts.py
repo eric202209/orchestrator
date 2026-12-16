@@ -302,7 +302,16 @@ def render_verification_contract(bootstrap_task_type: Any = None) -> str:
         "`verification` is separate from the step; alone, it does not make a "
         "step runnable. A non-null value must be a project test, build, "
         "compile, or workspace-content assertion with a failure signal, admitted "
-        "by the resolved execution capability contract."
+        "by the resolved execution capability contract. "
+        "Task-grounded verification: review the behavior requested by the Task "
+        "before choosing the check. If existing verification directly exercises "
+        "the requested behavior, reuse it. If it does not and a safe supported "
+        "check is available, prefer one focused existing test target or bounded "
+        "behavioral/content assertion in the step's verification. A broad suite "
+        "is acceptable when it is the best supported check or no additional check "
+        "can be safely expressed. Do not infer hidden acceptance criteria or "
+        "create a test file solely for this guidance; model-declared evidence, "
+        "not independent acceptance."
     )
 
 

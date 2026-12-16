@@ -224,6 +224,20 @@ def test_c2_prompts_keep_source_understanding_and_supported_verification(
         assert "provided source context" in prompts[name], name
 
 
+def test_planning_prompts_explain_task_grounded_verification_selection(
+    c2_mode, workspace
+):
+    prompts = _render_all(workspace)
+
+    for name, prompt in prompts.items():
+        assert "Task-grounded verification:" in prompt, name
+        assert (
+            "If existing verification directly exercises the requested behavior, "
+            "reuse it." in prompt
+        ), name
+        assert "model-declared evidence, not independent acceptance" in prompt, name
+
+
 def test_c2_repair_guidance_does_not_reintroduce_refused_forms(c2_mode):
     syntax = _build_python_source_syntax_repair_guidance(
         ["python_source_syntax_invalid"]
