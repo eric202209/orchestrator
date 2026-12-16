@@ -1252,7 +1252,17 @@ def execute_planning_phase(
                     else []
                 )
             if isinstance(extracted_plan, list):
-                raw_plan_for_repair_arbitration = copy.deepcopy(extracted_plan)
+                # Step identity is Engine-owned: array order is authoritative and
+                # ``step_number`` is optional provider output.  Arbitration
+                # compares this Plan with a positionally numbered candidate.
+                raw_plan_for_repair_arbitration = [
+                    (
+                        {**copy.deepcopy(step), "step_number": position}
+                        if isinstance(step, dict)
+                        else copy.deepcopy(step)
+                    )
+                    for position, step in enumerate(extracted_plan, start=1)
+                ]
             sanitized_plan = PlannerService.sanitize_common_plan_issues(extracted_plan)
             sanitized_plan = _strengthen_weak_expected_file_verifications(
                 sanitized_plan
