@@ -410,7 +410,7 @@ def test_non_stale_over_budget_behavior_uses_generic_compact_prompt(
 
     assert len(prompt) <= prompt_cap
     assert len(prompt) <= PLANNING_REPAIR_PROMPT_MAX_CHARS
-    assert "Repair this invalid plan into 3 to 4 executable steps." in prompt
+    assert "Repair this invalid plan into 2 to 4 executable steps." in prompt
     assert "Stale replace repair mode." not in prompt
     assert "Use a write_file op for" not in prompt
 

@@ -93,7 +93,7 @@ def test_planning_repair_prompt_bans_external_helpers_and_heredoc():
     assert "return the JSON array as message text only" in prompt
     assert "Repair the plan, not the task" in prompt
     assert "Preserve valid steps" in prompt
-    assert "Use 3 to 4 steps" in prompt
+    assert "Use 2 to 4 steps" in prompt
     assert "no touch-only scaffold step" in prompt
     assert "/root/write_file.py" in prompt
     assert "absolute helper scripts" in prompt
@@ -643,7 +643,7 @@ def test_profiled_planning_repair_prompt_over_budget_falls_back_to_compact(
         prompt_profile="local_qwen_small_json_array",
     )
 
-    assert "Repair this invalid plan into 3 to 4 executable steps." in prompt
+    assert "Repair this invalid plan into 2 to 4 executable steps." in prompt
     assert "Output discipline for this model:" in prompt
     assert "- Use the smallest valid plan shape" in prompt
     assert len(prompt) <= prompt_cap
@@ -717,7 +717,7 @@ def test_non_profile_planning_repair_over_budget_compaction_is_unchanged(
         rejection_reasons=rejection_reasons,
     )
 
-    assert "Repair this invalid plan into 3 to 4 executable steps." in prompt
+    assert "Repair this invalid plan into 2 to 4 executable steps." in prompt
     assert "Output discipline for this model:" not in prompt
     assert len(prompt) <= prompt_cap
 

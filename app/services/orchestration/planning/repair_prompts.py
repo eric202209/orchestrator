@@ -1175,7 +1175,6 @@ optional step_number, rollback, and ops. Array order is authoritative.
 
 Rules:
 1. Use 2 to 4 steps; keep required actions and checks.
-1a. Use 3 to 4 steps when needed; complete 2-step repairs remain valid.
 2. {ops_contract}
 2x. {operation_choice_contract}
 {existing_file_mutation_rule}2a. Shell fallback limits: {shell_fallback_limits}
@@ -2138,19 +2137,20 @@ def _build_compact_materialization_preservation_guidance(
 def _build_brittle_inline_python_repair_guidance(
     rejection_reasons: Optional[list[str]],
 ) -> str:
-    text = "\n".join(str(reason or "") for reason in (rejection_reasons or []))
-    lowered = text.lower()
-    if not (
-        "brittle_inline_python" in lowered
-        or "brittle heredoc" in lowered
-        or "brittle_command_subcodes" in lowered
-        or "heredoc-heavy or malformed commands" in lowered
-        or "disallowed_heredoc_shape" in lowered
-        or "multiple_heredoc" in lowered
-        or "too_many_lines" in lowered
-        or "oversized_command_length" in lowered
-    ):
+    if not _is_brittle_command_rejection(rejection_reasons):
         return ""
+
+    # Only an inline-Python rejection establishes that Python checks are relevant.
+    python_check_guidance = []
+    if any("inline python" in str(r).lower() for r in rejection_reasons or ()):
+        compile_check = (
+            " or `python3 -m py_compile <changed source file>`"
+            if route_admits_command_inspection()
+            else ""
+        )
+        python_check_guidance.append(
+            f"- A Python check can use `python3 -m pytest -q`{compile_check}."
+        )
 
     return "\n".join(
         [
@@ -2161,7 +2161,7 @@ def _build_brittle_inline_python_repair_guidance(
             "- Keep commands short, single-purpose, and under the command length limit.",
             "- Replace nested quote-heavy `python -c` assertion commands with simple verification commands.",
             "- Use an admitted task-relevant check; preserve explicitly requested checks.",
-            "- When admitted by the execution contract, concrete task-relevant checks include `python3 -m pytest -q` and `python3 -m py_compile <changed source file>`; do not require either form when it is not admitted.",
+            *python_check_guidance,
             "- Do not use heredocs, shell assertion one-liners, or nested quote-heavy inline Python.",
         ]
     )
@@ -2810,8 +2810,7 @@ Rules: output 2-4 JSON steps with description, commands, verification, expected_
         return f"""Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
 
-Repair this invalid plan into 3 to 4 executable steps.
-Complete two-step repairs remain valid.
+Repair this invalid plan into 2 to 4 executable steps.
 {task_objective_line}
 {guidance_block + chr(10) if guidance_block else ""}Validation errors:
 {reason_lines or "- malformed or non-runnable planning output"}
@@ -2932,9 +2931,28 @@ Required repair:
 """
 
 
-def _is_execution_shape_rejection(rejection_reasons: Optional[list[str]]) -> bool:
+def _is_brittle_command_rejection(rejection_reasons: Optional[list[str]]) -> bool:
     reasons = "\n".join(str(reason).lower() for reason in rejection_reasons or ())
     return any(
+        marker in reasons
+        for marker in (
+            "brittle_inline_python",
+            "brittle heredoc",
+            "brittle_command_subcodes",
+            "heredoc-heavy or malformed commands",
+            "disallowed_heredoc_shape",
+            "multiple_heredoc",
+            "too_many_lines",
+            "oversized_command_length",
+        )
+    )
+
+
+def _is_execution_shape_rejection(rejection_reasons: Optional[list[str]]) -> bool:
+    """Whether the repair must see the Task objective and the command contract."""
+
+    reasons = "\n".join(str(reason).lower() for reason in rejection_reasons or ())
+    return _is_brittle_command_rejection(rejection_reasons) or any(
         marker in reasons
         for marker in (
             "unsupported_step_command",

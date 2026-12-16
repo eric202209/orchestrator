@@ -681,16 +681,7 @@ class PlannerService:
     ) -> bool:
         """Include the resolved command contract for execution-shape repairs."""
 
-        reason_text = "\n".join(str(reason or "") for reason in rejection_reasons or ())
-        lowered = reason_text.lower()
-        return any(
-            marker in lowered
-            for marker in (
-                "unsupported_step_command",
-                "unsupported_verification_command",
-                "steps without runnable commands",
-            )
-        )
+        return repair_prompts._is_execution_shape_rejection(rejection_reasons)
 
     @staticmethod
     def planning_response_evidence_kwargs(runtime_service: Any) -> Dict[str, Any]:

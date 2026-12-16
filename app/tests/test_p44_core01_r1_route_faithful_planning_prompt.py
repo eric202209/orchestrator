@@ -12,6 +12,7 @@ compact Planning Repair) and check them against the admission predicates.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -283,3 +284,52 @@ def test_non_python_repair_keeps_task_check_without_python_preference(
         assert "an admitted task-relevant check" in prompt
         assert "2 to 4" in prompt
         assert "prefer python3 -m pytest" not in prompt.lower()
+
+
+@pytest.mark.parametrize("route", ["local_mode", "c2_mode"])
+def test_brittle_command_repair_keeps_task_check_and_command_contract(
+    request, route, workspace
+):
+    request.getfixturevalue(route)
+    sent = []
+
+    class Runtime:
+        backend_descriptor = get_backend_descriptor("openai_chat_completions")
+
+        async def invoke_prompt(self, prompt, *args, **kwargs):
+            sent.append(prompt)
+            return {"output": "[]"}
+
+    reasons = ["Plan contains brittle heredoc-heavy or malformed commands"]
+    PlannerService.repair_output(
+        runtime_service=Runtime(),
+        task_description=(
+            "Update the JavaScript package and verify with npm run build."
+        ),
+        malformed_output='[{"description":"Edit","commands":["cat > a.js <<EOF"]}]',
+        project_dir=workspace,
+        timeout_seconds=10,
+        logger=logging.getLogger("test.brittle_command_repair"),
+        emit_live=lambda *args, **kwargs: None,
+        reason="plan_validation_failed",
+        rejection_reasons=reasons,
+    )
+
+    prompt = sent[0]
+    assert "verify with npm run build" in prompt
+    assert "## EXECUTION CAPABILITY CONTRACT" in prompt
+    guidance = prompt.split("Brittle inline Python command repair:", 1)[1]
+    guidance = guidance.split("Strict output schema", 1)[0]
+    assert "pytest" not in guidance
+    assert "py_compile" not in guidance
+
+
+def test_inline_python_repair_names_only_checks_the_route_admits(c2_mode, workspace):
+    prompt = PlannerService.build_planning_repair_prompt(
+        TASK,
+        malformed_output="[]",
+        project_dir=workspace,
+        rejection_reasons=["Step [1]: brittle inline Python (brittle_inline_python)."],
+    )
+    assert "A Python check can use `python3 -m pytest -q`." in prompt
+    assert "py_compile" not in prompt

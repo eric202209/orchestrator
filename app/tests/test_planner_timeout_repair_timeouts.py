@@ -569,7 +569,7 @@ def test_planning_repair_no_output_retry_can_succeed():
 
     assert attempts["count"] == 2
     assert len(prompts[1]) < len(prompts[0])
-    assert "Repair this invalid plan into 3 to 4 executable steps." in prompts[1]
+    assert "Repair this invalid plan into 2 to 4 executable steps." in prompts[1]
     assert result == {"output": '[{"step_number":1}]'}
 
 

@@ -175,7 +175,7 @@ def test_minimal_planning_prompt_requires_real_content_and_strong_verification()
     assert "resolved execution capability contract" in prompt
     assert "Commands must be runnable shell, not prose" in prompt
     assert "Do not create or cd into a nested project folder" in prompt
-    assert "Return 3 or 4 small sequential steps maximum" in prompt
+    assert "Return 2 to 4 small sequential steps" in prompt
     assert "keep under 900 chars" in prompt
     assert "Include exactly one final meaningful verification/build step" in prompt
     assert "inspect -> edit -> verify" in prompt

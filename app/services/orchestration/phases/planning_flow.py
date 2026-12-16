@@ -974,7 +974,7 @@ def execute_planning_phase(
                         malformed_output=output_text,
                         reason="single_step_full_lifecycle_plan",
                         rejection_reasons=[
-                            "Return 3 or 4 separate step objects: inspect current workspace, implement the requested change, and verify behavior/content. Do not merge the full task into one step."
+                            "Return 2 to 4 separate step objects that implement the requested change and verify behavior/content. Do not merge the full task into one step."
                         ],
                         prompt_profile=prompt_profile,
                         knowledge_context=planning_knowledge_ctx,

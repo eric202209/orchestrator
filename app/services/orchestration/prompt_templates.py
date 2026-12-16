@@ -367,7 +367,6 @@ class PromptTemplates:
 
     TASK_PLANNING = """Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
-No markdown. No prose.
 
 {operator_guidance_precedence}\
 **Task:** {task_description}
@@ -393,7 +392,6 @@ No markdown. No prose.
 
 **Requirements:**
 1. Create 2 to 4 sequential steps; preserve every required action and check
-1a. Return 3 or 4 small sequential steps maximum when a complete implementation sequence needs them; a complete 2-step plan remains valid
 2. Each step: atomic, verifiable, rollback-safe
 3. Output JSON array only. The first non-whitespace character must be `[` and the last must be `]`
 4. Do NOT create documentation files unless the task explicitly asks for them

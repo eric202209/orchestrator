@@ -53,7 +53,7 @@ def test_initial_planning_prompt_contains_valid_json_contract_example():
     assert (
         "no extra keys except optional `step_number`, `rollback`, and `ops`" in prompt
     )
-    assert "No markdown. No prose." in prompt
+    assert prompt.count("No prose.") == 1
     assert 'Objects like {"steps": [...]} instead of a top-level array' in prompt
 
 
@@ -277,7 +277,7 @@ def test_minimal_and_ultra_minimal_planning_prompts_include_contract_example():
         assert "optional" in prompt
         assert "ops" in prompt
         assert "optional keys are step_number, rollback, and ops" in prompt
-        assert "No markdown. No prose." in prompt
+        assert prompt.count("No prose.") == 1
 
 
 def test_planning_repair_normalizes_fenced_json_array(tmp_path):
