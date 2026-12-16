@@ -3,7 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
-import { SessionCompleteBlock } from '@/components/SessionDetailSections';
+import { SessionCompleteBlock, SessionDigestPanel } from '@/components/SessionDetailSections';
 
 // ── test harness ──────────────────────────────────────────────────────────────
 
@@ -94,6 +94,53 @@ describe('SessionCompleteBlock — completed session', () => {
     const onOpenLogs = vi.fn();
     render({ reviewCount: 0, projectId: 1, sessionStatus: 'completed', onOpenLogs });
     expect(container.textContent).not.toContain('Open logs');
+  });
+});
+
+describe('SessionDigestPanel — verification limitation', () => {
+  it('shows insufficient task-specific evidence as blocked review evidence', () => {
+    render({
+      reviewCount: 0,
+      projectId: 1,
+      sessionStatus: 'completed',
+    });
+    act(() => {
+      root.render(
+        <SessionDigestPanel
+          loading={false}
+          onGenerate={() => undefined}
+          digest={{
+            session_id: 1,
+            session_name: 'session',
+            session_status: 'completed',
+            generated_at: '2026-01-01T00:00:00Z',
+            summary: 'Completed',
+            tasks_total: 1,
+            tasks_completed: 1,
+            tasks_failed: 0,
+            changed_files: ['app.py'],
+            why_stopped: 'Completed',
+            preserved: {
+              completed_tasks_checkpointed: true,
+              conversation_history_resumable: true,
+              failed_task_rolled_back: true,
+              remaining_plan_intact: true,
+            },
+            last_checkpoint_id: null,
+            last_checkpoint_age_minutes: null,
+            next_actions: [],
+            command_quality: 'regression_test',
+            verification_insufficient: true,
+          }}
+        />,
+      );
+    });
+    const button = container.querySelector('button');
+    expect(button).not.toBeNull();
+    act(() => { button!.click(); });
+    expect(container.textContent).toContain('Verification blocked');
+    expect(container.textContent).toContain('Task-specific behavioral evidence is insufficient');
+    expect(container.textContent).toContain('candidate remains available for operator review');
   });
 });
 

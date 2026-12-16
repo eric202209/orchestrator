@@ -62,6 +62,14 @@ export interface ChangeSetReviewDecision {
   reason: string | null;
   changed_count: number;
   warning_flags: string[];
+  verification_insufficient?: boolean;
+  task_behavior_verification?: {
+    status?: string | null;
+    task_specific?: boolean;
+    model_declared?: boolean;
+    limitation?: string | null;
+    verification_command_quality?: string | null;
+  } | null;
 }
 
 export interface TaskExecutionChangeSetResponse {

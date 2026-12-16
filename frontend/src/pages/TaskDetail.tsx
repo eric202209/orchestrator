@@ -259,6 +259,16 @@ function TaskDetail() {
   const promotedWorkspace = task?.workspace_status === 'promoted';
   const latestChangeSet = changeSet?.change_set || null;
   const reviewDecision = changeSet?.review_decision || null;
+  const taskBehaviorVerification = reviewDecision?.task_behavior_verification || null;
+  const verificationInsufficient = reviewDecision?.verification_insufficient === true;
+  const verificationStatus = taskBehaviorVerification?.status || null;
+  const verificationMessage = verificationStatus === 'existing_tests_only'
+    ? 'Verification commands passed, but existing tests do not establish task-specific behavior.'
+    : verificationStatus === 'environment_blocked'
+      ? 'Task-specific verification was blocked by the execution environment.'
+      : verificationStatus === 'verification_failed'
+        ? 'Task-specific verification failed.'
+        : 'Task-specific behavioral verification is insufficient.';
   const heldForReview = Boolean(
     task?.workspace_status === 'ready' &&
       latestChangeSet &&
@@ -550,6 +560,16 @@ function TaskDetail() {
                     Review policy {reviewDecision?.workspace_review_policy || 'unknown'} held these changes{reviewDecision?.reason ? `: ${reviewDecision.reason.replace(/_/g, ' ')}` : ''}.
                     Accept it, request changes, or reject and restore after review.
                   </p>
+                  {verificationInsufficient && (
+                    <div className="mt-3 rounded border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-100">
+                      <p className="font-medium">Verification evidence limitation</p>
+                      <p className="mt-1">{verificationMessage}</p>
+                      {taskBehaviorVerification?.limitation && (
+                        <p className="mt-1 text-red-100/80">{taskBehaviorVerification.limitation}</p>
+                      )}
+                      <p className="mt-1 text-red-100/80">The candidate remains available for operator review and approval.</p>
+                    </div>
+                  )}
                 </div>
               )}
               <div className="mt-4 flex flex-wrap gap-2">

@@ -3306,8 +3306,11 @@ function VerificationIntegrityCard({
           </span>
         )}
       </div>
-      {(promotionBlockers.length > 0 || integrityFindings.length > 0) && (
+      {(verificationInsufficient || promotionBlockers.length > 0 || integrityFindings.length > 0) && (
         <ul className={`space-y-1 text-xs ${isBlocked ? 'text-red-100' : 'text-amber-100'}`}>
+          {verificationInsufficient && (
+            <li>• Task-specific behavioral evidence is insufficient; the candidate remains available for operator review.</li>
+          )}
           {promotionBlockers.map((blocker, i) => (
             <li key={`blocker-${i}`}>• {blocker}</li>
           ))}

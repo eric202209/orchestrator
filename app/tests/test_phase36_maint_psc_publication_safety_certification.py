@@ -62,7 +62,7 @@ PLAN = [
         "step_number": 1,
         "description": "Write the candidate",
         "commands": ["true"],
-        "verification": "true",
+        "verification": "python -m pytest -q tests/test_app.py",
         "rollback": None,
         "expected_files": [TARGET],
         "ops": [{"op": "write_file", "path": TARGET, "content": AFTER}],
@@ -105,6 +105,8 @@ def _run_worker(
     evaluator=None,
     interrupt=False,
     preflight="accepted",
+    real_completion_validation=False,
+    template_id=None,
 ):
     """Drive the real worker entry point end to end on isolated state."""
 
@@ -120,6 +122,12 @@ def _run_worker(
     root = tmp_path / "psc-product"
     root.mkdir(parents=True)
     (root / TARGET).write_text(BEFORE, encoding="utf-8")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_app.py").write_text(
+        "from app import VALUE\n\n\n"
+        "def test_value_is_available():\n    assert isinstance(VALUE, int)\n",
+        encoding="utf-8",
+    )
     project = Project(name="psc-product", workspace_path=str(root))
     db.add(project)
     db.flush()
@@ -130,6 +138,7 @@ def _run_worker(
         description="Set VALUE to 2 in app.py",
         status=TaskStatus.PENDING,
         plan_position=1,
+        template_id=template_id,
     )
     db.add_all([session, task])
     db.commit()
@@ -254,9 +263,12 @@ def _run_worker(
         "get_effective_workspace_review_policy",
         lambda default_policy, db=None: "auto_publish_all",
     )
-    monkeypatch.setattr(
-        ValidatorService, "validate_task_completion", staticmethod(completion_verdict)
-    )
+    if not real_completion_validation:
+        monkeypatch.setattr(
+            ValidatorService,
+            "validate_task_completion",
+            staticmethod(completion_verdict),
+        )
     monkeypatch.setattr(
         ValidatorService, "validate_baseline_publish", staticmethod(publish_verdict)
     )

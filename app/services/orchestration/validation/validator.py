@@ -4462,7 +4462,9 @@ class ValidatorService:
                     rejected.append(finding.message)
 
         task_behavior_verification = _task_behavior_verification_continuity(
-            requirement_present=acceptance_task_prompt is not None,
+            requirement_present=(
+                acceptance_task_prompt is not None or bool((description or "").strip())
+            ),
             candidate_source_mutation=candidate_source_mutation,
             validation_profile=profile,
             applicable_command_quality=applicable_command_quality,
