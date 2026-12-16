@@ -1,4 +1,4 @@
-"""P49-CORE-17 provider-free acquisition-interface regressions."""
+"""P49-CORE-17/22 provider-free acquisition-interface regressions."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from app.services.orchestration.planning.source_materialization import (
 
 
 FUNCY_F_FIRST_QUERY = "@run_once|_run_once|run_once_cache|_memoize_once"
-FUNCY_F_RECOVERY_QUERY = "def run_once|def _run_once|class RunOnce|_run_once_cache"
+INSTRUCTION = "Use exactly one new bounded read-only action"
 
 
 def _write_python(root: Path, relative_path: str, source: str) -> None:
@@ -26,64 +26,18 @@ def _write_python(root: Path, relative_path: str, source: str) -> None:
     path.write_text(source, encoding="utf-8")
 
 
-@pytest.mark.parametrize(
-    ("relative_path", "source", "symbol"),
-    [
-        (
-            "schema/__init__.py",
-            "class Schema:\n    def validate(self, value):\n        return value\n",
-            "Schema.validate",
-        ),
-        (
-            "funcy/funcolls.py",
-            "def once_per_args(function):\n    return function\n",
-            "once_per_args",
-        ),
-    ],
-)
-def test_no_match_recovery_orients_small_models_with_authoritative_symbols(
-    tmp_path: Path, relative_path: str, source: str, symbol: str
-):
-    _write_python(tmp_path, relative_path, source)
-    parent = str(Path(relative_path).parent).replace("\\", "/")
-    orientation = rod.render_deterministic_recovery_symbol_orientation(
-        tmp_path,
-        discovery_paths=(parent,),
-        orientation_paths=(relative_path,),
-        source_locations=(parent,),
-    )
-
-    assert "DETERMINISTIC REPOSITORY SYMBOL ORIENTATION" in orientation
-    assert "not model-selected evidence" in orientation
-    assert relative_path in orientation
-    assert symbol in orientation
-    assert "def validate" not in orientation
-    assert len(orientation.encode("utf-8")) <= rod.MAX_RECOVERY_SYMBOL_ORIENTATION_BYTES
-
-    observation = rod.DiscoveryObservation(
-        action="search_text",
-        status="completed",
-        paths=(parent,),
-        query="nonexistent_symbol",
-        reason="no_matches",
-    )
-    context = rod._recovery_prompt_context(
+def _recovery(observation, reason="no_matches", locations=()):
+    return rod._recovery_prompt_context(
         observation,
-        rod.DiscoveryAdmission(
-            rod.DISCOVERY_ADMISSION_REQUIRED, "discovery_observation_empty"
-        ),
-        source_locations=(parent,),
-        orientation_paths=(relative_path,),
-        project_dir=tmp_path,
+        rod.DiscoveryAdmission(rod.DISCOVERY_ADMISSION_REQUIRED, reason),
+        locations,
     )
-    prompt = rod.build_discovery_prompt(
-        "Update the existing implementation.",
-        action_sequence=2,
-        recovery_context=context,
+
+
+def _act(root: Path, **action):
+    return rod.execute_discovery_request(
+        root, rod.parse_discovery_request(json.dumps(action))
     )
-    assert "DETERMINISTIC REPOSITORY SYMBOL ORIENTATION" in prompt
-    assert "source_version_identity:" in prompt
-    assert len(prompt.encode("utf-8")) <= 1800 + 4096 + 700 + 1800 + 1800
 
 
 def test_existing_file_head_observation_remains_truthful_and_budgeted(tmp_path: Path):
@@ -150,48 +104,80 @@ def test_frozen_schema_e_read_file_actions_keep_the_head_projection_truthful(
     assert materialization.materialized_source_bytes <= MAX_SOURCE_CONTENT_TOTAL_CHARS
 
 
-def test_frozen_funcy_f_no_match_recovery_gets_only_bounded_orientation(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("funcy/funcolls.py", "def once_per_args(function):\n    return function\n"),
+        ("src/index.js", "export function renderTable() {}\n"),
+        ("docs/guide.txt", "No source here.\n"),
+    ],
+    ids=["python", "javascript", "no-source"],
+)
+def test_no_match_recovery_states_only_what_the_search_established(
+    tmp_path: Path, path: str, source: str
 ):
-    _write_python(
-        tmp_path,
-        "funcy/funcolls.py",
-        "def once_per_args(function):\n    return function\n",
+    """P49-CORE-22: unmatched files are never offered as orientation."""
+
+    _write_python(tmp_path, path, source)
+    observation = _act(
+        tmp_path, action="search_text", query=FUNCY_F_FIRST_QUERY, paths=["."]
     )
+    assert observation.reason == "no_matches"
+
+    context = _recovery(observation)
+
+    assert f"first_query: {FUNCY_F_FIRST_QUERY}" in context
+    assert "does not show that the behavior is absent" in context
+    assert INSTRUCTION in context
+    assert path not in context
+    assert "once_per_args" not in context and "renderTable" not in context
+
+
+def test_recovery_statements_match_the_actual_actions(tmp_path: Path):
+    body = "x = 1\n" * 300 + "def target_func(value):\n    return value\n"
+    _write_python(tmp_path, "pkg/core.py", body)
+
+    def search(query: str) -> int:
+        return _act(
+            tmp_path, action="search_text", query=query, paths=["pkg"]
+        ).result_count
+
+    # A name without a match has none with `def` added; case is significant.
+    assert search("run_once") == 0 and search("def run_once") == 0
+    assert search("TARGET_FUNC") == 0
+    # Only the search reaches the region that both reads leave out.
+    first = _act(tmp_path, action="read_file", path="pkg/core.py")
+    again = _act(tmp_path, action="read_file", path="pkg/core.py")
+    assert first.truncated and first.content == again.content
+    assert "target_func" not in first.content
+    assert search("target_func") == 1
+
+    recovery = _recovery(first, "truncated_source_observation_requires_region_recovery")
+    assert "read only the beginning of the file" in recovery
+    assert "returns the same text; use search_text on its path" in recovery
+    assert "narrower read" not in recovery
+    assert "target_func (function)" in recovery
+    assert INSTRUCTION in recovery
+
+    prompt = rod.build_discovery_prompt("Fix the behavior.")
+    assert f"{rod.MAX_FILE_BYTES} bytes or {rod.MAX_FILE_LINES} lines" in prompt
+    assert "search_text is case-sensitive" in prompt
+
+
+def test_oversized_recovery_facts_never_displace_the_instruction():
     observation = rod.DiscoveryObservation(
         action="search_text",
         status="completed",
-        paths=(".",),
-        query=FUNCY_F_FIRST_QUERY,
+        paths=tuple(f"{letter}/{'d' * 250}" for letter in "abcd"),
+        query="q" * rod.MAX_DISCOVERY_QUERY_CHARS,
         reason="no_matches",
     )
-    context = rod._recovery_prompt_context(
-        observation,
-        rod.DiscoveryAdmission(
-            rod.DISCOVERY_ADMISSION_REQUIRED, "discovery_observation_empty"
-        ),
-        source_locations=("funcy",),
-        orientation_paths=("funcy/funcolls.py",),
-        project_dir=tmp_path,
-    )
-    assert FUNCY_F_FIRST_QUERY in context
-    assert FUNCY_F_RECOVERY_QUERY not in context
-    assert "once_per_args" in context
-    assert "def once_per_args" not in context
+    context = _recovery(observation)
+    assert len(context.encode("utf-8")) == 1800
+    assert INSTRUCTION in context
 
 
-def test_genuine_no_relevant_evidence_does_not_invent_orientation(tmp_path: Path):
-    _write_python(tmp_path, "pkg/constants.py", "VALUE = 1\n")
-    orientation = rod.render_deterministic_recovery_symbol_orientation(
-        tmp_path,
-        discovery_paths=("pkg",),
-        orientation_paths=("pkg/constants.py",),
-        source_locations=("pkg",),
-    )
-    assert orientation == ""
-
-
-def test_canonical_discovery_recovery_prompt_carries_the_orientation(tmp_path: Path):
+def test_canonical_no_match_recovery_keeps_bounds_and_model_selection(tmp_path: Path):
     _write_python(
         tmp_path,
         "src/pkg/core.py",
@@ -217,11 +203,8 @@ def test_canonical_discovery_recovery_prompt_carries_the_orientation(tmp_path: P
 
         async def _execute_task_with_planning_lock(self, _runtime, prompt, **_kwargs):
             self.prompts.append(prompt)
-            action = (
-                {"action": "search_text", "query": "missing_symbol", "paths": ["src"]}
-                if len(self.prompts) == 1
-                else {"action": "search_text", "query": "target_func", "paths": ["src"]}
-            )
+            query = "missing_symbol" if len(self.prompts) == 1 else "target_func"
+            action = {"action": "search_text", "query": query, "paths": ["src"]}
             return {"status": "completed", "output": json.dumps(action)}
 
     planner = _Planner()
@@ -234,10 +217,10 @@ def test_canonical_discovery_recovery_prompt_carries_the_orientation(tmp_path: P
         materialize=materialize_planner_source_context,
     )
 
-    assert len(planner.prompts) == 2
-    assert "DETERMINISTIC REPOSITORY SYMBOL ORIENTATION" in planner.prompts[1]
+    assert len(planner.prompts) == rod.MAX_DISCOVERY_ACTIONS == 2
+    # The path stays visible through repository orientation; its symbols do not.
     assert "src/pkg/core.py" in planner.prompts[1]
-    assert "target_func" in planner.prompts[1]
+    assert "target_func" not in planner.prompts[1]
     assert ctx.read_only_observation.result_count == 1
 
 

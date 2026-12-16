@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Mapping
 
 from app.config import settings
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
@@ -44,7 +44,6 @@ from app.services.orchestration.planning.source_materialization import (
     _source_line_table,
     acceptance_implementation_imports,
     build_structural_selection_outline,
-    current_source_version_identity,
     extract_source_target_hints,
     python_symbol_definitions,
     _is_test_path as is_test_path,
@@ -86,8 +85,6 @@ DISCOVERY_PROVIDER_TIMEOUT_SECONDS = 120
 DISCOVERY_MAX_OUTPUT_TOKENS = 2048
 MAX_DISCOVERY_ACTIONS = 2
 MAX_SOURCE_LOCATIONS = 8
-MAX_RECOVERY_SYMBOL_FILES = 4
-MAX_RECOVERY_SYMBOL_ORIENTATION_BYTES = 1500
 
 DISCOVERY_ADMISSION_SKIPPED = "SKIPPED_SUFFICIENT_GROUNDING"
 DISCOVERY_ADMISSION_REQUIRED = "REQUIRED_MISSING_GROUNDING"
@@ -707,123 +704,10 @@ def _existing_source_locations(project_dir: Path) -> tuple[str, ...]:
     )
 
 
-def render_deterministic_recovery_symbol_orientation(
-    project_dir: Path,
-    *,
-    discovery_paths: Iterable[str] = (),
-    orientation_paths: Iterable[str] = (),
-    source_locations: Iterable[str] = (),
-) -> str:
-    """Render a tiny, factual symbol map for a bounded no-match recovery.
-
-    The existing repository path listing selects at most four Python files for
-    structural inspection.  Each file is opened with the same no-follow,
-    version-fenced descriptor used by ``read_file`` and is rendered through
-    the existing AST outline owner.  The result is prompt orientation only:
-    it is explicitly not a model-selected observation, source material, or
-    mutation authority.
-    """
-
-    root = Path(project_dir).resolve()
-    listed, _scope, _reason = product_path_listing(
-        root, non_git_workspace_fallback=True
-    )
-    available = {
-        value
-        for value in listed
-        if Path(value).suffix.lower() == ".py" and not is_test_path(value)
-    }
-    if not available:
-        return ""
-
-    def _scope_path(value: str, scopes: tuple[str, ...]) -> bool:
-        if not scopes or "." in scopes:
-            return True
-        normalized = value.rstrip("/")
-        return any(
-            normalized == scope or normalized.startswith(scope + "/")
-            for scope in scopes
-        )
-
-    requested_scopes = tuple(
-        str(value).strip().replace("\\", "/").rstrip("/")
-        for value in discovery_paths
-        if str(value).strip()
-    )
-    fallback_scopes = tuple(
-        str(value).strip().replace("\\", "/").rstrip("/")
-        for value in source_locations
-        if str(value).strip()
-    )
-    scopes = requested_scopes or fallback_scopes
-    candidates: list[str] = []
-    for value in (*orientation_paths, *listed):
-        normalized = str(value).strip().replace("\\", "/").rstrip("/")
-        if (
-            normalized in available
-            and normalized not in candidates
-            and _scope_path(normalized, scopes)
-        ):
-            candidates.append(normalized)
-        if len(candidates) >= MAX_RECOVERY_SYMBOL_FILES:
-            break
-    if not candidates:
-        return ""
-
-    entries: list[str] = []
-    for relative_path in candidates:
-        full_path = root / relative_path
-        descriptor: int | None = None
-        try:
-            full_path.relative_to(root)
-            descriptor = os.open(
-                full_path,
-                os.O_RDONLY
-                | getattr(os, "O_CLOEXEC", 0)
-                | getattr(os, "O_NOFOLLOW", 0),
-            )
-            before = os.fstat(descriptor)
-            outline, status = _read_structural_outline(
-                descriptor, relative_path, before
-            )
-            version_identity = current_source_version_identity(full_path)
-        except (DiscoveryContractError, OSError, ValueError):
-            continue
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
-        if not outline or status != "complete":
-            continue
-        entries.append(
-            "\n".join(
-                (
-                    f"path: {relative_path}",
-                    f"source_version_identity: {version_identity or '(none)'}",
-                    outline,
-                )
-            )
-        )
-
-    if not entries:
-        return ""
-    rendered = "\n".join(
-        (
-            "DETERMINISTIC REPOSITORY SYMBOL ORIENTATION (Engine-derived; "
-            "not model-selected evidence; advisory only)",
-            "source_provenance: current admitted workspace; no-follow read; "
-            "version-fenced structural facts",
-            *entries,
-        )
-    )
-    return _bounded_text(rendered, MAX_RECOVERY_SYMBOL_ORIENTATION_BYTES)
-
-
 def _recovery_prompt_context(
     observation: DiscoveryObservation,
     admission: DiscoveryAdmission,
     source_locations: tuple[str, ...] = (),
-    orientation_paths: tuple[str, ...] = (),
-    project_dir: Path | None = None,
 ) -> str:
     if observation.status == OBSERVATION_FAILED and observation.missing_paths:
         condition = (
@@ -846,20 +730,17 @@ def _recovery_prompt_context(
         )
         facts = []
     elif not observation.has_evidence:
-        condition = "the first action completed and returned no matches."
+        condition = (
+            "the first action completed and returned no matches: no searched line "
+            "in first_paths matches first_query. This does not show that the "
+            "behavior is absent. A name that did not match cannot match in the "
+            "same paths with `def` or `class` added. Search different, shorter "
+            "words that the source is likely to contain, or read one existing file."
+        )
         facts = [
             f"first_query: {observation.query}",
             "first_paths: " + ", ".join(observation.paths),
         ]
-        if project_dir is not None:
-            symbol_orientation = render_deterministic_recovery_symbol_orientation(
-                project_dir,
-                discovery_paths=observation.paths,
-                orientation_paths=orientation_paths,
-                source_locations=source_locations,
-            )
-            if symbol_orientation:
-                facts.append(symbol_orientation)
     else:
         condition = (
             "the first valid Discovery observation did not establish a semantic "
@@ -867,11 +748,17 @@ def _recovery_prompt_context(
         )
         facts = []
         for item in _observation_items(observation):
+            if item.action == "read_file" and item.truncated:
+                condition = (
+                    "the first action read only the beginning of the file. Later "
+                    "code was not seen, so nothing is known to be absent. Reading "
+                    "this file again returns the same text; use search_text on its "
+                    "path to reach a later region."
+                )
             if item.action == "read_file" and item.structural_outline:
                 facts.extend(
                     (
-                        "bounded_structural_outline (advisory facts; choose a "
-                        "narrower read/search region):",
+                        "bounded_structural_outline (advisory, may be incomplete):",
                         _bounded_text(item.structural_outline, 1200),
                     )
                 )
@@ -884,16 +771,13 @@ def _recovery_prompt_context(
     lines = [
         f"RECOVERY CONDITION: {condition}",
         f"first_action: {observation.action}",
-        f"first_status: {observation.status}",
-        f"first_result_count: {observation.result_count}",
         f"bounded_reason: {admission.reason}",
-        *facts,
+        "Use exactly one new bounded read-only action to locate current implementation evidence; do not repeat the same weak observation.",
     ]
     if paths:
         lines.append("already_observed_relative_paths: " + ", ".join(paths))
-    lines.append(
-        "Use exactly one new bounded read-only action to locate current implementation evidence; do not repeat the same weak observation."
-    )
+    # Facts are last: the bound below may shorten them, never the instruction.
+    lines.extend(facts)
     return _bounded_text("\n".join(lines), 1800)
 
 
@@ -997,14 +881,6 @@ def prepare_discovery_context(
                             outcomes[0],
                             decision,
                             source_locations,
-                            tuple(
-                                getattr(
-                                    ctx,
-                                    "read_only_discovery_orientation_paths",
-                                    (),
-                                )
-                            ),
-                            project_dir,
                         )
                         if outcomes
                         else ""
@@ -1138,7 +1014,9 @@ def build_discovery_prompt(
         'Use relative paths in the admitted workspace; paths:["."] searches the workspace read-only. search_text paths may '
         f"name existing files or directories (at most {MAX_DISCOVERY_PATHS}), "
         "while read_file requires one "
-        "existing regular file. Return no plan, shell "
+        "existing regular file and returns only its beginning (at most "
+        f"{MAX_FILE_BYTES} bytes or {MAX_FILE_LINES} lines). search_text is "
+        "case-sensitive and reaches any line. Return no plan, shell "
         "command, mutation, old/new, target ID, selector, offsets, or tests.\n"
         "Path fields must be relative to the admitted workspace root; never "
         "copy an absolute, home-directory, runtime, or project-root path from "
@@ -1338,7 +1216,6 @@ def run_discovery_stage(
         # P42-V17-K: non-Git workspaces get bounded workspace-relative paths.
         non_git_workspace_fallback=True,
     )
-    ctx.read_only_discovery_orientation_paths = orientation.paths
     prompt = build_discovery_prompt(
         ctx.prompt,
         ctx.orchestration_state.project_context or "",
