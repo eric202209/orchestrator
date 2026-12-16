@@ -231,11 +231,8 @@ def test_planning_prompts_explain_task_grounded_verification_selection(
 
     for name, prompt in prompts.items():
         assert "Task-grounded verification:" in prompt, name
-        assert (
-            "If existing verification directly exercises the requested behavior, "
-            "reuse it." in prompt
-        ), name
-        assert "model-declared evidence, not independent acceptance" in prompt, name
+        assert "reuse relevant checks or choose one focused check" in prompt, name
+        assert "Model-declared evidence is not independent acceptance." in prompt, name
 
 
 def test_c2_repair_guidance_does_not_reintroduce_refused_forms(c2_mode):
