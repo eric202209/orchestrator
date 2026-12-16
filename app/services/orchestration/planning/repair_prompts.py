@@ -1175,6 +1175,7 @@ optional step_number, rollback, and ops. Array order is authoritative.
 
 Rules:
 1. Use 2 to 4 steps; keep required actions and checks.
+1a. Use 3 to 4 steps when needed; complete 2-step repairs remain valid.
 2. {ops_contract}
 2x. {operation_choice_contract}
 {existing_file_mutation_rule}2a. Shell fallback limits: {shell_fallback_limits}
@@ -2160,6 +2161,7 @@ def _build_brittle_inline_python_repair_guidance(
             "- Keep commands short, single-purpose, and under the command length limit.",
             "- Replace nested quote-heavy `python -c` assertion commands with simple verification commands.",
             "- Use an admitted task-relevant check; preserve explicitly requested checks.",
+            "- When admitted by the execution contract, concrete task-relevant checks include `python3 -m pytest -q` and `python3 -m py_compile <changed source file>`; do not require either form when it is not admitted.",
             "- Do not use heredocs, shell assertion one-liners, or nested quote-heavy inline Python.",
         ]
     )
@@ -2540,11 +2542,13 @@ def _stale_repair_verification_guidance(bootstrap_task_type: Any) -> str:
             "ARTIFACT-ONLY VERIFICATION CONTRACT: the final step MUST include a "
             "meaningful verification field. For "
             "an artifact-only Task, use a bounded workspace-content assertion; a "
-            "project test command is not required unless explicitly requested."
+            "project test command is not required unless explicitly requested. "
+            "If the final step omits this field, it will cause this repaired plan to be rejected."
         )
     return (
         '- REQUIRED: the final step MUST include a non-empty "verification" field '
-        "with an admitted task-relevant check. Preserve explicitly requested verification."
+        "with an admitted task-relevant check. Preserve explicitly requested verification. "
+        "If the final step omits this field, it will cause this repaired plan to be rejected."
     )
 
 
@@ -2806,7 +2810,8 @@ Rules: output 2-4 JSON steps with description, commands, verification, expected_
         return f"""Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
 
-Repair into 2 to 4 executable steps.
+Repair this invalid plan into 3 to 4 executable steps.
+Complete two-step repairs remain valid.
 {task_objective_line}
 {guidance_block + chr(10) if guidance_block else ""}Validation errors:
 {reason_lines or "- malformed or non-runnable planning output"}
