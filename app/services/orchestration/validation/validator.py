@@ -4483,6 +4483,10 @@ class ValidatorService:
         details["validation_evidence"][
             "task_behavior_verification"
         ] = task_behavior_verification
+        fresh_bootstrap_exempt_from_task_behavior_hold = bool(
+            fresh_bootstrap_generated_test_evidence
+            and not requires_independent_evidence
+        )
         if (
             task_behavior_verification["status"]
             in {
@@ -4491,6 +4495,12 @@ class ValidatorService:
                 "environment_blocked",
             }
             and not verification_insufficient
+            # Preserve the established first-task bootstrap exception: when
+            # an empty workspace generated both implementation and tests, the
+            # generated tests are the only available evidence. They remain
+            # model-declared (not independently authoritative), but the
+            # existing policy does not impose the independent-evidence hold.
+            and not fresh_bootstrap_exempt_from_task_behavior_hold
         ):
             verification_insufficient = True
             limitation = task_behavior_verification.get("limitation") or (
