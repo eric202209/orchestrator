@@ -59,6 +59,8 @@ ELIGIBLE_DEBUG_FAILURE_CLASSES = frozenset(
     }
 )
 
+_SOURCE_REPAIR_FAILURE_CLASSES = ELIGIBLE_DEBUG_FAILURE_CLASSES - {"missing_dependency"}
+
 _DEBUG_SOURCE_CONTRACT_MAX_CHARS = 1100
 _SOURCE_STEP_EXCERPT_MAX_FILES = 4
 _SOURCE_STEP_EXCERPT_PER_FILE_CHARS = 900
@@ -933,8 +935,14 @@ def build_bounded_debug_repair_prompt_with_metadata(
             "- Existing baseline tests, protected acceptance files, and every other test path remain immutable.\n"
             "- This contract grants no authority to create, delete, or modify any other file.\n"
         )
+    structured_source_repair = _structured_source_repair_applies(
+        envelope,
+        source_edit_context=source_edit_context,
+        prior_source_paths=prior_source_paths,
+        test_repair=test_repair,
+    )
     source_ops_contract_section = ""
-    if source_contract:
+    if structured_source_repair:
         source_ops_contract_section = (
             "\nSource-context structured repair contract:\n"
             "- For this source-context failure, return repair_type/fix_type ops_fix with an ops array.\n"
@@ -950,7 +958,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
             + (
                 "- Never infer replace_in_file.old signatures from tests.\n"
                 if test_repair
-                else "- Never infer replace_in_file.old signatures from tests; tests describe expected behavior, not current source text.\n"
+                else "- Never infer replace_in_file.old signatures from tests; tests are not current source text.\n"
             )
             + "- Preserve imports and existing public function/class signatures from source excerpts.\n"
             "- Do not use command_fix for source file changes; command_fix is only for verifier/command-only repairs.\n"
@@ -969,7 +977,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
                 + "}\n"
             )
         )
-    if source_contract:
+    if structured_source_repair:
         if zero_test_collect_only:
             source_rule_11 = (
                 "11. Zero tests were collected. The command must create a non-empty "
@@ -2490,6 +2498,30 @@ def _declared_repair_path(path: Any) -> str:
         return ""
 
 
+def _structured_source_repair_applies(
+    envelope: DebugFeedbackEnvelope,
+    *,
+    source_edit_context: bool,
+    prior_source_paths: Optional[Iterable[str]],
+    test_repair: bool,
+) -> bool:
+    """Whether this failure must be answered with structured file operations.
+
+    Decided by the failure class and the same accepted scope and source evidence
+    the strict parser uses, never by whether optional contract text was rendered.
+    """
+
+    if envelope.failure_class not in _SOURCE_REPAIR_FAILURE_CLASSES:
+        return False
+    return bool(
+        envelope.failure_class == "source_step_validation"
+        or source_edit_context
+        or test_repair
+        or any(debug_repair_source_path(path) for path in prior_source_paths or ())
+        or _debug_envelope_points_to_source_repair(envelope)
+    )
+
+
 def build_debug_source_contract(
     envelope: DebugFeedbackEnvelope,
     evidence_capsule: Optional[Any] = None,
@@ -2498,43 +2530,32 @@ def build_debug_source_contract(
     prior_source_paths: Optional[Iterable[str]] = None,
     authorized_generated_test_paths: Optional[Iterable[str]] = None,
 ) -> str:
-    """Render a compact source-focused repair contract for Python debug repair.
+    """Render the observed source paths and failing assertions of a Python failure.
 
     ``authorized_generated_test_paths`` is the trusted PRODUCT-06 projection.
-    It changes only wording and expected-behavior provenance; it grants no
-    authority.
+    It changes only wording and assertion provenance; it grants no authority.
     """
 
-    if envelope.failure_class not in {
-        "pytest_failure",
-        "import_error",
-        "module_not_found",
-        "runtime_assertion_failure",
-        "completion_validation_failed",
-        "syntax_error",
-        "source_step_validation",
-    }:
+    if envelope.failure_class not in _SOURCE_REPAIR_FAILURE_CLASSES:
         return ""
 
     project_dir = Path(envelope.workspace_path or ".")
     context = _debug_failure_context(envelope)
     targets: list[str] = []
-    behavior: list[str] = []
-    argparse_wiring: list[str] = []
 
     generated_test_paths = _normalized_generated_test_paths(
         authorized_generated_test_paths
     )
     contract = None
-    behavior_contract = None
+    trusted_contract = None
     if project_dir.exists():
         try:
             from app.services.project.source_imports import extract_python_test_contract
 
             contract = extract_python_test_contract(project_dir)
             # Assertions of a repairable generated test may themselves be the
-            # defect, so they are not promoted to expected behavior.
-            behavior_contract = (
+            # defect, so they are not shown as protected-test evidence.
+            trusted_contract = (
                 extract_python_test_contract(
                     project_dir, exclude_test_paths=generated_test_paths
                 )
@@ -2543,7 +2564,7 @@ def build_debug_source_contract(
             )
         except (OSError, SyntaxError, ValueError):
             contract = None
-            behavior_contract = None
+            trusted_contract = None
 
     prior_targets: list[str] = []
     for path in prior_source_paths or ():
@@ -2565,10 +2586,6 @@ def build_debug_source_contract(
         ):
             _append_unique(targets, path, limit=3)
 
-    if behavior_contract is not None:
-        for line in _debug_expected_behavior_lines(behavior_contract):
-            _append_unique(behavior, line, limit=3)
-
     if envelope.failure_class == "source_step_validation":
         for path in envelope.changed_files:
             target = _normalize_source_excerpt_path(path)
@@ -2578,75 +2595,15 @@ def build_debug_source_contract(
     for target in _targets_from_evidence(evidence_capsule):
         _append_unique(targets, target, limit=3)
 
-    imported_symbol = _imported_symbol_from_failure(context)
     direct_import_target = _direct_import_error_target(context, project_dir)
     if direct_import_target:
         _append_unique(targets, direct_import_target, limit=3)
 
-    if _looks_like_uppercase_repair_context(context):
-        _prefer_target(targets, "src/small_cli/cli.py")
-        has_build_parser = _contract_or_context_mentions_symbol(
-            contract, context, "build_parser"
-        )
-        has_main = _contract_or_context_mentions_symbol(contract, context, "main")
-        parser_name = "build_parser" if has_build_parser else "the argparse parser"
-        main_name = "main(argv)" if has_main else "the CLI entrypoint"
-        _append_unique(
-            argparse_wiring,
-            f'In {parser_name}, add parser.add_argument("--uppercase", action="store_true", ...).',
-            limit=6,
-        )
-        _append_unique(
-            argparse_wiring,
-            f"In {main_name}, read args.uppercase after parse_args(argv).",
-            limit=6,
-        )
-        _append_unique(
-            argparse_wiring,
-            "Uppercase only when the --uppercase flag is set.",
-            limit=6,
-        )
-        if has_build_parser and has_main:
-            _append_unique(
-                argparse_wiring,
-                "Do not inspect raw sys.argv for --uppercase; use parse_args(argv) and args.uppercase.",
-                limit=6,
-            )
-        _append_unique(
-            argparse_wiring,
-            "Do not satisfy this by changing tests or making all output uppercase.",
-            limit=6,
-        )
-        priority_behavior = [
-            'main(["--uppercase", "hello"]) exits 0 and prints HELLO.',
-            'Preserve default behavior: format_message("hello") == "hello".',
-            "Existing normal CLI behavior still passes.",
-        ]
-        behavior = priority_behavior + [
-            line for line in behavior if line not in priority_behavior
-        ]
-
-    for line in _debug_expected_behavior_lines(behavior_contract, context):
-        _append_unique(behavior, line, limit=3)
-
-    if imported_symbol == "normalize_greeting" or "normalize_greeting" in context:
-        _prefer_target(targets, "src/import_repair/formatters.py")
-        _append_unique(
-            behavior,
-            "Define normalize_greeting in the target module.",
-            limit=3,
-        )
-        _append_unique(
-            behavior,
-            'normalize_greeting("  ada   lovelace ") returns "Hello, Ada Lovelace!".',
-            limit=3,
-        )
-
-    if not targets and not behavior:
+    failing_assertions = _captured_failing_assertions(trusted_contract, context)
+    if not targets and not failing_assertions:
         return ""
 
     if generated_test_paths:
-        behavior = _behavior_reachable_from_failures(behavior, envelope, project_dir)
         lines = [
             "Debug source contract:",
             "- Existing baseline tests and protected acceptance files are immutable; only the exact authorized generated-test paths below may be repaired.",
@@ -2658,95 +2615,16 @@ def build_debug_source_contract(
             "Debug source contract:",
             "- Existing tests are the failing contract.",
             "- Do not edit tests or verifier commands.",
-            "- Repair source code under the required target.",
+            "- Repair source code where the evidence shows it is wrong.",
         ]
     if targets:
-        lines.append(
-            "- Possible source repair path(s):"
-            if generated_test_paths
-            else "- Required source target path:"
-        )
+        lines.append("- Possible source repair path(s):")
         lines.extend(f"  - {target}" for target in targets[:3])
-    if behavior:
-        lines.append(
-            "- Expected behavior (from existing or protected tests):"
-            if generated_test_paths
-            else "- Expected behavior:"
-        )
-        lines.extend(f"  - {item}" for item in behavior[:4])
-    if argparse_wiring:
-        lines.append("- Required argparse wiring:")
-        lines.extend(f"  - {item}" for item in argparse_wiring[:6])
+    if failing_assertions:
+        lines.append("- Failing assertion(s) from existing or protected tests:")
+        lines.extend(f"  - {item}" for item in failing_assertions)
     lines.append("- No placeholder/pass/TODO/export-only fixes.")
     return _excerpt("\n".join(lines), max_chars)
-
-
-def _behavior_reachable_from_failures(
-    behavior: list[str], envelope: DebugFeedbackEnvelope, project_dir: Path
-) -> list[str]:
-    """Drop expected behavior of functions no captured failing test can reach.
-
-    Reachability is by name through the workspace's Python definitions and
-    import aliases.  Every line is kept when a file or a failing test cannot be
-    read.
-    """
-
-    failing: list[tuple[str, int]] = []
-    for failure in _pytest_failures(envelope.pytest_excerpt):
-        location = _failing_test_location(failure, project_dir)
-        if location is None:
-            return behavior
-        failing.append(location)
-    if not failing:
-        return behavior
-
-    def names(node: ast.AST) -> set[str]:
-        return {
-            child.id if isinstance(child, ast.Name) else child.attr
-            for child in ast.walk(node)
-            if isinstance(child, (ast.Name, ast.Attribute))
-        }
-
-    references: dict[str, set[str]] = {}
-    reached: set[str] = set()
-    skipped = {"venv", "node_modules"}
-    try:
-        for path in project_dir.rglob("*.py"):
-            relative = path.relative_to(project_dir)
-            if any(part[0] == "." or part in skipped for part in relative.parts):
-                continue
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.alias) and node.asname:
-                    references.setdefault(node.asname, set()).add(node.name)
-            for node in tree.body:
-                used = names(node)
-                if any(
-                    file == relative.as_posix()
-                    and node.lineno <= line <= (node.end_lineno or node.lineno)
-                    for file, line in failing
-                ):
-                    reached |= used
-                defined = getattr(node, "name", None)
-                for name in {defined} if defined else used:
-                    references.setdefault(name, set()).update(used)
-    except (OSError, SyntaxError, ValueError, RecursionError):
-        return behavior
-    if not reached:
-        return behavior
-    pending = list(reached)
-    while pending:
-        for name in references.get(pending.pop(), set()) - reached:
-            reached.add(name)
-            pending.append(name)
-    return [
-        line
-        for line in behavior
-        if not (
-            called := set(re.findall(r"\b([A-Za-z_]\w*)\(", line)) & set(references)
-        )
-        or called & reached
-    ]
 
 
 def _debug_failure_context(envelope: DebugFeedbackEnvelope) -> str:
@@ -2767,13 +2645,6 @@ def _append_unique(values: list[str], value: str, *, limit: int) -> None:
     cleaned = str(value or "").strip()
     if cleaned and cleaned not in values and len(values) < limit:
         values.append(cleaned)
-
-
-def _prefer_target(values: list[str], target: str) -> None:
-    if target in values:
-        values.remove(target)
-    values.insert(0, target)
-    del values[3:]
 
 
 def _targets_from_evidence(evidence_capsule: Optional[Any]) -> list[str]:
@@ -2809,73 +2680,15 @@ def _direct_import_error_target(context: str, project_dir: Path) -> Optional[str
     return path.as_posix()
 
 
-def _imported_symbol_from_failure(context: str) -> str:
-    match = _CANNOT_IMPORT_FROM_FILE_RE.search(context)
-    return match.group(1) if match else ""
+def _captured_failing_assertions(contract: Any, context: str) -> list[str]:
+    """Existing-test assertions whose own text appears in the captured failure."""
 
-
-def _looks_like_uppercase_argparse_failure(context: str) -> bool:
-    lowered = context.lower()
-    return (
-        "--uppercase" in lowered
-        and "unrecognized arguments" in lowered
-        and ("argparse" in lowered or "usage:" in lowered)
-    )
-
-
-def _looks_like_uppercase_repair_context(context: str) -> bool:
-    lowered = context.lower()
-    return (
-        _looks_like_uppercase_argparse_failure(context)
-        or "--uppercase" in lowered
-        or "test_uppercase" in lowered
-        or ("hello" in lowered and "uppercase" in lowered)
-    )
-
-
-def _contract_or_context_mentions_symbol(
-    contract: Any,
-    context: str,
-    symbol: str,
-) -> bool:
-    if re.search(rf"\b{re.escape(symbol)}\b", context):
-        return True
-    if contract is None:
-        return False
-    for value in (
-        list(getattr(contract, "imports", ()) or ())
-        + list(getattr(contract, "public_calls", ()) or ())
-        + list(getattr(contract, "assertions", ()) or ())
-    ):
-        if re.search(rf"\b{re.escape(symbol)}\b", str(value or "")):
-            return True
-    return False
-
-
-def _debug_expected_behavior_lines(contract: Any, context: str = "") -> list[str]:
     lines: list[str] = []
     for assertion in getattr(contract, "assertions", ()) or ():
         rendered = str(assertion or "").strip()
-        if not rendered:
-            continue
-        if context and rendered in context:
+        if rendered and rendered in context:
             _append_unique(lines, rendered, limit=3)
-    for assertion in getattr(contract, "assertions", ()) or ():
-        rendered = str(assertion or "").strip()
-        if not rendered:
-            continue
-        if "capsys.readouterr().out.strip()" in rendered:
-            rendered = rendered.replace(
-                "capsys.readouterr().out.strip()", "printed output"
-            )
-        if "==" in rendered:
-            left, right = [part.strip() for part in rendered.split("==", 1)]
-            rendered = f"{left} should equal {right}"
-        _append_unique(lines, rendered, limit=3)
-    if not lines:
-        for call in getattr(contract, "public_calls", ()) or ():
-            _append_unique(lines, str(call), limit=3)
-    return lines[:3]
+    return lines
 
 
 def normalize_bounded_debug_repair_payload(
@@ -3003,7 +2816,16 @@ def normalize_bounded_debug_repair_payload_detailed(
         return _debug_repair_normalization_rejected(parsed_data, "unsupported_shape")
 
     command = str(item.get("command") or "").strip()
-    verification = str(item.get("verification_command") or "").strip()
+    raw_verification = item.get("verification_command")
+    verification_malformed = bool(raw_verification) and not isinstance(
+        raw_verification, str
+    )
+    verification = "" if verification_malformed else str(raw_verification or "").strip()
+    unusable_verification = (
+        "malformed_verification_command"
+        if verification_malformed
+        else "missing_verification_command"
+    )
     ops = _normalize_durable_source_ops(item.get("ops"))
     item_fix_type = str(item.get("fix_type") or item.get("repair_type") or "").strip()
     explicit_ops_fix = item_fix_type == "ops_fix"
@@ -3026,7 +2848,7 @@ def normalize_bounded_debug_repair_payload_detailed(
             verification = accepted_verification
         elif not verification:
             return _debug_repair_normalization_rejected(
-                parsed_data, "missing_verification_command"
+                parsed_data, unusable_verification
             )
         return DebugRepairNormalizationResult(
             payload={
@@ -3048,9 +2870,7 @@ def normalize_bounded_debug_repair_payload_detailed(
     if not command:
         return _debug_repair_normalization_rejected(parsed_data, "missing_command")
     if not verification:
-        return _debug_repair_normalization_rejected(
-            parsed_data, "missing_verification_command"
-        )
+        return _debug_repair_normalization_rejected(parsed_data, unusable_verification)
 
     expected_files = _expected_files_from_item(item)
     if not expected_files:
@@ -3101,101 +2921,6 @@ def normalize_bounded_debug_repair_payload_detailed(
         rejection_reason=None,
         parsed_shape=_debug_repair_parsed_shape(parsed_data),
     )
-
-
-def normalize_diff_scoped_compliance_retry_command_list(
-    raw_output: str,
-    *,
-    parsed_data: Any = None,
-    envelope: Optional[DebugFeedbackEnvelope] = None,
-    source_edit_context: bool = False,
-) -> DebugRepairNormalizationResult:
-    """Normalize diff-scoped compliance retry list-shaped command repairs.
-
-    This is intentionally not part of the general bounded debug repair
-    normalizer. It exists only for the diff-scoped compliance retry path where
-    models often return a top-level list of command steps instead of the
-    bounded repair object.
-    """
-
-    items = parsed_data if isinstance(parsed_data, list) else None
-    if items is None:
-        items = _extract_diff_scoped_command_list_items(raw_output)
-    if not isinstance(items, list) or not items:
-        return _debug_repair_normalization_rejected(items, "unsupported_shape")
-
-    commands: list[str] = []
-    verifications: list[str] = []
-    titles: list[str] = []
-    for item in items:
-        if not isinstance(item, dict):
-            return _debug_repair_normalization_rejected(items, "unsupported_shape")
-        command = str(item.get("command") or "").strip()
-        verification = str(item.get("verification_command") or "").strip()
-        if not command:
-            return _debug_repair_normalization_rejected(items, "missing_command")
-        if not verification:
-            return _debug_repair_normalization_rejected(
-                items, "missing_verification_command"
-            )
-        commands.append(command)
-        verifications.append(verification)
-        title = str(item.get("title") or item.get("description") or "").strip()
-        if title:
-            titles.append(title)
-
-    return normalize_bounded_debug_repair_payload_detailed(
-        [
-            {
-                "title": (
-                    "; ".join(titles[:3])
-                    or "Apply diff-scoped compliance command repair"
-                ),
-                "command": " && ".join(commands),
-                "verification_command": " && ".join(verifications),
-            }
-        ],
-        envelope=envelope,
-        source_edit_context=source_edit_context,
-    )
-
-
-def _extract_diff_scoped_command_list_items(raw_output: str) -> list[dict[str, str]]:
-    text = str(raw_output or "").strip()
-    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE).strip()
-    text = re.sub(r"\s*```$", "", text).strip()
-    if not text.startswith("[") or not text.endswith("]"):
-        return []
-    objects = re.findall(r"\{(.*?)\}", text, flags=re.DOTALL)
-    items: list[dict[str, str]] = []
-    for obj in objects:
-        item: dict[str, str] = {}
-        for key in ("title", "description", "command", "verification_command"):
-            value = _extract_diff_scoped_string_field(obj, key)
-            if value is not None:
-                item[key] = value
-        if item:
-            items.append(item)
-    return items
-
-
-def _extract_diff_scoped_string_field(object_text: str, key: str) -> str | None:
-    marker = re.search(rf'"{re.escape(key)}"\s*:\s*"', object_text)
-    if not marker:
-        return None
-    start = marker.end()
-    next_key = re.search(
-        r',\s*"(?:title|description|command|verification_command)"\s*:\s*"',
-        object_text[start:],
-    )
-    if next_key:
-        raw = object_text[start : start + next_key.start()]
-    else:
-        raw = object_text[start:]
-    raw = raw.strip()
-    if raw.endswith('"'):
-        raw = raw[:-1]
-    return raw.strip()
 
 
 def _expected_files_from_item(item: dict[str, Any]) -> list[Any]:

@@ -727,44 +727,6 @@ class CompletionCoordinator:
         )
         db.commit()
 
-        # 10K-c: Emit LogEntry when symbol verification failed
-        _sym_check = completion_validation.details.get("symbol_verification") or {}
-        if (
-            _sym_check.get("applicable")
-            and not _sym_check.get("passed")
-            and _sym_check.get("missing")
-        ):
-            try:
-                import json as _json
-
-                from app.models import LogEntry
-
-                db.add(
-                    LogEntry(
-                        session_id=session_id,
-                        task_id=task_id,
-                        level="WARNING",
-                        message=(
-                            f"[COMPLETION_SYMBOL_VERIFICATION_FAILED]"
-                            f" task={task_id}"
-                            f" missing_symbols={_sym_check['missing'][:8]}"
-                        ),
-                        log_metadata=_json.dumps(
-                            {
-                                "missing_symbols": _sym_check["missing"][:8],
-                                "required_symbols": _sym_check.get("required", [])[:8],
-                                "task_id": task_id,
-                                "reason": "requested_symbol_missing_from_workspace",
-                            }
-                        ),
-                    )
-                )
-                db.commit()
-            except Exception as _exc:
-                logger.warning(
-                    "[SYMBOL_VERIFICATION] LogEntry write failed (non-fatal): %s", _exc
-                )
-
         # DCR1: deterministic pre-escalation repair. Runs at most once per
         # completion attempt, before any model is asked to synthesize a repair
         # step, and only for allowlisted typed findings whose paths already sit
@@ -1425,19 +1387,27 @@ class CompletionCoordinator:
                     logger=logger,
                 ),
             )
-            # Only an explicit evaluator PASS may release auto-publication.
-            # UNKNOWN (no valid assessment) and ERROR hold for review.
+            # Only an explicit evaluator PASS over the complete candidate change
+            # may release auto-publication. UNKNOWN (no valid assessment) and
+            # ERROR hold for review, and so does a PASS that did not see all of
+            # the change; the model's verdict is kept as it was given.
             evaluator_verdict = (evaluator_result or {}).get("verdict")
+            candidate_evidence_status = (evaluator_result or {}).get(
+                "candidate_evidence_status"
+            )
             review_decision = {
                 **review_decision,
                 "evaluator_verdict": evaluator_verdict,
+                "evaluator_candidate_evidence_status": candidate_evidence_status,
             }
-            if evaluator_verdict != "PASS":
-                evaluator_hold_reason = (
-                    "evaluator_needs_review"
-                    if evaluator_verdict == "NEEDS_REVIEW"
-                    else "evaluator_assessment_unavailable"
-                )
+            evaluator_hold_reason = None
+            if evaluator_verdict == "NEEDS_REVIEW":
+                evaluator_hold_reason = "evaluator_needs_review"
+            elif evaluator_verdict != "PASS":
+                evaluator_hold_reason = "evaluator_assessment_unavailable"
+            elif candidate_evidence_status != "complete":
+                evaluator_hold_reason = "evaluator_candidate_evidence_incomplete"
+            if evaluator_hold_reason:
                 should_hold_for_review = True
                 review_decision = {
                     **review_decision,
@@ -1448,7 +1418,7 @@ class CompletionCoordinator:
                 }
                 emit_live(
                     "WARN",
-                    "[ORCHESTRATION] Evaluator did not pass the candidate; holding workspace instead of auto-publishing",
+                    "[ORCHESTRATION] Evaluator did not pass the complete candidate; holding workspace instead of auto-publishing",
                     metadata={
                         "phase": "evaluation",
                         "verdict": evaluator_verdict,

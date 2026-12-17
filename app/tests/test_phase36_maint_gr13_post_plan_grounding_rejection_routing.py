@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from app.config import settings
 from app.services.orchestration.error_handler import EnhancedErrorHandler
 from app.services.orchestration.phases import planning_support
 from app.services.orchestration.phases.planning_flow import execute_planning_phase
@@ -141,6 +142,9 @@ class _Calls:
 @pytest.fixture(autouse=True)
 def _isolate_flow(monkeypatch):
     _patch_planning_flow_external_writes(monkeypatch)
+    # The grounded source and the command contract need more than the undeclared
+    # 8,000-character floor, where this repair is refused instead.
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 32768)
     monkeypatch.setattr(
         "app.services.orchestration.phases.planning_flow._build_reasoning_artifact",
         lambda *args, **kwargs: {

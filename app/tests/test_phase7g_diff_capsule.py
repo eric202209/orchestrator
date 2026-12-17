@@ -204,14 +204,14 @@ def test_phase11b_diff_repair_prompt_includes_debug_source_contract(tmp_path):
     assert "Debug source contract:" in prompt
     assert "Existing tests are the failing contract." in prompt
     assert "Do not edit tests or verifier commands." in prompt
-    assert "Repair source code under the required target." in prompt
     assert "src/small_cli/cli.py" in prompt
-    assert 'main(["--uppercase", "hello"]) should equal 0' in prompt
-    assert 'printed output should equal "HELLO"' in prompt
+    # The module did not compile, so no test assertion has failed.
+    assert "Expected behavior" not in prompt
+    assert "HELLO" not in prompt
     assert "No placeholder/pass/TODO/export-only fixes." in prompt
 
 
-def test_phase11b_diff_repair_prompt_includes_argparse_wiring_contract(tmp_path):
+def test_phase11b_diff_repair_prompt_shows_the_failure_without_fixture_advice(tmp_path):
     project_dir = tmp_path / "project"
     source_dir = project_dir / "src" / "small_cli"
     source_dir.mkdir(parents=True)
@@ -280,19 +280,7 @@ def test_phase11b_diff_repair_prompt_includes_argparse_wiring_contract(tmp_path)
     prompt = build_bounded_diff_repair_prompt(capsule, envelope=envelope)
 
     assert "Debug source contract:" in prompt
-    assert "Required argparse wiring:" in prompt
-    assert (
-        'In build_parser, add parser.add_argument("--uppercase", action="store_true", ...).'
-        in prompt
-    )
-    assert "In main(argv), read args.uppercase after parse_args(argv)." in prompt
-    assert 'Preserve default behavior: format_message("hello") == "hello".' in prompt
-    assert "Uppercase only when the --uppercase flag is set." in prompt
-    assert (
-        "Do not inspect raw sys.argv for --uppercase; use parse_args(argv) and args.uppercase."
-        in prompt
-    )
-    assert (
-        "Do not satisfy this by changing tests or making all output uppercase."
-        in prompt
-    )
+    assert "- Failing assertion(s) from existing or protected tests:" in prompt
+    assert '  - main(["--uppercase", "hello"]) == 0' in prompt
+    for advice in ("argparse wiring", "store_true", "args.uppercase", "prints HELLO"):
+        assert advice not in prompt

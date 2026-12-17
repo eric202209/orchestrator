@@ -523,32 +523,18 @@ def test_source_only_repair_still_protects_tests(tmp_path):
     ).prompt
 
     assert "- Do not edit tests or verifier commands." in prompt
-    assert "- Required source target path:" in prompt
+    assert "- Possible source repair path(s):" in prompt
+    assert "Required source target path" not in prompt
 
 
-def test_only_unrelated_expected_behavior_is_removed(tmp_path):
-    """``parse_ballot`` is not reachable from any TE 416 failing test."""
+def test_assertions_outside_the_captured_failures_are_not_presented(tmp_path):
+    """``parse_ballot`` assertions belong to passing tests of both attempts."""
 
-    related = _rebuild(tmp_path / "a", "413")  # its tests call count(...)
-    unrelated = _rebuild(tmp_path / "b", "416")  # its tests call instant_runoff
-
-    assert "parse_ballot(" not in _bounded(unrelated).prompt
-    assert "parse_ballot(" in _bounded(related).prompt
-
-
-def test_expected_behavior_reached_through_an_alias_is_kept(tmp_path):
-    state = _rebuild(tmp_path, "416")
-    path = tmp_path / TEST
-    aliased = path.read_text(encoding="utf-8").replace(
-        "import Round, count, first_preferences, instant_runoff",
-        "import Round, first_preferences, instant_runoff, count as tally",
-    )
-    name = TE416_FAILURES[70]
-    path.write_text(
-        aliased.replace(f"def {name}():", f"def {name}(run=tally):"), encoding="utf-8"
-    )
-
-    assert "parse_ballot(" in _bounded(state).prompt
+    for name, attempt in (("a", "413"), ("b", "416")):
+        prompt = _bounded(_rebuild(tmp_path / name, attempt)).prompt
+        contract = prompt.split("Debug source contract:", 1)[1].split("\n\n", 1)[0]
+        assert "parse_ballot(" not in contract
+        assert "Expected behavior" not in contract
 
 
 def test_distinct_stderr_is_kept_when_the_pytest_copy_is_dropped(tmp_path):

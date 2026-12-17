@@ -23,6 +23,9 @@ from app.services.orchestration.execution.structured_op_repair import (
     extract_wrapped_assistant_text,
     normalize_replacement_ops,
 )
+from app.services.orchestration.validation.workspace_guard import (
+    TaskVerificationShapeViolation,
+)
 from app.services.workspace.path_display import render_workspace_path_for_prompt
 
 _SHELL_BUILTIN_COMMAND_TOKENS = frozenset(
@@ -389,7 +392,21 @@ def repair_step_commands_with_self_correction(
         )
         return None
 
-    repaired_step = normalize_step(repair_data, project_dir, logger_obj, step_index + 1)
+    try:
+        repaired_step = normalize_step(
+            repair_data, project_dir, logger_obj, step_index + 1
+        )
+    except TaskVerificationShapeViolation as exc:
+        record_live_log(
+            db,
+            session_id,
+            task_id,
+            "WARN",
+            f"[ORCHESTRATION] Step {step_index + 1} self-correction refused: {exc}",
+            session_instance_id=session_instance_id,
+            metadata={"phase": "step_validation"},
+        )
+        return None
     if step_needs_command_repair(repaired_step):
         record_live_log(
             db,

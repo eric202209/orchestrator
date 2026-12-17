@@ -316,7 +316,12 @@ def test_completion_propagates_registered_intent_and_publishes_when_eligible(
     ctx.runs_in_canonical_baseline = True
     ctx.runtime_workspace_used = True
     ctx.planner_contract = _completion_registered_contract()
+    candidate = tmp_path / "candidate" / "app" / "time_utils.py"
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text("utc = 1\n", encoding="utf-8")
     ctx.task_service.persist_task_execution_change_set.return_value = {
+        "artifact_path": str(tmp_path / "candidate"),
+        "added_files": ["app/time_utils.py"],
         "changed_count": 2,
         "warning_flags": ["scaffold_or_test_surface_changed"],
     }
@@ -420,6 +425,8 @@ def test_rejected_baseline_publish_never_materializes_captured_runtime_candidate
     ctx.task_service.persist_task_execution_change_set.return_value = {
         "task_execution_id": 254,
         "target_path": str(runtime),
+        "artifact_path": str(runtime),
+        "snapshot_path": str(canonical),
         "added_files": ["added_one.py", "added_two.py"],
         "modified_files": ["existing.py"],
         "deleted_files": [],
@@ -477,6 +484,9 @@ def test_baseline_publish_preflight_exception_never_materializes_candidate(
     canonical = tmp_path / "canonical"
     canonical.mkdir()
     (canonical / "existing.py").write_text("before = 1\n", encoding="utf-8")
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "candidate.py").write_text("after = 1\n", encoding="utf-8")
     ctx = _make_ctx(canonical)
     ctx.task_execution_id = 255
     ctx.runs_in_canonical_baseline = True
@@ -484,6 +494,7 @@ def test_baseline_publish_preflight_exception_never_materializes_candidate(
     ctx.planner_contract = _completion_registered_contract()
     ctx.task_service.persist_task_execution_change_set.return_value = {
         "task_execution_id": 255,
+        "artifact_path": str(candidate),
         "added_files": ["candidate.py"],
         "modified_files": [],
         "deleted_files": [],

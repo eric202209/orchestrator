@@ -1,90 +1,110 @@
-"""10K-c — Requested symbol completion verification.
+"""Requested symbol observation at Completion (10K-c, P50-CORE-11).
 
-Lightweight deterministic check that symbols explicitly named in a task
-description are actually present in the final changed Python files.
-
-Activates only when the task description contains explicit typed function/class
-signatures or ``def``/``class`` keywords AND changed files include Python files
-AND the execution profile is not review-only.
+Records whether names the Task declares appear in the Python files the attempt
+reported as changed. It is evidence for review, not a verdict: a name may be
+defined in an unchanged file, generated, re-exported or assigned, and a name
+that is present says nothing about its behavior.
 """
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.orchestration.planning.repair_faithfulness import (
     extract_required_symbols,
 )
 
 _REVIEW_ONLY_PROFILES = frozenset({"review_only"})
+_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
-def _extract_top_level_symbol_names(file_path: Path) -> List[str]:
-    """Return all top-level function and class names from a Python source file.
+def _definition_names(file_path: Path) -> Optional[Tuple[set[str], set[str]]]:
+    """Top-level names and ``Class.member`` names, or None when unreadable."""
 
-    Returns an empty list on any parse error — never raises.
-    """
     try:
-        source = file_path.read_text(encoding="utf-8", errors="replace")
-        tree = ast.parse(source, filename=str(file_path))
-    except Exception:
-        return []
-    names: List[str] = []
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.append(node.name)
-    return names
+        tree = ast.parse(file_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return None
+    top_level = [node for node in tree.body if isinstance(node, _DEFINITIONS)]
+    return (
+        {node.name for node in top_level},
+        {
+            f"{owner.name}.{member.name}"
+            for owner in top_level
+            if isinstance(owner, ast.ClassDef)
+            for member in owner.body
+            if isinstance(member, _DEFINITIONS)
+        },
+    )
 
 
-def check_completion_symbol_presence(
+def observe_requested_symbols(
     task_description: str,
     reported_changed_files: List[str],
     project_dir: Path,
     execution_profile: str = "full_lifecycle",
 ) -> Dict[str, Any]:
-    """Check that symbols required by the task are present in changed Python files.
+    """Report where the Task's declared names appear in the changed files.
 
-    Returns a dict with:
-    - ``applicable``:  True when the check is meaningful for this task.
-    - ``passed``:      True when all required symbols found (or check not applicable).
-    - ``missing``:     Symbol names absent from all changed Python files.
-    - ``found``:       Symbol names confirmed present in changed Python files.
-    - ``required``:    Symbol names extracted from the task description.
+    - ``observed``: defined at the top level of a changed file.
+    - ``observed_as_member``: defined only inside a class, with every owner. The
+      Task text does not identify the owner, so this does not settle the request.
+    - ``not_observed``: in neither, which is not proof that the name is missing.
     """
+
     result: Dict[str, Any] = {
         "applicable": False,
-        "passed": True,
-        "missing": [],
-        "found": [],
+        "scope": "reported_changed_python_files",
         "required": [],
+        "observed": [],
+        "observed_as_member": {},
+        "not_observed": [],
+        "unreadable_files": [],
     }
-
     if execution_profile in _REVIEW_ONLY_PROFILES:
         return result
-
     required = extract_required_symbols(str(task_description or ""))
-    if not required:
-        return result
-
     python_files = [f for f in (reported_changed_files or []) if str(f).endswith(".py")]
-    if not python_files:
+    if not required or not python_files:
         return result
 
-    result["applicable"] = True
-    result["required"] = list(required)
+    top_level: set[str] = set()
+    members: set[str] = set()
+    for path in python_files:
+        # ``project_dir / absolute`` is the absolute path itself.
+        names = _definition_names(Path(project_dir) / path)
+        if names is None:
+            result["unreadable_files"].append(str(path))
+            continue
+        top_level |= names[0]
+        members |= names[1]
 
-    found_names: set[str] = set()
-    for rel_path in python_files:
-        p = Path(rel_path)
-        abs_path = p if p.is_absolute() else project_dir / p
-        found_names.update(_extract_top_level_symbol_names(abs_path))
-
-    missing = [s for s in required if s not in found_names]
-    found = [s for s in required if s in found_names]
-
-    result["found"] = found
-    result["missing"] = missing
-    result["passed"] = len(missing) == 0
+    result.update(applicable=True, required=list(required))
+    for name in required:
+        owners = sorted(item for item in members if item.endswith(f".{name}"))
+        if name in top_level:
+            result["observed"].append(name)
+        elif owners:
+            result["observed_as_member"][name] = owners
+        else:
+            result["not_observed"].append(name)
     return result
+
+
+def unsettled_symbol_limitation(observation: Dict[str, Any]) -> Optional[str]:
+    """What an operator should check, or None when every name was observed."""
+
+    parts = []
+    if observation["not_observed"]:
+        names = ", ".join(observation["not_observed"][:8])
+        parts.append(f"not found in the changed Python files: {names}")
+    if observation["observed_as_member"]:
+        owners = [
+            o for found in observation["observed_as_member"].values() for o in found
+        ]
+        parts.append(f"found only as a class member: {', '.join(owners[:8])}")
+    if not parts:
+        return None
+    return "requested names need review (" + "; ".join(parts) + ")"

@@ -787,8 +787,7 @@ def _unshown_test_contract_target(
 ) -> tuple[str, ...]:
     """The one existing source file the project's tests import, if not yet shown.
 
-    The Planning prompt lists the same test contract as its required source
-    targets. Several targets do not say which one the Task needs, and a Task
+    The Planning prompt lists the same files as observed test imports. Several targets do not say which one the Task needs, and a Task
     that names its implementation already has its source, so neither adds one.
     The file becomes bounded supporting evidence, never an expected path.
     """

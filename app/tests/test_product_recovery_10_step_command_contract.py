@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from app.services.agents.agent_backends import ExecutionTopology
+from app.services.orchestration.planning import repair_prompts
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
@@ -151,7 +152,7 @@ def test_repair_prompt_for_mixed_step_reason_carries_the_shared_rule(
 ):
     plan = [_step(1, [CAT_A, CAT_N, PYTEST_A, PYTEST_B])]
     reason = _command_reason(_validate(plan, workspace))
-    assert PlannerService._repair_requires_execution_capability_contract([reason])
+    assert repair_prompts._is_execution_shape_rejection([reason])
 
     materialization = materialize_planner_source_context(
         workspace, task_description=TASK, expected_paths=["dataflow/aggregate.py"]

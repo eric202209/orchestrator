@@ -1685,7 +1685,6 @@ class ValidatorService:
             "missing_core_files": "missing_core_files",
             "nested_expected_file_matches": "nested_expected_file_match",
             "workspace_consistency": "workspace_consistency",
-            "symbol_verification": "requested_symbol_missing",
         }
         for detail_key, rule_id in detail_rule_ids.items():
             value = details.get(detail_key)
@@ -4312,29 +4311,22 @@ class ValidatorService:
                         "Workspace contains mixed Python and Node/JS implementation artifacts for one task"
                     )
 
-        # 10K-c: Requested symbol completion verification (non-fatal if check crashes)
-        try:
-            from app.services.orchestration.validation.completion_symbol_check import (
-                check_completion_symbol_presence,
-            )
+        # P50-CORE-11: evidence only. It never rejects; below it can only keep
+        # a candidate from publishing without review.
+        from app.services.orchestration.validation.completion_symbol_check import (
+            observe_requested_symbols,
+            unsettled_symbol_limitation,
+        )
 
-            _full_task_text = " ".join(
+        symbol_observation = observe_requested_symbols(
+            task_description=" ".join(
                 str(v or "") for v in (task_prompt, title, description)
-            )
-            symbol_check = check_completion_symbol_presence(
-                task_description=_full_task_text,
-                reported_changed_files=reported_changed_files,
-                project_dir=project_dir,
-                execution_profile=execution_profile,
-            )
-            details["symbol_verification"] = symbol_check
-            if symbol_check["applicable"] and not symbol_check["passed"]:
-                rejected.append(
-                    "requested_symbol_missing_from_workspace: "
-                    + ", ".join(symbol_check["missing"][:8])
-                )
-        except Exception:
-            pass
+            ),
+            reported_changed_files=reported_changed_files,
+            project_dir=project_dir,
+            execution_profile=execution_profile,
+        )
+        details["requested_symbol_observation"] = symbol_observation
 
         candidate_findings: List[CandidateFinding] = [
             finding
@@ -4527,6 +4519,24 @@ class ValidatorService:
         details["validation_evidence"][
             "verification_insufficient"
         ] = verification_insufficient
+
+        # Task-specific acceptance settles the request; model-declared checks do
+        # not. This is not a warning, so a strict profile cannot turn an
+        # unsettled name back into a refusal.
+        symbol_limitation = unsettled_symbol_limitation(symbol_observation)
+        if symbol_limitation and not task_behavior_verification["task_specific"]:
+            details["validation_evidence"]["verification_insufficient"] = True
+            details["validation_evidence"]["task_behavior_verification"] = {
+                **task_behavior_verification,
+                "limitation": "; ".join(
+                    text
+                    for text in (
+                        task_behavior_verification.get("limitation"),
+                        symbol_limitation,
+                    )
+                    if text
+                ),
+            }
 
         failure_signature = cls.build_failure_signature(
             rejected + repairable + warnings

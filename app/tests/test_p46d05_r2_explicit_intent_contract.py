@@ -28,7 +28,7 @@ from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
 from app.services.orchestration.validation.completion_symbol_check import (
-    check_completion_symbol_presence,
+    observe_requested_symbols,
 )
 from app.services.orchestration.validation.validator import ValidatorService
 from app.services.tasks.service import TaskService
@@ -105,10 +105,11 @@ def test_explicit_symbol_requests_stay_required(tmp_path, text, expected):
 
     target = tmp_path / "module.py"
     target.write_text("class Unrelated:\n    pass\n")
-    missing = check_completion_symbol_presence(text, ["module.py"], tmp_path)
-    assert (missing["passed"], missing["missing"]) == (False, expected)
+    absent = observe_requested_symbols(text, ["module.py"], tmp_path)
+    assert absent["not_observed"] == expected
     target.write_text("".join(f"class {name}:\n    pass\n" for name in expected))
-    assert check_completion_symbol_presence(text, ["module.py"], tmp_path)["passed"]
+    present = observe_requested_symbols(text, ["module.py"], tmp_path)
+    assert present["observed"] == expected
 
 
 def test_repair_faithfulness_uses_the_same_requirement():

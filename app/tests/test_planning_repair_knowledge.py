@@ -390,12 +390,8 @@ def test_non_stale_over_budget_behavior_uses_generic_compact_prompt(
         }
     )
     rejection_reasons = ["schema rejected " + ("z" * 1000)] * 20
-    compact_prompt = PlannerService.build_compact_planning_repair_prompt(
-        malformed_output,
-        rejection_reasons=rejection_reasons,
-        prompt_profile="local_qwen_json_array",
-    )
-    prompt_cap = len(compact_prompt) + 20
+    # Below the full prompt, so the generic compact prompt has to be used.
+    prompt_cap = 5000
     monkeypatch.setattr(
         repair_prompts,
         "PLANNING_REPAIR_PROMPT_MAX_CHARS",

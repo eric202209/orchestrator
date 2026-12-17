@@ -685,14 +685,6 @@ class PlannerService:
         return f"{contract}\n\n{str(prompt or '')}"
 
     @staticmethod
-    def _repair_requires_execution_capability_contract(
-        rejection_reasons: list[str] | None,
-    ) -> bool:
-        """Whether a repair without the command contract must fail, not run."""
-
-        return repair_prompts._is_execution_shape_rejection(rejection_reasons)
-
-    @staticmethod
     def planning_response_evidence_kwargs(runtime_service: Any) -> Dict[str, Any]:
         """Return an opt-in response evidence target for a Planning repair call."""
 
@@ -3085,25 +3077,23 @@ class PlannerService:
         )
 
         def _build_repair_prompt(current_guidance_block: str):
+            # The command contract is never left out. On the tight fail-safe
+            # floor it is first added beside the uncompacted evidence; if that
+            # does not fit, the builder compacts optional text to make room. A
+            # prompt that still does not fit is refused by the budget check.
             contract_chars = len(execution_contract) + 2 if execution_contract else 0
-            contract_required = cls._repair_requires_execution_capability_contract(
-                rejection_reasons
-            )
-            # On the tight fail-safe floor, failure and source evidence outrank
-            # the contract: it is added only when the prompt leaves room, never
-            # by compacting that evidence. An execution-shape repair needs both.
             on_floor = _repair_prompt_budget() <= repair_prompts.REPAIR_PROMPT_MAX_CHARS
-            reserved = 0 if on_floor and not contract_required else contract_chars
-            with repair_prompts.reserve_repair_prompt_chars(reserved):
-                prompt, metadata = _build_plan_repair_prompt(current_guidance_block)
-            if not contract_required and (
-                isinstance(metadata.get("repair_prompt_failure"), dict)
-                or len(prompt) + contract_chars > _repair_prompt_budget()
+            for reserved in dict.fromkeys(
+                (0, contract_chars) if on_floor else (contract_chars,)
             ):
-                if reserved:
+                with repair_prompts.reserve_repair_prompt_chars(reserved):
                     prompt, metadata = _build_plan_repair_prompt(current_guidance_block)
-                metadata["execution_capability_contract_omitted_reason"] = "over_budget"
-                return prompt, metadata
+                if (
+                    prompt
+                    and not isinstance(metadata.get("repair_prompt_failure"), dict)
+                    and len(prompt) + contract_chars <= _repair_prompt_budget()
+                ):
+                    break
             if prompt:
                 prompt = cls.include_execution_capability_contract(
                     prompt, runtime_service=runtime_service, project_dir=project_dir

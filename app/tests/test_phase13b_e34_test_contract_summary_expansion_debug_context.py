@@ -1,7 +1,7 @@
 """Phase 13B-E34: TEST CONTRACT SUMMARY Expansion and Debug Repair Context Injection.
 
 Tests for:
-- E33-I1: _expected_behavior_lines returns up to 5 (was 3)
+- E33-I1: _observed_assertion_lines returns up to 5 (was 3)
 - E33-I2: assemble_debugging_prompt includes TEST CONTRACT SUMMARY when tests exist
 """
 
@@ -15,7 +15,7 @@ from app.services.orchestration.context.assembly import (
     assemble_debugging_prompt,
 )
 from app.services.project.source_imports import (
-    _expected_behavior_lines,
+    _observed_assertion_lines,
     extract_python_test_contract,
     render_python_test_contract_summary,
 )
@@ -97,22 +97,22 @@ def _make_debug_ctx(project_dir: Path) -> SimpleNamespace:
 # --- E33-I1 tests ---
 
 
-def test_expected_behavior_lines_returns_up_to_5(tmp_path: Path):
+def test_observed_assertion_lines_returns_up_to_5(tmp_path: Path):
     project = _make_medium_cli_fixture(tmp_path)
     contract = extract_python_test_contract(project)
     assert contract is not None
-    result = _expected_behavior_lines(contract)
+    result = _observed_assertion_lines(contract)
     assert len(result) == 5
 
 
-def test_render_python_test_contract_summary_shows_5_behavior_lines(tmp_path: Path):
+def test_render_python_test_contract_summary_shows_5_assertion_lines(tmp_path: Path):
     project = _make_medium_cli_fixture(tmp_path)
     contract = extract_python_test_contract(project)
     assert contract is not None
     summary = render_python_test_contract_summary(contract)
     behavior_section = (
-        summary.split("Expected behavior:")[1]
-        if "Expected behavior:" in summary
+        summary.split("Existing test assertions:")[1]
+        if "Existing test assertions:" in summary
         else ""
     )
     # Exclude the "Summary truncated" notice which also uses "- " prefix
@@ -129,10 +129,10 @@ def test_medium_cli_assertion_rank_5_appears_in_rendered_summary(tmp_path: Path)
     contract = extract_python_test_contract(project)
     assert contract is not None
     summary = render_python_test_contract_summary(contract)
-    assert "store.summary() should equal (3, 2)" in summary
+    assert "store.summary() == (3, 2)" in summary
 
 
-def test_expected_behavior_lines_bounded_when_fewer_than_5_assertions(tmp_path: Path):
+def test_observed_assertion_lines_bounded_when_fewer_than_5_assertions(tmp_path: Path):
     _write(tmp_path / "src" / "pkg" / "__init__.py", "")
     _write(tmp_path / "src" / "pkg" / "mod.py", "def run(x):\n    return x\n")
     _write(
@@ -145,7 +145,7 @@ def test_expected_behavior_lines_bounded_when_fewer_than_5_assertions(tmp_path: 
     )
     contract = extract_python_test_contract(tmp_path)
     assert contract is not None
-    result = _expected_behavior_lines(contract)
+    result = _observed_assertion_lines(contract)
     assert len(result) == 2
     assert len(result) <= 5
 
@@ -170,7 +170,7 @@ def test_assemble_debugging_prompt_includes_test_contract_when_tests_exist(
         ),
     )
     assert "## TEST CONTRACT SUMMARY" in prompt
-    assert "store.summary() should equal (3, 2)" in prompt
+    assert "store.summary() == (3, 2)" in prompt
 
 
 def test_assemble_debugging_prompt_omits_test_contract_when_no_tests(tmp_path: Path):

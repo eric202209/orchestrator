@@ -562,7 +562,10 @@ def render_python_test_contract_summary(
     *,
     max_chars: int = 1800,
 ) -> str:
-    """Render a bounded, target-oriented TEST CONTRACT SUMMARY planning block."""
+    """Render what the existing tests import and assert, as observations.
+
+    Neither list proves that the Task changes a file or requires a behavior.
+    """
 
     lines = [
         "## TEST CONTRACT SUMMARY",
@@ -574,21 +577,19 @@ def render_python_test_contract_summary(
         "- Do not rewrite tests or verifier commands to satisfy imports/behavior.",
         "",
     ]
-    required_targets = list(contract.source_targets) + list(
-        contract.missing_source_targets
-    )
-    if required_targets:
-        lines.append("Required source targets:")
-        for path, reason in required_targets[:8]:
+    imported = list(contract.source_targets) + list(contract.missing_source_targets)
+    if imported:
+        lines.append("Files the tests import:")
+        for path, reason in imported[:8]:
             if (path, reason) in contract.missing_source_targets:
-                lines.append(f"- {path} (create missing source module)")
+                lines.append(f"- {path} (missing module)")
             else:
                 lines.append(f"- {path}")
         lines.append("")
-    behavior_lines = _expected_behavior_lines(contract)
-    if behavior_lines:
-        lines.append("Expected behavior:")
-        lines.extend(f"- {item}" for item in behavior_lines[:5])
+    assertion_lines = _observed_assertion_lines(contract)
+    if assertion_lines:
+        lines.append("Existing test assertions:")
+        lines.extend(f"- {item}" for item in assertion_lines)
     if contract.truncated:
         lines.append("- Summary truncated to stay within planning budget.")
 
@@ -596,31 +597,15 @@ def render_python_test_contract_summary(
     return _truncate_block(rendered, max_chars)
 
 
-def _expected_behavior_lines(contract: PythonTestContract) -> list[str]:
-    lines: list[str] = []
-    for assertion in contract.assertions:
-        rendered = assertion.strip()
-        if "capsys.readouterr().out.strip()" in rendered:
-            rendered = rendered.replace(
-                "capsys.readouterr().out.strip()", "printed output"
-            )
-        if "==" in rendered:
-            left, right = [part.strip() for part in rendered.split("==", 1)]
-            rendered = f"{left} should equal {right}"
-        lines.append(_truncate(rendered, 140))
+def _observed_assertion_lines(contract: PythonTestContract) -> list[str]:
+    """The last distinct existing-test assertions, as written.
 
-    if not lines:
-        lines.extend(_truncate(call, 140) for call in contract.public_calls[:3])
+    They are observations. A test call without an assertion states no expected
+    result, so ``public_calls`` is never rendered as one.
+    """
 
-    result: list[str] = []
-    seen: set[str] = set()
-    for line in reversed(lines):
-        if line and line not in seen:
-            result.append(line)
-            seen.add(line)
-        if len(result) >= 5:
-            break
-    return list(reversed(result))
+    lines = [_truncate(assertion.strip(), 140) for assertion in contract.assertions]
+    return list(reversed(list(dict.fromkeys(reversed(lines)))[:5]))
 
 
 def imported_source_excerpts_from_tests(

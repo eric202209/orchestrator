@@ -115,7 +115,7 @@ def test_missing_imported_module_is_a_creation_target_not_a_crash(
 def test_b1_summary_marks_missing_module_for_creation_once(tmp_path: Path):
     summary = python_test_source_context_from_tests(_b1_project(tmp_path))
 
-    assert f"- {TARGET} (create missing source module)" in summary
+    assert f"- {TARGET} (missing module)" in summary
     assert f"- {TARGET}\n" not in summary
     assert summary.count(TARGET) == 1
 
@@ -233,5 +233,5 @@ def test_b1_fixture_passes_planning_prompt_assembly(tmp_path: Path):
     prompt = assemble_planning_prompt(_planning_context(project), {})
 
     assert "## TEST CONTRACT SUMMARY" in prompt
-    assert f"- {TARGET} (create missing source module)" in prompt
+    assert f"- {TARGET} (missing module)" in prompt
     assert not (project / TARGET).exists()

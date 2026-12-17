@@ -117,7 +117,7 @@ def test_phase10o_stale_replace_fallback_repair_prompt_keeps_file_excerpt(
     assert 'parser.add_argument("message", help="Message to print")' in prompt
     assert "Do not write_file to this existing target" in prompt
     assert "partial excerpt cannot ground a whole-file rewrite" in prompt
-    assert "write_file.content must be a JSON string" in prompt
+    assert "write_file.content and append_file.content must be JSON strings" in prompt
     assert "escape newline characters as \\n" in prompt
     assert "do not use raw triple-quoted Python blocks" in prompt
     assert "do not place bare multiline code outside JSON string quotes" in prompt
@@ -209,14 +209,12 @@ def test_phase10o_stale_replace_second_pass_preserves_source_targets(
         ],
     )
 
-    assert "Stale replace second-pass target preservation:" in prompt
-    assert "Preserve existing valid source ops" in prompt
-    assert "do not drop unrelated src edits" in prompt
+    assert "Preserve every valid source-file materialization operation" in prompt
     assert "Correct only the rejected stale target operation" in prompt
     assert "src/medium_cli/formatting.py" in prompt
     assert "src/medium_cli/store.py" in prompt
     assert "src/medium_cli/cli.py" in prompt
-    assert "Do not invent unseen test files" in prompt
+    assert "unseen test files" in prompt
     assert (
         'REQUIRED: the final step MUST include a non-empty "verification" field'
         in prompt

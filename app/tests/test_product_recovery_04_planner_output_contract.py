@@ -17,6 +17,7 @@ from app.services.agents.agent_backends import (
 from app.services.orchestration.phases.execution_local_steps import (
     _is_simple_verification_command,
 )
+from app.services.orchestration.planning import repair_prompts
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
@@ -198,7 +199,7 @@ def test_repair_feedback_renders_execution_contract_for_all_step_shape_rejection
     )
 
     for reason in rejection_cases:
-        assert PlannerService._repair_requires_execution_capability_contract([reason])
+        assert repair_prompts._is_execution_shape_rejection([reason])
         compact_prompt = PlannerService.build_compact_planning_repair_prompt(
             malformed_output=malformed,
             rejection_reasons=[reason],

@@ -188,16 +188,9 @@ def build_completion_recovery_evidence(
 
     validator_reasons = list(getattr(completion_validation, "reasons", []) or [])[:3]
 
-    sym_check = dict((details.get("symbol_verification") or {}))
-    missing_symbols = list(sym_check.get("missing", []) or [])[:10]
-
-    # Override failure_class when symbol verification specifically identifies missing symbols.
-    if (
-        missing_symbols
-        and sym_check.get("applicable")
-        and not sym_check.get("passed", True)
-    ):
-        failure_class = "missing_requested_symbol"
+    # An observation, not the failure cause: it never replaces failure_class.
+    symbols = details.get("requested_symbol_observation") or {}
+    missing_symbols = list(symbols.get("not_observed") or [])[:10]
 
     return ExecutionRecoveryEvidence(
         task_title=str(task_title or "")[:200],

@@ -241,23 +241,30 @@ def test_generated_test_assertions_are_not_expected_behavior(tmp_path):
         authorized_generated_test_paths=generated,
     )
     contract = _contract_section(prompt)
-    assert "should equal [7, 7]" not in contract
-    assert "should equal [1, 2]" in contract
+    assert "[7, 7]" not in contract
+    # P50-CORE-11: an assertion the failure does not show is not presented.
+    assert "[1, 2]" not in contract
 
 
-def test_source_contract_excludes_generated_test_assertions(tmp_path):
+def test_source_contract_shows_only_captured_protected_assertions(tmp_path):
     root = tmp_path / "ws"
     _write_generated_first_workspace(root)
+    envelope = _generated_first_envelope(root)
+    # Both assertions failed; only the protected test's one is evidence here.
+    envelope.pytest_excerpt += (
+        ">       assert paginate([1, 2, 3], 1, 2) == [1, 2]\n"
+        ">       assert paginate([1, 2, 3], 2, 2) == [7, 7]\n"
+    )
     contract = build_debug_source_contract(
-        _generated_first_envelope(root),
+        envelope,
         authorized_generated_test_paths=("tests/test_a_generated_regression.py",),
     )
-    behavior = contract.split("Expected behavior", 1)[1]
-    assert "[7, 7]" not in behavior
-    assert "should equal [1, 2]" in behavior
+    failing = contract.split("Failing assertion(s)", 1)[1]
+    assert "[7, 7]" not in failing
+    assert "paginate([1, 2, 3], 1, 2) == [1, 2]" in failing
 
 
-def test_without_generated_authority_wording_and_behavior_are_unchanged(tmp_path):
+def test_without_generated_authority_the_wording_protects_tests(tmp_path):
     root = tmp_path / "ws"
     _write_generated_first_workspace(root)
     envelope = _generated_first_envelope(root)
@@ -266,8 +273,7 @@ def test_without_generated_authority_wording_and_behavior_are_unchanged(tmp_path
     assert DO_NOT_EDIT_TESTS in contract
     assert PRODUCT06_WORDING not in contract
     assert "may itself be incorrect" not in contract
-    # Pre-existing behavior: every test file contributes expected behavior.
-    assert "should equal [7, 7]" in contract
+    assert "Expected behavior" not in contract
 
     prompt, *_ = _r2_prompt(tmp_path, generated=())
     assert DO_NOT_EDIT_TESTS in prompt

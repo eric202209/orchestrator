@@ -1866,6 +1866,7 @@ def _run_evaluator(
             "verdict": verdict,
             "output": eval_output[:800],
             "diagnostics": evaluator_diagnostics,
+            "candidate_evidence_status": actual_candidate["status"],
         }
     except asyncio.CancelledError as e:
         runtime_exception = e

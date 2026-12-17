@@ -230,10 +230,10 @@ def test_operation_only_repair_keeps_its_narrow_contract(monkeypatch):
     assert "execution_capability_contract" not in source
 
 
-def test_contract_yields_to_required_source_only_on_the_tight_floor(
+def test_contract_is_kept_on_the_tight_floor_by_dropping_optional_text(
     monkeypatch, project
 ):
-    """Where both cannot fit, the repair still runs, as it did before."""
+    """P50-CORE-11: optional guidance yields; contract and source do not."""
 
     bulk = "".join(f"# note {index}\n" for index in range(2000))
     options = dict(
@@ -242,13 +242,12 @@ def test_contract_yields_to_required_source_only_on_the_tight_floor(
         source_materialization=_inventory_source(project),
         guidance_block=bulk,
     )
-    admitted = _rendered_repair(monkeypatch, project, **options)
-    assert admitted.startswith(CAPABILITY)
-    assert len(admitted) <= repair_prompts.effective_repair_prompt_max_chars()
-
-    floor = _rendered_repair(monkeypatch, project, context=None, **options)
-    assert len(floor) <= repair_prompts.REPAIR_PROMPT_MAX_CHARS
-    assert RETAINED["files"]["inventory/service.py"].strip() in floor
+    for context in (32768, None):
+        prompt = _rendered_repair(monkeypatch, project, context=context, **options)
+        assert prompt.startswith(CAPABILITY)
+        assert repair_prompts.render_repair_verification_contract() in prompt
+        assert RETAINED["files"]["inventory/service.py"].strip() in prompt
+        assert len(prompt) <= repair_prompts.effective_repair_prompt_max_chars()
 
 
 # --- Source materialization ------------------------------------------------------
@@ -647,8 +646,8 @@ def test_scripted_valid_plan_reaches_contained_verification(
 ):
     """Scripted, not a model answer: it shows only that the path is open.
 
-    The final Task state is not asserted. Completion's symbol check reads only
-    top-level names, so it still refuses this Task's requested method.
+    P50-CORE-11: Completion observes the requested method in its class instead
+    of refusing it, and the candidate is retained for review, not published.
     """
 
     (step,) = _response(2)
@@ -661,7 +660,7 @@ def test_scripted_valid_plan_reaches_contained_verification(
             "expected_files": [],
         },
     ]
-    launcher, prompts, _error = _replay(
+    launcher, prompts, error = _replay(
         inventory_world, monkeypatch, RETAINED["responses"][1], json.dumps(valid)
     )
     assert len(prompts) == 2
@@ -669,10 +668,20 @@ def test_scripted_valid_plan_reaches_contained_verification(
     with inventory_world.factory() as db:
         messages = [row.message for row in db.query(LogEntry).all()]
     assert "[ORCHESTRATION] Step 2 completed successfully" in messages
+    state = inventory_world.state()
+    assert state["task"] == TaskStatus.DONE, error
+    review = state["review"]
+    assert review["held_for_review"] is True
+    assert review["verification_insufficient"] is True
+    assert "class member: Inventory.transfer_stock" in (
+        review["task_behavior_verification"]["limitation"]
+    )
+    published = (inventory_world.workspace / "inventory/service.py").read_text()
+    assert published == RETAINED["files"]["inventory/service.py"]
 
 
-def test_tight_stale_floor_keeps_shape_and_obligation(monkeypatch):
-    """Required source outranks the semantics; shape and obligation stay."""
+def test_tight_stale_floor_keeps_the_whole_verification_contract(monkeypatch):
+    """Repeated instructions were removed so source and contract both fit."""
 
     from app.tests import test_phase32e2_repair_envelope as envelope
 
@@ -680,6 +689,6 @@ def test_tight_stale_floor_keeps_shape_and_obligation(monkeypatch):
     prompt = envelope._build_attempt6(Path(__file__).resolve().parents[2])
 
     assert isinstance(prompt, str) and len(prompt) <= 8000
-    assert "`verification` must be a single shell string or null" in prompt
+    assert repair_prompts.render_repair_verification_contract() in prompt
     assert 'MUST include a non-empty "verification" field' in prompt
     assert "Preserve explicitly requested verification" in prompt

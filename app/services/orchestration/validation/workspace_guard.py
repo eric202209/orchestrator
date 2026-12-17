@@ -34,6 +34,10 @@ class TaskOperationContractViolation(ValueError):
     """Raised when a structured operation has an invalid contract shape."""
 
 
+class TaskVerificationShapeViolation(TaskOperationContractViolation):
+    """Raised when a step's verification obligation is not a shell string."""
+
+
 _ALLOWED_ABSOLUTE_SINK_PATHS = frozenset(
     {
         "/dev/null",
@@ -667,41 +671,26 @@ def normalize_file_ops(
     return normalized_ops
 
 
-def _normalize_optional_command_field(
-    value: Any,
-    project_dir: Path,
-    step_label: str,
-    field_name: str,
+def _normalize_rollback_field(
+    value: Any, project_dir: Path, step_label: str
 ) -> Optional[str]:
-    if value is None:
-        return None
+    """One rollback command; a list keeps the workspace root for each item."""
 
-    if isinstance(value, list):
-        normalized_parts: List[str] = []
-        preserve_root_per_item = field_name == "rollback"
-        for item_index, item in enumerate(value, start=1):
-            raw_item = str(item).strip()
-            if not raw_item:
-                continue
-            try:
-                normalized_item = normalize_command(raw_item, project_dir)
-            except TaskWorkspaceViolationError as exc:
-                raise TaskWorkspaceViolationError(
-                    f"{step_label} {field_name} item {item_index} blocked: {exc}. "
-                    f"Offending command: {raw_item}"
-                ) from exc
-            if raw_item.startswith("cd ") or normalized_item.startswith("cd "):
-                preserve_root_per_item = True
-            normalized_parts.append(normalized_item)
-
-        if not normalized_parts:
-            return None
-        if preserve_root_per_item:
-            return " && ".join(f"( {item} )" for item in normalized_parts)
-        return " && ".join(normalized_parts)
-
-    rendered = str(value).strip()
-    return rendered or None
+    if not isinstance(value, list):
+        return str(value or "").strip() or None
+    normalized_parts: List[str] = []
+    for item_index, item in enumerate(value, start=1):
+        raw_item = str(item).strip()
+        if not raw_item:
+            continue
+        try:
+            normalized_parts.append(normalize_command(raw_item, project_dir))
+        except TaskWorkspaceViolationError as exc:
+            raise TaskWorkspaceViolationError(
+                f"{step_label} rollback item {item_index} blocked: {exc}. "
+                f"Offending command: {raw_item}"
+            ) from exc
+    return " && ".join(f"( {item} )" for item in normalized_parts) or None
 
 
 def normalize_step(
@@ -737,12 +726,15 @@ def normalize_step(
             ) from exc
     normalized_step["commands"] = normalized_commands
 
-    raw_verification = _normalize_optional_command_field(
-        step.get("verification"),
-        project_dir,
-        step_label,
-        "verification",
-    )
+    verification = step.get("verification")
+    if verification and not isinstance(verification, str):
+        # Neither joined into a command nor dropped: the obligation is refused
+        # with its own cause.
+        raise TaskVerificationShapeViolation(
+            f"{step_label} verification is a JSON {type(verification).__name__}; "
+            "`verification` must be a single shell string or null"
+        )
+    raw_verification = verification.strip() if verification else None
     if raw_verification:
         try:
             normalized_step["verification"] = normalize_command(
@@ -756,11 +748,8 @@ def normalize_step(
     else:
         normalized_step["verification"] = None
 
-    raw_rollback = _normalize_optional_command_field(
-        step.get("rollback"),
-        project_dir,
-        step_label,
-        "rollback",
+    raw_rollback = _normalize_rollback_field(
+        step.get("rollback"), project_dir, step_label
     )
     if raw_rollback:
         try:

@@ -1153,7 +1153,7 @@ def test_planner_sanitization_aligns_schema_and_step_sequence():
                 "step_number": 9,
                 "description": "",
                 "commands": "printf 'ok\\n' > app/config.py",
-                "verification": ["python3 -m py_compile app/config.py"],
+                "verification": None,
                 "rollback": "",
                 "expected_files": "app/config.py",
             },

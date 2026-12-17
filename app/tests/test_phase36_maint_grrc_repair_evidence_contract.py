@@ -362,6 +362,8 @@ def test_g2_t5_selected_region_keeps_affordance_without_observation(
     # the exact-replace affordance follows the record itself, not whether the
     # observation object was also forwarded.  Validation still verifies every
     # ``old`` against the version-fenced complete file (GR5).
+    # This source and the command contract do not both fit the 8,000 floor.
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 32768)
     root = _workspace(tmp_path)
     prompt, metadata, _, entering = _gr13_repair(root, monkeypatch, observe=False)
     initial = entering.to_prompt_block(provider_safe=True)

@@ -661,7 +661,8 @@ def test_stale_replace_over_budget_fallback_preserves_provider_safe_budget(
 
     assert len(result.prompt) <= repair_prompts.PLANNING_REPAIR_PROMPT_MAX_CHARS
     assert result.metadata["repair_prompt_strategy"] == "compact_stale_replace"
-    assert "Current file excerpt" in result.prompt
+    # P50-CORE-11: the complete target source fits, so no head excerpt repeats it.
+    assert "def build_parser():" in result.prompt
     assert "## SOURCE/API CONTRACT CAPSULE" not in result.prompt
     assert result.metadata["source_api_contract_omitted_reason"] == "over_budget"
     assert result.metadata["source_api_contract_available"] is True

@@ -24,7 +24,6 @@ from app.services.orchestration.planning.prompt_contracts import (
     render_existing_file_mutation_contract,
     render_existing_file_write_contract,
     render_ops_first_contract,
-    VERIFICATION_SHAPE_RULE,
     render_required_test_work,
     render_shell_fallback_limits,
     render_test_scaffold_contract,
@@ -116,6 +115,20 @@ def _source_shown(content: str, text: str) -> bool:
     """Guidance assembly strips the final newline of its last source record."""
 
     return content.rstrip("\n") in text
+
+
+def _without_shown_test_source_excerpts(block: str, visible_source: str) -> str:
+    """Drop test-imported source excerpts that another block already shows."""
+
+    marker = "source excerpt imported by tests: "
+    head, *sections = block.split(marker)
+    kept = []
+    for section in sections:
+        body = section.split("\n", 1)[1] if "\n" in section else ""
+        code = re.sub(r"\A# imported by [^\n]*\n", "", body.strip())
+        if not code or code.endswith("...") or not _source_shown(code, visible_source):
+            kept.append(marker + section)
+    return (head + "".join(kept)).strip()
 
 
 def _complete_target_source_visible(
@@ -2444,22 +2457,18 @@ def _build_stale_replace_target_preservation_guidance(
                 if path.startswith("src/") and path not in existing_source_paths:
                     existing_source_paths.append(path)
 
-    required_source_paths: list[str] = []
+    imported_source_paths: list[str] = []
     try:
         contract = extract_python_test_contract(project_dir)
     except Exception:
         contract = None
     if contract is not None:
         for rel_path, _reason in contract.source_targets:
-            if rel_path.startswith("src/") and rel_path not in required_source_paths:
-                required_source_paths.append(rel_path)
+            if rel_path.startswith("src/") and rel_path not in imported_source_paths:
+                imported_source_paths.append(rel_path)
 
     def _format_paths(paths: list[str]) -> str:
-        return (
-            "\n- " + "\n- ".join(paths[:6])
-            if paths
-            else "all source files named by tests/source context"
-        )
+        return "\n- " + "\n- ".join(paths[:6]) if paths else "none identified"
 
     return "\n".join(
         [
@@ -2467,7 +2476,7 @@ def _build_stale_replace_target_preservation_guidance(
             "- Preserve existing valid source ops from the invalid plan; do not drop unrelated src edits while converting stale replace_in_file ops.",
             "- For a localized change, prefer a grounded precise replace_in_file. A write_file rewrite is allowed only when the complete current source is visible and the task requires a complete rewrite.",
             f"- Existing source targets from the current plan: {_format_paths(existing_source_paths)}.",
-            f"- Required source targets from test/source contract: {_format_paths(required_source_paths)}.",
+            f"- Source files the tests import (observed, not required edits): {_format_paths(imported_source_paths)}.",
             "- Do not invent unseen test files or add expected_files entries for files not present in workspace evidence.",
             _stale_repair_verification_guidance(bootstrap_task_type),
         ]
@@ -2535,9 +2544,9 @@ def _build_existing_test_contract_repair_guidance(
     assertion_lines = list(contract.assertions[:3])
     lines = [
         "Existing-test contract repair:",
-        "- Existing tests already import/call project code and define expected behavior; preserve existing tests as the contract.",
+        "- Existing tests already import and call project code; preserve them.",
         "- Remove tests/ ops from the repaired plan unless the user explicitly requested test changes.",
-        f"- Repair source files under src/ only; expected source targets: {source_paths}.",
+        f"- Repair source files under src/ only; the tests import: {source_paths}.",
         "- Do not append Python tests with undefined helper names, missing fixtures, or `src.`-prefixed imports.",
     ]
     if assertion_lines:
@@ -2596,19 +2605,12 @@ def _is_no_materialization_repair_case(
     return "does not materialize any source changes" in text.lower()
 
 
-def _stale_repair_verification_guidance(
-    bootstrap_task_type: Any, *, shape_only: bool = False
-) -> str:
-    contract = (
-        f"{VERIFICATION_SHAPE_RULE}."
-        if shape_only
-        else render_repair_verification_contract(bootstrap_task_type)
-    )
+def _stale_repair_verification_guidance(bootstrap_task_type: Any) -> str:
     return (
         '- REQUIRED: the final step MUST include a non-empty "verification" field; '
         "omitting it will cause this repaired plan to be rejected. "
         "Preserve explicitly requested verification.\n"
-        f"- {contract}"
+        f"- {render_repair_verification_contract(bootstrap_task_type)}"
     )
 
 
@@ -2899,6 +2901,12 @@ Rules:
 
     for current_source_api_contract_block in (source_api_contract_block, ""):
         for output_chars, reason_chars in (
+            # The complete reason first: it is evidence, the excerpt an example.
+            (
+                PLANNING_REPAIR_COMPACT_MALFORMED_OUTPUT_CHARS,
+                PLANNING_REPAIR_MAX_VALIDATION_ERROR_CHARS,
+            ),
+            (240, PLANNING_REPAIR_MAX_VALIDATION_ERROR_CHARS),
             (PLANNING_REPAIR_COMPACT_MALFORMED_OUTPUT_CHARS, 140),
             (360, 120),
             (240, 100),
@@ -3311,7 +3319,6 @@ def build_minimum_safe_stale_replace_repair_envelope(
     prompt_profile: str,
     apply_prompt_profile: Any,
     source_materialization: Any,
-    verification_shape_only: bool = False,
 ) -> RepairPromptEnvelope | None:
     """Build Candidate A: a deduplicated, complete-plan repair envelope."""
 
@@ -3452,9 +3459,7 @@ def build_minimum_safe_stale_replace_repair_envelope(
                     "- Preserve existing imports, public behavior, and test assertions "
                     "except where the task explicitly changes them. Do not invent unseen "
                     "files or identifiers.\n"
-                    + _stale_repair_verification_guidance(
-                        bootstrap_task_type, shape_only=verification_shape_only
-                    )
+                    + _stale_repair_verification_guidance(bootstrap_task_type)
                     + "\nNo heredocs, background processes, servers, "
                     "parent traversal, absolute paths, or shell-embedded multiline file "
                     "bodies.\n"
@@ -3564,7 +3569,7 @@ def build_compact_stale_replace_repair_prompt(
     task = " ".join(str(task_description or "").split())[:1600]
     json_content_contract = (
         "write_file.content and append_file.content must be JSON strings; "
-        "write_file.content must be a JSON string; escape newline characters as \\n; "
+        "escape newline characters as \\n; "
         "do not use raw triple-quoted Python blocks; do not place bare multiline code "
         "outside JSON string quotes; output must remain a valid JSON array."
     )
@@ -3596,6 +3601,10 @@ def build_compact_stale_replace_repair_prompt(
             source_materialization,
         ):
             current_source_materialization_block = ""
+        current_source_context_block = _without_shown_test_source_excerpts(
+            current_source_context_block,
+            "\n".join((current_guidance_block, current_source_materialization_block)),
+        )
         excerpt = (
             ""
             if _complete_target_source_visible(
@@ -3645,18 +3654,11 @@ Invalid plan excerpt:
 {stale_contract_guidance}
 Required repair:
 - Correct only the rejected stale target operation; preserve the original task objective and every other valid operation.
-- Do not repeat the same missing old text. A new replace_in_file for this path must use a listed semantic target_id or unique exact old text from the complete current source.
-- Do not treat the rejected plan's stale old text or a partial excerpt as authority for a whole-file rewrite.
-- Do not invent helper variables or paths absent from the current workspace evidence.
-Stale replace second-pass target preservation:
-- Preserve existing valid source ops from the invalid plan; do not drop unrelated src edits.
-- Only replace the stale operation with a grounded precise edit or a complete rewrite permitted by the current source evidence.
-- Preserve all required source targets named by tests/source context.
-- Do not invent unseen test files or add expected_files entries for files not present in workspace evidence.
+- Do not repeat the same missing old text. Use a grounded precise edit or a complete rewrite permitted by the current source evidence.
+- Do not invent helper variables, paths, unseen test files, or expected_files entries absent from the current workspace evidence.
 {stale_verification_guidance}
 - Return the minimum number of steps required; do not assume a fixed number of steps.
-- Preserve every valid source-file materialization operation (write_file, append_file, replace_in_file) from the rejected plan; if the rejected plan modified N source files, the repaired plan must modify those same N source files.
-- Do not simplify a multi-file implementation into a single-file implementation; dropping source-file materialization operations is plan corruption unless the rejection reason explicitly requires it.
+- Preserve every valid source-file materialization operation (write_file, append_file, replace_in_file) from the rejected plan; if the rejected plan modified N source files, the repaired plan must modify those same N source files. Dropping one is plan corruption unless a rejection reason requires it.
 - Each step must contain: description, commands, verification, expected_files; optional step_number, rollback, and ops. Array order is authoritative.
 - {json_content_contract}
 - Relative paths only. No absolute paths, parent traversal, background processes, prose commands, markdown, or extra keys.
@@ -3738,27 +3740,19 @@ Stale replace second-pass target preservation:
         for source_block in source_materialization_blocks
         for attempt in compact_attempts
     ]
-    # On the tight fail-safe floor, required source evidence outranks the
-    # verification semantics; the shape rule and the obligation always stay.
-    verification_guidance_candidates = [
-        _stale_repair_verification_guidance(bootstrap_task_type, shape_only=shape_only)
-        for shape_only in (False, True)
-    ]
-    seen_attempts: set[tuple[str, str, str, str, str, str, str]] = set()
-    for stale_verification_guidance, (
+    stale_verification_guidance = _stale_repair_verification_guidance(
+        bootstrap_task_type
+    )
+    seen_attempts: set[tuple[str, str, str, str, str, str]] = set()
+    for (
         current_source_api_contract_block,
         current_source_context_block,
         current_structure_capsule,
         current_knowledge_block,
         current_guidance_block,
         current_source_materialization_block,
-    ) in (
-        (guidance, attempt)
-        for guidance in verification_guidance_candidates
-        for attempt in compact_attempts
-    ):
+    ) in compact_attempts:
         attempt_key = (
-            stale_verification_guidance,
             current_source_api_contract_block,
             current_source_context_block,
             current_structure_capsule,
@@ -3800,21 +3794,19 @@ Stale replace second-pass target preservation:
             if len(prompt) <= effective_repair_prompt_max_chars():
                 return prompt
 
-    for verification_shape_only in (False, True):
-        minimum_envelope = build_minimum_safe_stale_replace_repair_envelope(
-            task_description=task_description,
-            malformed_output=malformed_output,
-            rejection_reasons=rejection_reasons,
-            prompt_profile=prompt_profile,
-            apply_prompt_profile=apply_prompt_profile,
-            source_materialization=source_materialization,
-            verification_shape_only=verification_shape_only,
-        )
-        if (
-            minimum_envelope is not None
-            and len(minimum_envelope.prompt) <= effective_repair_prompt_max_chars()
-        ):
-            return minimum_envelope.prompt
+    minimum_envelope = build_minimum_safe_stale_replace_repair_envelope(
+        task_description=task_description,
+        malformed_output=malformed_output,
+        rejection_reasons=rejection_reasons,
+        prompt_profile=prompt_profile,
+        apply_prompt_profile=apply_prompt_profile,
+        source_materialization=source_materialization,
+    )
+    if (
+        minimum_envelope is not None
+        and len(minimum_envelope.prompt) <= effective_repair_prompt_max_chars()
+    ):
+        return minimum_envelope.prompt
 
     if (
         source_materialization is not None

@@ -26,7 +26,6 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     classify_debug_failure,
     normalize_bounded_debug_repair_payload,
     normalize_bounded_debug_repair_payload_detailed,
-    normalize_diff_scoped_compliance_retry_command_list,
     persist_debug_feedback_envelope,
 )
 from app.services.orchestration.diagnostics.diff_capsule import build_diff_capsule
@@ -881,29 +880,12 @@ def test_phase11b_debug_prompt_names_cli_source_target_for_uppercase_failure(
     assert "Debug source contract:" in prompt
     assert "Existing tests are the failing contract." in prompt
     assert "Do not edit tests or verifier commands." in prompt
-    assert "Repair source code under the required target." in prompt
     assert "src/small_cli/cli.py" in prompt
-    assert "Required argparse wiring:" in prompt
-    assert (
-        'In build_parser, add parser.add_argument("--uppercase", action="store_true", ...).'
-        in prompt
-    )
-    assert "In main(argv), read args.uppercase after parse_args(argv)." in prompt
-    assert 'Preserve default behavior: format_message("hello") == "hello".' in prompt
-    assert "Uppercase only when the --uppercase flag is set." in prompt
-    assert (
-        "Do not inspect raw sys.argv for --uppercase; use parse_args(argv) and args.uppercase."
-        in prompt
-    )
-    assert (
-        "Do not satisfy this by changing tests or making all output uppercase."
-        in prompt
-    )
-    assert 'main(["--uppercase", "hello"]) exits 0 and prints HELLO.' in prompt
+    assert "unrecognized arguments: --uppercase" in prompt
     assert "No placeholder/pass/TODO/export-only fixes." in prompt
-    assert prompt.index('main(["--uppercase", "hello"]) exits 0 and prints HELLO.') < (
-        prompt.index('Preserve default behavior: format_message("hello") == "hello".')
-    )
+    # P50-CORE-11: no fixture answer is injected beside the captured failure.
+    for advice in ("argparse wiring", "store_true", "format_message", "prints HELLO"):
+        assert advice not in prompt
 
 
 def test_phase11b_debug_prompt_names_import_repair_target_and_symbol(tmp_path):
@@ -951,8 +933,8 @@ def test_phase11b_debug_prompt_names_import_repair_target_and_symbol(tmp_path):
     assert "Debug source contract:" in prompt
     assert "src/import_repair/formatters.py" in prompt
     assert "normalize_greeting" in prompt
-    assert "Define normalize_greeting in the target module." in prompt
-    assert "Hello, Ada Lovelace!" in prompt
+    assert "Define normalize_greeting" not in prompt
+    assert "Hello, Ada Lovelace!" not in prompt
     assert "Do not edit tests or verifier commands." in prompt
     assert "No placeholder/pass/TODO/export-only fixes." in prompt
 
@@ -1314,72 +1296,6 @@ def test_non_zero_test_debug_repair_command_is_unaffected(tmp_path):
     assert result.payload["fix"] == "touch tests/test_marker.py"
 
 
-def test_diff_scoped_compliance_retry_accepts_command_list_shape():
-    result = normalize_diff_scoped_compliance_retry_command_list(
-        json.dumps(
-            [
-                {
-                    "title": "Run focused verifier",
-                    "command": "python3 -m pytest -q",
-                    "verification_command": "python3 -m pytest -q",
-                }
-            ]
-        ),
-        source_edit_context=True,
-    )
-
-    assert result.rejection_reason is None
-    assert result.payload["fix_type"] == "command_fix"
-    assert result.payload["fix"] == "python3 -m pytest -q"
-    assert result.payload["verification"] == "python3 -m pytest -q"
-
-
-def test_diff_scoped_compliance_retry_list_fallback_handles_json_looking_output():
-    raw_output = """
-[
-  {
-    "title": "Run focused verifier",
-    "command": "python3 -m pytest -q -k "ok"",
-    "verification_command": "python3 -m pytest -q -k "ok""
-  }
-]
-"""
-
-    result = normalize_diff_scoped_compliance_retry_command_list(
-        raw_output,
-        source_edit_context=True,
-    )
-
-    assert result.rejection_reason is None
-    assert result.payload["fix_type"] == "command_fix"
-    assert result.payload["fix"] == 'python3 -m pytest -q -k "ok"'
-    assert result.payload["verification"] == 'python3 -m pytest -q -k "ok"'
-
-
-def test_diff_scoped_compliance_retry_list_fallback_handles_fenced_output():
-    raw_output = """
-```json
-[
-  {
-    "title": "Run focused verifier",
-    "command": "python3 -m pytest -q -k "ok"",
-    "verification_command": "python3 -m pytest -q -k "ok""
-  }
-]
-```
-"""
-
-    result = normalize_diff_scoped_compliance_retry_command_list(
-        raw_output,
-        source_edit_context=True,
-    )
-
-    assert result.rejection_reason is None
-    assert result.payload["fix_type"] == "command_fix"
-    assert result.payload["fix"] == 'python3 -m pytest -q -k "ok"'
-    assert result.payload["verification"] == 'python3 -m pytest -q -k "ok"'
-
-
 def test_bounded_debug_repair_normalizer_keeps_multi_command_list_shape_rejected():
     parsed = [
         {
@@ -1457,64 +1373,6 @@ def test_bounded_debug_repair_observability_classifies_rejected_live_boundary():
     assert evidence["exception_type"] == "ValueError"
     assert evidence["candidate_operations_extracted"] == 0
     assert evidence["workspace_mutation_occurred"] is False
-
-
-def test_diff_scoped_compliance_retry_requires_command_and_verification():
-    missing_command = normalize_diff_scoped_compliance_retry_command_list(
-        json.dumps(
-            [
-                {
-                    "title": "Missing command",
-                    "verification_command": "python3 -m pytest -q",
-                }
-            ]
-        )
-    )
-    missing_verification = normalize_diff_scoped_compliance_retry_command_list(
-        json.dumps(
-            [
-                {
-                    "title": "Missing verifier",
-                    "command": "python3 -m pytest -q",
-                }
-            ]
-        )
-    )
-
-    assert missing_command.payload is None
-    assert missing_command.rejection_reason == "missing_command"
-    assert missing_verification.payload is None
-    assert missing_verification.rejection_reason == "missing_verification_command"
-
-
-def test_diff_scoped_compliance_retry_preserves_source_context_command_safety(tmp_path):
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=123,
-        task_id=45,
-        step_index=1,
-        failure_phase="execution",
-        failed_command="python3 -m pytest -q",
-        stderr="SyntaxError: unterminated triple-quoted string literal",
-        changed_files=["src/medium_cli/cli.py"],
-        workspace_path=tmp_path,
-    )
-
-    result = normalize_diff_scoped_compliance_retry_command_list(
-        json.dumps(
-            [
-                {
-                    "title": "Patch source with shell",
-                    "command": "sed -i 's/bad/good/' src/medium_cli/cli.py",
-                    "verification_command": "python3 -m py_compile src/medium_cli/cli.py",
-                }
-            ]
-        ),
-        envelope=envelope,
-        source_edit_context=True,
-    )
-
-    assert result.payload is None
-    assert result.rejection_reason == "source_context_command_fix_rejected"
 
 
 def test_phase7f_valid_bounded_repair_is_retried_and_succeeds(db_session, tmp_path):
@@ -1884,7 +1742,8 @@ def test_source_step_validation_prompt_includes_medium_test_contract(tmp_path):
     assert "Debug source contract:" in prompt
     assert "Existing tests are the failing contract." in prompt
     assert "src/medium_cli/store.py" in prompt
-    assert "store.summary() should equal (3, 2)" in prompt
+    # No test ran, so no assertion is presented as this failure's contract.
+    assert "(3, 2)" not in prompt
     assert "Do not edit tests or verifier commands." in prompt
     assert "Source-context structured repair contract:" in prompt
     assert "ops_fix" in prompt

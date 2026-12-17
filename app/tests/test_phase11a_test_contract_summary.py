@@ -97,7 +97,7 @@ def test_phase11a_summary_guides_preserve_tests_and_prefer_source_edits(
     assert "Do not rewrite tests or verifier commands" in summary
     assert "Prefer source edits under src/" in summary
     assert "src/pkg/feature.py" in summary
-    assert "run('x') should equal 'X'" in summary
+    assert "run('x') == 'X'" in summary
     assert len(summary) <= 1200
 
 
@@ -130,7 +130,7 @@ def test_phase11a_minimal_planning_prompt_includes_test_contract_summary(
 
     assert "## TEST CONTRACT SUMMARY" in prompt
     assert "src/small_cli/cli.py" in prompt
-    assert "main(['--uppercase', 'hello']) should equal 0" in prompt
+    assert "main(['--uppercase', 'hello']) == 0" in prompt
     assert "Preserve them." in prompt
     assert len(prompt) < 12000
 
@@ -152,11 +152,11 @@ def test_phase11a_summary_is_target_oriented_without_long_excerpts(tmp_path: Pat
 
     summary = python_test_source_context_from_tests(tmp_path, max_chars=900)
 
-    assert "Required source targets:" in summary
+    assert "Files the tests import:" in summary
     assert "src/small_cli/cli.py" in summary
-    assert "Expected behavior:" in summary
-    assert "main(['--uppercase', 'hello']) should equal 0" in summary
-    assert "printed output should equal 'HELLO'" in summary
+    assert "Existing test assertions:" in summary
+    assert "main(['--uppercase', 'hello']) == 0" in summary
+    assert "capsys.readouterr().out.strip() == 'HELLO'" in summary
     assert "Project imports from tests:" not in summary
     assert "Public calls used by tests:" not in summary
     assert "Existing test files:" not in summary
@@ -314,8 +314,8 @@ def test_pr07_no_src_without_targets_invents_no_directory():
         "- Existing tests are the contract. Preserve them.",
         "- Do not rewrite tests or verifier commands to satisfy imports/behavior.",
         "",
-        "Expected behavior:",
-        "- f(1) should equal 2",
+        "Existing test assertions:",
+        "- f(1) == 2",
     ]
 
 

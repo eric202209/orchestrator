@@ -5,6 +5,7 @@ import logging
 import pytest
 
 from app.services.orchestration.validation.workspace_guard import (
+    TaskVerificationShapeViolation,
     TaskWorkspaceViolationError,
     compute_workspace_checksum,
     detect_scope_violations,
@@ -83,7 +84,7 @@ def test_normalize_write_pseudo_command_allows_http_route_literals(tmp_path):
     assert "GET /health" in normalized
 
 
-def test_normalize_step_coerces_verification_and_rollback_lists(tmp_path):
+def test_normalize_step_keeps_rollback_lists(tmp_path):
     project_dir = tmp_path / "project"
     project_dir.mkdir(parents=True)
     logger = logging.getLogger("workspace-guard-test")
@@ -92,14 +93,14 @@ def test_normalize_step_coerces_verification_and_rollback_lists(tmp_path):
         "step_number": 3,
         "description": "Verify frontend setup",
         "commands": ["mkdir -p frontend/src && touch frontend/src/main.tsx"],
-        "verification": ["test -f frontend/src/main.tsx", "echo ready"],
+        "verification": "test -f frontend/src/main.tsx",
         "rollback": ["rm -f frontend/src/main.tsx", "rmdir frontend/src || true"],
         "expected_files": ["frontend/src/main.tsx"],
     }
 
     normalized = normalize_step(step, project_dir, logger, step_index=3)
 
-    assert normalized["verification"] == "test -f frontend/src/main.tsx && echo ready"
+    assert normalized["verification"] == "test -f frontend/src/main.tsx"
     assert (
         normalized["rollback"]
         == "( rm -f frontend/src/main.tsx ) && ( rmdir frontend/src || true )"
@@ -130,32 +131,22 @@ def test_normalize_step_strips_transient_expected_files(tmp_path):
     assert normalized["expected_files"] == ["app/main.py", "frontend/src/main.tsx"]
 
 
-def test_normalize_step_preserves_root_for_each_list_verification_command(tmp_path):
-    project_dir = tmp_path / "project"
-    (project_dir / "frontend").mkdir(parents=True)
-    (project_dir / "backend").mkdir(parents=True)
-    logger = logging.getLogger("workspace-guard-test")
+@pytest.mark.parametrize(
+    "verification", [["cd frontend && npx tsc --noEmit"], {"cmd": "pytest"}, 7]
+)
+def test_normalize_step_refuses_non_string_verification(tmp_path, verification):
+    """P50-CORE-11: never joined, rendered as text, or dropped."""
 
-    step = {
-        "step_number": 5,
-        "description": "Verify both TypeScript workspaces",
-        "commands": ["echo ok"],
-        "verification": [
-            "cd frontend && npx tsc --noEmit",
-            "cd backend && npx tsc --noEmit",
-            "echo 'Both TS checks passed'",
-        ],
-        "rollback": None,
-        "expected_files": ["frontend/src/main.tsx", "backend/src/index.ts"],
-    }
+    step = {"commands": ["echo ok"], "verification": verification}
+    with pytest.raises(TaskVerificationShapeViolation, match="step 5 verification is"):
+        normalize_step(step, tmp_path, logging.getLogger("guard"), step_index=5)
 
-    normalized = normalize_step(step, project_dir, logger, step_index=5)
 
-    assert normalized["verification"] == (
-        "( cd frontend && npx tsc --noEmit ) && "
-        "( cd backend && npx tsc --noEmit ) && "
-        "( echo 'Both TS checks passed' )"
-    )
+@pytest.mark.parametrize("verification", [None, "", "  ", [], {}])
+def test_normalize_step_keeps_absent_verification_null(tmp_path, verification):
+    step = {"commands": ["echo ok"], "verification": verification}
+    normalized = normalize_step(step, tmp_path, logging.getLogger("guard"), 5)
+    assert normalized["verification"] is None
 
 
 def test_normalize_command_repairs_workspace_relative_cd_target(tmp_path):

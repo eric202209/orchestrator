@@ -556,10 +556,10 @@ def sanitize_common_plan_issues(
         expected_files = list(dict.fromkeys(combined_expected_files))
 
         verification = step.get("verification")
-        if verification is not None and not isinstance(verification, str):
-            verification = None
-        if verification is not None:
-            verification = str(verification).strip() or None
+        if isinstance(verification, str):
+            verification = verification.strip()
+        # A malformed value is kept for the typed refusal, never dropped here.
+        verification = verification or None
         description_for_intent = str(step.get("description") or "").strip()
         if (
             not raw_ops
@@ -574,7 +574,7 @@ def sanitize_common_plan_issues(
             )
         if (
             not commands
-            and verification
+            and isinstance(verification, str)
             and _looks_like_safe_verification_command(verification)
         ):
             commands = [verification]
