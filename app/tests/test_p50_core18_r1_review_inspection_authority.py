@@ -162,7 +162,9 @@ def test_drifted_published_file_never_substitutes_for_the_baseline(
     assert keep["diff"] is None
     assert "changed since this candidate's run" in keep["limitation"]
     assert body["status"] == "incomplete"
-    assert "99" not in json.dumps(body)
+    # Do not mistake an opaque SHA-256 digest containing these digits for
+    # leaked candidate source content.
+    assert "return 99" not in json.dumps(body)
 
 
 # E: binary, oversized and missing content are stated, not hidden.
