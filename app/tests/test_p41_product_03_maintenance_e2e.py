@@ -603,7 +603,17 @@ def test_successful_debug_repair_reaches_verified_completion(scenario):
             )
         )
     assert result["session_status"] == "completed", trace
-    assert all(v["status"] == "accepted" for v in completion_verdicts), trace
+    # P50-CORE-19: the model-declared regression test does not release the
+    # verification hold, so Completion is accepted for Review with this warning.
+    assert all(
+        v["status"] == "warning"
+        and v["reasons"]
+        == [
+            "Task-specific behavioral verification is insufficient: "
+            "Task-specific behavioral verification remains unresolved"
+        ]
+        for v in completion_verdicts
+    ), trace
     assert completion_verdicts, trace
     for command in (FOCUSED_TEST, SUITE_TEST):
         assert any(

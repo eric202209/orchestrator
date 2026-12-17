@@ -425,6 +425,23 @@ def test_unsafe_verification_command_rejects_before_candidate_application(
     ]
 
 
+def _assert_only_model_declared_verification_hold(validation) -> None:
+    # P50-CORE-19: a model-declared check no longer releases the verification
+    # hold, so a fully repaired candidate is accepted for Review with exactly
+    # this non-repairable warning and is classified as no further progress.
+    assert validation.accepted is True
+    assert [finding.rule_id for finding in validation.findings] == [
+        "task_specific_behavioral_verification_unresolved"
+    ]
+    assert not validation.repairable_findings
+    evidence = validation.details["validation_evidence"]
+    assert evidence["verification_insufficient"] is True
+    assert (
+        evidence["task_behavior_verification"]["status"]
+        == "model_declared_regression_test_passed"
+    )
+
+
 def test_provider_verification_conflicts_defer_to_real_candidate_validator(
     db_session, tmp_path
 ):
@@ -435,7 +452,7 @@ def test_provider_verification_conflicts_defer_to_real_candidate_validator(
             True,
             False,
             True,
-            CompletionRepairProgress.RESOLVED,
+            CompletionRepairProgress.NO_PROGRESS_OR_REGRESSION,
         ),
         (
             "B",
@@ -459,7 +476,7 @@ def test_provider_verification_conflicts_defer_to_real_candidate_validator(
             True,
             False,
             False,
-            CompletionRepairProgress.RESOLVED,
+            CompletionRepairProgress.NO_PROGRESS_OR_REGRESSION,
         ),
     ]
 
@@ -500,7 +517,7 @@ def test_provider_verification_conflicts_defer_to_real_candidate_validator(
                 for finding in after.findings
             )
         if case in {"A", "E"}:
-            assert after.accepted is True
+            _assert_only_model_declared_verification_hold(after)
 
 
 def test_q6v_partial_progress_makes_provider_free_second_iteration_eligible_and_resolves(
@@ -559,9 +576,10 @@ def test_q6v_partial_progress_makes_provider_free_second_iteration_eligible_and_
         resolved.reasons,
         [finding.rule_id for finding in resolved.findings],
     )
+    _assert_only_model_declared_verification_hold(resolved)
     assert (
         classify_completion_repair_progress(partial, resolved)
-        == CompletionRepairProgress.RESOLVED
+        == CompletionRepairProgress.NO_PROGRESS_OR_REGRESSION
     )
 
 
