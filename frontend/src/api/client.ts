@@ -15,6 +15,7 @@ import type {
   SortedLogsResponse,
   TaskSortedLogsResponse,
   TaskExecutionChangeSetResponse,
+  ChangeSetDiffResponse,
   ProjectLogsResponse,
   WorkspaceInfo,
   SessionFilters,
@@ -516,6 +517,10 @@ export const tasksAPI = {
     apiClient.post<Task>(`/tasks/${id}/request-changes`, { note }),
   getChangeSet: (id: number) =>
     apiClient.get<TaskExecutionChangeSetResponse>(`/tasks/${id}/change-set`),
+  getChangeSetDiff: (id: number, taskExecutionId: number) =>
+    apiClient.get<ChangeSetDiffResponse>(`/tasks/${id}/change-set/diff`, {
+      params: { task_execution_id: taskExecutionId },
+    }),
   rejectChangeSet: (
     id: number,
     data?: { task_execution_id?: number; note?: string },

@@ -1,0 +1,81 @@
+{
+ "task_id": 1,
+ "task_execution_id": 1,
+ "change_set_id": 1,
+ "disposition": "captured",
+ "identity": {
+  "verified": true,
+  "refusal": null,
+  "candidate_delta_identity": "sha256:7b06bd50a7fe9e6530701c6779b152b9b61e269c8aef160dc7a6d42f221be97b",
+  "authority_identity": "f8b50f39682b992d5e36f322a3c6505db31e8ae31fe0d1a55019fba5dccbb997"
+ },
+ "status": "complete",
+ "files": [
+  {
+   "path": "new.py",
+   "change": "added",
+   "before": {
+    "status": "absent",
+    "sha256": null,
+    "source": null
+   },
+   "candidate": {
+    "status": "text",
+    "sha256": "5d1fc6f214c4a553a434b57e4907035bce52a443774256fed669c744aac6d4b0"
+   },
+   "diff": "--- baseline/new.py\n+++ candidate/new.py\n@@ -0,0 +1 @@\n+NEW = True\n",
+   "limitation": null
+  },
+  {
+   "path": "page.html",
+   "change": "added",
+   "before": {
+    "status": "absent",
+    "sha256": null,
+    "source": null
+   },
+   "candidate": {
+    "status": "text",
+    "sha256": "cfc151a63b53ac09647ea69d07410784a48c62c857ab6079e2ee8b3a3c9efbbe"
+   },
+   "diff": "--- baseline/page.html\n+++ candidate/page.html\n@@ -0,0 +1 @@\n+<script>alert(1)</script>\n",
+   "limitation": null
+  },
+  {
+   "path": "keep.py",
+   "change": "modified",
+   "before": {
+    "status": "text",
+    "sha256": "9520376d21210897e7a59cfc0dd7e399b24bbe34a300a452421bbf9fee51497a",
+    "source": "published_baseline"
+   },
+   "candidate": {
+    "status": "text",
+    "sha256": "339c9145928ef9081f622a72d109ed901959ffb342ece379be727f3ef2120773"
+   },
+   "diff": "--- baseline/keep.py\n+++ candidate/keep.py\n@@ -1,2 +1,2 @@\n def keep():\n-    return 1\n+    return 2\n",
+   "limitation": null
+  },
+  {
+   "path": "old.py",
+   "change": "deleted",
+   "before": {
+    "status": "text",
+    "sha256": "63322b3a3fe7698a889ae0843b77277ceb31eaabfdf169f067b8e091878eebb0",
+    "source": "published_baseline"
+   },
+   "candidate": {
+    "status": "absent",
+    "sha256": null
+   },
+   "diff": "--- baseline/old.py\n+++ candidate/old.py\n@@ -1 +0,0 @@\n-OLD = True\n",
+   "limitation": null
+  }
+ ],
+ "files_omitted": 0,
+ "limits": {
+  "max_files": 50,
+  "max_file_bytes": 256000,
+  "max_diff_chars": 300000
+ }
+}

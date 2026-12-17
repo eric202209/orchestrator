@@ -79,6 +79,38 @@ export interface ChangeSetReviewDecision {
   } | null;
 }
 
+export interface ChangeSetDiffFileSide {
+  status: string;
+  sha256: string | null;
+  source?: string | null;
+}
+
+export interface ChangeSetDiffFile {
+  path: string;
+  change: 'added' | 'modified' | 'deleted';
+  before: ChangeSetDiffFileSide | null;
+  candidate: ChangeSetDiffFileSide | null;
+  diff: string | null;
+  limitation: string | null;
+}
+
+export interface ChangeSetDiffResponse {
+  task_id: number;
+  task_execution_id: number;
+  change_set_id: number | null;
+  disposition: string | null;
+  identity: {
+    verified: boolean;
+    refusal: string | null;
+    candidate_delta_identity?: string | null;
+    authority_identity?: string | null;
+  };
+  status: 'complete' | 'incomplete';
+  files: ChangeSetDiffFile[];
+  files_omitted: number;
+  limits: { max_files: number; max_file_bytes: number; max_diff_chars: number };
+}
+
 export interface TaskExecutionChangeSetResponse {
   task_id: number;
   task_execution_id: number | null;

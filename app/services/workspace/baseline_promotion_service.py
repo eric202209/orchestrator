@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import difflib
 import hashlib
 import json
 import re
@@ -720,13 +721,7 @@ class BaselinePromotionService:
         change_set: dict[str, Any],
     ) -> dict[str, Any]:
         task_execution_id = int(change_set["task_execution_id"])
-        source_dir = self._change_set_artifact_files_root(project, task_execution_id)
-        if not source_dir.exists():
-            target_path = change_set.get("target_path")
-            if target_path:
-                candidate = Path(str(target_path)).expanduser().resolve()
-                if candidate.exists():
-                    source_dir = candidate
+        source_dir = self._change_set_source_dir(project, change_set)
         if not source_dir.exists():
             raise FileNotFoundError(
                 f"No durable change-set artifact found for task_execution_id={task_execution_id}"
@@ -832,6 +827,229 @@ class BaselinePromotionService:
                 if publication_authority is not None
                 else {}
             ),
+        }
+
+    def _change_set_source_dir(
+        self, project: Project, change_set: dict[str, Any]
+    ) -> Path:
+        """Durable Candidate files, else the captured workspace if it remains."""
+
+        task_execution_id = int(change_set["task_execution_id"])
+        source_dir = self._change_set_artifact_files_root(project, task_execution_id)
+        if not source_dir.exists():
+            target_path = change_set.get("target_path")
+            if target_path:
+                candidate = Path(str(target_path)).expanduser().resolve()
+                if candidate.exists():
+                    source_dir = candidate
+        return source_dir
+
+    REVIEW_DIFF_MAX_FILES = 50
+    REVIEW_DIFF_MAX_FILE_BYTES = 256_000
+    REVIEW_DIFF_MAX_CHARS = 300_000
+
+    def _read_review_file(self, root: Optional[Path], relative: Path) -> dict:
+        """Read one file for review: bounded, contained, never followed links."""
+
+        if root is None or not root.is_dir():
+            return {"status": "unavailable", "sha256": None, "text": None}
+        if not self._destination_is_containable(root, relative):
+            return {"status": "unsafe_path", "sha256": None, "text": None}
+        path = root / relative
+        if not path.exists():
+            return {"status": "absent", "sha256": None, "text": None}
+        if not path.is_file():
+            return {"status": "not_a_file", "sha256": None, "text": None}
+        if path.stat().st_size > self.REVIEW_DIFF_MAX_FILE_BYTES:
+            return {
+                "status": "too_large",
+                "sha256": self._file_digest(path),
+                "text": None,
+            }
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if b"\0" in raw:
+            return {"status": "binary", "sha256": digest, "text": None}
+        try:
+            return {"status": "text", "sha256": digest, "text": raw.decode("utf-8")}
+        except UnicodeDecodeError:
+            return {"status": "binary", "sha256": digest, "text": None}
+
+    def change_set_review_diff(
+        self,
+        project: Project,
+        task: Task,
+        change_set: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Read-only content diff of one Candidate against its own baseline.
+
+        The candidate side is the durable Change Set artifact that publication
+        copies. The before side is shown only when its content hash equals the
+        accepted Path Authority's baseline hash for that path, the evidence the
+        publication preflight already enforces; the pre-run snapshot is tried
+        first, then the published file. A published file that has drifted is
+        reported, never substituted. Nothing is written.
+        """
+
+        source_dir = self._change_set_source_dir(project, change_set)
+        identity: dict[str, Any] = {"verified": False, "refusal": None}
+        authority = None
+        try:
+            loaded = self._load_publication_authority(
+                project=project, task=task, change_set=change_set, source_dir=source_dir
+            )
+        except PathAuthorityError as exc:
+            identity["refusal"] = exc.code
+            try:
+                loaded = self._load_publication_authority(
+                    project=project,
+                    task=task,
+                    change_set=change_set,
+                    source_dir=source_dir,
+                    require_candidate_identity=False,
+                )
+            except PathAuthorityError:
+                loaded = None
+        else:
+            identity["verified"] = loaded is not None
+        if loaded is not None:
+            authority = loaded.get("_authority")
+            identity["candidate_delta_identity"] = loaded.get(
+                "candidate_delta_identity"
+            )
+            identity["authority_identity"] = loaded.get("authority_identity")
+
+        snapshot_path = change_set.get("snapshot_path")
+        snapshot_dir = Path(str(snapshot_path)) if snapshot_path else None
+        published_dir = self.get_project_baseline_dir(project)
+        candidate_dir = source_dir if source_dir.exists() else None
+
+        entries = [
+            (operation, str(path))
+            for operation, key in (
+                ("added", "added_files"),
+                ("modified", "modified_files"),
+                ("deleted", "deleted_files"),
+            )
+            for path in (change_set.get(key) or [])
+        ]
+        files: list[dict[str, Any]] = []
+        diff_chars = 0
+        complete = identity["verified"] and candidate_dir is not None
+        for operation, raw_path in entries[: self.REVIEW_DIFF_MAX_FILES]:
+            entry: dict[str, Any] = {
+                "path": raw_path,
+                "change": operation,
+                "before": None,
+                "candidate": None,
+                "diff": None,
+                "limitation": None,
+            }
+            files.append(entry)
+            relative = self._safe_change_set_relative_path(raw_path)
+            if relative is None:
+                entry["limitation"] = "Path is outside the reviewable project scope."
+                complete = False
+                continue
+
+            before = {"status": "absent", "sha256": None, "text": None}
+            if operation != "added":
+                grant = (
+                    authority.grant_for(declare(relative.as_posix()))
+                    if authority
+                    else None
+                )
+                expected = getattr(grant, "baseline_content_hash", None)
+                before = {"status": "unavailable", "sha256": None, "text": None}
+                for source, root in (
+                    ("pre_run_snapshot", snapshot_dir),
+                    ("published_baseline", published_dir),
+                ):
+                    observed = self._read_review_file(root, relative)
+                    if expected and observed["sha256"] == expected:
+                        before = {**observed, "source": source}
+                        break
+                    if source == "published_baseline" and observed["sha256"]:
+                        before = {
+                            "status": "baseline_changed",
+                            "sha256": observed["sha256"],
+                            "text": None,
+                        }
+                if not expected:
+                    entry["limitation"] = (
+                        "The baseline this candidate was built from cannot be "
+                        "identified, so its previous content is not shown."
+                    )
+                elif before["status"] == "baseline_changed":
+                    entry["limitation"] = (
+                        "The published file has changed since this candidate's run; "
+                        "the content it was built from is no longer available."
+                    )
+                elif before["status"] == "unavailable":
+                    entry["limitation"] = (
+                        "The content this candidate was built from is no longer available."
+                    )
+            elif self._read_review_file(published_dir, relative)["status"] != "absent":
+                entry["limitation"] = (
+                    "A file now exists at this path in the published project; "
+                    "acceptance would be refused."
+                )
+
+            candidate = {"status": "absent", "sha256": None, "text": None}
+            if operation != "deleted":
+                candidate = self._read_review_file(candidate_dir, relative)
+                if candidate["status"] != "text" and entry["limitation"] is None:
+                    entry["limitation"] = {
+                        "absent": "The candidate file is missing from the retained artifact.",
+                        "unavailable": "The retained candidate artifact is unavailable.",
+                        "too_large": "The file is too large to display.",
+                        "binary": "Binary content is not displayed.",
+                    }.get(
+                        candidate["status"], "The candidate file cannot be displayed."
+                    )
+
+            entry["before"] = {k: before.get(k) for k in ("status", "sha256", "source")}
+            entry["candidate"] = {k: candidate[k] for k in ("status", "sha256")}
+            texts_ready = (before["status"] in {"text", "absent"}) and (
+                candidate["status"] in {"text", "absent"}
+            )
+            if not texts_ready:
+                if entry["limitation"] is None:
+                    entry["limitation"] = (
+                        "The previous content is too large or binary to display."
+                    )
+                complete = False
+                continue
+            diff = "".join(
+                difflib.unified_diff(
+                    (before["text"] or "").splitlines(keepends=True),
+                    (candidate["text"] or "").splitlines(keepends=True),
+                    fromfile=f"baseline/{relative.as_posix()}",
+                    tofile=f"candidate/{relative.as_posix()}",
+                )
+            )
+            if diff_chars + len(diff) > self.REVIEW_DIFF_MAX_CHARS:
+                entry["limitation"] = "The review diff size limit was reached."
+                complete = False
+                continue
+            diff_chars += len(diff)
+            entry["diff"] = diff
+
+        omitted = max(0, len(entries) - self.REVIEW_DIFF_MAX_FILES)
+        return {
+            "task_id": task.id,
+            "task_execution_id": int(change_set["task_execution_id"]),
+            "change_set_id": change_set.get("change_set_id"),
+            "disposition": change_set.get("disposition"),
+            "identity": identity,
+            "status": "complete" if complete and not omitted else "incomplete",
+            "files": files,
+            "files_omitted": omitted,
+            "limits": {
+                "max_files": self.REVIEW_DIFF_MAX_FILES,
+                "max_file_bytes": self.REVIEW_DIFF_MAX_FILE_BYTES,
+                "max_diff_chars": self.REVIEW_DIFF_MAX_CHARS,
+            },
         }
 
     def promote_task_into_baseline(

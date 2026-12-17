@@ -17,7 +17,8 @@ import {
   RotateCcw
 } from 'lucide-react';
 import { LoadingSpinner, Button, TextArea, Alert } from '@/components/ui';
-import type { TaskExecutionChangeSetResponse } from '@/types/api';
+import type { ChangeSetDiffResponse, TaskExecutionChangeSetResponse } from '@/types/api';
+import { ChangeSetDiffView } from '@/components/ChangeSetDiffView';
 
 function TaskDetail() {
   const { projectId, taskId } = useParams<{ projectId: string; taskId: string }>();
@@ -36,6 +37,9 @@ function TaskDetail() {
   const [requestChangesSubmitting, setRequestChangesSubmitting] = useState(false);
   const [changeSet, setChangeSet] = useState<TaskExecutionChangeSetResponse | null>(null);
   const [changeSetRejecting, setChangeSetRejecting] = useState(false);
+  const [contentDiff, setContentDiff] = useState<ChangeSetDiffResponse | null>(null);
+  const [contentDiffLoading, setContentDiffLoading] = useState(false);
+  const [contentDiffError, setContentDiffError] = useState<string | null>(null);
   const [editForm, setEditForm] = useState({
     title: '',
     description: '',
@@ -46,6 +50,8 @@ function TaskDetail() {
   const fetchTask = useCallback(async () => {
     try {
       setChangeSet(null);
+      setContentDiff(null);
+      setContentDiffError(null);
       const response = await tasksAPI.getById(Number(taskId));
       setTask(response.data);
       try {
@@ -126,11 +132,18 @@ function TaskDetail() {
     );
     if (note === null) return;
     try {
-      await tasksAPI.acceptWorkspace(task.id, {
+      const response = await tasksAPI.acceptWorkspace(task.id, {
         note: note || undefined,
         task_execution_id: changeSet?.task_execution_id || undefined,
       });
       await fetchTask();
+      if (response.status === 202) {
+        // The existing deletion guard holds the candidate until approved.
+        setSaveError(
+          (response.data as unknown as { message?: string })?.message ||
+            'File deletions require approval before these changes can be accepted.'
+        );
+      }
     } catch (error) {
       console.error('Failed to accept task workspace:', error);
       setSaveError(apiErrorMessage(error, 'Failed to accept task workspace'));
@@ -211,6 +224,20 @@ function TaskDetail() {
     } catch (error) {
       console.error('Failed to restore archived workspace:', error);
       setSaveError('Failed to restore archived workspace');
+    }
+  };
+
+  const loadContentDiff = async () => {
+    if (!task || !changeSet?.task_execution_id) return;
+    try {
+      setContentDiffLoading(true);
+      setContentDiffError(null);
+      const response = await tasksAPI.getChangeSetDiff(task.id, changeSet.task_execution_id);
+      setContentDiff(response.data);
+    } catch (error) {
+      setContentDiffError(apiErrorMessage(error, 'Failed to load the content changes'));
+    } finally {
+      setContentDiffLoading(false);
     }
   };
 
@@ -695,6 +722,25 @@ function TaskDetail() {
                 </div>
                 {latestChangeSet.changed_count === 0 && (
                   <p className="mt-3 text-sm text-slate-400">No file changes were recorded for this execution.</p>
+                )}
+                {latestChangeSet.changed_count > 0 && changeSet?.task_execution_id && (
+                  <div className="mt-4">
+                    {contentDiff ? (
+                      <ChangeSetDiffView diff={contentDiff} />
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={loadContentDiff}
+                        disabled={contentDiffLoading}
+                      >
+                        {contentDiffLoading ? 'Loading...' : 'Show content changes'}
+                      </Button>
+                    )}
+                    {contentDiffError && (
+                      <p className="mt-2 text-xs text-red-300">{contentDiffError}</p>
+                    )}
+                  </div>
                 )}
               </div>
             )}

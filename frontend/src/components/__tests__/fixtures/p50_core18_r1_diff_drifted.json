@@ -1,0 +1,66 @@
+{
+ "task_id": 2,
+ "task_execution_id": 2,
+ "change_set_id": 2,
+ "disposition": "captured",
+ "identity": {
+  "verified": true,
+  "refusal": null,
+  "candidate_delta_identity": "sha256:08bf5ebf2baa1384eb5e206a1ac3afd9e9a58c843187eb4b63faf9c610d68ceb",
+  "authority_identity": "b31b7a379ce012213810e83e4b52120897100c752479422020e04cd300571a2b"
+ },
+ "status": "incomplete",
+ "files": [
+  {
+   "path": "new.py",
+   "change": "added",
+   "before": {
+    "status": "absent",
+    "sha256": null,
+    "source": null
+   },
+   "candidate": {
+    "status": "text",
+    "sha256": "5d1fc6f214c4a553a434b57e4907035bce52a443774256fed669c744aac6d4b0"
+   },
+   "diff": "--- baseline/new.py\n+++ candidate/new.py\n@@ -0,0 +1 @@\n+NEW = True\n",
+   "limitation": null
+  },
+  {
+   "path": "keep.py",
+   "change": "modified",
+   "before": {
+    "status": "baseline_changed",
+    "sha256": "a605793ab94b051e208b357b03ccc7feafa30e0ba0fe14c97ddeec9a17fe31e3",
+    "source": null
+   },
+   "candidate": {
+    "status": "text",
+    "sha256": "339c9145928ef9081f622a72d109ed901959ffb342ece379be727f3ef2120773"
+   },
+   "diff": null,
+   "limitation": "The published file has changed since this candidate's run; the content it was built from is no longer available."
+  },
+  {
+   "path": "old.py",
+   "change": "deleted",
+   "before": {
+    "status": "text",
+    "sha256": "63322b3a3fe7698a889ae0843b77277ceb31eaabfdf169f067b8e091878eebb0",
+    "source": "published_baseline"
+   },
+   "candidate": {
+    "status": "absent",
+    "sha256": null
+   },
+   "diff": "--- baseline/old.py\n+++ candidate/old.py\n@@ -1 +0,0 @@\n-OLD = True\n",
+   "limitation": null
+  }
+ ],
+ "files_omitted": 0,
+ "limits": {
+  "max_files": 50,
+  "max_file_bytes": 256000,
+  "max_diff_chars": 300000
+ }
+}

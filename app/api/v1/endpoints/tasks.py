@@ -542,6 +542,98 @@ def _require_completed_change_set_execution(task_execution: TaskExecution) -> No
         )
 
 
+def _require_pending_change_set_review(change_set: dict) -> None:
+    """Release only a captured Candidate whose review is complete.
+
+    Shared by both accept routes, like the completed-execution check above.
+    A rejected, promoted or otherwise disposed Change Set has no publication
+    authority on either route, and an evaluator assessment still in flight
+    must finish before acceptance.
+    """
+
+    disposition = change_set.get("disposition")
+    if disposition and disposition != "captured":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Change set has already been {disposition}",
+        )
+    if (change_set.get("review_decision") or {}).get("evaluator_pending"):
+        raise HTTPException(
+            status_code=409,
+            detail="Evaluator assessment is still pending for this change set",
+        )
+
+
+def _require_deletion_approval(db: Session, task: Task, change_set: Optional[dict]):
+    """Hold a Candidate that deletes files until a delete_file request is approved.
+
+    Shared by both accept routes. Returns the 202 pending-approval response, or
+    None when the Candidate deletes nothing or the deletion is approved.
+    """
+
+    _deleted_files: list = (change_set or {}).get("deleted_files") or []
+    if not _deleted_files:
+        return None
+    from app.models import PermissionRequest as _PermReq
+    from app.services.permissions.approval import (
+        PermissionApprovalService as _PermSvc,
+    )
+    from fastapi.responses import JSONResponse as _JSONResponse
+
+    _existing_approval = (
+        db.query(_PermReq)
+        .filter(
+            _PermReq.task_id == task.id,
+            _PermReq.operation_type == "delete_file",
+            _PermReq.status == "approved",
+        )
+        .first()
+    )
+    if _existing_approval:
+        return None
+    _perm_req = _PermSvc(db).create_permission_request(
+        project_id=task.project_id,
+        task_id=task.id,
+        operation_type="delete_file",
+        target_path=", ".join(_deleted_files[:5]),
+        description=(
+            f"Promotion blocked: {len(_deleted_files)} deleted file(s) require "
+            "operator approval before workspace is accepted into baseline."
+        ),
+    )
+    db.add(
+        LogEntry(
+            task_id=task.id,
+            level="INFO",
+            message=(
+                f"[PERMISSION_REQUIRED] task={task.id} "
+                f"delete_count={len(_deleted_files)} "
+                f"permission_id={_perm_req.id}"
+            ),
+            log_metadata=json.dumps(
+                {
+                    "deleted_files": _deleted_files,
+                    "permission_request_id": _perm_req.id,
+                }
+            ),
+        )
+    )
+    db.commit()
+    return _JSONResponse(
+        status_code=202,
+        content={
+            "status": "pending_approval",
+            "permission_request_id": _perm_req.id,
+            "message": (
+                f"Promotion blocked: {len(_deleted_files)} file deletion(s) "
+                "require operator approval. Approve the permission request, "
+                "then retry promotion."
+            ),
+            "deleted_files": _deleted_files[:10],
+        },
+    )
+
+
 def _active_project_task_conflict(db: Session, task: Task) -> Task | None:
     """Return a different running task in the same project, if one exists."""
     return (
@@ -1667,6 +1759,51 @@ def get_latest_task_change_set(
     }
 
 
+@router.get("/tasks/{task_id}/change-set/diff")
+def get_task_change_set_diff(
+    task_id: int,
+    task_execution_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_active_user),
+):
+    """Read-only content diff of one recorded Candidate against its baseline.
+
+    The diff is bound to the exact execution named, so what is reviewed is
+    what the accept and reject routes act on. It reads files and writes
+    nothing, and confers no review or publication authority.
+    """
+    task = require_task_read_access(db, task_id, current_user)
+    project = (
+        db.query(Project)
+        .filter(
+            Project.id == task.project_id,
+            Project.deleted_at.is_(None),
+            project_access_filter(db, current_user),
+        )
+        .first()
+    )
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    _validate_task_execution_for_change_set(
+        db, task=task, task_execution_id=task_execution_id
+    )
+    task_service = TaskService(db)
+    change_set = task_service.get_task_execution_change_set(
+        task_execution_id=task_execution_id
+    )
+    if not change_set:
+        raise HTTPException(
+            status_code=404,
+            detail="No change set recorded for task_execution_id",
+        )
+    if change_set.get("task_id") not in {None, task_id}:
+        raise HTTPException(
+            status_code=409,
+            detail="Change set belongs to a different task",
+        )
+    return task_service.change_set_review_diff(project, task, change_set)
+
+
 @router.post("/tasks/{task_id}/change-set/reject")
 def reject_latest_task_change_set(
     task_id: int,
@@ -1792,18 +1929,11 @@ def accept_latest_task_change_set(
             status_code=409,
             detail="task_execution_id does not match the latest pending change set",
         )
-    disposition = change_set.get("disposition")
-    if disposition and disposition != "captured":
-        raise HTTPException(
-            status_code=409,
-            detail=f"Change set has already been {disposition}",
-        )
-    if (change_set.get("review_decision") or {}).get("evaluator_pending"):
-        raise HTTPException(
-            status_code=409,
-            detail="Evaluator assessment is still pending for this change set",
-        )
+    _require_pending_change_set_review(change_set)
     _require_completed_change_set_execution(task_execution)
+    pending_deletion = _require_deletion_approval(db, task, change_set)
+    if pending_deletion is not None:
+        return pending_deletion
 
     reason = (payload.note or "operator_accepted_change_set").strip()
     try:
@@ -2092,69 +2222,16 @@ def accept_task_workspace(
             and prior_metadata.get("files_copied") is not None
         ):
             return task
+        _require_pending_change_set_review(accepted_change_set)
 
     # File deletion guard — require explicit PermissionRequest approval when the
     # changeset contains deleted files before allowing promotion to proceed.
     _changeset_for_guard = accepted_change_set or (
         latest_change_set if _change_set_has_changes(latest_change_set) else None
     )
-    _deleted_files: list = (_changeset_for_guard or {}).get("deleted_files") or []
-    if _deleted_files:
-        from app.models import PermissionRequest as _PermReq
-        from app.services.permissions.approval import PermissionService as _PermSvc
-        from fastapi.responses import JSONResponse as _JSONResponse
-
-        _existing_approval = (
-            db.query(_PermReq)
-            .filter(
-                _PermReq.task_id == task.id,
-                _PermReq.operation_type == "delete_file",
-                _PermReq.status == "approved",
-            )
-            .first()
-        )
-        if not _existing_approval:
-            _perm_req = _PermSvc(db).create_permission_request(
-                project_id=task.project_id,
-                task_id=task.id,
-                operation_type="delete_file",
-                target_path=", ".join(_deleted_files[:5]),
-                description=(
-                    f"Promotion blocked: {len(_deleted_files)} deleted file(s) require "
-                    "operator approval before workspace is accepted into baseline."
-                ),
-            )
-            db.add(
-                LogEntry(
-                    task_id=task.id,
-                    level="INFO",
-                    message=(
-                        f"[PERMISSION_REQUIRED] task={task.id} "
-                        f"delete_count={len(_deleted_files)} "
-                        f"permission_id={_perm_req.id}"
-                    ),
-                    log_metadata=json.dumps(
-                        {
-                            "deleted_files": _deleted_files,
-                            "permission_request_id": _perm_req.id,
-                        }
-                    ),
-                )
-            )
-            db.commit()
-            return _JSONResponse(
-                status_code=202,
-                content={
-                    "status": "pending_approval",
-                    "permission_request_id": _perm_req.id,
-                    "message": (
-                        f"Promotion blocked: {len(_deleted_files)} file deletion(s) "
-                        "require operator approval. Approve the permission request, "
-                        "then retry promotion."
-                    ),
-                    "deleted_files": _deleted_files[:10],
-                },
-            )
+    pending_deletion = _require_deletion_approval(db, task, _changeset_for_guard)
+    if pending_deletion is not None:
+        return pending_deletion
 
     try:
         if accepted_change_set:

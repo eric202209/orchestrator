@@ -459,6 +459,14 @@ function ProjectDetail() {
           task_execution_id: acceptTaskExecutionId || undefined,
         }
       );
+      if (response.status === 202) {
+        // The existing deletion guard holds the candidate until approved.
+        alert(
+          (response.data as unknown as { message?: string })?.message ||
+            'File deletions require approval before these changes can be accepted.'
+        );
+        return;
+      }
       setTasks((current) =>
         current.map((item) => (item.id === acceptTask.id ? response.data : item))
       );

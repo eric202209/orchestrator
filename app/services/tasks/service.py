@@ -1642,6 +1642,11 @@ class TaskService:
             project, task, change_set, lock_already_held=lock_already_held
         )
 
+    def change_set_review_diff(
+        self, project: Project, task: Task, change_set: dict
+    ) -> dict:
+        return self.baselines.change_set_review_diff(project, task, change_set)
+
     def auto_publish_task_into_baseline(self, project: Project, task: Task) -> dict:
         """Publish a completed task into the canonical merged project workspace."""
         return self.promote_task_into_baseline(project, task)
