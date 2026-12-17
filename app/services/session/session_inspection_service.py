@@ -1827,6 +1827,16 @@ _RECOVERY_ACTION_MAP: Dict[str, List[Dict[str, Any]]] = {
             "task_id": None,
         },
     ],
+    # A completed Session has nothing to resume, and its held candidates are
+    # reviewed per Task (Accept, Request Changes, Reject & Restore).
+    "completed": [
+        {
+            "label": "Open diagnostics",
+            "action": "diagnostics",
+            "variant": "secondary",
+            "task_id": None,
+        },
+    ],
     "awaiting_input": [
         {
             "label": "Submit guidance",
@@ -2425,6 +2435,11 @@ def get_session_recovery_context_payload(
             resolved_status = "not_started"
 
         committed = resolved_status == "completed" and bool(files_changed or changeset)
+        # The persisted retained-for-review state (canonical root or legacy
+        # subfolder); DONE alone is not acceptance or publication.
+        awaiting_review = (
+            resolved_status == "completed" and task.workspace_status == "ready"
+        )
 
         task_progress.append(
             {
@@ -2434,6 +2449,7 @@ def get_session_recovery_context_payload(
                 "files_changed": files_changed,
                 "repair_attempts": repair_attempts,
                 "committed": committed,
+                "awaiting_review": awaiting_review,
                 "validation_evidence": validation_evidence,
                 "error_message": str(task.error_message or "")[:500] or None,
                 "failure_category": (
@@ -2486,11 +2502,10 @@ def get_session_recovery_context_payload(
     stop_reasons, stop_category = _extract_stop_reasons(db, session)
 
     # --- inject failed task_id into retry actions ---
+    action_key = "completed" if session.status == "completed" else stop_category
     actions = [
         dict(a)
-        for a in _RECOVERY_ACTION_MAP.get(
-            stop_category, _RECOVERY_ACTION_MAP["default"]
-        )
+        for a in _RECOVERY_ACTION_MAP.get(action_key, _RECOVERY_ACTION_MAP["default"])
     ]
     for action in actions:
         if action["action"] in ("retry_task",) and failed_task_id is not None:
@@ -2721,11 +2736,14 @@ def get_session_digest_payload(
     cp_id = recovery["last_checkpoint_id"]
     cp_age = recovery["last_checkpoint_age_minutes"]
 
-    # Build summary sentence
+    awaiting_review = sum(1 for t in recovery["tasks"] if t.get("awaiting_review"))
+
+    # Build summary sentence. Execution completion is not acceptance or
+    # publication, so the summary names retained changes awaiting review.
     if completed > 0 and failed > 0:
         summary = f"Ran {total} planned tasks. Completed {completed}; {failed} failed."
     elif completed == total and total > 0:
-        summary = f"All {total} tasks completed successfully."
+        summary = f"Execution finished for all {total} tasks."
     elif failed > 0:
         summary = f"Session stopped. {failed} task(s) failed."
     elif total == 0:
@@ -2737,6 +2755,20 @@ def get_session_digest_payload(
 
     next_actions = [a["label"] for a in recovery["recommended_actions"][:3]]
     validation_evidence = recovery.get("validation_evidence") or {}
+    if awaiting_review:
+        summary = (
+            f"{summary} Changes are ready for review for {awaiting_review} "
+            f"task(s) and are not published until accepted."
+        )
+        behavior = validation_evidence.get("task_behavior_verification") or {}
+        if behavior.get("status") == "existing_tests_only":
+            summary = (
+                f"{summary} Existing checks passed, but the requested behavior "
+                "has not been fully verified."
+            )
+        next_actions = [
+            "Review the held changes: Accept, Request Changes, or Reject & Restore"
+        ] + next_actions[:2]
     integrity_findings = validation_evidence.get("integrity_findings") or []
     verification_insufficient = bool(
         validation_evidence.get("verification_insufficient")

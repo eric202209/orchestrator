@@ -85,7 +85,7 @@ class TestFlagOff:
             result = _generate_task_summary_with_fallback(ctx=ctx, summary_prompt="p")
         assert result["fallback"] is True
         assert result.get("pn_summary") == result["output"]
-        assert "Task completed with verified execution evidence" in result["pn_summary"]
+        assert "Task execution finished" in result["pn_summary"]
 
     def test_source_is_deterministic_when_flag_off(self):
         ctx = _make_ctx()
@@ -128,7 +128,7 @@ class TestFlagOnLLMSuccess:
                 result = _generate_task_summary_with_fallback(
                     ctx=ctx, summary_prompt="p"
                 )
-        assert "Task completed with verified execution evidence" in result["pn_summary"]
+        assert "Task execution finished" in result["pn_summary"]
 
     def test_pn_summary_differs_from_output(self):
         ctx = _make_ctx()
@@ -176,7 +176,7 @@ class TestFlagOnPersistenceOff:
                 result = _generate_task_summary_with_fallback(
                     ctx=ctx, summary_prompt="p"
                 )
-        assert "Task completed with verified execution evidence" in result["pn_summary"]
+        assert "Task execution finished" in result["pn_summary"]
         assert result["pn_summary"] != result["output"]
 
 
@@ -220,15 +220,13 @@ class TestFlagOnPersistenceOn:
         assert "INVALID_NUMBER" in wm_stored
         assert "ok" in wm_stored.lower()
         # The deterministic summary would never contain these API-contract details
-        assert "Task completed with verified execution evidence" not in wm_stored
+        assert "Task execution finished" not in wm_stored
 
     def test_progress_notes_receives_deterministic_not_llm(self, tmp_path):
         """_write_progress_notes writes whatever summary arg it receives.
         Caller (finalize_successful_task) passes pn_summary (deterministic)."""
         state = _make_state(str(tmp_path))
-        deterministic = (
-            "Task completed with verified execution evidence. Completed steps: 0/0."
-        )
+        deterministic = "Task execution finished. Completed steps: 0/0."
         _write_progress_notes(
             orchestration_state=state,
             task=_make_task(),
@@ -237,15 +235,13 @@ class TestFlagOnPersistenceOn:
             logger=MagicMock(),
         )
         notes = (tmp_path / ".agent" / "progress_notes.md").read_text()
-        assert "Task completed with verified execution evidence" in notes
+        assert "Task execution finished" in notes
         assert "INVALID_NUMBER" not in notes
 
     def test_progress_notes_does_not_receive_llm_content(self, tmp_path):
         """If caller passes deterministic to _write_progress_notes, LLM content won't appear."""
         state = _make_state(str(tmp_path))
-        pn_text = (
-            "Task completed with verified execution evidence. Completed steps: 3/3."
-        )
+        pn_text = "Task execution finished. Completed steps: 3/3."
         _write_progress_notes(
             orchestration_state=state,
             task=_make_task(),
@@ -281,7 +277,7 @@ class TestFallbackCase:
                 )
         assert result["fallback"] is True
         assert result.get("pn_summary") == result["output"]
-        assert "Task completed with verified execution evidence" in result["output"]
+        assert "Task execution finished" in result["output"]
 
     def test_empty_output_fallback_pn_summary_equals_output(self):
         ctx = _make_ctx()
@@ -292,7 +288,7 @@ class TestFallbackCase:
                 )
         assert result["fallback"] is True
         assert result.get("pn_summary") == result["output"]
-        assert "Task completed with verified execution evidence" in result["output"]
+        assert "Task execution finished" in result["output"]
 
     def test_fallback_wm_gets_deterministic(self, tmp_path, monkeypatch):
         """When LLM fails, WM receives the fallback deterministic summary."""
@@ -300,9 +296,7 @@ class TestFallbackCase:
             "app.config.settings.WORKING_MEMORY_PERSISTENCE_ENABLED", True
         )
         state = _make_state(str(tmp_path))
-        fallback_text = (
-            "Task completed with verified execution evidence. Completed steps: 2/3."
-        )
+        fallback_text = "Task execution finished. Completed steps: 2/3."
         write_working_memory(
             orchestration_state=state,
             task=_make_task(),

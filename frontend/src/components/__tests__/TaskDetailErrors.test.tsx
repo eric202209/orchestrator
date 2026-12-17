@@ -52,7 +52,7 @@ describe('TaskDetail Run feedback', () => {
   it('shows the verification limitation without hiding the primary hold reason', async () => {
     vi.mocked(tasksAPI.getById).mockResolvedValue({ data: {
       id: 1, project_id: 1, title: 'Update value', description: 'Set VALUE to 2',
-      status: 'done', current_step: 1, workspace_status: 'ready', task_subfolder: 'task-1',
+      status: 'done', current_step: 1, workspace_status: 'ready', task_subfolder: null,
       created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z',
     } } as Awaited<ReturnType<typeof tasksAPI.getById>>);
     vi.mocked(tasksAPI.getChangeSet).mockResolvedValue({ data: {
@@ -62,7 +62,7 @@ describe('TaskDetail Run feedback', () => {
         snapshot_key: null, snapshot_path: null, snapshot_exists: true, target_path: null,
         captured_at: '2026-01-01T00:00:00Z', added_files: [], modified_files: ['app.py'],
         deleted_files: [], added_count: 0, modified_count: 1, deleted_count: 0,
-        changed_count: 1, warning_flags: [],
+        changed_count: 1, warning_flags: [], disposition: 'captured',
       },
       review_decision: {
         workspace_review_policy: 'auto_publish_all', held_for_review: true,
@@ -83,7 +83,7 @@ describe('TaskDetail Run feedback', () => {
       await act(async () => { root.render(<MemoryRouter initialEntries={['/projects/1/tasks/1']}><Routes><Route path="/projects/:projectId/tasks/:taskId" element={<TaskDetail />} /></Routes></MemoryRouter>); });
       expect(container.textContent).toContain('Held for review');
       expect(container.textContent).toContain('verification insufficient for auto promotion');
-      expect(container.textContent).toContain('Verification commands passed');
+      expect(container.textContent).toContain('Existing checks passed, but the requested behavior has not been fully verified');
       expect(container.textContent).toContain('task-specific behavior');
       expect(container.textContent).toContain('candidate remains available for operator review and approval');
       expect(container.textContent).toContain('Accept Changes');

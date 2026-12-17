@@ -3149,7 +3149,7 @@ export function SessionRecoveryCard({
                   <div className="shrink-0 text-right text-xs text-slate-400">
                     {task.status === 'completed' && task.files_changed.length > 0 && (
                       <span className="text-slate-400">
-                        {task.files_changed.length} file{task.files_changed.length !== 1 ? 's' : ''} · committed
+                        {task.files_changed.length} file{task.files_changed.length !== 1 ? 's' : ''} changed
                       </span>
                     )}
                     {task.status === 'failed' && (

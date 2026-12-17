@@ -133,7 +133,7 @@ def _deterministic_task_summary(orchestration_state: Any) -> str:
     total_steps = len(getattr(orchestration_state, "plan", []) or [])
     file_summary = ", ".join(changed_files[:10]) if changed_files else "none recorded"
     return (
-        "Task completed with verified execution evidence. "
+        "Task execution finished. "
         f"Completed steps: {completed_steps}/{total_steps}. "
         f"Changed files: {file_summary}."
     )

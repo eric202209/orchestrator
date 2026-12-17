@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { projectsAPI, tasksAPI } from '@/api/client';
 import type { Project, Task } from '@/types/api';
-import { deriveRunStateFromTask, getRunStateDisplay } from '@/lib/runState';
+import { deriveReviewActions, deriveRunStateFromTask, getRunStateDisplay } from '@/lib/runState';
 import { 
   ArrowLeft, 
   ChevronDown,
@@ -120,7 +120,10 @@ function TaskDetail() {
 
   const handleAccept = async () => {
     if (!task) return;
-    const note = window.prompt('Optional acceptance note for this workspace:', task.promotion_note || '');
+    const note = window.prompt(
+      'Accepting publishes these changes into the project files. Optional acceptance note:',
+      task.promotion_note || ''
+    );
     if (note === null) return;
     try {
       await tasksAPI.acceptWorkspace(task.id, {
@@ -263,7 +266,7 @@ function TaskDetail() {
   const verificationInsufficient = reviewDecision?.verification_insufficient === true;
   const verificationStatus = taskBehaviorVerification?.status || null;
   const verificationMessage = verificationStatus === 'existing_tests_only'
-    ? 'Verification commands passed, but existing tests do not establish task-specific behavior.'
+    ? 'Existing checks passed, but the requested behavior has not been fully verified.'
     : verificationStatus === 'environment_blocked'
       ? 'Task-specific verification was blocked by the execution environment.'
       : verificationStatus === 'verification_failed'
@@ -275,10 +278,18 @@ function TaskDetail() {
       reviewDecision?.held_for_review
   );
   const runDisplay = task
-    ? getRunStateDisplay(
-        deriveRunStateFromTask(task, reviewDecision, latestChangeSet)
-      )
+    ? getRunStateDisplay(deriveRunStateFromTask(task, reviewDecision))
     : null;
+  const reviewActions = task
+    ? deriveReviewActions({
+        task,
+        changeSet: latestChangeSet,
+        taskExecutionId: changeSet?.task_execution_id,
+        reviewDecision,
+      })
+    : null;
+  const executedChecks = taskBehaviorVerification?.executed_commands || [];
+  const stepResults = taskBehaviorVerification?.step_verification_results || [];
   const renderChangeSetFiles = (label: string, files: string[]) => {
     if (!files.length) return null;
     return (
@@ -558,8 +569,13 @@ function TaskDetail() {
                   <p className="text-sm font-medium text-amber-200">Held for review</p>
                   <p className="mt-1 text-xs text-amber-100/80">
                     Review policy {reviewDecision?.workspace_review_policy || 'unknown'} held these changes{reviewDecision?.reason ? `: ${reviewDecision.reason.replace(/_/g, ' ')}` : ''}.
-                    Accept it, request changes, or reject and restore after review.
+                    Execution finished and the changes are ready for review. They are not published until accepted.
                   </p>
+                  <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs text-amber-100/80">
+                    <li>Accept publishes these changes into the project files.</li>
+                    <li>Request Changes records your note. If you queue a new run, it starts from the current project files, not from these held changes, and receives your note and the changed-file list.</li>
+                    <li>Reject &amp; Restore archives these changes and restores the pre-run snapshot.</li>
+                  </ul>
                   {verificationInsufficient && (
                     <div className="mt-3 rounded border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-100">
                       <p className="font-medium">Verification evidence limitation</p>
@@ -568,6 +584,25 @@ function TaskDetail() {
                         <p className="mt-1 text-red-100/80">{taskBehaviorVerification.limitation}</p>
                       )}
                       <p className="mt-1 text-red-100/80">The candidate remains available for operator review and approval.</p>
+                    </div>
+                  )}
+                  {(executedChecks.length > 0 || stepResults.length > 0) && (
+                    <div className="mt-3 text-xs text-amber-100/80">
+                      <p className="font-medium text-amber-200">Checks run</p>
+                      {executedChecks.length > 0 && (
+                        <ul className="mt-1 space-y-0.5">
+                          {executedChecks.map((command) => (
+                            <li key={command} className="truncate font-mono" title={command}>{command}</li>
+                          ))}
+                        </ul>
+                      )}
+                      {stepResults.length > 0 && (
+                        <p className="mt-1">
+                          {stepResults
+                            .map((result) => `Step ${result.step_number}: ${result.status}`)
+                            .join(' · ')}
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
@@ -598,12 +633,12 @@ function TaskDetail() {
                     </label>
                   </div>
                 )}
-                {task.task_subfolder && task.workspace_status === 'ready' && (
+                {reviewActions?.canAccept && (
                   <Button size="sm" onClick={handleAccept}>
                     Accept Changes
                   </Button>
                 )}
-                {task.status === 'done' && task.task_subfolder && task.workspace_status !== 'promoted' && (
+                {reviewActions?.canRequestChanges && (
                   <Button size="sm" variant="outline" onClick={openRequestChanges}>
                     Request Changes
                   </Button>
@@ -628,7 +663,7 @@ function TaskDetail() {
                       Execution {latestChangeSet.task_execution_id} · {latestChangeSet.changed_count} changed file{latestChangeSet.changed_count === 1 ? '' : 's'}
                     </p>
                   </div>
-                  {latestChangeSet.changed_count > 0 && task.workspace_status !== 'promoted' && (
+                  {reviewActions?.canReject && (
                     <Button
                       size="sm"
                       variant="outline"
@@ -743,7 +778,11 @@ function TaskDetail() {
                   onChange={(event) => setRequestChangesRerun(event.target.checked)}
                   className="mt-0.5 h-4 w-4 rounded border-[color:var(--oc-border)] bg-[color:var(--oc-shell)]"
                 />
-                <span>Queue a new isolated repair run after saving this request.</span>
+                <span>
+                  Queue a new run in a new session after saving this request. It starts from the
+                  current project files, not from the held changes; your note and the changed-file
+                  list are passed to it. The held changes are not published.
+                </span>
               </label>
               <div className="flex gap-2 pt-1">
                 <Button

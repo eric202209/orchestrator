@@ -6,7 +6,7 @@ import type { ChangeSetReviewDecision, Project, Task, Session, Page } from '../t
 import { ProjectPlannerPanel } from '../components/ProjectPlannerPanel';
 import { HumanGuidanceDashboard } from '../components/HumanGuidanceDashboard';
 import { isLegacyTaskExecutionSession } from '../lib/sessionIdentity';
-import { deriveRunStateFromTask, getRunStateDisplay } from '../lib/runState';
+import { deriveReviewActions, deriveRunStateFromTask, getRunStateDisplay } from '../lib/runState';
 import {
   GitBranch,
   FileText,
@@ -287,9 +287,8 @@ function ProjectDetail() {
 
   const productRunDisplayForTask = (
     task: Pick<Task, 'status' | 'workspace_status' | 'task_subfolder'>,
-    reviewDecision?: Pick<ChangeSetReviewDecision, 'held_for_review'> | null,
-    changeSet?: { changed_count?: number | null } | null
-  ) => getRunStateDisplay(deriveRunStateFromTask(task, reviewDecision, changeSet));
+    reviewDecision?: Pick<ChangeSetReviewDecision, 'held_for_review'> | null
+  ) => getRunStateDisplay(deriveRunStateFromTask(task, reviewDecision));
 
   const formatDiagnosticStatus = (status?: string | null) => {
     return (status || 'not_created').replace(/_/g, ' ');
@@ -490,7 +489,11 @@ function ProjectDetail() {
         requestChangesNote.trim()
       );
       if (requestChangesRerun) {
-        await tasksAPI.retry(requestChangesTask.id, { execution_scope: 'new_session', create_new_session: true });
+        await tasksAPI.retry(requestChangesTask.id, {
+          execution_scope: 'new_session',
+          create_new_session: true,
+          retry_intent: 'request_changes',
+        });
       }
       setTasks((current) =>
         current.map((item) => (item.id === requestChangesTask.id ? response.data : item))
@@ -1275,26 +1278,24 @@ function ProjectDetail() {
             <div className="grid gap-3">
               {reviewItems.map((item) => {
                 const reviewTask = knownTasks.find((task) => task.id === item.task_id) || null;
-                const canShowAccept = Boolean(
-                  reviewTask?.status === 'done' &&
-                    reviewTask?.task_subfolder &&
-                    reviewTask?.workspace_status !== 'promoted'
-                );
+                const reviewActions = reviewTask
+                  ? deriveReviewActions({
+                      task: reviewTask,
+                      changeSet: item.change_set,
+                      taskExecutionId: item.task_execution_id,
+                      reviewDecision: item.review_decision,
+                    })
+                  : null;
+                const canShowAccept = Boolean(reviewActions?.canAccept);
                 const acceptBlockedByActiveTask = Boolean(
                   canShowAccept &&
                     activeProjectTask &&
                     reviewTask &&
                     activeProjectTask.id !== reviewTask.id
                 );
-                const canRequestChanges = Boolean(
-                  reviewTask?.task_subfolder && reviewTask?.workspace_status !== 'promoted'
-                );
+                const canRequestChanges = Boolean(reviewActions?.canRequestChanges);
                 const runDisplay = reviewTask
-                  ? productRunDisplayForTask(
-                      reviewTask,
-                      item.review_decision,
-                      item.change_set
-                    )
+                  ? productRunDisplayForTask(reviewTask, item.review_decision)
                   : getRunStateDisplay('needs_review');
                 return (
                 <div
@@ -1372,6 +1373,7 @@ function ProjectDetail() {
                         Request Changes
                       </button>
                     )}
+                    {reviewActions?.canReject && (
                     <button
                       type="button"
                       onClick={() => handleRejectChangeSet(item.task_id, item.task_execution_id)}
@@ -1381,6 +1383,7 @@ function ProjectDetail() {
                       <RotateCcw className="h-3.5 w-3.5" />
                       {rejectingChangeSetTaskId === item.task_id ? 'Restoring...' : 'Reject & Restore'}
                     </button>
+                    )}
                   </div>
                 </div>
                 );
@@ -1621,9 +1624,14 @@ function ProjectDetail() {
                   );
                   const runDisplay = productRunDisplayForTask(
                     task,
-                    pendingRunChanges?.review_decision,
-                    pendingRunChanges?.change_set
+                    pendingRunChanges?.review_decision
                   );
+                  const rowReviewActions = deriveReviewActions({
+                    task,
+                    changeSet: pendingRunChanges?.change_set,
+                    taskExecutionId: pendingRunChanges?.task_execution_id,
+                    reviewDecision: pendingRunChanges?.review_decision,
+                  });
                   return (
                   <div key={task.id} className="px-4 py-4 hover:bg-[color:var(--oc-surface-raised)] transition-colors">
                     <div className="flex items-start justify-between gap-4">
@@ -1705,7 +1713,7 @@ function ProjectDetail() {
                                 {queueingTask ? 'Queueing...' : 'Run in new isolated session'}
                               </button>
                             )}
-                            {task.status === 'done' && task.task_subfolder && task.workspace_status !== 'promoted' && (
+                            {rowReviewActions.canAccept && (
                               <button
                                 onClick={() => openAcceptTask(task)}
                                 disabled={Boolean(activeProjectTask && activeProjectTask.id !== task.id)}
@@ -1716,7 +1724,7 @@ function ProjectDetail() {
                                   : 'Accept workspace'}
                               </button>
                             )}
-                            {task.task_subfolder && task.workspace_status !== 'promoted' && (
+                            {rowReviewActions.canRequestChanges && (
                               <button
                                 onClick={() => openRequestChanges(task)}
                                 className="w-full rounded-md px-2.5 py-2 text-left text-xs text-amber-300 transition-colors hover:bg-amber-950/40"
@@ -1775,13 +1783,19 @@ function ProjectDetail() {
           <div className="w-full max-w-xl rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-5 shadow-2xl">
             <h3 className="text-sm font-semibold text-white">Accept Changes</h3>
             {(() => {
-              const diff = getTaskWorkspaceDiff(acceptTask);
+              const pendingCandidate = pendingChangeSets.find(
+                (item) =>
+                  item.task_id === acceptTask.id &&
+                  item.task_execution_id === acceptTaskExecutionId
+              )?.change_set;
+              const diff = getTaskWorkspaceDiff(acceptTask) || pendingCandidate || null;
               const acceptBlockedByActiveTask = Boolean(
                 activeProjectTask && activeProjectTask.id !== acceptTask.id
               );
               const changedFiles = [
                 ...(diff?.added_files || []).map((path) => ({ path, type: 'Added' })),
                 ...(diff?.modified_files || []).map((path) => ({ path, type: 'Modified' })),
+                ...(pendingCandidate?.deleted_files || []).map((path) => ({ path, type: 'Deleted' })),
               ];
               return (
                 <div className="mt-4 space-y-4">
@@ -1797,6 +1811,9 @@ function ProjectDetail() {
                         Accepting execution {acceptTaskExecutionId}
                       </p>
                     )}
+                    <p className="mt-1 text-xs text-slate-500">
+                      Accepting publishes these changes into the project files.
+                    </p>
                     {changedFiles.length > 0 && (
                       <div className="mt-3 max-h-40 overflow-y-auto rounded-md border border-[color:var(--oc-border)] bg-[color:var(--oc-shell)]">
                         {changedFiles.slice(0, 20).map((item) => (
@@ -1883,7 +1900,11 @@ function ProjectDetail() {
                   onChange={(event) => setRequestChangesRerun(event.target.checked)}
                   className="mt-0.5 h-4 w-4 rounded border-[color:var(--oc-border)] bg-[color:var(--oc-shell)]"
                 />
-                <span>Queue a new isolated repair run after saving this request.</span>
+                <span>
+                  Queue a new run in a new session after saving this request. It starts from the
+                  current project files, not from the held changes; your note and the changed-file
+                  list are passed to it. The held changes are not published.
+                </span>
               </label>
               <div className="flex gap-2 pt-1">
                 <button

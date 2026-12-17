@@ -1539,7 +1539,7 @@ def test_finalize_uses_deterministic_summary_when_runtime_summary_times_out(
 
     assert result["status"] == "completed", result
     assert ctx.task.status == TaskStatus.DONE
-    assert "Task completed with verified execution evidence" in ctx.task.summary
+    assert "Task execution finished" in ctx.task.summary
     db_session.refresh(execution)
     assert execution.status == TaskStatus.DONE
 

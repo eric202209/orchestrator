@@ -1,0 +1,419 @@
+{
+ "/api/v1/tasks/1": [
+  200,
+  {
+   "title": "Per-line invoice discounts",
+   "description": "Add an optional per-line percentage discount to invoices. A line item accepts a `discount_percent` keyword (a `Decimal` from 0 to 100 inclusive, default 0); creating a line item with a discount outside that range raises `ValueError`. A line's total is its quantity times its unit price, reduced by its discount percentage and rounded to cents half up; the invoice subtotal, tax and total follow from the discounted line totals. The CSV export gets a `discount_percent` column between `unit_price` and `line_total`, formatted with two decimals (for example `12.50`). Lines without a discount keep their current totals.",
+   "execution_profile": "full_lifecycle",
+   "intent_mode": "default",
+   "workflow_stage": null,
+   "priority": 0,
+   "plan_position": 1,
+   "id": 1,
+   "project_id": 1,
+   "plan_id": null,
+   "status": "done",
+   "estimated_effort": null,
+   "steps": "[{\"step_number\": 1, \"description\": \"Update LineItem model to support optional discount_percent with validation\", \"commands\": [], \"verification\": null, \"rollback\": null, \"expected_files\": [\"billing/models.py\"], \"ops\": [{\"op\": \"replace_in_file\", \"path\": \"billing/models.py\", \"old\": \"@dataclass(frozen=True)\\nclass LineItem:\\n    description: str\\n    quantity: int\\n    unit_price: Decimal\\n\\n    def __post_init__(self):\\n        if self.quantity <= 0:\\n            raise ValueError(\\\"quantity must be positive\\\")\\n        if self.unit_price < 0:\\n            raise ValueError(\\\"unit_price must not be negative\\\")\", \"new\": \"@dataclass(frozen=True)\\nclass LineItem:\\n    description: str\\n    quantity: int\\n    unit_price: Decimal\\n    discount_percent: Decimal = Decimal(\\\"0\\\")\\n\\n    def __post_init__(self):\\n        if self.quantity <= 0:\\n            raise ValueError(\\\"quantity must be positive\\\")\\n        if self.unit_price < 0:\\n            raise ValueError(\\\"unit_price must not be negative\\\")\\n        if self.discount_percent < 0 or self.discount_percent > 100:\\n            raise ValueError(\\\"discount_percent must be between 0 and 100\\\")\"}]}, {\"step_number\": 2, \"description\": \"Update pricing.py to calculate line_total with discount and update invoice totals\", \"commands\": [], \"verification\": null, \"rollback\": null, \"expected_files\": [\"billing/pricing.py\"], \"ops\": [{\"op\": \"write_file\", \"path\": \"billing/pricing.py\", \"content\": \"\\\"\\\"\\\"Invoice totals. Amounts are rounded to cents, half up.\\\"\\\"\\\"\\n\\nfrom decimal import ROUND_HALF_UP, Decimal\\n\\nfrom billing.models import Invoice, LineItem\\n\\nCENT = Decimal(\\\"0.01\\\")\\n\\n\\ndef to_cents(value: Decimal) -> Decimal:\\n    return value.quantize(CENT, rounding=ROUND_HALF_UP)\\n\\n\\ndef line_total(line: LineItem) -> Decimal:\\n    discount_factor = Decimal(\\\"1\\\") - (line.discount_percent / Decimal(\\\"100\\\"))\\n    return to_cents(line.unit_price * line.quantity * discount_factor)\\n\\n\\ndef subtotal(invoice: Invoice) -> Decimal:\\n    return sum((line_total(line) for line in invoice.lines), Decimal(\\\"0.00\\\"))\\n\\n\\ndef tax(invoice: Invoice) -> Decimal:\\n    return to_cents(subtotal(invoice) * invoice.tax_rate)\\n\\n\\ndef total(invoice: Invoice) -> Decimal:\\n    return subtotal(invoice) + tax(invoice)\"}]}, {\"step_number\": 3, \"description\": \"Update export.py to include discount_percent column in CSV output\", \"commands\": [], \"verification\": null, \"rollback\": null, \"expected_files\": [\"billing/export.py\"], \"ops\": [{\"op\": \"write_file\", \"path\": \"billing/export.py\", \"content\": \"\\\"\\\"\\\"CSV export of invoice lines.\\\"\\\"\\\"\\n\\nimport csv\\nimport io\\n\\nfrom billing.models import Invoice\\nfrom billing.pricing import line_total\\n\\nCOLUMNS = [\\\"description\\\", \\\"quantity\\\", \\\"unit_price\\\", \\\"discount_percent\\\", \\\"line_total\\\"]\\n\\n\\ndef invoice_rows(invoice: Invoice) -> list[dict]:\\n    return [\\n        {\\n            \\\"description\\\": line.description,\\n            \\\"quantity\\\": line.quantity,\\n            \\\"unit_price\\\": f\\\"{line.unit_price:.2f}\\\",\\n            \\\"discount_percent\\\": f\\\"{line.discount_percent:.2f}\\\",\\n            \\\"line_total\\\": f\\\"{line_total(line):.2f}\\\",\\n        }\\n        for line in invoice.lines\\n    ]\\n\\n\\ndef to_csv(invoice: Invoice) -> str:\\n    buffer = io.StringIO()\\n    writer = csv.DictWriter(buffer, fieldnames=COLUMNS, lineterminator=\\\"\\\\n\\\")\\n    writer.writeheader()\\n    writer.writerows(invoice_rows(invoice))\\n    return buffer.getvalue()\"}]}, {\"step_number\": 4, \"description\": \"Run tests to verify implementation\", \"commands\": [\"python -m pytest -q tests\"], \"verification\": \"python -m pytest -q tests\", \"rollback\": null, \"expected_files\": [], \"ops\": []}]",
+   "current_step": 4,
+   "error_message": null,
+   "workspace_status": "ready",
+   "promotion_note": "Runtime execution captured a change-set artifact; awaiting operator review via POST /tasks/{id}/accept.",
+   "promoted_at": null,
+   "task_subfolder": null,
+   "session_id": 1,
+   "template_id": null,
+   "created_at": "2026-12-17T15:35:15",
+   "updated_at": "2026-12-17T15:35:17",
+   "started_at": "2026-12-17T15:35:15.491399",
+   "completed_at": "2026-12-17T15:35:17.831364",
+   "latest_execution_identity": {
+    "task_execution_id": 1,
+    "planning_session_id": null,
+    "planning_backend": "openai_chat_completions",
+    "execution_backend": "openai_chat_completions",
+    "planner_model": "qwen-local",
+    "executor_model": "qwen-local",
+    "reasoning_profile": null,
+    "configuration_fingerprint": "e58d71e344f257d3279c8b9041e96b55430f53ece5fcc2ba7846b423345dad07"
+   }
+  }
+ ],
+ "/api/v1/tasks/1/change-set": [
+  200,
+  {
+   "task_id": 1,
+   "task_execution_id": 1,
+   "change_set": {
+    "schema": "openclaw.task_execution_change_set.v1",
+    "change_set_id": 1,
+    "project_id": 1,
+    "task_id": 1,
+    "task_execution_id": 1,
+    "session_id": 1,
+    "snapshot_key": "task-1-execution-1-pre-run",
+    "snapshot_path": "/tmp/claude-0/s/409271993456/scratchpad/c15/replay/work-replay-b3/test_run0/runtime-root/tasks/1/1/.agent/auto-snapshots/task-1-execution-1-pre-run",
+    "snapshot_exists": true,
+    "target_path": "/tmp/claude-0/s/409271993456/scratchpad/c15/replay/work-replay-b3/test_run0/runtime-root/tasks/1/1",
+    "status": "done",
+    "captured_at": "2026-12-17T15:35:17.877018",
+    "added_files": [],
+    "modified_files": [
+     "billing/export.py",
+     "billing/models.py",
+     "billing/pricing.py"
+    ],
+    "deleted_files": [],
+    "added_count": 0,
+    "modified_count": 3,
+    "deleted_count": 0,
+    "changed_count": 3,
+    "warning_flags": [],
+    "review_decision": {
+     "workspace_review_policy": "hold_nontrivial",
+     "held_for_review": true,
+     "reason": "verification_insufficient_for_auto_promotion",
+     "changed_count": 3,
+     "warning_flags": [],
+     "outcome": "hold_for_review",
+     "policy_version": "phase9m.change_set_review.v1",
+     "workflow_profile": "default",
+     "blocking_findings": [],
+     "warning_findings": [],
+     "evidence_refs": [],
+     "evaluator_evidence": {},
+     "evaluator_influence": "none",
+     "template_signal": {},
+     "contract_resolution": "absent",
+     "policy_source": "workspace_review_policy",
+     "registered_contract_id": null,
+     "registered_contract_version": null,
+     "registered_scenario_id": null,
+     "registered_review_expectation": null,
+     "registered_publication_expectation": null,
+     "review_required_before_contract": false,
+     "stronger_safety_override": false,
+     "publication_required": null,
+     "publication_allowed": true,
+     "publication_eligible": false,
+     "review_required": false,
+     "candidate_validation": {
+      "status": "warning",
+      "candidate_identity": "sha256:1ef30288c744be78debea928e217756295288c867e536bdab110eb5043c86921",
+      "change_set_identity": "sha256:1ef30288c744be78debea928e217756295288c867e536bdab110eb5043c86921",
+      "accepted_identity_match": true
+     },
+     "verification_insufficient": true,
+     "task_behavior_verification": {
+      "schema": "task_behavior_verification/v1",
+      "requirement_present": true,
+      "candidate_source_mutation": true,
+      "task_specific": false,
+      "model_declared": false,
+      "status": "existing_tests_only",
+      "evidence_source": "pre_existing_tests",
+      "verification_command_quality": "regression_test",
+      "executed_commands": [
+       "/tmp/claude-0/s/409271993456/scratchpad/c15/replay/src/venv/bin/python -m pytest tests/test_export.py tests/test_pricing.py",
+       "/tmp/claude-0/s/409271993456/scratchpad/c15/replay/src/venv/bin/python -m compileall -q billing/export.py billing/models.py billing/pricing.py"
+      ],
+      "changed_test_paths": [],
+      "existing_test_paths": [
+       "tests/test_export.py",
+       "tests/test_pricing.py"
+      ],
+      "limitation": "passing existing tests does not establish task-specific behavior",
+      "step_verification_results": [
+       {
+        "step_number": 1,
+        "status": "success",
+        "verification_output": "",
+        "error_message": ""
+       },
+       {
+        "step_number": 2,
+        "status": "success",
+        "verification_output": "",
+        "error_message": ""
+       },
+       {
+        "step_number": 3,
+        "status": "success",
+        "verification_output": "",
+        "error_message": ""
+       },
+       {
+        "step_number": 4,
+        "status": "success",
+        "verification_output": "....                                                                     [100%]\n4 passed in 0.01s",
+        "error_message": ""
+       }
+      ]
+     },
+     "evaluator_pending": false,
+     "invocation_provenance": {
+      "schema_version": 1,
+      "invocation_attempt_id": "101ea706ab8c45ee962e1cb002313114",
+      "projection_journal_reference": "101ea706ab8c45ee962e1cb002313114",
+      "worker_boot_manifest_id": null,
+      "worker_boot_manifest_digest": null,
+      "attempt_number": 1,
+      "classification": "INCONCLUSIVE"
+     }
+    },
+    "review_reason": "verification_insufficient_for_auto_promotion",
+    "disposition": "captured",
+    "disposition_reason": null,
+    "disposition_at": null,
+    "disposition_metadata": null,
+    "artifact_path": "/tmp/claude-0/s/409271993456/scratchpad/c15/replay/work-replay-b3/test_run0/runtime-root/control/projects/1/change-sets/1/files",
+    "artifact_exists": true,
+    "artifact_manifest_path": "/tmp/claude-0/s/409271993456/scratchpad/c15/replay/work-replay-b3/test_run0/runtime-root/control/projects/1/change-sets/1/manifest.json"
+   },
+   "review_decision": {
+    "workspace_review_policy": "hold_nontrivial",
+    "held_for_review": true,
+    "reason": "verification_insufficient_for_auto_promotion",
+    "changed_count": 3,
+    "warning_flags": [],
+    "outcome": "hold_for_review",
+    "policy_version": "phase9m.change_set_review.v1",
+    "workflow_profile": "default",
+    "blocking_findings": [],
+    "warning_findings": [],
+    "evidence_refs": [],
+    "evaluator_evidence": {},
+    "evaluator_influence": "none",
+    "template_signal": {},
+    "contract_resolution": "absent",
+    "policy_source": "workspace_review_policy",
+    "registered_contract_id": null,
+    "registered_contract_version": null,
+    "registered_scenario_id": null,
+    "registered_review_expectation": null,
+    "registered_publication_expectation": null,
+    "review_required_before_contract": false,
+    "stronger_safety_override": false,
+    "publication_required": null,
+    "publication_allowed": true,
+    "publication_eligible": false,
+    "review_required": false,
+    "candidate_validation": {
+     "status": "warning",
+     "candidate_identity": "sha256:1ef30288c744be78debea928e217756295288c867e536bdab110eb5043c86921",
+     "change_set_identity": "sha256:1ef30288c744be78debea928e217756295288c867e536bdab110eb5043c86921",
+     "accepted_identity_match": true
+    },
+    "verification_insufficient": true,
+    "task_behavior_verification": {
+     "schema": "task_behavior_verification/v1",
+     "requirement_present": true,
+     "candidate_source_mutation": true,
+     "task_specific": false,
+     "model_declared": false,
+     "status": "existing_tests_only",
+     "evidence_source": "pre_existing_tests",
+     "verification_command_quality": "regression_test",
+     "executed_commands": [
+      "/tmp/claude-0/s/409271993456/scratchpad/c15/replay/src/venv/bin/python -m pytest tests/test_export.py tests/test_pricing.py",
+      "/tmp/claude-0/s/409271993456/scratchpad/c15/replay/src/venv/bin/python -m compileall -q billing/export.py billing/models.py billing/pricing.py"
+     ],
+     "changed_test_paths": [],
+     "existing_test_paths": [
+      "tests/test_export.py",
+      "tests/test_pricing.py"
+     ],
+     "limitation": "passing existing tests does not establish task-specific behavior",
+     "step_verification_results": [
+      {
+       "step_number": 1,
+       "status": "success",
+       "verification_output": "",
+       "error_message": ""
+      },
+      {
+       "step_number": 2,
+       "status": "success",
+       "verification_output": "",
+       "error_message": ""
+      },
+      {
+       "step_number": 3,
+       "status": "success",
+       "verification_output": "",
+       "error_message": ""
+      },
+      {
+       "step_number": 4,
+       "status": "success",
+       "verification_output": "....                                                                     [100%]\n4 passed in 0.01s",
+       "error_message": ""
+      }
+     ]
+    },
+    "evaluator_pending": false,
+    "invocation_provenance": {
+     "schema_version": 1,
+     "invocation_attempt_id": "101ea706ab8c45ee962e1cb002313114",
+     "projection_journal_reference": "101ea706ab8c45ee962e1cb002313114",
+     "worker_boot_manifest_id": null,
+     "worker_boot_manifest_digest": null,
+     "attempt_number": 1,
+     "classification": "INCONCLUSIVE"
+    }
+   },
+   "recorded_at": "2026-12-17T15:35:17"
+  }
+ ],
+ "/api/v1/sessions/1/digest": [
+  200,
+  {
+   "session_id": 1,
+   "session_name": "Per-line invoice discounts",
+   "session_status": "completed",
+   "generated_at": "2026-12-17T15:35:18.070817+00:00",
+   "summary": "All 1 tasks completed successfully.",
+   "tasks_total": 1,
+   "tasks_completed": 1,
+   "tasks_failed": 0,
+   "changed_files": [
+    "billing/export.py",
+    "billing/models.py",
+    "billing/pricing.py"
+   ],
+   "why_stopped": "Session completed. Verification is insufficient for automatic promotion; review the verification evidence before accepting.",
+   "preserved": {
+    "completed_tasks_checkpointed": true,
+    "conversation_history_resumable": false,
+    "failed_task_rolled_back": false,
+    "remaining_plan_intact": false
+   },
+   "last_checkpoint_id": "",
+   "last_checkpoint_age_minutes": 0.0,
+   "next_actions": [
+    "Resume from checkpoint",
+    "Open diagnostics",
+    "Rollback to baseline"
+   ],
+   "validation_evidence": {
+    "command_quality": "regression_test",
+    "applicable_command_quality": "regression_test",
+    "verification_invalidated_by_later_mutation": false,
+    "command_quality_by_step": [
+     {
+      "step_number": 1,
+      "command": "",
+      "command_quality": "missing",
+      "applies_to_candidate": false,
+      "invalidated_by_step": 3
+     },
+     {
+      "step_number": 2,
+      "command": "",
+      "command_quality": "missing",
+      "applies_to_candidate": false,
+      "invalidated_by_step": 3
+     },
+     {
+      "step_number": 3,
+      "command": "",
+      "command_quality": "missing",
+      "applies_to_candidate": true,
+      "invalidated_by_step": null
+     },
+     {
+      "step_number": 4,
+      "command": "python -m pytest -q tests",
+      "command_quality": "regression_test",
+      "applies_to_candidate": true,
+      "invalidated_by_step": null
+     }
+    ],
+    "integrity_findings": [],
+    "semantic_violation_codes": [],
+    "repair_keyword_match": false,
+    "explicit_repair_intent": false,
+    "is_first_ordered_task": true,
+    "fresh_bootstrap_generated_test_evidence": false,
+    "report_only_review": false,
+    "requires_independent_evidence": false,
+    "candidate_source_mutation": true,
+    "source_mutation_paths": [
+     "billing/export.py",
+     "billing/models.py",
+     "billing/pricing.py"
+    ],
+    "pre_existing_test_files": [
+     "tests/test_export.py",
+     "tests/test_pricing.py"
+    ],
+    "pre_existing_source_files": [
+     "billing/__init__.py",
+     "billing/export.py",
+     "billing/models.py",
+     "billing/pricing.py"
+    ],
+    "has_independent_regression_test": true,
+    "behavior_baseline": null,
+    "behavior_baseline_passed": false,
+    "verification_insufficient": true,
+    "task_behavior_verification": {
+     "schema": "task_behavior_verification/v1",
+     "requirement_present": true,
+     "candidate_source_mutation": true,
+     "task_specific": false,
+     "model_declared": false,
+     "status": "existing_tests_only",
+     "evidence_source": "pre_existing_tests",
+     "verification_command_quality": "regression_test",
+     "executed_commands": [
+      "/tmp/claude-0/s/409271993456/scratchpad/c15/replay/src/venv/bin/python -m pytest tests/test_export.py tests/test_pricing.py",
+      "/tmp/claude-0/s/409271993456/scratchpad/c15/replay/src/venv/bin/python -m compileall -q billing/export.py billing/models.py billing/pricing.py"
+     ],
+     "changed_test_paths": [],
+     "existing_test_paths": [
+      "tests/test_export.py",
+      "tests/test_pricing.py"
+     ],
+     "limitation": "passing existing tests does not establish task-specific behavior",
+     "step_verification_results": [
+      {
+       "step_number": 1,
+       "status": "success",
+       "verification_output": "",
+       "error_message": ""
+      },
+      {
+       "step_number": 2,
+       "status": "success",
+       "verification_output": "",
+       "error_message": ""
+      },
+      {
+       "step_number": 3,
+       "status": "success",
+       "verification_output": "",
+       "error_message": ""
+      },
+      {
+       "step_number": 4,
+       "status": "success",
+       "verification_output": "....                                                                     [100%]\n4 passed in 0.01s",
+       "error_message": ""
+      }
+     ]
+    }
+   },
+   "command_quality": "regression_test",
+   "integrity_findings": [],
+   "verification_insufficient": true,
+   "repair_churn_stopped": false,
+   "repair_churn_trigger": null,
+   "repair_churn_findings": [],
+   "enriched": false,
+   "enriched_text": null,
+   "enrichment_error": null,
+   "state_hash": "d6a09968e19b4a660e6003b38f4ba07d65bb85aba0e8503f61847552cc45339d"
+  }
+ ]
+}

@@ -290,6 +290,8 @@ export const projectsAPI = {
           modified_files: string[];
           deleted_files: string[];
           warning_flags: string[];
+          snapshot_exists?: boolean;
+          disposition?: string | null;
         };
         review_decision?: ChangeSetReviewDecision;
       }>;

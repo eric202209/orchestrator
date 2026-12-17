@@ -191,6 +191,6 @@ def test_serialize_restore_round_trip_preserves_success_count():
 def test_empty_step_collection_summary_is_unchanged():
     summary = _deterministic_task_summary(_state([], []))
     assert summary == (
-        "Task completed with verified execution evidence. "
+        "Task execution finished. "
         "Completed steps: 0/0. Changed files: none recorded."
     )

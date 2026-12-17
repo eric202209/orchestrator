@@ -45,7 +45,7 @@ _LONG_LLM = (
 )
 
 _DETERMINISTIC = (
-    "Task completed with verified execution evidence. "
+    "Task execution finished. "
     "Completed steps: 3/3. Changed files: src/calclib/__init__.py, "
     "src/calclib/parser.py, tests/test_parser.py, pytest.ini."
 )
@@ -327,4 +327,4 @@ class TestDeterministicUnaffected:
     def test_deterministic_starts_with_canonical_prefix(self, tmp_path, monkeypatch):
         data = _write(tmp_path, _DETERMINISTIC, monkeypatch)
         stored = data["implementation_strategy"][0]["summary"]
-        assert stored.startswith("Task completed with verified execution evidence")
+        assert stored.startswith("Task execution finished")

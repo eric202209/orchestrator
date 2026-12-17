@@ -1,0 +1,355 @@
+{
+ "task": {
+  "title": "Support draft posts",
+  "description": "Posts can be marked as drafts with a `draft` line in their front matter: `draft: true` marks a draft, while `draft: false` or no `draft` line means the post is published. The value is case-insensitive, and any other value raises `ValueError`. Parsed pages report the flag as a boolean `draft` attribute. By default, `build()` leaves drafts out completely: no page of their own, no index entry and no feed entry. The feed keeps its ten-entry limit, counted over built posts only. `build()` gets an optional `include_drafts` keyword (default `False`); when it is true, drafts are built and listed exactly like published posts. Existing front-matter fields, ordering and output formats stay as they are.",
+  "execution_profile": "full_lifecycle",
+  "intent_mode": "default",
+  "workflow_stage": null,
+  "priority": 0,
+  "plan_position": 1,
+  "id": 1,
+  "project_id": 1,
+  "plan_id": null,
+  "status": "done",
+  "estimated_effort": null,
+  "steps": "[{\"step_number\": 1, \"description\": \"Add draft attribute to Page and parse_page in frontmatter.py\", \"commands\": [], \"verification\": null, \"rollback\": null, \"expected_files\": [\"blogkit/frontmatter.py\"], \"ops\": [{\"op\": \"replace_in_file\", \"path\": \"blogkit/frontmatter.py\", \"old\": \"@dataclass\\nclass Page:\\n    slug: str\\n    title: str\\n    published: date\\n    tags: list = field(default_factory=list)\\n    body: str = \\\"\\\"\", \"new\": \"@dataclass\\nclass Page:\\n    slug: str\\n    title: str\\n    published: date\\n    tags: list = field(default_factory=list)\\n    body: str = \\\"\\\"\\n    draft: bool = False\"}, {\"op\": \"replace_in_file\", \"path\": \"blogkit/frontmatter.py\", \"old\": \"    tags = [tag.strip() for tag in meta.get(\\\"tags\\\", \\\"\\\").split(\\\",\\\") if tag.strip()]\\n    return Page(\\n        slug=slug,\\n        title=meta[\\\"title\\\"],\\n        published=date.fromisoformat(meta[\\\"date\\\"]),\\n        tags=tags,\\n        body=\\\"\\\\n\\\".join(lines[end + 1 :]).strip(),\\n    )\", \"new\": \"    tags = [tag.strip() for tag in meta.get(\\\"tags\\\", \\\"\\\").split(\\\",\\\") if tag.strip()]\\n    draft_raw = meta.get(\\\"draft\\\")\\n    if draft_raw is not None:\\n        draft_lower = draft_raw.lower()\\n        if draft_lower == \\\"true\\\":\\n            draft = True\\n        elif draft_lower == \\\"false\\\":\\n            draft = False\\n        else:\\n            raise ValueError(f\\\"{slug}: invalid draft value {draft_raw!r}\\\")\\n    else:\\n        draft = False\\n    return Page(\\n        slug=slug,\\n        title=meta[\\\"title\\\"],\\n        published=date.fromisoformat(meta[\\\"date\\\"]),\\n        tags=tags,\\n        body=\\\"\\\\n\\\".join(lines[end + 1 :]).strip(),\\n        draft=draft,\\n    )\"}]}, {\"step_number\": 2, \"description\": \"Run tests to verify frontmatter changes\", \"commands\": [\"python -m pytest -q tests/test_frontmatter.py\"], \"verification\": \"python -m pytest -q tests/test_frontmatter.py\", \"rollback\": null, \"expected_files\": [], \"ops\": []}]",
+  "current_step": 2,
+  "error_message": null,
+  "workspace_status": "ready",
+  "promotion_note": "Runtime execution captured a change-set artifact; awaiting operator review via POST /tasks/{id}/accept.",
+  "promoted_at": null,
+  "task_subfolder": null,
+  "session_id": 1,
+  "template_id": null,
+  "created_at": "2026-12-17T17:30:26",
+  "updated_at": "2026-12-17T17:30:59",
+  "started_at": "2026-12-17T17:30:27.040126",
+  "completed_at": "2026-12-17T17:30:59.328784",
+  "latest_execution_identity": {
+   "task_execution_id": 1,
+   "planning_session_id": null,
+   "planning_backend": "openai_chat_completions",
+   "execution_backend": "openai_chat_completions",
+   "planner_model": "qwen-local",
+   "executor_model": "qwen-local",
+   "reasoning_profile": null,
+   "configuration_fingerprint": "e58d71e344f257d3279c8b9041e96b55430f53ece5fcc2ba7846b423345dad07"
+  }
+ },
+ "change_set": {
+  "task_id": 1,
+  "task_execution_id": 1,
+  "change_set": {
+   "schema": "openclaw.task_execution_change_set.v1",
+   "change_set_id": 1,
+   "project_id": 1,
+   "task_id": 1,
+   "task_execution_id": 1,
+   "session_id": 1,
+   "snapshot_key": "task-1-execution-1-pre-run",
+   "snapshot_path": "/root/.openclaw/workspace/vault/orchestrator/docs/roadmap/reports/evidence/p50-product-16/work-live-d/test_run0/runtime-root/tasks/1/1/.agent/auto-snapshots/task-1-execution-1-pre-run",
+   "snapshot_exists": true,
+   "target_path": "/root/.openclaw/workspace/vault/orchestrator/docs/roadmap/reports/evidence/p50-product-16/work-live-d/test_run0/runtime-root/tasks/1/1",
+   "status": "done",
+   "captured_at": "2026-12-17T17:30:59.408249",
+   "added_files": [],
+   "modified_files": [
+    "blogkit/frontmatter.py"
+   ],
+   "deleted_files": [],
+   "added_count": 0,
+   "modified_count": 1,
+   "deleted_count": 0,
+   "changed_count": 1,
+   "warning_flags": [],
+   "review_decision": {
+    "workspace_review_policy": "hold_nontrivial",
+    "held_for_review": true,
+    "reason": "verification_insufficient_for_auto_promotion",
+    "changed_count": 1,
+    "warning_flags": [],
+    "outcome": "hold_for_review",
+    "policy_version": "phase9m.change_set_review.v1",
+    "workflow_profile": "default",
+    "blocking_findings": [],
+    "warning_findings": [],
+    "evidence_refs": [],
+    "evaluator_evidence": {},
+    "evaluator_influence": "none",
+    "template_signal": {},
+    "contract_resolution": "absent",
+    "policy_source": "workspace_review_policy",
+    "registered_contract_id": null,
+    "registered_contract_version": null,
+    "registered_scenario_id": null,
+    "registered_review_expectation": null,
+    "registered_publication_expectation": null,
+    "review_required_before_contract": false,
+    "stronger_safety_override": false,
+    "publication_required": null,
+    "publication_allowed": true,
+    "publication_eligible": false,
+    "review_required": false,
+    "candidate_validation": {
+     "status": "warning",
+     "candidate_identity": "sha256:ba9dffc7ac7a81a4ce319502ee624aa7049ae2ad279eb1f94e43ff15504f3184",
+     "change_set_identity": "sha256:ba9dffc7ac7a81a4ce319502ee624aa7049ae2ad279eb1f94e43ff15504f3184",
+     "accepted_identity_match": true
+    },
+    "verification_insufficient": true,
+    "task_behavior_verification": {
+     "schema": "task_behavior_verification/v1",
+     "requirement_present": true,
+     "candidate_source_mutation": true,
+     "task_specific": false,
+     "model_declared": false,
+     "status": "existing_tests_only",
+     "evidence_source": "pre_existing_tests",
+     "verification_command_quality": "regression_test",
+     "executed_commands": [
+      "/root/.openclaw/workspace/vault/orchestrator/docs/roadmap/reports/evidence/p50-product-16/src/venv/bin/python -m pytest tests/test_frontmatter.py",
+      "/root/.openclaw/workspace/vault/orchestrator/docs/roadmap/reports/evidence/p50-product-16/src/venv/bin/python -m compileall -q blogkit/frontmatter.py"
+     ],
+     "changed_test_paths": [],
+     "existing_test_paths": [
+      "tests/test_frontmatter.py",
+      "tests/test_site.py"
+     ],
+     "limitation": "passing existing tests does not establish task-specific behavior",
+     "step_verification_results": [
+      {
+       "step_number": 1,
+       "status": "success",
+       "verification_output": "",
+       "error_message": ""
+      },
+      {
+       "step_number": 2,
+       "status": "success",
+       "verification_output": "..                                                                       [100%]\n2 passed in 0.00s",
+       "error_message": ""
+      }
+     ]
+    },
+    "evaluator_pending": false,
+    "invocation_provenance": {
+     "schema_version": 1,
+     "invocation_attempt_id": "738088dadac149d9b6eb32ecad1c365b",
+     "projection_journal_reference": "738088dadac149d9b6eb32ecad1c365b",
+     "worker_boot_manifest_id": null,
+     "worker_boot_manifest_digest": null,
+     "attempt_number": 1,
+     "classification": "INCONCLUSIVE"
+    }
+   },
+   "review_reason": "verification_insufficient_for_auto_promotion",
+   "disposition": "captured",
+   "disposition_reason": null,
+   "disposition_at": null,
+   "disposition_metadata": null,
+   "artifact_path": "/root/.openclaw/workspace/vault/orchestrator/docs/roadmap/reports/evidence/p50-product-16/work-live-d/test_run0/runtime-root/control/projects/1/change-sets/1/files",
+   "artifact_exists": true,
+   "artifact_manifest_path": "/root/.openclaw/workspace/vault/orchestrator/docs/roadmap/reports/evidence/p50-product-16/work-live-d/test_run0/runtime-root/control/projects/1/change-sets/1/manifest.json"
+  },
+  "review_decision": {
+   "workspace_review_policy": "hold_nontrivial",
+   "held_for_review": true,
+   "reason": "verification_insufficient_for_auto_promotion",
+   "changed_count": 1,
+   "warning_flags": [],
+   "outcome": "hold_for_review",
+   "policy_version": "phase9m.change_set_review.v1",
+   "workflow_profile": "default",
+   "blocking_findings": [],
+   "warning_findings": [],
+   "evidence_refs": [],
+   "evaluator_evidence": {},
+   "evaluator_influence": "none",
+   "template_signal": {},
+   "contract_resolution": "absent",
+   "policy_source": "workspace_review_policy",
+   "registered_contract_id": null,
+   "registered_contract_version": null,
+   "registered_scenario_id": null,
+   "registered_review_expectation": null,
+   "registered_publication_expectation": null,
+   "review_required_before_contract": false,
+   "stronger_safety_override": false,
+   "publication_required": null,
+   "publication_allowed": true,
+   "publication_eligible": false,
+   "review_required": false,
+   "candidate_validation": {
+    "status": "warning",
+    "candidate_identity": "sha256:ba9dffc7ac7a81a4ce319502ee624aa7049ae2ad279eb1f94e43ff15504f3184",
+    "change_set_identity": "sha256:ba9dffc7ac7a81a4ce319502ee624aa7049ae2ad279eb1f94e43ff15504f3184",
+    "accepted_identity_match": true
+   },
+   "verification_insufficient": true,
+   "task_behavior_verification": {
+    "schema": "task_behavior_verification/v1",
+    "requirement_present": true,
+    "candidate_source_mutation": true,
+    "task_specific": false,
+    "model_declared": false,
+    "status": "existing_tests_only",
+    "evidence_source": "pre_existing_tests",
+    "verification_command_quality": "regression_test",
+    "executed_commands": [
+     "/root/.openclaw/workspace/vault/orchestrator/docs/roadmap/reports/evidence/p50-product-16/src/venv/bin/python -m pytest tests/test_frontmatter.py",
+     "/root/.openclaw/workspace/vault/orchestrator/docs/roadmap/reports/evidence/p50-product-16/src/venv/bin/python -m compileall -q blogkit/frontmatter.py"
+    ],
+    "changed_test_paths": [],
+    "existing_test_paths": [
+     "tests/test_frontmatter.py",
+     "tests/test_site.py"
+    ],
+    "limitation": "passing existing tests does not establish task-specific behavior",
+    "step_verification_results": [
+     {
+      "step_number": 1,
+      "status": "success",
+      "verification_output": "",
+      "error_message": ""
+     },
+     {
+      "step_number": 2,
+      "status": "success",
+      "verification_output": "..                                                                       [100%]\n2 passed in 0.00s",
+      "error_message": ""
+     }
+    ]
+   },
+   "evaluator_pending": false,
+   "invocation_provenance": {
+    "schema_version": 1,
+    "invocation_attempt_id": "738088dadac149d9b6eb32ecad1c365b",
+    "projection_journal_reference": "738088dadac149d9b6eb32ecad1c365b",
+    "worker_boot_manifest_id": null,
+    "worker_boot_manifest_digest": null,
+    "attempt_number": 1,
+    "classification": "INCONCLUSIVE"
+   }
+  },
+  "recorded_at": "2026-12-17T17:30:59"
+ },
+ "digest": {
+  "session_id": 1,
+  "session_name": "Support draft posts",
+  "session_status": "completed",
+  "generated_at": "2026-12-17T17:30:59.585282+00:00",
+  "summary": "All 1 tasks completed successfully.",
+  "tasks_total": 1,
+  "tasks_completed": 1,
+  "tasks_failed": 0,
+  "changed_files": [
+   "blogkit/frontmatter.py"
+  ],
+  "why_stopped": "Session completed. Verification is insufficient for automatic promotion; review the verification evidence before accepting.",
+  "preserved": {
+   "completed_tasks_checkpointed": true,
+   "conversation_history_resumable": false,
+   "failed_task_rolled_back": false,
+   "remaining_plan_intact": false
+  },
+  "last_checkpoint_id": "",
+  "last_checkpoint_age_minutes": 0.0,
+  "next_actions": [
+   "Resume from checkpoint",
+   "Open diagnostics",
+   "Rollback to baseline"
+  ],
+  "validation_evidence": {
+   "command_quality": "regression_test",
+   "applicable_command_quality": "regression_test",
+   "verification_invalidated_by_later_mutation": false,
+   "command_quality_by_step": [
+    {
+     "step_number": 1,
+     "command": "",
+     "command_quality": "missing",
+     "applies_to_candidate": true,
+     "invalidated_by_step": null
+    },
+    {
+     "step_number": 2,
+     "command": "python -m pytest -q tests/test_frontmatter.py",
+     "command_quality": "regression_test",
+     "applies_to_candidate": true,
+     "invalidated_by_step": null
+    }
+   ],
+   "integrity_findings": [],
+   "semantic_violation_codes": [],
+   "repair_keyword_match": false,
+   "explicit_repair_intent": false,
+   "is_first_ordered_task": true,
+   "fresh_bootstrap_generated_test_evidence": false,
+   "report_only_review": false,
+   "requires_independent_evidence": false,
+   "candidate_source_mutation": true,
+   "source_mutation_paths": [
+    "blogkit/frontmatter.py"
+   ],
+   "pre_existing_test_files": [
+    "tests/test_frontmatter.py",
+    "tests/test_site.py"
+   ],
+   "pre_existing_source_files": [
+    "blogkit/__init__.py",
+    "blogkit/build.py",
+    "blogkit/feed.py",
+    "blogkit/frontmatter.py",
+    "blogkit/index.py"
+   ],
+   "has_independent_regression_test": true,
+   "behavior_baseline": null,
+   "behavior_baseline_passed": false,
+   "verification_insufficient": true,
+   "task_behavior_verification": {
+    "schema": "task_behavior_verification/v1",
+    "requirement_present": true,
+    "candidate_source_mutation": true,
+    "task_specific": false,
+    "model_declared": false,
+    "status": "existing_tests_only",
+    "evidence_source": "pre_existing_tests",
+    "verification_command_quality": "regression_test",
+    "executed_commands": [
+     "/root/.openclaw/workspace/vault/orchestrator/docs/roadmap/reports/evidence/p50-product-16/src/venv/bin/python -m pytest tests/test_frontmatter.py",
+     "/root/.openclaw/workspace/vault/orchestrator/docs/roadmap/reports/evidence/p50-product-16/src/venv/bin/python -m compileall -q blogkit/frontmatter.py"
+    ],
+    "changed_test_paths": [],
+    "existing_test_paths": [
+     "tests/test_frontmatter.py",
+     "tests/test_site.py"
+    ],
+    "limitation": "passing existing tests does not establish task-specific behavior",
+    "step_verification_results": [
+     {
+      "step_number": 1,
+      "status": "success",
+      "verification_output": "",
+      "error_message": ""
+     },
+     {
+      "step_number": 2,
+      "status": "success",
+      "verification_output": "..                                                                       [100%]\n2 passed in 0.00s",
+      "error_message": ""
+     }
+    ]
+   }
+  },
+  "command_quality": "regression_test",
+  "integrity_findings": [],
+  "verification_insufficient": true,
+  "repair_churn_stopped": false,
+  "repair_churn_trigger": null,
+  "repair_churn_findings": [],
+  "enriched": false,
+  "enriched_text": null,
+  "enrichment_error": null,
+  "state_hash": "faeadb82ca3fa8736ae655851ec0fa6fcc50352a7610b4ffffa6ab646c6782ca"
+ }
+}

@@ -54,6 +54,7 @@ export interface TaskExecutionChangeSet {
   deleted_count: number;
   changed_count: number;
   warning_flags: string[];
+  disposition?: string | null;
 }
 
 export interface ChangeSetReviewDecision {
@@ -63,12 +64,18 @@ export interface ChangeSetReviewDecision {
   changed_count: number;
   warning_flags: string[];
   verification_insufficient?: boolean;
+  evaluator_pending?: boolean;
   task_behavior_verification?: {
     status?: string | null;
     task_specific?: boolean;
     model_declared?: boolean;
     limitation?: string | null;
     verification_command_quality?: string | null;
+    executed_commands?: string[];
+    step_verification_results?: {
+      step_number: number;
+      status: string;
+    }[];
   } | null;
 }
 
