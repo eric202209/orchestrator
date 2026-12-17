@@ -49,7 +49,11 @@ describe('TaskDetail Run feedback', () => {
     }
   });
 
-  it('shows the verification limitation without hiding the primary hold reason', async () => {
+  it.each([
+    ['existing_tests_only', 'Existing checks passed, but the requested behavior has not been fully verified'],
+    ['baseline_failure_resolved', 'An existing baseline test failure was resolved; full Task acceptance remains unverified'],
+    ['model_declared_regression_test_passed', 'Model-supplied checks passed; full Task acceptance remains unverified'],
+  ])('shows %s evidence without hiding the primary hold reason', async (status, message) => {
     vi.mocked(tasksAPI.getById).mockResolvedValue({ data: {
       id: 1, project_id: 1, title: 'Update value', description: 'Set VALUE to 2',
       status: 'done', current_step: 1, workspace_status: 'ready', task_subfolder: null,
@@ -69,7 +73,7 @@ describe('TaskDetail Run feedback', () => {
         reason: 'verification_insufficient_for_auto_promotion', changed_count: 1,
         warning_flags: [], verification_insufficient: true,
         task_behavior_verification: {
-          status: 'existing_tests_only', task_specific: false,
+          status, task_specific: false,
           limitation: 'passing existing tests does not establish task-specific behavior',
         },
       },
@@ -83,7 +87,7 @@ describe('TaskDetail Run feedback', () => {
       await act(async () => { root.render(<MemoryRouter initialEntries={['/projects/1/tasks/1']}><Routes><Route path="/projects/:projectId/tasks/:taskId" element={<TaskDetail />} /></Routes></MemoryRouter>); });
       expect(container.textContent).toContain('Held for review');
       expect(container.textContent).toContain('verification insufficient for auto promotion');
-      expect(container.textContent).toContain('Existing checks passed, but the requested behavior has not been fully verified');
+      expect(container.textContent).toContain(message);
       expect(container.textContent).toContain('task-specific behavior');
       expect(container.textContent).toContain('candidate remains available for operator review and approval');
       expect(container.textContent).toContain('Accept Changes');

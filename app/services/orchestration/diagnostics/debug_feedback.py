@@ -450,6 +450,23 @@ def observed_pytest_failures(output: str) -> dict[str, Any]:
     return {"failures": failures[:_OBSERVED_FAILURE_LIMIT], "failure_count": count}
 
 
+def observed_pytest_case_count(output: str) -> Optional[int]:
+    """Number of cases in pytest's final totals line, when observable."""
+
+    summary = None
+    for line in str(output or "").splitlines():
+        match = _PYTEST_TOTALS_RE.match(line)
+        if match:
+            summary = match.group(1)
+    if summary is None:
+        return None
+    counts = re.findall(
+        r"(\d+) (?:passed|failed|errors?|skipped|deselected|xfailed|xpassed)\b",
+        summary,
+    )
+    return sum(map(int, counts)) if counts else None
+
+
 def _complete_failures(observed: Mapping[str, Any]) -> Optional[set[tuple]]:
     failures = observed.get("failures")
     count = observed.get("failure_count")

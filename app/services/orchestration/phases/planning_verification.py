@@ -486,6 +486,7 @@ def admit_baseline_verification(
         record.update(status="refused", reason=f"snapshot_refused:{exc.reason}")
         return record
     from app.services.orchestration.diagnostics.debug_feedback import (
+        observed_pytest_case_count,
         observed_pytest_failures,
     )
     from app.services.orchestration.validation.accepted_path_authority import (
@@ -552,6 +553,7 @@ def admit_baseline_verification(
                 "exit_code": return_code,
                 "excerpt": _baseline_excerpt(output) if output else "",
                 **(observed_pytest_failures(output) if output else {}),
+                "pytest_case_count": observed_pytest_case_count(output),
             }
             if environment_probe:
                 # A pre-mutation pass/failure can establish that the

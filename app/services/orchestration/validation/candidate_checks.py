@@ -71,6 +71,7 @@ class CandidateCheckRun:
     static_policy: CandidateStaticPolicy = field(default_factory=CandidateStaticPolicy)
     # PR20-A1: present only when task acceptance verification is enabled.
     task_acceptance: dict[str, Any] | None = None
+    focused_pytest_result: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1508,6 +1509,7 @@ def validate_candidate_delta(
     static_policy = discover_candidate_static_policy(project_dir)
     commands_run: list[str] = []
     focused_returncode: int | None = None
+    focused_pytest_result: dict[str, Any] | None = None
     start_error: OSError | None = None
     if selection.command:
         commands_run.append(selection.command)
@@ -1520,6 +1522,14 @@ def validate_candidate_delta(
         except OSError as exc:
             start_error, returncode, output = exc, None, ""
         focused_returncode = returncode
+        # Retain only the observed outcome needed to compare this contained
+        # candidate run with the already recorded baseline admission.
+        if start_error is None:
+            focused_pytest_result = {
+                "command": selection.command,
+                "returncode": returncode,
+                "output": output[-2000:],
+            }
         if start_error is not None:
             findings.append(
                 CandidateFinding(
@@ -1774,4 +1784,5 @@ def validate_candidate_delta(
         commands_run=tuple(commands_run),
         static_policy=static_policy,
         task_acceptance=task_acceptance,
+        focused_pytest_result=focused_pytest_result,
     )

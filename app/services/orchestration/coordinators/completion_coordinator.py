@@ -19,6 +19,7 @@ from app.config import settings
 from app.models import TaskExecution, TaskStatus
 from app.services.orchestration.context.assembly import assemble_task_summary_prompt
 from app.services.orchestration.diagnostics.debug_feedback import (
+    accepted_baseline_admission,
     build_debug_feedback_envelope,
     persist_debug_feedback_envelope,
 )
@@ -661,6 +662,11 @@ class CompletionCoordinator:
         # verification — so the gating validation and its revalidations judge
         # candidate-changed lines instead of pre-existing baseline debt.
         _gating_change_set_cache: list[Any] = []
+        baseline_admission = accepted_baseline_admission(
+            orchestration_state,
+            task_execution_id=ctx.task_execution_id,
+            accepted_plan_identity=_completion_plan_identity(orchestration_state.plan),
+        )
 
         def _gating_completion_evidence(*, rebuild: bool = False) -> Dict[str, Any]:
             if rebuild:
@@ -679,6 +685,8 @@ class CompletionCoordinator:
                 )
             evidence: Dict[str, Any] = {
                 "summary_generated": bool(summary_result),
+                "task_execution_id": ctx.task_execution_id,
+                "baseline_verification_admission": baseline_admission,
                 "execution_results_count": len(orchestration_state.execution_results),
                 "reported_changed_files": reported_changed_files,
                 "step_changed_files": _step_changed_files(orchestration_state),
@@ -1090,6 +1098,8 @@ class CompletionCoordinator:
                     relaxed_mode=orchestration_state.relaxed_mode,
                     completion_evidence={
                         "summary_generated": bool(summary_result),
+                        "task_execution_id": ctx.task_execution_id,
+                        "baseline_verification_admission": baseline_admission,
                         "execution_results_count": len(
                             orchestration_state.execution_results
                         ),

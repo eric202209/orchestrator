@@ -354,7 +354,7 @@ def test_baseline_compare_detects_fail_to_pass_transition():
     assert result["status"] == "passed"
 
 
-def test_behavior_baseline_can_satisfy_repair_independent_evidence(
+def test_untrusted_legacy_behavior_baseline_cannot_satisfy_repair_evidence(
     tmp_path: Path,
 ):
     project_dir = tmp_path / "project"
@@ -408,10 +408,10 @@ def test_behavior_baseline_can_satisfy_repair_independent_evidence(
         },
     )
 
-    assert verdict.accepted is True
+    assert verdict.accepted is False
     evidence = verdict.details["validation_evidence"]
-    assert evidence["behavior_baseline_passed"] is True
-    assert evidence["verification_insufficient"] is False
+    assert "behavior_baseline_passed" not in evidence
+    assert evidence["verification_insufficient"] is True
 
 
 def test_fresh_bootstrap_accepts_new_source_and_generated_tests(tmp_path: Path):

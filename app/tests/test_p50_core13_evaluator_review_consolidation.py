@@ -309,16 +309,20 @@ def test_existing_tests_only_holds_a_mutation_worded_source_change(tmp_path):
 # J: the retained symbol responsibility. With a passing model-declared check
 # the behavior owner does not hold, so only an absent name holds.
 @pytest.mark.parametrize(
-    ("source", "held"), [(MEMBER, False), (ABSENT, True)], ids=["member", "absent"]
+    ("source", "held"), [(MEMBER, True), (ABSENT, True)], ids=["member", "absent"]
 )
-def test_only_an_absent_name_holds_a_model_declared_candidate(tmp_path, source, held):
+def test_model_declared_check_does_not_release_verification_hold(
+    tmp_path, source, held
+):
     verdict, evidence = _validate(tmp_path, source, TASK, "python app.py")
     behavior = evidence["task_behavior_verification"]
     assert verdict.accepted
     assert behavior["status"] == "model_declared_behavioral_check_passed"
     assert evidence["verification_insufficient"] is held
     limitation = behavior["limitation"] or ""
-    assert ("not found in the changed Python files: add_item" in limitation) is held
+    assert ("not found in the changed Python files: add_item" in limitation) is (
+        source == ABSENT
+    )
     assert "class member" not in limitation
 
 

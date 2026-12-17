@@ -294,6 +294,10 @@ function TaskDetail() {
   const verificationStatus = taskBehaviorVerification?.status || null;
   const verificationMessage = verificationStatus === 'existing_tests_only'
     ? 'Existing checks passed, but the requested behavior has not been fully verified.'
+    : verificationStatus === 'baseline_failure_resolved'
+      ? 'An existing baseline test failure was resolved; full Task acceptance remains unverified.'
+      : verificationStatus === 'model_declared_regression_test_passed' || verificationStatus === 'model_declared_behavioral_check_passed'
+        ? 'Model-supplied checks passed; full Task acceptance remains unverified.'
     : verificationStatus === 'environment_blocked'
       ? 'Task-specific verification was blocked by the execution environment.'
       : verificationStatus === 'verification_failed'

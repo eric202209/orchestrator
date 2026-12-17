@@ -1622,7 +1622,6 @@ def _build_evaluator_verification_evidence(
         "verification_invalidated_by_later_mutation",
         "command_quality_by_step",
         "semantic_violation_codes",
-        "behavior_baseline_passed",
     )
     quality = {key: raw_quality[key] for key in quality_keys if key in raw_quality}
     plan_by_step = {
@@ -1668,7 +1667,6 @@ def _build_evaluator_verification_evidence(
             for key in (
                 "requires_independent_evidence",
                 "has_independent_regression_test",
-                "behavior_baseline_passed",
             )
             if key in quality
         },

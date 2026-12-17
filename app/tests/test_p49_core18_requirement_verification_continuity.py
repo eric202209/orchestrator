@@ -166,7 +166,7 @@ def test_model_declared_regression_test_identity_and_outcome_are_retained(
     assert behavioral["status"] == "model_declared_regression_test_passed"
     assert behavioral["model_declared"] is True
     assert behavioral["task_specific"] is False
-    assert evidence["verification_insufficient"] is False
+    assert evidence["verification_insufficient"] is True
 
 
 def test_non_python_behavioral_check_keeps_actual_step_outcome(

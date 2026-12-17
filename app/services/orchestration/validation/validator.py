@@ -1220,6 +1220,98 @@ READ_ONLY_WORKFLOW_STAGES = {
 }
 
 
+def _observed_baseline_transition(
+    *,
+    admission: Any,
+    focused_result: Any,
+    project_dir: Path,
+    task_execution_id: Any,
+    plan: Any,
+    observed_scope: tuple[str, ...],
+    candidate_identity: Any,
+) -> dict[str, Any] | None:
+    """Compare one already executed candidate check with its admitted baseline.
+
+    This records an observation, not Task acceptance. Missing or incomplete
+    observations produce no transition and never become a negative result.
+    """
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        observed_pytest_case_count,
+        observed_pytest_failures,
+    )
+    from app.services.orchestration.execution.sandbox_gateway import (
+        sandbox_pytest_arguments,
+    )
+
+    if not isinstance(admission, Mapping) or not isinstance(focused_result, Mapping):
+        return None
+    if (
+        admission.get("status") != "checked"
+        or not admission.get("snapshot_sha256")
+        or not task_execution_id
+        or admission.get("task_execution_id") != task_execution_id
+        or admission.get("accepted_plan_identity") != accepted_plan_identity(plan)
+        or not candidate_identity
+        or focused_result.get("returncode") != 0
+    ):
+        return None
+    command = str(focused_result.get("command") or "")
+    args = sandbox_pytest_arguments(command, project_dir)
+    output = str(focused_result.get("output") or "")
+    if not args or not re.search(r"\b[1-9]\d* passed\b", output):
+        return None
+    if re.search(r"\b(?:skipped|deselected|xfailed|xpassed)\b", output):
+        return None
+    candidate_observation = observed_pytest_failures(output)
+    if candidate_observation.get("failure_count") != 0:
+        return None
+    candidate_case_count = observed_pytest_case_count(output)
+    for entry in admission.get("commands") or []:
+        if not isinstance(entry, Mapping) or entry.get("outcome") != "tests_failed":
+            continue
+        before_args = sandbox_pytest_arguments(
+            str(entry.get("command") or ""), project_dir
+        )
+        failures = entry.get("failures")
+
+        # Quiet/verbose flags change reporting, not the selected tests.
+        def equivalent(values: Any) -> list[str]:
+            return [
+                value
+                for value in (values or [])
+                if value not in {"-q", "-v", "--quiet", "--verbose"}
+            ]
+
+        if (
+            equivalent(before_args) != equivalent(args)
+            or entry.get("exit_code") != 1
+            or entry.get("failure_count") != len(failures or [])
+            or not isinstance(entry.get("pytest_case_count"), int)
+            or entry.get("pytest_case_count") != candidate_case_count
+            or not failures
+            or entry.get("environment_probe")
+        ):
+            continue
+        if any(
+            not isinstance(row, Mapping)
+            or not row.get("file")
+            or row.get("error") not in {"AssertionError", "assert"}
+            or str(row["file"]).removeprefix("./") in observed_scope
+            for row in failures
+        ):
+            continue
+        return {
+            "status": "baseline_failure_resolved",
+            "baseline_snapshot_sha256": admission["snapshot_sha256"],
+            "candidate_identity": candidate_identity,
+            "task_execution_id": task_execution_id,
+            "accepted_plan_identity": admission["accepted_plan_identity"],
+            "command": entry["command"],
+            "failures": failures,
+        }
+    return None
+
+
 def _task_behavior_verification_continuity(
     *,
     requirement_present: bool,
@@ -1227,7 +1319,7 @@ def _task_behavior_verification_continuity(
     applicable_command_quality: str,
     observed_scope: tuple[str, ...],
     pre_existing_tests: list[str],
-    behavior_baseline_passed: bool,
+    baseline_transition: dict[str, Any] | None,
     candidate_checks: Any = None,
     task_acceptance: Optional[Dict[str, Any]] = None,
     step_verification_results: Any = None,
@@ -1341,7 +1433,16 @@ def _task_behavior_verification_continuity(
                 "evidence_source": "task_acceptance",
                 "limitation": "explicit task acceptance failed",
             }
-        if acceptance_outcomes == {"passed"}:
+        if (
+            acceptance_outcomes == {"passed"}
+            and not (task_acceptance or {}).get("refused")
+            and len(acceptance_results)
+            == len((task_acceptance or {}).get("admitted") or [])
+            and all(
+                result.get("executed") is True and result.get("returncode") == 0
+                for result in acceptance_results
+            )
+        ):
             return {
                 **base,
                 "status": "explicit_acceptance_passed",
@@ -1349,12 +1450,13 @@ def _task_behavior_verification_continuity(
                 "task_specific": True,
             }
 
-    if behavior_baseline_passed:
+    if baseline_transition:
         return {
             **base,
-            "status": "behavior_baseline_passed",
-            "evidence_source": "behavior_baseline",
-            "task_specific": True,
+            "status": "baseline_failure_resolved",
+            "evidence_source": "baseline_verification_admission",
+            "baseline_transition": baseline_transition,
+            "limitation": "observed test improvement does not establish full Task acceptance",
         }
 
     if (
@@ -4008,10 +4110,6 @@ class ValidatorService:
             details["verification_scope"] = list(verification_scope)
         pre_existing_tests = pre_existing_python_test_files(project_dir, change_set)
         pre_existing_sources = pre_existing_source_files(project_dir, change_set)
-        behavior_baseline = completion_evidence.get("behavior_baseline")
-        behavior_baseline_passed = bool(
-            isinstance(behavior_baseline, dict) and behavior_baseline.get("passed")
-        )
         has_independent_regression_test = (
             applicable_command_quality == "regression_test" and bool(pre_existing_tests)
         )
@@ -4131,8 +4229,6 @@ class ValidatorService:
             "pre_existing_test_files": pre_existing_tests[:20],
             "pre_existing_source_files": pre_existing_sources[:20],
             "has_independent_regression_test": has_independent_regression_test,
-            "behavior_baseline": behavior_baseline,
-            "behavior_baseline_passed": behavior_baseline_passed,
             "verification_insufficient": False,
         }
         if not contract["summary_generated"]:
@@ -4165,7 +4261,6 @@ class ValidatorService:
             elif (
                 applicable_command_quality == "regression_test"
                 and not has_independent_regression_test
-                and not behavior_baseline_passed
             ):
                 verification_insufficient = True
                 rejected.append(
@@ -4452,6 +4547,17 @@ class ValidatorService:
                 else:
                     rejected.append(finding.message)
 
+        baseline_transition = _observed_baseline_transition(
+            admission=completion_evidence.get("baseline_verification_admission"),
+            focused_result=(
+                candidate_checks.focused_pytest_result if candidate_checks else None
+            ),
+            project_dir=project_dir,
+            task_execution_id=completion_evidence.get("task_execution_id"),
+            plan=plan,
+            observed_scope=observed_scope,
+            candidate_identity=candidate_identity,
+        )
         task_behavior_verification = _task_behavior_verification_continuity(
             requirement_present=(
                 acceptance_task_prompt is not None or bool((description or "").strip())
@@ -4460,7 +4566,7 @@ class ValidatorService:
             applicable_command_quality=applicable_command_quality,
             observed_scope=observed_scope,
             pre_existing_tests=pre_existing_tests,
-            behavior_baseline_passed=behavior_baseline_passed,
+            baseline_transition=baseline_transition,
             candidate_checks=candidate_checks,
             task_acceptance=details.get("task_acceptance_verification"),
             step_verification_results=completion_evidence.get(
@@ -4481,8 +4587,11 @@ class ValidatorService:
             task_behavior_verification["status"]
             in {
                 "existing_tests_only",
+                "baseline_failure_resolved",
                 "task_specific_evidence_unavailable",
                 "environment_blocked",
+                "model_declared_regression_test_passed",
+                "model_declared_behavioral_check_passed",
             }
             and not verification_insufficient
             # Preserve the established first-task bootstrap exception: when

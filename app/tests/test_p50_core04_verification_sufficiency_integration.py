@@ -169,7 +169,7 @@ def test_model_declared_verification_remains_non_authoritative(tmp_path):
     assert behavioral["status"] == "model_declared_regression_test_passed"
     assert behavioral["model_declared"] is True
     assert behavioral["task_specific"] is False
-    assert verdict.details["validation_evidence"]["verification_insufficient"] is False
+    assert verdict.details["validation_evidence"]["verification_insufficient"] is True
 
 
 def test_documentation_only_change_remains_not_applicable(tmp_path):

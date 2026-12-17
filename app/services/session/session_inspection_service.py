@@ -2766,6 +2766,16 @@ def get_session_digest_payload(
                 f"{summary} Existing checks passed, but the requested behavior "
                 "has not been fully verified."
             )
+        elif behavior.get("status") == "baseline_failure_resolved":
+            summary = (
+                f"{summary} An existing baseline test failure was resolved, "
+                "but full Task acceptance remains unverified."
+            )
+        elif behavior.get("model_declared"):
+            summary = (
+                f"{summary} Model-supplied checks passed, but full Task "
+                "acceptance remains unverified."
+            )
         next_actions = [
             "Review the held changes: Accept, Request Changes, or Reject & Restore"
         ] + next_actions[:2]
