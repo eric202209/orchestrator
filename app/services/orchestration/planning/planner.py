@@ -3049,6 +3049,7 @@ class PlannerService:
         provider_response_evidence_path: Optional[str] = None,
         provider_response_evidence_correlation_id: Optional[str] = None,
         read_only_observation: Any = None,
+        repair_source_evidence_sink: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         repair_build_started_at = time.monotonic()
         logger.warning(
@@ -3648,6 +3649,11 @@ class PlannerService:
                 },
             )
             result.pop("_planning_lock_diagnostics", None)
+            if repair_source_evidence_sink is not None:
+                # P50-CORE-15: the funnel judges the repaired Plan by this record.
+                repair_source_evidence_sink["evidence"] = repair_prompt_metadata.get(
+                    "repair_source_evidence"
+                )
             return result
         except PlanningRepairOutputContractViolation:
             raise
@@ -3725,6 +3731,7 @@ class PlannerService:
                         provider_response_evidence_correlation_id=(
                             provider_response_evidence_correlation_id
                         ),
+                        repair_source_evidence_sink=repair_source_evidence_sink,
                     )
                 timeout_exc = PlanningRepairNoOutputTimeout(
                     (

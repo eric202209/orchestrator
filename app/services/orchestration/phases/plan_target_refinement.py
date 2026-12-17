@@ -15,6 +15,10 @@ re-grounded and validated exactly as before.
   [{"path", "symbol"}]}`` and nothing else; resolution is deterministic.
 * Every outcome (resolved, truncated, unsupported, unresolved, omitted) is
   reported truthfully and bounded.
+
+P50-CORE-15: a hidden post-Plan record (``planning_visible=False``) that the
+final repair request rendered complete becomes Planning-visible for the
+repaired Plan's validation; nothing else changes visibility.
 """
 
 from __future__ import annotations
@@ -571,3 +575,64 @@ def refine_plan_target_evidence(
         details={"stage": SELECTION_STAGE, **report},
     )
     return report
+
+
+def admit_repair_rendered_sources(
+    materialization: Any, repair_source_evidence: Any
+) -> tuple[Any, list[str]]:
+    """P50-CORE-15: judge the repaired Plan by the source its author received.
+
+    A hidden record becomes Planning-visible only when the final repair
+    request carried its complete, untruncated content with the same hash and
+    version, and the existing visible source bound still holds.  Anything else
+    stays hidden, so GR2 and the grounding fence are unchanged.
+    """
+
+    if not isinstance(materialization, PlannerSourceMaterialization) or not (
+        isinstance(repair_source_evidence, dict)
+    ):
+        return materialization, []
+    rendered = {
+        entry.get("relative_path"): entry
+        for entry in repair_source_evidence.get("entering_materialization") or ()
+        if isinstance(entry, dict)
+        and entry.get("provider_rendering") == "complete_record"
+    }
+    visible_bytes = materialization.materialized_source_bytes
+    files, admitted = [], []
+    for item in materialization.files:
+        entry = rendered.get(item.relative_path)
+        content = (item.content or "").encode("utf-8")
+        if (
+            entry is not None
+            and not item.planning_visible
+            and item.status == SOURCE_STATUS_EXISTING
+            and item.content is not None
+            and not (item.truncated or item.truncated_before or item.truncated_after)
+            and item.full_source_bytes == len(content)
+            and entry.get("content_hash") == item.content_hash
+            and entry.get("version_identity") == item.version_identity
+            and entry.get("provider_rendered_sha256")
+            == hashlib.sha256(content).hexdigest()
+            and visible_bytes + len(content)
+            <= materialization.maximum_total_source_bytes
+        ):
+            item = replace(item, planning_visible=True)
+            visible_bytes += len(content)
+            admitted.append(item.relative_path)
+        files.append(item)
+    if not admitted:
+        return materialization, []
+    return (
+        replace(
+            materialization,
+            files=tuple(files),
+            materialized_source_bytes=visible_bytes,
+            hidden_verification_source_bytes=max(
+                0,
+                materialization.hidden_verification_source_bytes
+                - (visible_bytes - materialization.materialized_source_bytes),
+            ),
+        ),
+        admitted,
+    )

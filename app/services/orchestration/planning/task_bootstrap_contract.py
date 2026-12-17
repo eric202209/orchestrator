@@ -566,10 +566,16 @@ def _classify_bootstrap_task_type(
         task_type = BootstrapTaskType.MIXED
     elif has_source_surface:
         task_type = BootstrapTaskType.SOURCE_CODE
-    elif has_artifact_intent and not has_source_noun_intent and not has_source_surface:
-        # Reuse the same bounded artifact vocabulary before a Plan exists, so
-        # first-pass Planning receives the verification contract that the
-        # post-Plan bootstrap gate will apply.
+    elif (
+        has_artifact_intent
+        and not has_source_noun_intent
+        and not has_source_surface
+        and (has_artifact_surface or positive_source_intent_text != prompt_lower)
+    ):
+        # Artifact vocabulary alone is not evidence: a code Task may mention a
+        # "summary" or "report" (P50-CORE-15).  It needs an artifact path or
+        # the Task's explicit negation of source work; otherwise UNKNOWN keeps
+        # the general verification contract.
         task_type = BootstrapTaskType.ARTIFACT_ONLY
     else:
         task_type = BootstrapTaskType.UNKNOWN

@@ -637,8 +637,9 @@ def test_stale_replace_over_budget_fallback_preserves_provider_safe_budget(
         repair_prompts,
         "PLANNING_REPAIR_PROMPT_MAX_CHARS",
         # Calibrated so the minimal capsule stays over budget with the
-        # zero-handle repair contract (FTBC).
-        4150,
+        # zero-handle repair contract (FTBC).  P50-CORE-15: this source Task
+        # now gets the general verification contract, not ARTIFACT_ONLY.
+        4300,
     )
 
     result = build_planning_repair_prompt_with_metadata(

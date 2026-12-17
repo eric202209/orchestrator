@@ -348,6 +348,7 @@ def _repair_planning_output(
         rejection_reasons=rejection_reasons,
     ):
         retry_state.source_materialization_required_after_repair = True
+    repair_source_evidence: dict[str, Any] = {}
     result = PlannerService.repair_output(
         runtime_service=ctx.runtime_service,
         task_description=ctx.prompt,
@@ -373,6 +374,7 @@ def _repair_planning_output(
         planner_contract=ctx.planner_contract,
         source_materialization=getattr(ctx, "planner_source_materialization", None),
         read_only_observation=getattr(ctx, "read_only_observation", None),
+        repair_source_evidence_sink=repair_source_evidence,
         **PlannerService.planning_response_evidence_kwargs(ctx.runtime_service),
     )
     if isinstance(result, dict) and result.get("status") == "completed":
@@ -380,6 +382,28 @@ def _repair_planning_output(
         # empty, malformed or structurally unusable payload, but that semantic
         # failure must not renew the whole Planning invocation.
         ctx.planning_repair_response_completed = True
+    if repair_source_evidence:
+        from app.services.orchestration.phases.plan_target_refinement import (
+            admit_repair_rendered_sources,
+        )
+
+        materialization, admitted = admit_repair_rendered_sources(
+            getattr(ctx, "planner_source_materialization", None),
+            repair_source_evidence.get("evidence"),
+        )
+        if admitted:
+            ctx.planner_source_materialization = materialization
+            emit_phase_event(
+                ctx.orchestration_state,
+                ctx.emit_live,
+                level="INFO",
+                phase="planning",
+                message=(
+                    "[ORCHESTRATION] Repair-rendered complete source is "
+                    "Planning-visible for the repaired Plan"
+                ),
+                details={"repair_rendered_paths": admitted},
+            )
     return result
 
 

@@ -1431,6 +1431,30 @@ def _attempt_completion_repair(
 _EVALUATOR_PASS_LINE = re.compile(
     r"^[\s*_#>-]*VERDICT[\s*_]*:[\s*_]*PASS[\s*_.]*$", re.IGNORECASE | re.MULTILINE
 )
+_EVALUATOR_VERDICT_LINE = re.compile(
+    r"^[\s*_#>-]*VERDICT[\s*_]*:", re.IGNORECASE | re.MULTILINE
+)
+
+
+def _evaluator_pass_stated(output: str) -> bool:
+    """P50-CORE-15: PASS only from the final answer, never from reasoning.
+
+    Text up to the last ``</think>`` and from an unclosed ``<think>`` on is
+    reasoning, whether or not the provider honored thinking-off.  The answer
+    must hold exactly one standalone verdict line, and it must be PASS.
+    """
+
+    answer = output or ""
+    close = answer.lower().rfind("</think>")
+    if close >= 0:
+        answer = answer[close + len("</think>") :]
+    opened = answer.lower().find("<think>")
+    if opened >= 0:
+        answer = answer[:opened]
+    return len(_EVALUATOR_VERDICT_LINE.findall(answer)) == 1 and bool(
+        _EVALUATOR_PASS_LINE.search(answer)
+    )
+
 
 _EVALUATOR_DIFF_MAX_FILES = 12
 _EVALUATOR_DIFF_MAX_FILE_BYTES = 16_000
@@ -1857,7 +1881,7 @@ def _run_evaluator(
         verdict = "UNKNOWN"
         if "VERDICT: NEEDS_REVIEW" in eval_output.upper():
             verdict = "NEEDS_REVIEW"
-        elif _EVALUATOR_PASS_LINE.search(eval_output):
+        elif _evaluator_pass_stated(eval_output):
             verdict = "PASS"
         log_level = "INFO" if verdict == "PASS" else "WARN"
         persist_diagnostics(verdict, evaluator_diagnostics)
