@@ -2,7 +2,9 @@
 
 The check used to reject a candidate when a Task-declared name was not a
 top-level definition of a changed file. It is now an observation: it never
-refuses a candidate, and an unsettled name keeps it from publishing unreviewed.
+refuses a candidate, and a name absent from the changed files keeps it from
+publishing unreviewed. P50-CORE-13: a class member is a definition, not an
+unsettled name.
 """
 
 from __future__ import annotations
@@ -77,7 +79,7 @@ def test_absent_name_is_reported_with_its_scope(tmp_path):
     )
 
 
-def test_class_members_name_every_owner_and_settle_nothing(tmp_path):
+def test_class_members_are_recorded_with_every_owner_and_not_held(tmp_path):
     _write_py(
         tmp_path,
         "lib.py",
@@ -94,7 +96,7 @@ def test_class_members_name_every_owner_and_settle_nothing(tmp_path):
     assert result["observed_as_member"] == {
         "add_category": ["Catalog.add_category", "Unrelated.add_category"]
     }
-    assert "Catalog.add_category" in unsettled_symbol_limitation(result)
+    assert unsettled_symbol_limitation(result) is None
 
 
 def test_symbol_in_an_unchanged_file_is_not_called_missing(tmp_path):
@@ -137,7 +139,7 @@ def test_not_applicable_cases(tmp_path, files, task, kwargs):
     [
         ("def add_category(category): pass\n", False),
         ("def other(): pass\n", True),
-        ("class Lib:\n    def add_category(self, category): pass\n", True),
+        ("class Lib:\n    def add_category(self, category): pass\n", False),
     ],
     ids=["observed", "missing", "member"],
 )

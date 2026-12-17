@@ -49,8 +49,8 @@ def observe_requested_symbols(
     """Report where the Task's declared names appear in the changed files.
 
     - ``observed``: defined at the top level of a changed file.
-    - ``observed_as_member``: defined only inside a class, with every owner. The
-      Task text does not identify the owner, so this does not settle the request.
+    - ``observed_as_member``: defined inside a class, with every owner. A class
+      member is a definition; this records where it is and is not a finding.
     - ``not_observed``: in neither, which is not proof that the name is missing.
     """
 
@@ -94,17 +94,14 @@ def observe_requested_symbols(
 
 
 def unsettled_symbol_limitation(observation: Dict[str, Any]) -> Optional[str]:
-    """What an operator should check, or None when every name was observed."""
+    """What an operator should check, or None when no name is unaccounted for.
 
-    parts = []
-    if observation["not_observed"]:
-        names = ", ".join(observation["not_observed"][:8])
-        parts.append(f"not found in the changed Python files: {names}")
-    if observation["observed_as_member"]:
-        owners = [
-            o for found in observation["observed_as_member"].values() for o in found
-        ]
-        parts.append(f"found only as a class member: {', '.join(owners[:8])}")
-    if not parts:
+    P50-CORE-13: a name defined as a class member is accounted for.
+    """
+
+    if not observation["not_observed"]:
         return None
-    return "requested names need review (" + "; ".join(parts) + ")"
+    names = ", ".join(observation["not_observed"][:8])
+    return (
+        f"requested names need review (not found in the changed Python files: {names})"
+    )

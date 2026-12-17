@@ -1789,13 +1789,27 @@ def _run_evaluator(
         # Diagnostic capture is an optional runtime capability. Keep older or
         # test runtimes callable while passing the metadata to OpenClaw, whose
         # execute_task signature explicitly supports these keywords.
-        diagnostic_kwargs = {
+        diagnostic_kwargs: Dict[str, Any] = {
             "diagnostic_label": "EVALUATOR_RESPONSE_EVIDENCE",
             "diagnostic_metadata": {
                 "task_execution_id": task_execution_id,
                 "evaluator_invocation_id": evaluator_invocation_id,
             },
         }
+        # P50-CORE-13: like Discovery on this runtime, the evaluator takes the
+        # reasoning control of Planning's generation contract where the backend
+        # declares one, so reasoning cannot consume the verdict. Backends
+        # without the contract keep their exact call.
+        from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+        from app.services.orchestration.planning.planner import PlannerService
+
+        generation_contract = PlannerService.planning_generation_invocation_options(
+            runtime_service
+        )
+        if generation_contract is not None:
+            diagnostic_kwargs["invocation_options"] = RuntimeInvocationOptions(
+                reasoning_enabled=generation_contract.reasoning_enabled
+            )
         for name, value in diagnostic_kwargs.items():
             parameter = execute_parameters.get(name)
             if accepts_extra_keywords or (

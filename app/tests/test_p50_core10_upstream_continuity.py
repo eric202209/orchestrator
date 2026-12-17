@@ -607,11 +607,13 @@ def _replay(world, monkeypatch, *answers):  # noqa: F811
     launcher = _launcher(monkeypatch)
     planning = {"prompts": []}
     pending = list(answers)
+    world.evaluator_calls = []
 
     async def execute_task(prompt, **_kwargs):
         if "READ-ONLY DISCOVERY ONLY" in prompt:
             return {"status": "completed", "output": RETAINED["responses"][0]}
         if "independent QA evaluator" in prompt:
+            world.evaluator_calls.append(_kwargs)
             return {"status": "completed", "output": "[]"}
         planning["prompts"].append(prompt)
         return {"status": "completed", "output": pending.pop(0)}
@@ -648,6 +650,8 @@ def test_scripted_valid_plan_reaches_contained_verification(
 
     P50-CORE-11: Completion observes the requested method in its class instead
     of refusing it, and the candidate is retained for review, not published.
+    P50-CORE-13: the method is a definition, not a review claim; the existing
+    tests alone hold the candidate, and no evaluator is invoked for it.
     """
 
     (step,) = _response(2)
@@ -673,9 +677,11 @@ def test_scripted_valid_plan_reaches_contained_verification(
     review = state["review"]
     assert review["held_for_review"] is True
     assert review["verification_insufficient"] is True
-    assert "class member: Inventory.transfer_stock" in (
-        review["task_behavior_verification"]["limitation"]
-    )
+    behavior = review["task_behavior_verification"]
+    assert behavior["status"] == "existing_tests_only"
+    assert "class member" not in behavior["limitation"]
+    assert "evaluator_verdict" not in review
+    assert inventory_world.evaluator_calls == []
     published = (inventory_world.workspace / "inventory/service.py").read_text()
     assert published == RETAINED["files"]["inventory/service.py"]
 

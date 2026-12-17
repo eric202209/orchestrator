@@ -1353,6 +1353,31 @@ class CompletionCoordinator:
             )
             db.commit()
 
+        # P50-CORE-13: insufficient verification holds before the evaluator.
+        # No evaluator verdict can release it, so the evaluator is not invoked
+        # and no verdict is recorded for it.
+        if (
+            verification_insufficient
+            and not should_hold_for_review
+            and publication_allowed
+            and review_decision.get("outcome") == "auto_promote"
+        ):
+            should_hold_for_review = True
+            review_decision = {
+                **review_decision,
+                "outcome": "hold_for_review",
+                "held_for_review": True,
+                "reason": "verification_insufficient_for_auto_promotion",
+                "publication_eligible": False,
+            }
+            emit_live(
+                "WARN",
+                "[ORCHESTRATION] Verification is insufficient for automatic promotion; holding workspace for review",
+                metadata={
+                    "phase": "evaluation",
+                    "reason": "verification_insufficient_for_auto_promotion",
+                },
+            )
         evaluator_pending = bool(
             task_change_set
             and ctx.task_execution_id
@@ -1425,29 +1450,6 @@ class CompletionCoordinator:
                         "reason": evaluator_hold_reason,
                     },
                 )
-        if (
-            verification_insufficient
-            and not should_hold_for_review
-            and publication_allowed
-            and review_decision.get("outcome") == "auto_promote"
-        ):
-            should_hold_for_review = True
-            review_decision = {
-                **review_decision,
-                "outcome": "hold_for_review",
-                "held_for_review": True,
-                "reason": "verification_insufficient_for_auto_promotion",
-                "publication_eligible": False,
-            }
-            emit_live(
-                "WARN",
-                "[ORCHESTRATION] Verification is insufficient for automatic promotion; holding workspace for review",
-                metadata={
-                    "phase": "evaluation",
-                    "verdict": review_decision.get("evaluator_verdict"),
-                    "reason": "verification_insufficient_for_auto_promotion",
-                },
-            )
         _persist_review_projection(
             {
                 **review_decision,

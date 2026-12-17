@@ -2744,7 +2744,12 @@ def get_session_digest_payload(
     repair_churn_stopped = bool(recovery.get("repair_churn_stopped"))
     repair_churn_trigger = recovery.get("repair_churn_trigger") or None
     if verification_insufficient:
-        stop_reason_text = "Verification integrity is insufficient; review repair evidence before resuming."
+        # P50-CORE-13: added to the actual stop reason, and about verification,
+        # not repair; repair churn has its own finding below.
+        stop_reason_text = (
+            f"{stop_reason_text} Verification is insufficient for automatic "
+            "promotion; review the verification evidence before accepting."
+        )
 
     churn_findings: list[dict] = []
     if repair_churn_stopped:

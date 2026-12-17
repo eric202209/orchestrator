@@ -179,11 +179,13 @@ def test_r5_r12_insufficient_verification_with_evaluator_pass_is_held(
         db_session, tmp_path, monkeypatch, runtime, _insufficient(tmp_path)
     )
 
-    assert runtime.evaluator_calls == 1
+    # P50-CORE-13: insufficiency holds before the evaluator, so no evaluator
+    # output is requested or recorded, whatever it would have been.
+    assert runtime.evaluator_calls == 0
     payload = _assert_held(db_session, result, ctx, project_root, HOLD_REASON)
     decision = payload["review_decision"]
     assert decision["verification_insufficient"] is True
-    assert decision["evaluator_verdict"] == "PASS"
+    assert "evaluator_verdict" not in decision
     assert decision["outcome"] == "hold_for_review"
 
 
@@ -217,10 +219,14 @@ def test_r6_r7_r13_insufficient_verification_non_pass_evaluator_holds(
         db_session, tmp_path, monkeypatch, runtime, _insufficient(tmp_path)
     )
 
-    payload = _assert_held(db_session, result, ctx, project_root, reason)
+    # P50-CORE-13: insufficiency holds before the evaluator, so no evaluator
+    # output is requested or recorded, whatever it would have been.
+    del reason, evaluator_verdict  # historical evaluator outcomes, now unused
+    assert runtime.evaluator_calls == 0, label
+    payload = _assert_held(db_session, result, ctx, project_root, HOLD_REASON)
     decision = payload["review_decision"]
     assert decision["verification_insufficient"] is True, label
-    assert decision["evaluator_verdict"] == evaluator_verdict
+    assert "evaluator_verdict" not in decision
 
 
 def test_r8_deterministic_error_blocks_before_evaluator(

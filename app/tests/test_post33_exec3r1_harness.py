@@ -460,10 +460,11 @@ def test_exec3r1_provider_free_full_lifecycle_uses_production_seam(
     )
     assert (workspace / "test_tiny_calc.py").exists()
     assert runtime.calls
+    # P50-CORE-13: the existing test alone is insufficient verification, which
+    # holds the candidate before the evaluator, so no evaluation is requested.
     assert [call["kind"] for call in runtime.calls] == [
         "discovery",
         "execution_reasoning",
-        "completion_evaluation",
     ]
     assert (
         db.query(SessionTask)

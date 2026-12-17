@@ -1224,7 +1224,6 @@ def _task_behavior_verification_continuity(
     *,
     requirement_present: bool,
     candidate_source_mutation: bool,
-    validation_profile: str,
     applicable_command_quality: str,
     observed_scope: tuple[str, ...],
     pre_existing_tests: list[str],
@@ -1260,9 +1259,9 @@ def _task_behavior_verification_continuity(
         "existing_test_paths": list(pre_existing_tests[:20]),
         "limitation": None,
     }
+    # P50-CORE-13: product-source mutation, not the wording-derived profile,
+    # decides applicability. The verification profile has no source mutation.
     if not requirement_present or not candidate_source_mutation:
-        return base
-    if validation_profile not in {"implementation", "integration", "scaffold"}:
         return base
 
     if isinstance(environment_blocked, dict) and environment_blocked:
@@ -4458,7 +4457,6 @@ class ValidatorService:
                 acceptance_task_prompt is not None or bool((description or "").strip())
             ),
             candidate_source_mutation=candidate_source_mutation,
-            validation_profile=profile,
             applicable_command_quality=applicable_command_quality,
             observed_scope=observed_scope,
             pre_existing_tests=pre_existing_tests,

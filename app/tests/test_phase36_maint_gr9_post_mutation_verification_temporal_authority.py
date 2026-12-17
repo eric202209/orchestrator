@@ -351,11 +351,13 @@ def test_r12_gr8_holds_on_evaluator_pass(db_session, tmp_path, monkeypatch):
         db_session, tmp_path, monkeypatch, runtime, _reentry5_smoke_verdict(tmp_path)
     )
 
-    assert runtime.evaluator_calls == 1
+    # P50-CORE-13: insufficiency holds before the evaluator, so no evaluator
+    # output is requested or recorded, whatever it would have been.
+    assert runtime.evaluator_calls == 0
     payload = _assert_held(db_session, result, ctx, project_root, HOLD_REASON)
     decision = payload["review_decision"]
     assert decision["outcome"] == "hold_for_review"
-    assert decision["evaluator_verdict"] == "PASS"
+    assert "evaluator_verdict" not in decision
     assert decision["verification_insufficient"] is True
 
 
@@ -382,8 +384,13 @@ def test_r13_gr7_non_pass_keeps_evaluator_reason(
         db_session, tmp_path, monkeypatch, runtime, _reentry5_smoke_verdict(tmp_path)
     )
 
-    payload = _assert_held(db_session, result, ctx, project_root, reason)
+    # P50-CORE-13: insufficiency holds before the evaluator, so no evaluator
+    # output is requested or recorded, whatever it would have been.
+    del reason  # historical evaluator hold reason, now unused
+    assert runtime.evaluator_calls == 0, label
+    payload = _assert_held(db_session, result, ctx, project_root, HOLD_REASON)
     assert payload["review_decision"]["verification_insufficient"] is True, label
+    assert "evaluator_verdict" not in payload["review_decision"]
 
 
 def test_r14_invalidated_verification_rejection_blocks_before_evaluator(
