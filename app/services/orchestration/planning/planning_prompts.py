@@ -311,7 +311,7 @@ Rules:
 22. Preserve the JSON-only output mode from the first instruction.
 23. If the workspace already has files, {existing_files_rule}
 24. For implementation steps with expected_files, include at least one command or file-mutating `ops` entry with actions that materially write or edit file contents, not just mkdir/touch.
-25. Use only verification forms admitted by the resolved execution capability contract. For implementation-heavy steps, verify behavior or content using current workspace evidence; inline Python must follow the exact limits stated by that contract.
+25. Implementation-heavy steps: verify behavior or content from current workspace evidence in admitted forms; inline Python follows the capability contract's exact limits.
 26. {sequence_rule}
 27. If a scaffold command is genuinely required, run it in the current workspace and use `ops` for any follow-up source edits.
 28. For Python projects with existing tests, preserve those tests unless coverage is missing; prefer source edits under src/ that make the existing assertions pass.

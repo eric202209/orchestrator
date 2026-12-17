@@ -299,10 +299,11 @@ def render_verification_contract(bootstrap_task_type: Any = None) -> str:
             "it and the resolved execution capability admits it."
         )
     return (
-        "`verification` must be an admitted project test, build, compile, or "
-        "workspace-content assertion matched to Task behavior. Task-grounded "
-        "verification: reuse relevant checks or choose one focused check; no "
-        "hidden criteria or instruction-only tests. Model-declared evidence is "
+        "`verification` alone does not make a step runnable. A non-null value "
+        "must be a project test, build, compile, or workspace-content assertion "
+        "with a failure signal, admitted by the resolved execution capability "
+        "contract. Prefer a safe focused check of requested Task behavior, "
+        "else appropriate existing regression tests; model-declared checks are "
         "not independent acceptance."
     )
 

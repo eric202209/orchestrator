@@ -22,6 +22,9 @@ import pytest
 from app.services.agents.agent_backends import get_backend_descriptor
 from app.services.orchestration.context.assembly import assemble_planning_prompt
 from app.services.orchestration.planning.planner import PlannerService
+from app.services.orchestration.planning.prompt_contracts import (
+    render_verification_contract,
+)
 from app.services.orchestration.planning.repair_prompts import (
     _build_python_source_syntax_repair_guidance,
 )
@@ -224,15 +227,30 @@ def test_c2_prompts_keep_source_understanding_and_supported_verification(
         assert "provided source context" in prompts[name], name
 
 
-def test_planning_prompts_explain_task_grounded_verification_selection(
-    c2_mode, workspace
+@pytest.mark.parametrize("route", ("c2_mode", "local_mode"))
+def test_planning_prompts_keep_the_verification_contract_qualifications(
+    route, request, workspace
 ):
-    prompts = _render_all(workspace)
+    request.getfixturevalue(route)
+    contract = render_verification_contract()
 
+    for qualification in (
+        "`verification` alone does not make a step runnable",
+        "A non-null value must be",
+        "with a failure signal",
+        "admitted by the resolved execution capability contract",
+        "Prefer a safe focused check of requested Task behavior",
+        "else appropriate existing regression tests",
+        "model-declared checks are not independent acceptance",
+    ):
+        assert qualification in contract, qualification
+    prompts = _render_all(workspace)
     for name, prompt in prompts.items():
-        assert "Task-grounded verification:" in prompt, name
-        assert "reuse relevant checks or choose one focused check" in prompt, name
-        assert "Model-declared evidence is not independent acceptance." in prompt, name
+        assert prompt.count(contract) == 1, name
+    for name in ("full", "minimal", "ultra"):
+        assert "one shell string or null" in prompts[name] or (
+            "single shell string or null" in prompts[name]
+        ), name
 
 
 def test_c2_repair_guidance_does_not_reintroduce_refused_forms(c2_mode):
