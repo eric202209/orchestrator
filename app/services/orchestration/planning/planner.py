@@ -3085,18 +3085,23 @@ class PlannerService:
         )
 
         def _build_repair_prompt(current_guidance_block: str):
-            reserved = len(execution_contract) + 2 if execution_contract else 0
+            contract_chars = len(execution_contract) + 2 if execution_contract else 0
+            contract_required = cls._repair_requires_execution_capability_contract(
+                rejection_reasons
+            )
+            # On the tight fail-safe floor, failure and source evidence outrank
+            # the contract: it is added only when the prompt leaves room, never
+            # by compacting that evidence. An execution-shape repair needs both.
+            on_floor = _repair_prompt_budget() <= repair_prompts.REPAIR_PROMPT_MAX_CHARS
+            reserved = 0 if on_floor and not contract_required else contract_chars
             with repair_prompts.reserve_repair_prompt_chars(reserved):
                 prompt, metadata = _build_plan_repair_prompt(current_guidance_block)
-            if (
+            if not contract_required and (
                 isinstance(metadata.get("repair_prompt_failure"), dict)
-                or len(prompt) + reserved > _repair_prompt_budget()
-            ) and not cls._repair_requires_execution_capability_contract(
-                rejection_reasons
+                or len(prompt) + contract_chars > _repair_prompt_budget()
             ):
-                # Required source evidence outranks the contract on the tight
-                # fail-safe floor; an execution-shape repair needs both.
-                prompt, metadata = _build_plan_repair_prompt(current_guidance_block)
+                if reserved:
+                    prompt, metadata = _build_plan_repair_prompt(current_guidance_block)
                 metadata["execution_capability_contract_omitted_reason"] = "over_budget"
                 return prompt, metadata
             if prompt:
