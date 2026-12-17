@@ -165,7 +165,7 @@ class TestFallbackBehaviorUnchanged:
         with patch.dict("os.environ", env, clear=True):
             result = _generate_task_summary_with_fallback(ctx=ctx, summary_prompt="p")
         assert result["fallback"] is True
-        assert "Task completed" in result["output"]
+        assert "Task execution finished" in result["output"]
 
     def test_deterministic_summary_still_generates_for_zero_steps(self):
         state = MagicMock()
@@ -202,7 +202,7 @@ class TestFallbackBehaviorUnchanged:
                     ctx=ctx, summary_prompt="p"
                 )
         assert result["fallback"] is True
-        assert "Task completed" in result["output"]
+        assert "Task execution finished" in result["output"]
 
     def test_empty_llm_output_uses_deterministic(self):
         from unittest.mock import AsyncMock
@@ -217,7 +217,7 @@ class TestFallbackBehaviorUnchanged:
                     ctx=ctx, summary_prompt="p"
                 )
         assert result["fallback"] is True
-        assert "Task completed" in result["output"]
+        assert "Task execution finished" in result["output"]
 
     def test_prompt_template_format_call_unchanged(self):
         # Ensure build_task_summary still accepts the same arguments without error

@@ -356,7 +356,7 @@ class TestWorkingMemoryStoresGroundedSummary:
                 result = _generate_task_summary_with_fallback(
                     ctx=ctx, summary_prompt="p"
                 )
-        assert "Task completed" in result["pn_summary"]
+        assert "Task execution finished" in result["pn_summary"]
 
 
 # ---------------------------------------------------------------------------

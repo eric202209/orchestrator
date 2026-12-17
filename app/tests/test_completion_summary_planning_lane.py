@@ -68,7 +68,7 @@ class TestGenerateWithFallback:
             os.environ.pop("ORCHESTRATOR_GENERATE_LLM_TASK_SUMMARY", None)
             result = _generate_task_summary_with_fallback(ctx=ctx, summary_prompt="p")
         assert result["fallback"] is True
-        assert "Task completed" in result["output"]
+        assert "Task execution finished" in result["output"]
 
     def test_flag_on_calls_repair_registry_not_execution_runtime(self):
         ctx = _make_ctx()
@@ -100,7 +100,7 @@ class TestGenerateWithFallback:
                 )
 
         assert result["fallback"] is True
-        assert "Task completed" in result["output"]
+        assert "Task execution finished" in result["output"]
         assert "connection refused" in result.get("error", "")
         ctx.emit_live.assert_called_once()
 
@@ -114,7 +114,7 @@ class TestGenerateWithFallback:
                 )
 
         assert result["fallback"] is True
-        assert "Task completed" in result["output"]
+        assert "Task execution finished" in result["output"]
 
     def test_timeout_triggers_fallback(self):
         ctx = _make_ctx()
