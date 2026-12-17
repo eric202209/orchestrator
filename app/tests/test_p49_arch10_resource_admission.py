@@ -495,7 +495,11 @@ def test_concurrent_adapters_cannot_exceed_the_allowance(
         _AsyncClient,
     )
     first, identity = _managed_runtime(db, max_requests=1)
-    second = OpenAIChatCompletionsRuntime(db, None)
+    # A Session is not thread-safe: each concurrent runtime needs its own, as
+    # separate workers have in production. Sharing one raced on the sqlite
+    # connection (InterfaceError) instead of exercising the allowance.
+    second_db = _session(db.get_bind())
+    second = OpenAIChatCompletionsRuntime(second_db, None)
     second.workflow_identity = identity
     second.task_execution_id = identity.task_execution_id
     outcomes: list[object] = []
@@ -513,6 +517,7 @@ def test_concurrent_adapters_cannot_exceed_the_allowance(
         thread.start()
     for thread in threads:
         thread.join(timeout=30)
+    second_db.close()
 
     assert len(outcomes) == 2
     assert (
