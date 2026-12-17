@@ -23,6 +23,7 @@ from app.services.agents.agent_backends import get_backend_descriptor
 from app.services.orchestration.context.assembly import assemble_planning_prompt
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.prompt_contracts import (
+    render_repair_verification_contract,
     render_verification_contract,
 )
 from app.services.orchestration.planning.repair_prompts import (
@@ -286,7 +287,7 @@ def test_local_prompts_keep_existing_inspection_and_shell_guidance(
         commands = [c for s in _example_steps(prompts[name]) for c in s["commands"]]
         assert "rg --files . | sort" in commands, name
         assert "npm run build" in commands, name
-    assert "an admitted task-relevant check" in prompts["repair"]
+    assert render_repair_verification_contract() in prompts["repair"]
     syntax = _build_python_source_syntax_repair_guidance(
         ["python_source_syntax_invalid"]
     )
@@ -310,7 +311,7 @@ def test_non_python_repair_keeps_task_check_without_python_preference(
     )
     for prompt in (repair, compact):
         assert "npm run build" in prompt
-        assert "an admitted task-relevant check" in prompt
+        assert render_repair_verification_contract() in prompt
         assert "2 to 4" in prompt
         assert "prefer python3 -m pytest" not in prompt.lower()
 

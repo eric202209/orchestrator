@@ -290,6 +290,9 @@ def render_required_test_work(task_text: str | None) -> str:
     )
 
 
+VERIFICATION_SHAPE_RULE = "`verification` must be a single shell string or null"
+
+
 def render_verification_contract(bootstrap_task_type: Any = None) -> str:
     if _is_artifact_only_task(bootstrap_task_type):
         return (
@@ -305,6 +308,15 @@ def render_verification_contract(bootstrap_task_type: Any = None) -> str:
         "contract. Prefer a safe focused check of requested Task behavior, "
         "else appropriate existing regression tests; model-declared checks are "
         "not independent acceptance."
+    )
+
+
+def render_repair_verification_contract(bootstrap_task_type: Any = None) -> str:
+    """Shape plus semantics, for every repair prompt that returns a complete Plan."""
+
+    return (
+        f"{VERIFICATION_SHAPE_RULE}. "
+        f"{render_verification_contract(bootstrap_task_type)}"
     )
 
 

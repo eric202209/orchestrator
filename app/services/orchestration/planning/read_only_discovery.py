@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 import re
 import shutil
@@ -781,6 +782,34 @@ def _recovery_prompt_context(
     return _bounded_text("\n".join(lines), 1800)
 
 
+def _unshown_test_contract_target(
+    project_dir: Path, materialization: PlannerSourceMaterialization
+) -> tuple[str, ...]:
+    """The one existing source file the project's tests import, if not yet shown.
+
+    The Planning prompt lists the same test contract as its required source
+    targets. Several targets do not say which one the Task needs, and a Task
+    that names its implementation already has its source, so neither adds one.
+    The file becomes bounded supporting evidence, never an expected path.
+    """
+
+    from app.services.project.source_imports import extract_python_test_contract
+
+    if any(
+        item.expected
+        and item.status == SOURCE_STATUS_EXISTING
+        and not is_test_path(item.relative_path)
+        for item in materialization.files
+    ):
+        return ()
+    contract = extract_python_test_contract(project_dir)
+    targets = [path for path, _reason in contract.source_targets] if contract else []
+    if len(targets) != 1 or contract.missing_source_targets:
+        return ()
+    shown = {item.relative_path for item in materialization.files if item.content}
+    return tuple(path for path in targets if path not in shown)
+
+
 def prepare_discovery_context(
     *,
     ctx: Any,
@@ -908,7 +937,8 @@ def prepare_discovery_context(
             )
             ctx.read_only_observation = merged
             ctx.read_only_observations = tuple(outcomes)
-            materialization = materialize_observation_source_context(
+            observation_source = partial(
+                materialize_observation_source_context,
                 project_dir=project_dir,
                 prompt=ctx.prompt,
                 planner_contract=ctx.planner_contract,
@@ -921,6 +951,7 @@ def prepare_discovery_context(
                     else ()
                 ),
             )
+            materialization = observation_source()
             first_reason = decision.reason
             decision = assess_discovery_recovery_admission(
                 prompt=ctx.prompt,
@@ -954,6 +985,11 @@ def prepare_discovery_context(
                 # The Planning-entry owner fails closed and names the paths.
             if decision.status != DISCOVERY_ADMISSION_REQUIRED:
                 break
+        # P50-CORE-10: a sufficient observation says nothing about a different
+        # file that Planning is about to name as its required source target.
+        named_targets = _unshown_test_contract_target(project_dir, materialization)
+        if decision.status == DISCOVERY_ADMISSION_SKIPPED and named_targets:
+            materialization = observation_source(named_target_paths=named_targets)
         if (
             admission.reason == IMPLEMENTATION_NOT_GROUNDED
             and implementation.resolved
@@ -1615,6 +1651,7 @@ def materialize_observation_source_context(
     materialize: Callable[..., Any],
     source_cache: dict[str, str] | None = None,
     implementation_paths: tuple[str, ...] = (),
+    named_target_paths: tuple[str, ...] = (),
 ) -> Any:
     query_hints = _observation_query_hints(observation)
     observed_paths = observation.materialization_paths()
@@ -1634,7 +1671,12 @@ def materialize_observation_source_context(
     # Higher-confidence existing implementation/import evidence is supplied
     # before lower-priority observed support files.  All paths still share the
     # materializer's existing file and byte budgets.
-    paths = (*implementation_paths, *imported_paths, *observed_paths)
+    paths = (
+        *implementation_paths,
+        *imported_paths,
+        *observed_paths,
+        *named_target_paths,
+    )
     # Only search hits locate a region; a read_file body is unselected source
     # whose literals trivially match that same file. Observed text stays out of
     # the task description so it gains no task, path, or creation authority.

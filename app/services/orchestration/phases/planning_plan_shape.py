@@ -7,6 +7,9 @@ from typing import Any
 from app.services.orchestration.operations.file_ops_contract import (
     strip_current_directory_prefix,
 )
+from app.services.orchestration.planning.prompt_contracts import (
+    VERIFICATION_SHAPE_RULE,
+)
 from app.services.orchestration.phases.planning_verification import (
     _contained_verification_route,
     _python_exists_verification_command,
@@ -124,13 +127,32 @@ def single_step_plan_is_complete_for_contained_route(extracted_plan: Any) -> boo
     )
 
 
+def malformed_verification_reasons(extracted_plan: Any) -> list[str]:
+    """Name each step whose verification obligation is not a shell string.
+
+    Later stages either render such a value as command text or drop it, so it
+    is refused here. An empty container states no check and stays null.
+    """
+
+    if not isinstance(extracted_plan, list):
+        return []
+    return [
+        f"step {index} verification is a JSON {type(step['verification']).__name__}; "
+        f"{VERIFICATION_SHAPE_RULE}"
+        for index, step in enumerate(extracted_plan, start=1)
+        if isinstance(step, dict)
+        and step.get("verification")
+        and not isinstance(step["verification"], str)
+    ]
+
+
 def split_repaired_single_step_full_lifecycle_plan(
     extracted_plan: Any,
 ) -> list[dict[str, Any]] | None:
     if not isinstance(extracted_plan, list) or len(extracted_plan) != 1:
         return None
     original = extracted_plan[0]
-    if not isinstance(original, dict):
+    if not isinstance(original, dict) or malformed_verification_reasons(extracted_plan):
         return None
 
     ops = original.get("ops") if isinstance(original.get("ops"), list) else []

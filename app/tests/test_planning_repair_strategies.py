@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 
 from app.services.orchestration.planning.planner import PlannerService
+from app.services.orchestration.planning.prompt_contracts import (
+    render_repair_verification_contract,
+)
 from app.services.orchestration.planning.repair_strategies import (
     build_specialized_repair_prompt,
 )
@@ -198,6 +201,7 @@ def test_specialized_verification_repair_prompt_uses_inventory_without_source_du
             "Verification/review plan references source files that do not exist "
             "in the current workspace (files: ['styles.css'])"
         ],
+        verification_contract=render_repair_verification_contract(),
         knowledge_block="## REPAIR KNOWLEDGE REFERENCES\nUse existing paths.",
     )
 

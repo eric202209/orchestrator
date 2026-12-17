@@ -225,7 +225,9 @@ def test_planning_repair_prompt_fits_duplicate_stale_replace_source_context(
     assert "REPAIR KNOWLEDGE REFERENCES" in prompt
     assert "Planning repair produced non-runnable step" in prompt
     assert "For a localized edit, prefer a listed target_id" in prompt
-    assert "Current file excerpt:" in prompt
+    # P50-CORE-10: the complete source is shown once, so no excerpt repeats it.
+    assert prompt.count("def format_message(message: str) -> str:") == 1
+    assert "Current file excerpt:" not in prompt
 
 
 def test_stale_replace_repair_over_budget_uses_compact_stale_prompt(
@@ -292,7 +294,8 @@ def test_stale_replace_repair_over_budget_uses_compact_stale_prompt(
         ],
         prompt_profile="local_qwen_json_array",
     )
-    prompt_cap = len(compact_prompt) + 20
+    knowledge = repair_prompts.render_repair_knowledge_block(_knowledge_ctx())
+    prompt_cap = len(compact_prompt) + len(knowledge) + 20
     monkeypatch.setattr(
         repair_prompts,
         "PLANNING_REPAIR_PROMPT_MAX_CHARS",
@@ -319,16 +322,16 @@ def test_stale_replace_repair_over_budget_uses_compact_stale_prompt(
 
     # E14: With MAX_KNOWLEDGE_ITEMS=1, the single knowledge item (~628 chars) is small
     # enough that the compact stale_replace prompt WITH knowledge fits under the patched
-    # cap (compact_without_knowledge + 20).  Previously (2 items, ~1257 chars) knowledge
-    # was always dropped in the compact fallback; now it is preserved.  The excerpt may
-    # be truncated to make room; we do not assert on specific function signatures.
+    # cap (compact_without_knowledge + knowledge + 20).  Previously (2 items, ~1257 chars) knowledge
+    # was always dropped in the compact fallback; now it is preserved.  P50-CORE-10: the
+    # complete source is shown once, so no repeated excerpt is left to truncate for it.
     assert len(prompt) <= prompt_cap
     assert len(prompt) <= PLANNING_REPAIR_PROMPT_MAX_CHARS
     assert "Stale replace repair mode." in prompt
     assert "REPAIR KNOWLEDGE REFERENCES" in prompt
     assert "Planning repair produced non-runnable step" in prompt
     assert "src/small_cli/cli.py" in prompt
-    assert "Current file excerpt for src/small_cli/cli.py" in prompt
+    assert prompt.count("def format_message(message: str) -> str:") == 1
     assert "Do not repeat the same missing old text" in prompt
     assert (
         "Existing-file write_file is allowed only for a task-required full rewrite"

@@ -26,6 +26,7 @@ from app.services.orchestration.planning.prompt_contracts import (
     render_source_edit_decision_contract as _render_source_edit_decision_contract,
     render_shell_fallback_limits as _render_shell_fallback_limits,
     render_test_scaffold_contract as _render_test_scaffold_contract,
+    VERIFICATION_SHAPE_RULE,
     render_verification_contract as _render_verification_contract,
     route_admits_command_inspection,
 )
@@ -295,7 +296,7 @@ Rules:
 7. Array order is authoritative. If step_number is supplied, Orchestrator normalizes it to the positional sequence before execution.
 8. Do not invent extra keys inside step objects
 9. `commands` must be an array of strings; it may be empty when `ops` contains deterministic file operations
-10. `verification` must be a single shell string or null
+10. {VERIFICATION_SHAPE_RULE}
 11. If supplied, `rollback` must be a single shell string or null; workspace snapshots own restoration
 12. expected_files must be relative file paths or []
 13. {ops_contract}

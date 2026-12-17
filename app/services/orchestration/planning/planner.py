@@ -660,14 +660,23 @@ class PlannerService:
         return {"invocation_options": options}
 
     @staticmethod
+    def _execution_capability_contract(
+        *, runtime_service: Any, project_dir: Path
+    ) -> str:
+        from app.services.orchestration.validation.validator import ValidatorService
+
+        return ValidatorService._render_planning_execution_capability_contract(
+            runtime_service=runtime_service,
+            project_dir=project_dir,
+        )
+
+    @classmethod
     def include_execution_capability_contract(
-        prompt: str, *, runtime_service: Any, project_dir: Path
+        cls, prompt: str, *, runtime_service: Any, project_dir: Path
     ) -> str:
         """Place the resolved executor contract before prompt content."""
 
-        from app.services.orchestration.validation.validator import ValidatorService
-
-        contract = ValidatorService._render_planning_execution_capability_contract(
+        contract = cls._execution_capability_contract(
             runtime_service=runtime_service,
             project_dir=project_dir,
         )
@@ -679,7 +688,7 @@ class PlannerService:
     def _repair_requires_execution_capability_contract(
         rejection_reasons: list[str] | None,
     ) -> bool:
-        """Include the resolved command contract for execution-shape repairs."""
+        """Whether a repair without the command contract must fail, not run."""
 
         return repair_prompts._is_execution_shape_rejection(rejection_reasons)
 
@@ -3068,10 +3077,35 @@ class PlannerService:
                     block for block in (guidance_block, source_block) if block
                 )
 
+        # P50-CORE-10: every Planning repair returns a complete Plan, so every
+        # one needs the resolved command contract, not only the repairs whose
+        # rejection was about a command.
+        execution_contract = cls._execution_capability_contract(
+            runtime_service=runtime_service, project_dir=project_dir
+        )
+
         def _build_repair_prompt(current_guidance_block: str):
-            needs_execution_contract = (
-                cls._repair_requires_execution_capability_contract(rejection_reasons)
-            )
+            reserved = len(execution_contract) + 2 if execution_contract else 0
+            with repair_prompts.reserve_repair_prompt_chars(reserved):
+                prompt, metadata = _build_plan_repair_prompt(current_guidance_block)
+            if (
+                isinstance(metadata.get("repair_prompt_failure"), dict)
+                or len(prompt) + reserved > _repair_prompt_budget()
+            ) and not cls._repair_requires_execution_capability_contract(
+                rejection_reasons
+            ):
+                # Required source evidence outranks the contract on the tight
+                # fail-safe floor; an execution-shape repair needs both.
+                prompt, metadata = _build_plan_repair_prompt(current_guidance_block)
+                metadata["execution_capability_contract_omitted_reason"] = "over_budget"
+                return prompt, metadata
+            if prompt:
+                prompt = cls.include_execution_capability_contract(
+                    prompt, runtime_service=runtime_service, project_dir=project_dir
+                )
+            return prompt, metadata
+
+        def _build_plan_repair_prompt(current_guidance_block: str):
             if _compact_no_output_retry:
                 prompt = cls.build_compact_planning_repair_prompt(
                     malformed_output,
@@ -3084,12 +3118,6 @@ class PlannerService:
                     project_dir=project_dir,
                     source_materialization=source_materialization,
                 )
-                if needs_execution_contract:
-                    prompt = cls.include_execution_capability_contract(
-                        prompt,
-                        runtime_service=runtime_service,
-                        project_dir=project_dir,
-                    )
                 return prompt, {
                     "source_api_contract_available": False,
                     "source_api_contract_included": False,
@@ -3112,14 +3140,7 @@ class PlannerService:
                 planner_contract=planner_contract,
                 source_materialization=source_materialization,
             )
-            prompt = built.prompt
-            if needs_execution_contract:
-                prompt = cls.include_execution_capability_contract(
-                    prompt,
-                    runtime_service=runtime_service,
-                    project_dir=project_dir,
-                )
-            return prompt, dict(built.metadata)
+            return built.prompt, dict(built.metadata)
 
         # GR12: the repair continues the Planning attempt whose Plan it repairs,
         # so it keeps that attempt's read-only observation, rendered with the

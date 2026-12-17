@@ -98,6 +98,7 @@ from app.services.orchestration.phases.planning_operation_repair_control import 
 )
 from app.services.orchestration.phases.planning_plan_shape import (
     prune_unmaterialized_expected_files as _prune_unmaterialized_expected_files,
+    malformed_verification_reasons,
     single_step_plan_is_complete_for_contained_route,
     split_repaired_single_step_full_lifecycle_plan as _split_repaired_single_step_full_lifecycle_plan,
 )
@@ -898,6 +899,60 @@ def execute_planning_phase(
                 retry_state.repair_prompt_used = True
                 retry_state.consecutive_failures += 1
                 continue
+
+            verification_shape_errors = malformed_verification_reasons(extracted_plan)
+            if verification_shape_errors:
+                failure_type = "planning_verification_shape_invalid"
+                _emit_planning_diagnostics_contract_violation(
+                    ctx,
+                    reason=failure_type,
+                    contract_violations=verification_shape_errors,
+                    output_text=output_text,
+                    strategy_info=failure_type,
+                )
+                if not retry_state.repair_prompt_used:
+                    retry_state.last_repair_reason = failure_type
+                    planning_result = repair_planning_output(
+                        ctx=ctx,
+                        planning_timeout_seconds=planning_timeout_seconds,
+                        malformed_output=output_text,
+                        reason=failure_type,
+                        rejection_reasons=verification_shape_errors,
+                        prompt_profile=prompt_profile,
+                        knowledge_context=planning_knowledge_ctx,
+                    )
+                    retry_state.repair_prompt_used = True
+                    retry_state.consecutive_failures += 1
+                    continue
+                failure_reason = "Plan validation failed after repair: " + "; ".join(
+                    verification_shape_errors[:4]
+                )
+                ctx.orchestration_state.status = OrchestrationStatus.ABORTED
+                ctx.orchestration_state.abort_reason = failure_reason
+                emit_phase_event(
+                    ctx.orchestration_state,
+                    ctx.emit_live,
+                    level="ERROR",
+                    phase="planning",
+                    message="[ORCHESTRATION] Plan validation failed after repair",
+                    details={
+                        "reason": failure_type,
+                        "validation_reasons": verification_shape_errors[:5],
+                    },
+                )
+                _finalize_planning_terminal_failure(
+                    ctx=ctx,
+                    failure_type="planning_validation_failed_after_repair",
+                    failure_reason=failure_reason,
+                )
+                if ctx.restore_workspace_snapshot_if_needed:
+                    ctx.restore_workspace_snapshot_if_needed(
+                        "planning validation failure"
+                    )
+                return {
+                    "status": "failed",
+                    "reason": "planning_validation_failed_after_repair",
+                }
 
             repair_shrank_multistep_plan = False
             single_step_full_lifecycle_plan = False

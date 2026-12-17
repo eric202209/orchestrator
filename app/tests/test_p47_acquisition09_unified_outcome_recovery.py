@@ -324,8 +324,11 @@ def test_empty_search_does_not_displace_the_file_read_afterwards(root):
 
     assert run.failure is None
     assert run.ctx.read_only_observation.truncated
-    assert set(run.files) == {"sqlparse/sql.py"}
+    # P50-CORE-10: the file the project's tests import may follow as support.
+    assert list(run.files) == ["sqlparse/sql.py", "fastapi/routing.py"]
     assert run.files["sqlparse/sql.py"].content
+    assert not run.files["fastapi/routing.py"].expected
+    assert not run.files["fastapi/routing.py"].creation_authorized
 
 
 def test_stop_without_source_does_not_start_source_dependent_planning(root):
