@@ -67,6 +67,7 @@ WORKSPACE_RESTORE_ALLOWED_REASON_MARKERS = (
     "max step attempts reached",
     "repeated tool/path failures",
     "debug parse error",  # execution_loop: "debug parse error"
+    "debug repair authority refused",  # execution_loop: refused repair path
     "manual review gate",  # execution_loop: "manual review gate"
     # Unhandled exceptions — safest to roll back
     "task exception",

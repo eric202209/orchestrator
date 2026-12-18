@@ -10,7 +10,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 from app.services.project.source_imports import (
     imported_source_excerpts_from_tests,
@@ -228,6 +228,7 @@ def collect_workspace_evidence(
     project_dir: Path,
     *,
     failure_context: str = "",
+    deleted_paths: Iterable[str] = (),
 ) -> WorkspaceEvidenceCapsule:
     """Run bounded workspace search and return compact evidence capsule.
 
@@ -240,11 +241,15 @@ def collect_workspace_evidence(
 
     missing_target = infer_missing_python_module_target(failure_context, project_dir)
     if missing_target:
-        target_text = (
-            "Missing Python module target: "
-            f"{missing_target}\n"
-            "If tests import this module and no existing file satisfies it, create "
-            "this module file rather than editing only the package __init__.py."
+        # P51-CORE-02: a module the operator declared deleted is not a
+        # creation opportunity; the code still importing it is the defect.
+        target_text = "Missing Python module target: " f"{missing_target}\n" + (
+            "The Task deletes this module (operator Delete: declaration). "
+            "Do not recreate it; change the code that still imports it."
+            if missing_target in set(deleted_paths or ())
+            else "If tests import this module and no existing file satisfies "
+            "it, create this module file rather than editing only the package "
+            "__init__.py."
         )
         capsule.results["missing Python module target"] = target_text
         capsule.files_inspected.append(f"./{missing_target}")

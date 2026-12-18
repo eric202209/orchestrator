@@ -849,8 +849,15 @@ def build_bounded_debug_repair_prompt_with_metadata(
     task_description: Optional[str] = None,
     accepted_operations: Optional[Iterable[Mapping[str, Any]]] = None,
     step_owns_verification: bool = False,
+    editable_source_paths: Optional[Iterable[str]] = None,
+    deleted_source_paths: Iterable[str] = (),
 ) -> DebugRepairPromptBuildResult:
     """Render the bounded debug repair prompt with source/API metadata.
+
+    ``editable_source_paths`` (P51-CORE-02) is the accepted Plan's editable
+    source from ``debug_repair_editable_source_paths``; other implicated source
+    stays visible but is labelled read-only.  ``deleted_source_paths`` are the
+    operator-deleted files, which are never offered for recreation.
 
     ``task_description`` is the accepted Task text of the running execution.
     It is rendered as behavioral context only and grants no authority.
@@ -868,6 +875,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
         else ',"verification_command":"python3 -m pytest -q"'
     )
     zero_test_collect_only = _is_zero_test_collect_only_failure(envelope)
+    missing_module_rule = _missing_module_rule(envelope, deleted_source_paths)
     excerpts = {
         "stdout_excerpt": _model_visible_workspace_relative_paths(
             envelope.stdout_excerpt, envelope
@@ -894,6 +902,8 @@ def build_bounded_debug_repair_prompt_with_metadata(
         evidence_capsule,
         prior_source_paths=prior_source_paths,
         authorized_generated_test_paths=authorized_generated_test_paths,
+        editable_source_paths=editable_source_paths,
+        deleted_source_paths=deleted_source_paths,
     )
     source_api_contract, source_api_metadata = (
         build_debug_source_api_contract_context_block(
@@ -909,6 +919,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
             allowed_generated_test_paths=authorized_generated_test_paths,
             appended_test_paths=appended_tests or (),
             accepted_operations=accepted_operations,
+            read_only_unless_in=editable_source_paths,
         )
     )
     task_contract_section, task_contract_metadata = (
@@ -1000,17 +1011,11 @@ def build_bounded_debug_repair_prompt_with_metadata(
                 "11. Zero tests were collected. The command must create a non-empty "
                 "test_*.py file containing a def test_* function and at least one "
                 "assertion or target-package import; include that path in "
-                "expected_files. An empty file or touch command is invalid. If "
-                "workspace evidence names a missing Python module target, prefer "
-                "creating that module file instead of editing only a package "
-                "__init__.py.\n"
+                "expected_files. An empty file or touch command is invalid. "
+                f"{missing_module_rule}\n"
             )
         else:
-            source_rule_11 = (
-                "11. If workspace evidence names a missing Python module target, "
-                "prefer creating that module file instead of editing only a package "
-                "__init__.py.\n"
-            )
+            source_rule_11 = f"11. {missing_module_rule}\n"
         ops_fields = (
             "and an ops array"
             if step_owns_verification
@@ -1057,7 +1062,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
             f"7. Commands execute from the workspace root ({workspace}). Do not cd into the workspace root or any path containing vault/projects; you are already there.\n"
             "8. Do not bypass validators, workspace boundaries, or verification.\n"
             "9. Do not request additional retries or describe policy.\n"
-            "10. If workspace evidence names a missing Python module target, prefer creating that module file instead of editing only a package __init__.py.\n"
+            f"10. {missing_module_rule}\n"
             f"{zero_test_rule}"
             f"{_no_src_sig_rule}"
         )
@@ -1384,8 +1389,12 @@ def build_bounded_debug_repair_changed_file_context(
     allowed_generated_test_paths: Optional[Iterable[str]] = None,
     appended_test_paths: Iterable[str] = (),
     accepted_operations: Optional[Iterable[Mapping[str, Any]]] = None,
+    read_only_unless_in: Optional[Iterable[str]] = None,
 ) -> tuple[str, dict[str, Any]]:
     """Render bounded current source content for a Phase 7F repair prompt.
+
+    P51-CORE-02: with ``read_only_unless_in``, a rendered source file outside
+    that editable set keeps its content but is labelled read-only.
 
     Earlier source writes are supplied by the execution loop because a failing
     verification step normally reports no writes of its own. Traceback paths are
@@ -1404,6 +1413,11 @@ def build_bounded_debug_repair_changed_file_context(
     is unchanged.
     """
 
+    editable_render_set = (
+        None
+        if read_only_unless_in is None
+        else {str(path) for path in read_only_unless_in}
+    )
     metadata: dict[str, Any] = {
         "bounded_execution_debug_repair_changed_file_context_present": False,
         "bounded_execution_debug_repair_changed_file_context_paths": [],
@@ -1538,6 +1552,12 @@ def build_bounded_debug_repair_changed_file_context(
             continue
 
         section_header = f"--- {relative_path}"
+        if (
+            editable_render_set is not None
+            and relative_path not in generated_paths
+            and relative_path not in editable_render_set
+        ):
+            section_header += " [READ-ONLY: no edit grant in the accepted Plan]"
         current_length = len("\n".join(lines))
         remaining = total_cap() - current_length
         # P42-V17-N: visibility labels are charged to the existing budgets;
@@ -2200,6 +2220,81 @@ def _normalized_generated_test_paths(
     return tuple(normalized)
 
 
+def debug_repair_editable_grant(grant: Any) -> bool:
+    """Whether an Accepted Path Authority grant lets a repair edit the file.
+
+    P51-CORE-02: the executor's rule.  ``existing_readonly`` and
+    ``deletion_authorized`` grants are not edit grants.
+    """
+
+    return grant is not None and grant.grant_class in {
+        GrantClass.EXISTING_MUTABLE,
+        GrantClass.CREATION_AUTHORIZED,
+    }
+
+
+def debug_repair_editable_source_paths(
+    raw_paths: Iterable[Any], authority: Any, project_dir: Path
+) -> list[str]:
+    """The one derivation, for every Debug Repair builder, of editable source."""
+
+    editable: list[str] = []
+    if authority is None:
+        return editable
+    for raw_path in raw_paths:
+        source_path = debug_repair_source_path(raw_path, project_dir)
+        if not source_path or source_path in editable:
+            continue
+        try:
+            declaration = declare(source_path)
+        except PathAuthorityError:
+            continue
+        if debug_repair_editable_grant(authority.grant_for(declaration)):
+            editable.append(source_path)
+    return editable
+
+
+def operator_deleted_source_paths(authority: Any) -> tuple[str, ...]:
+    """Paths the accepted Plan deletes under the operator's declaration."""
+
+    if authority is None:
+        return ()
+    return tuple(
+        grant.path.value
+        for grant in getattr(authority, "grants", ()) or ()
+        if grant.grant_class is GrantClass.DELETION_AUTHORIZED
+    )
+
+
+def _missing_module_rule(envelope: Any, deleted_source_paths: Iterable[str]) -> str:
+    """The missing-module repair rule, unless the Task deletes that module."""
+
+    deleted = set(deleted_source_paths or ())
+    if deleted:
+        from app.services.orchestration.diagnostics.evidence_capsule import (
+            infer_missing_python_module_target,
+        )
+
+        missing = infer_missing_python_module_target(
+            "\n".join(
+                part
+                for part in (envelope.stderr_excerpt, envelope.pytest_excerpt)
+                if part
+            ),
+            Path(envelope.workspace_path or "."),
+        )
+        if missing in deleted:
+            return (
+                "If workspace evidence names a missing Python module target that "
+                "the Task deletes, do not recreate it; change the code that still "
+                "imports it."
+            )
+    return (
+        "If workspace evidence names a missing Python module target, prefer "
+        "creating that module file instead of editing only a package __init__.py."
+    )
+
+
 def debug_repair_source_path(raw_path: Any, project_dir: Optional[Path] = None) -> str:
     """Canonical workspace-relative path of a product source file, else ``""``.
 
@@ -2546,11 +2641,16 @@ def build_debug_source_contract(
     max_chars: int = _DEBUG_SOURCE_CONTRACT_MAX_CHARS,
     prior_source_paths: Optional[Iterable[str]] = None,
     authorized_generated_test_paths: Optional[Iterable[str]] = None,
+    editable_source_paths: Optional[Iterable[str]] = None,
+    deleted_source_paths: Iterable[str] = (),
 ) -> str:
     """Render the observed source paths and failing assertions of a Python failure.
 
     ``authorized_generated_test_paths`` is the trusted PRODUCT-06 projection.
     It changes only wording and assertion provenance; it grants no authority.
+    With ``editable_source_paths`` (P51-CORE-02) the observed paths are split
+    into editable, read-only and operator-deleted; without it the legacy
+    "possible" wording is kept.
     """
 
     if envelope.failure_class not in _SOURCE_REPAIR_FAILURE_CLASSES:
@@ -2634,7 +2734,26 @@ def build_debug_source_contract(
             "- Do not edit tests or verifier commands.",
             "- Repair source code where the evidence shows it is wrong.",
         ]
-    if targets:
+    if editable_source_paths is not None:
+        editable = list(dict.fromkeys(editable_source_paths))
+        deleted = set(deleted_source_paths or ())
+        lines.append(
+            "- Editable source path(s) under the accepted Plan: "
+            + (", ".join(editable[:8]) if editable else "none")
+        )
+        read_only = [p for p in targets if p not in editable and p not in deleted]
+        if read_only:
+            lines.append(
+                "- Read-only source (no edit grant in the accepted Plan; evidence "
+                "only, do not change): " + ", ".join(read_only[:3])
+            )
+        removed = [p for p in targets if p in deleted]
+        if removed:
+            lines.append(
+                "- Deleted by the Task (do not recreate or edit): "
+                + ", ".join(removed[:3])
+            )
+    elif targets:
         lines.append("- Possible source repair path(s):")
         lines.extend(f"  - {target}" for target in targets[:3])
     if failing_assertions:
@@ -3052,7 +3171,9 @@ def bounded_debug_repair_ops_authority_rejection(
             continue
         relative = debug_repair_source_path(op.get("path"), project_dir)
         if relative:
-            if authority is not None and authority.grant_for(declare(relative)) is None:
+            if authority is not None and not debug_repair_editable_grant(
+                authority.grant_for(declare(relative))
+            ):
                 return "unauthorized_source_path"
             if (
                 op_name == "write_file"

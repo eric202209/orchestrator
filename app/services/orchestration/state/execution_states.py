@@ -47,6 +47,9 @@ class TerminalReason(StrEnum):
     MAX_ATTEMPTS_REACHED = "max_attempts_reached"
     DEBUG_REPAIR_BUDGET_EXHAUSTED = "debug_repair_budget_exhausted"
     DEBUG_PARSE_ERROR = "debug_parse_error"
+    # P51-CORE-02: a well-formed repair whose operation path has no Accepted
+    # Path Authority grant.  Not malformed output.
+    DEBUG_REPAIR_AUTHORITY_REFUSED = "debug_repair_authority_refused"
     PLAN_REVISION_CAP_REACHED = "plan_revision_cap_reached"
     OP_CONTRACT_VIOLATION = "op_contract_violation"
     WORKSPACE_ISOLATION_VIOLATION = "workspace_isolation_violation"

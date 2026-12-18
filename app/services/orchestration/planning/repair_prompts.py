@@ -1181,23 +1181,10 @@ def build_planning_repair_prompt_with_metadata(
         stale_replace_target_guidance,
         nested_workspace_guidance,
     )
-    task_objective = _compact_task_objective(task_description)
     # P43-PRODUCT-02/03: a missing requested test (general or Task 1
     # bootstrap) asks the repair to test behaviour that only the Task states,
     # so it keeps the objective and names the admissible test target.
     test_deliverable_rejected = _is_test_deliverable_rejection(rejection_reasons)
-    # P47-OPTIMIZATION-01: so does a grounding rejection. The repair writes a new
-    # operation from the supplied source; only the Task says which change to make.
-    preserve_task_objective = (
-        test_deliverable_rejected
-        or _is_execution_shape_rejection(rejection_reasons)
-        or any(
-            "python_write_file_drops_referenced_definitions" in str(reason).lower()
-            or "POST_PLAN_GROUNDING_" in str(reason)
-            for reason in (rejection_reasons or ())
-        )
-        or str(bootstrap_task_type).upper() == "ARTIFACT_ONLY"
-    )
     if test_deliverable_rejected:
         validation_guidance_block = _join_optional_blocks(
             _build_requested_test_target_guidance(
@@ -1209,10 +1196,11 @@ def build_planning_repair_prompt_with_metadata(
             ),
             validation_guidance_block,
         )
-    task_objective_line = (
-        f"Task objective (preserve): {task_objective}\n"
-        if task_objective and preserve_task_objective
-        else ""
+    task_objective_line = _repair_task_objective_line(
+        task_description,
+        malformed_output=malformed_output,
+        rejection_reasons=rejection_reasons,
+        bootstrap_task_type=bootstrap_task_type,
     )
 
     def _compose_prompt(
@@ -2744,21 +2732,11 @@ def build_compact_planning_repair_prompt(
         python_framework_guidance,
         nested_workspace_guidance,
     )
-    task_objective = _compact_task_objective(task_description)
-    preserve_task_objective = (
-        _is_test_deliverable_rejection(rejection_reasons)
-        or _is_execution_shape_rejection(rejection_reasons)
-        or _is_stale_replace_repair(malformed_output, rejection_reasons)
-        or any(
-            "python_write_file_drops_referenced_definitions" in str(reason).lower()
-            for reason in (rejection_reasons or ())
-        )
-        or str(bootstrap_task_type).upper() == "ARTIFACT_ONLY"
-    )
-    task_objective_line = (
-        f"Task objective (preserve): {task_objective}\n"
-        if task_objective and preserve_task_objective
-        else ""
+    task_objective_line = _repair_task_objective_line(
+        task_description,
+        malformed_output=malformed_output,
+        rejection_reasons=rejection_reasons,
+        bootstrap_task_type=bootstrap_task_type,
     )
     targeted_source_edit_repair = bool(task_objective_line)
     compound_stale_repair_guidance = _build_compound_stale_replace_repair_guidance(
@@ -3153,6 +3131,54 @@ def _build_requested_test_target_guidance(
     return "\n".join(lines)
 
 
+# Repairs that must write implementation content from supplied source.  Only
+# the Task says which change to make, so its requirements must reach the repair
+# (P47-OPTIMIZATION-01; P51-CORE-02 adds the GR2 whole-file rewrite refusal).
+_SOURCE_GROUNDING_REPAIR_MARKERS = (
+    "existing_file_rewrite_requires_complete_planning_source",
+    "python_write_file_drops_referenced_definitions",
+    "post_plan_grounding_",
+)
+# The bound the compact stale-replace envelope already uses for the Task text.
+_REQUIREMENTS_OBJECTIVE_MAX_CHARS = 1600
+
+
+def _is_source_grounding_repair(rejection_reasons: Optional[list[str]]) -> bool:
+    reasons = "\n".join(str(reason).lower() for reason in rejection_reasons or ())
+    return any(marker in reasons for marker in _SOURCE_GROUNDING_REPAIR_MARKERS)
+
+
+def _repair_task_objective_line(
+    task_description: str,
+    *,
+    malformed_output: str,
+    rejection_reasons: Optional[list[str]],
+    bootstrap_task_type: Any,
+) -> str:
+    """The one decision, for every Planning Repair builder, on the Task text.
+
+    Shape-only repairs keep "repair the plan, not the task" and get nothing.
+    A source-grounding repair regenerates implementation content, so it gets
+    the Task requirements under the longer bound; the other semantic repairs
+    keep their existing compact objective.
+    """
+
+    source_grounding = _is_source_grounding_repair(rejection_reasons)
+    if not (
+        source_grounding
+        or _is_test_deliverable_rejection(rejection_reasons)
+        or _is_execution_shape_rejection(rejection_reasons)
+        or _is_stale_replace_repair(malformed_output, rejection_reasons)
+        or str(bootstrap_task_type).upper() == "ARTIFACT_ONLY"
+    ):
+        return ""
+    objective = _compact_task_objective(
+        task_description,
+        maximum_chars=(_REQUIREMENTS_OBJECTIVE_MAX_CHARS if source_grounding else 420),
+    )
+    return f"Task objective (preserve): {objective}\n" if objective else ""
+
+
 def _compact_task_objective(task_description: str, maximum_chars: int = 420) -> str:
     objective = " ".join(str(task_description or "").split())
     if len(objective) <= maximum_chars:
@@ -3375,7 +3401,7 @@ def build_minimum_safe_stale_replace_repair_envelope(
             section_name="task_title_and_description",
             content=(
                 "Task objective: "
-                f"{_compact_task_objective(task_description, maximum_chars=1600)}\n"
+                f"{_compact_task_objective(task_description, maximum_chars=_REQUIREMENTS_OBJECTIVE_MAX_CHARS)}\n"
             ),
             required=True,
             classification="MUST_RETAIN_COMPACT",

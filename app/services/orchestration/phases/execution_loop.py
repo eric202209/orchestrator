@@ -9,7 +9,7 @@ import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 from app.config import settings
 from sqlalchemy import update
@@ -33,7 +33,9 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     build_bounded_debug_repair_observability,
     accepted_baseline_admission,
     build_debug_feedback_envelope,
+    debug_repair_editable_source_paths,
     debug_repair_source_path,
+    operator_deleted_source_paths,
     normalize_bounded_debug_repair_payload_detailed,
     parse_bounded_debug_repair_output_strict,
     persist_debug_feedback_envelope,
@@ -742,6 +744,24 @@ def _log_debug_repair_knowledge_usage(
         )
     except Exception as exc:
         logger.debug("[KNOWLEDGE] Debug repair knowledge usage log skipped: %s", exc)
+
+
+def _step_source_candidate_paths(step: Mapping[str, Any]) -> list[Any]:
+    """The accepted step's expected files and source operation paths."""
+
+    expected = step.get("expected_files") or []
+    paths = list(expected) if isinstance(expected, (list, tuple, set)) else [expected]
+    paths.extend(
+        operation.get("path")
+        for operation in step.get("ops") or []
+        if isinstance(operation, dict)
+        and operation.get("op") in {"write_file", "append_file", "replace_in_file"}
+    )
+    return paths
+
+
+class DebugRepairAuthorityRefused(ValueError):
+    """A well-formed Debug Repair whose operation the accepted Plan never granted."""
 
 
 def _prepend_debug_knowledge_block(
@@ -2677,10 +2697,26 @@ def execute_step_loop(
             }
 
         if bounded_debug_repair_allowed:
+            # P51-CORE-02: one derivation of the accepted Plan's editable and
+            # operator-deleted source for both Debug Repair builders.
+            debug_editable_source_paths = debug_repair_editable_source_paths(
+                [
+                    *_bounded_debug_repair_prior_source_paths(
+                        orchestration_state, step_index
+                    ),
+                    *_step_source_candidate_paths(step),
+                ],
+                accepted_path_authority,
+                Path(orchestration_state.project_dir),
+            )
+            debug_deleted_source_paths = operator_deleted_source_paths(
+                accepted_path_authority
+            )
             _evidence_capsule = collect_workspace_evidence(
                 debug_feedback_envelope.failure_class,
                 orchestration_state.project_dir,
                 failure_context=debug_feedback_envelope.stderr_excerpt,
+                deleted_paths=debug_deleted_source_paths,
             )
             persist_debug_feedback_envelope(
                 db=db,
@@ -2725,33 +2761,7 @@ def execute_step_loop(
                     orchestration_state,
                     step_index,
                 )
-                candidate_source_paths = list(prior_source_paths)
-                current_expected_files = step.get("expected_files") or []
-                if isinstance(current_expected_files, (list, tuple, set)):
-                    candidate_source_paths.extend(current_expected_files)
-                else:
-                    candidate_source_paths.append(current_expected_files)
-                candidate_source_paths.extend(
-                    operation.get("path")
-                    for operation in step.get("ops") or []
-                    if isinstance(operation, dict)
-                    and operation.get("op")
-                    in {"write_file", "append_file", "replace_in_file"}
-                )
-                authorized_source_paths: list[str] = []
-                for raw_path in candidate_source_paths:
-                    source_path = debug_repair_source_path(raw_path, project_dir)
-                    if not source_path or source_path in authorized_source_paths:
-                        continue
-                    try:
-                        declaration = declare(source_path)
-                    except PathAuthorityError:
-                        continue
-                    if (
-                        accepted_path_authority is not None
-                        and accepted_path_authority.grant_for(declaration) is not None
-                    ):
-                        authorized_source_paths.append(source_path)
+                authorized_source_paths = list(debug_editable_source_paths)
 
                 accepted_operations = _bounded_debug_repair_accepted_operations(
                     orchestration_state, step_index
@@ -2835,6 +2845,12 @@ def execute_step_loop(
                         orchestration_state, step_index
                     ),
                     step_owns_verification=accepted_verification is not None,
+                    editable_source_paths=(
+                        debug_editable_source_paths
+                        if accepted_path_authority is not None
+                        else None
+                    ),
+                    deleted_source_paths=debug_deleted_source_paths,
                 )
                 debug_prompt = debug_prompt_result.prompt
                 debug_source_api_contract_metadata = dict(
@@ -3284,6 +3300,7 @@ def execute_step_loop(
                 final_repair_output = repair_output
                 compliance_retry_attempted = False
                 compliance_retry_succeeded = False
+                debug_repair_refused_paths: list[str] | None = None
                 source_edit_context = is_bounded_debug_repair_mode(
                     debug_prompt_mode
                 ) and _bounded_debug_repair_source_edit_context(
@@ -3322,6 +3339,12 @@ def execute_step_loop(
                         project_dir=Path(orchestration_state.project_dir),
                         appended_tests=appended_tests,
                     )
+                    if ops_authority_rejection == "unauthorized_source_path":
+                        debug_repair_refused_paths = [
+                            str(op.get("path") or "")
+                            for op in debug_data.get("ops") or []
+                            if isinstance(op, dict)
+                        ]
                     if ops_authority_rejection:
                         normalization_result = _debug_repair_normalization_rejected(
                             parsed_repair, ops_authority_rejection
@@ -3404,8 +3427,11 @@ def execute_step_loop(
                                 BOUNDED_DEBUG_REPAIR_OUTPUT_INVALID_REASON
                             ),
                             "debug_repair_terminal_reason": (
-                                "invalid_debug_repair_output"
+                                TerminalReason.DEBUG_REPAIR_AUTHORITY_REFUSED.value
+                                if debug_repair_refused_paths is not None
+                                else "invalid_debug_repair_output"
                             ),
+                            "debug_repair_refused_paths": debug_repair_refused_paths,
                             "debug_repair_attempted": True,
                             "debug_repair_used": True,
                             "debug_failure_class": (
@@ -3432,6 +3458,16 @@ def execute_step_loop(
                             ),
                         },
                     )
+                    if debug_repair_refused_paths is not None:
+                        # Valid output, refused operation: the accepted
+                        # Plan's authority holds and the answer is not
+                        # malformed, so it is not reported as a parse error.
+                        raise DebugRepairAuthorityRefused(
+                            "Debug repair refused by Accepted Path Authority: "
+                            "unauthorized_source_path (proposed: "
+                            + ", ".join(debug_repair_refused_paths)[:300]
+                            + ")"
+                        )
                     raise ValueError(
                         "Invalid bounded debug repair output: "
                         + str(
@@ -4513,9 +4549,17 @@ def execute_step_loop(
                 "reason": TerminalReason.WORKSPACE_ISOLATION_VIOLATION,
             }
         except Exception as exc:
-            logger.error("[ORCHESTRATION] Debug parsing failed: %s", exc)
+            authority_refused = isinstance(exc, DebugRepairAuthorityRefused)
+            terminal_reason = (
+                TerminalReason.DEBUG_REPAIR_AUTHORITY_REFUSED
+                if authority_refused
+                else TerminalReason.DEBUG_PARSE_ERROR
+            )
+            logger.error("[ORCHESTRATION] Debug repair failed: %s", exc)
             orchestration_state.status = OrchestrationStatus.ABORTED
-            orchestration_state.abort_reason = f"Debug parse failed: {exc}"
+            orchestration_state.abort_reason = (
+                str(exc) if authority_refused else f"Debug parse failed: {exc}"
+            )
             mark_task_attempt_failed(
                 task=task,
                 session_task_link=session_task_link,
@@ -4533,7 +4577,7 @@ def execute_step_loop(
                     parent_event_id=(debugging_phase_event or {}).get("event_id"),
                     details={
                         "phase": "debugging",
-                        "status": "debug_parse_error",
+                        "status": terminal_reason.value,
                         "failure_taxonomy": "PLAN_DEBUG_REPAIR_FAILED",
                         "step_index": step_index + 1,
                     },
@@ -4548,8 +4592,12 @@ def execute_step_loop(
                 )
             except Exception:
                 pass
-            restore_workspace_snapshot_if_needed("debug parse error")
-            return {"status": "failed", "reason": TerminalReason.DEBUG_PARSE_ERROR}
+            restore_workspace_snapshot_if_needed(
+                "debug repair authority refused"
+                if authority_refused
+                else "debug parse error"
+            )
+            return {"status": "failed", "reason": terminal_reason}
 
     try:
         phase_finished_event = append_orchestration_event(

@@ -23,6 +23,7 @@ from app.services.orchestration.planning.discovery_contract_capture import (
 from app.services.orchestration.planning.direct_import_grounding import (
     DirectImportExpansion,
     direct_first_party_imports,
+    declared_deletion_importers,
 )
 from app.services.orchestration.planning.source_materialization import (
     HINT_AUTHORITY_DISCOVERY_QUERY,
@@ -883,6 +884,8 @@ def prepare_discovery_context(
     emit_discovery_admission(
         ctx=ctx, admission=admission, emit_phase_event=emit_phase_event
     )
+    observation_source: Callable[..., Any] | None = None
+    final_named_targets: tuple[str, ...] = ()
     if admission.status == DISCOVERY_ADMISSION_REQUIRED:
         project_dir = Path(ctx.orchestration_state.project_dir)
         explicit_paths = tuple(
@@ -988,6 +991,7 @@ def prepare_discovery_context(
         # file that Planning is about to name as its required source target.
         named_targets = _unshown_test_contract_target(project_dir, materialization)
         if decision.status == DISCOVERY_ADMISSION_SKIPPED and named_targets:
+            final_named_targets = named_targets
             materialization = observation_source(named_target_paths=named_targets)
         if (
             admission.reason == IMPLEMENTATION_NOT_GROUNDED
@@ -1000,7 +1004,144 @@ def prepare_discovery_context(
             )
         ):
             raise DiscoveryContractError("implementation_source_not_established")
+    # P51-CORE-02: bounded one-hop supporting source for Planning, added after
+    # every Discovery decision so it changes none of them.  R2: the direct
+    # importers of an operator-declared deletion target.  R3: the direct
+    # first-party imports of a completed implementation read.  Never expected:
+    # a Plan edit of one is granted only through ordinary acceptance.
+    project_root = Path(ctx.orchestration_state.project_dir)
+    deletion_importers = declared_deletion_importers(
+        project_root, getattr(getattr(ctx, "task", None), "description", None)
+    )
+    read_imports = (
+        _completed_read_imports(project_root, ctx.read_only_observation)
+        if observation_source is not None
+        else ()
+    )
+
+    def with_additions(paths: tuple[str, ...]) -> Any:
+        if observation_source is not None:
+            return observation_source(
+                named_target_paths=final_named_targets,
+                declared_support_paths=paths,
+            )
+        return materialize(
+            project_dir=project_root,
+            task_description=ctx.prompt,
+            planner_contract=ctx.planner_contract,
+            supporting_paths=(*direct_imports.resolved, *paths),
+            source_cache=source_cache,
+        )
+
+    materialization, supplied, dropped = _admit_supporting_additions(
+        materialization,
+        (*deletion_importers.resolved, *read_imports),
+        with_additions,
+    )
+    if deletion_importers.resolved or deletion_importers.suppressed or read_imports:
+        emit_phase_event(
+            ctx.orchestration_state,
+            ctx.emit_live,
+            level="INFO",
+            phase="planning",
+            message="[ORCHESTRATION] One-hop supporting source for Planning",
+            details={
+                "stage": "planning_supporting_import_source",
+                "deletion_importers": list(deletion_importers.resolved),
+                "deletion_targets_suppressed_by_fanin": list(
+                    deletion_importers.suppressed
+                ),
+                "completed_read_imports": list(read_imports),
+                "supplied": list(supplied),
+                "dropped_to_keep_existing_source": list(dropped),
+            },
+        )
     ctx.planner_source_materialization = materialization
+
+
+def _completely_shown(materialization: Any) -> dict[str, Any]:
+    """Shown files with their identity and whether they are complete."""
+
+    return {
+        item.relative_path: (
+            getattr(item, "content_hash", None),
+            not getattr(item, "truncated", False),
+            len(getattr(item, "content", "") or ""),
+        )
+        for item in materialization.files
+        if getattr(item, "content", None) is not None
+    }
+
+
+def _still_shown(before: tuple[Any, bool, int], after: Any) -> bool:
+    if after is None or after[0] != before[0]:
+        return False
+    return after[1] if before[1] else after[2] >= before[2]
+
+
+def _completed_read_imports(
+    project_dir: Path, observation: DiscoveryObservation | None
+) -> tuple[str, ...]:
+    """Direct first-party imports of completed, untruncated implementation reads.
+
+    P51-CORE-02 (R3): the 40C-2 rule named files already get, through the same
+    owner and cap.  One hop; imports are never followed further.
+    """
+
+    if observation is None:
+        return ()
+    reads = tuple(
+        path
+        for item in _observation_items(observation)
+        if item.action == "read_file"
+        and item.status == "completed"
+        and item.content
+        and not item.truncated
+        for path in item.paths
+        if not _support_only_path(path)
+    )
+    if not reads:
+        return ()
+    try:
+        return direct_first_party_imports(project_dir, reads).resolved
+    except (OSError, TypeError, ValueError):
+        return ()
+
+
+def _admit_supporting_additions(
+    materialization: Any,
+    candidates: tuple[str, ...],
+    materialize_with: Callable[[tuple[str, ...]], Any],
+) -> tuple[Any, tuple[str, ...], tuple[str, ...]]:
+    """Add supporting paths one at a time, never displacing shown source.
+
+    An addition is kept only when every file the current materialization shows
+    completely is still shown completely, with the same content, and the
+    addition itself is visible.  The existing budgets decide; nothing is
+    re-ranked.  Returns ``(materialization, supplied, dropped)``.
+    """
+
+    shown = _completely_shown(materialization)
+    supplied: list[str] = []
+    dropped: list[str] = []
+    for path in dict.fromkeys(candidates):
+        if path in shown:
+            continue
+        trial = materialize_with((*supplied, path))
+        trial_shown = _completely_shown(trial)
+        visible = any(
+            item.relative_path == path and getattr(item, "content", None) is not None
+            for item in trial.files
+        )
+        if visible and all(
+            _still_shown(value, trial_shown.get(key)) for key, value in shown.items()
+        ):
+            supplied.append(path)
+            materialization = trial
+            shown = trial_shown
+        else:
+            dropped.append(path)
+    return materialization, tuple(supplied), tuple(dropped)
 
 
 def build_discovery_prompt(
@@ -1651,6 +1792,7 @@ def materialize_observation_source_context(
     source_cache: dict[str, str] | None = None,
     implementation_paths: tuple[str, ...] = (),
     named_target_paths: tuple[str, ...] = (),
+    declared_support_paths: tuple[str, ...] = (),
 ) -> Any:
     query_hints = _observation_query_hints(observation)
     observed_paths = observation.materialization_paths()
@@ -1675,6 +1817,7 @@ def materialize_observation_source_context(
         *imported_paths,
         *observed_paths,
         *named_target_paths,
+        *declared_support_paths,
     )
     # Only search hits locate a region; a read_file body is unselected source
     # whose literals trivially match that same file. Observed text stays out of

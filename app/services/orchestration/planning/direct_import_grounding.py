@@ -28,7 +28,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from app.services.orchestration.planning.orientation_import_facts import (
     _read_source,
@@ -237,4 +237,69 @@ def direct_first_party_imports(
         resolved=tuple(resolved[:maximum_files]),
         unresolved=tuple(dict.fromkeys(unresolved)),
         exceeded=len(resolved) > maximum_files,
+    )
+
+
+@dataclass(frozen=True)
+class DeletionImporterExpansion:
+    """Direct non-test importers of operator-declared deletion targets.
+
+    ``suppressed`` names targets whose fan-in exceeds the orientation cap: none
+    of their importers is supplied, so coverage for them is incomplete.
+    """
+
+    resolved: tuple[str, ...] = ()
+    suppressed: tuple[str, ...] = ()
+
+
+def declared_deletion_importers(
+    project_dir: Path, description: Any
+) -> DeletionImporterExpansion:
+    """One-hop importers of each exact ``Delete:`` / ``May delete:`` path.
+
+    P51-CORE-02 (R2).  The declaration comes from the persisted Task
+    description through ``operator_deletion_declaration``; a refused or absent
+    declaration supplies nothing.  Importers come from the existing reverse
+    import facility under its fan-in cap.  The caller materializes them as
+    supporting evidence only: an import relationship grants no authority.
+    """
+
+    # Deferred: the validation and orientation modules import planning.
+    from app.services.orchestration.planning.orientation_import_facts import (
+        reverse_import_neighbors,
+    )
+    from app.services.orchestration.planning.repository_orientation import (
+        IMPORT_NEIGHBOR_FANIN_CAP,
+        product_path_listing,
+    )
+    from app.services.orchestration.validation.accepted_path_authority import (
+        operator_deletion_declaration,
+    )
+
+    declaration = operator_deletion_declaration(description)
+    if declaration.refusal or not declaration.authorized:
+        return DeletionImporterExpansion()
+    root = Path(project_dir).resolve()
+    listed, _scope, unavailable = product_path_listing(
+        root, non_git_workspace_fallback=True
+    )
+    if unavailable is not None:
+        return DeletionImporterExpansion()
+    files = tuple(path for path in listed if not path.endswith("/"))
+    targets = sorted(declaration.authorized)
+    fan_in = reverse_import_neighbors(root, files, targets)
+    resolved: list[str] = []
+    suppressed: list[str] = []
+    for target in targets:
+        importers = fan_in.get(target, ())
+        if len(importers) > IMPORT_NEIGHBOR_FANIN_CAP:
+            suppressed.append(target)
+            continue
+        resolved.extend(
+            path
+            for path in importers
+            if path not in declaration.authorized and path not in resolved
+        )
+    return DeletionImporterExpansion(
+        resolved=tuple(resolved), suppressed=tuple(suppressed)
     )
