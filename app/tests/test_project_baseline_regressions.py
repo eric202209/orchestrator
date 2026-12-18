@@ -1384,7 +1384,7 @@ def test_change_set_accept_failure_preserves_review_state_and_snapshot(
     snapshot_path = project_root / AUTO_SNAPSHOT_ROOT / snapshot_key
     assert snapshot_path.exists()
 
-    def fail_promotion(self, project, task, change_set):
+    def fail_promotion(self, project, task, change_set, **_kwargs):
         raise FileNotFoundError("promotion artifact unavailable")
 
     monkeypatch.setattr(TaskService, "promote_change_set_into_baseline", fail_promotion)
@@ -1480,9 +1480,9 @@ def test_review_and_manual_accept_share_one_physical_promotion_call_each(
     physical_calls = []
     original_promotion = TaskService.promote_change_set_into_baseline
 
-    def counted_promotion(self, project, task, change_set):
+    def counted_promotion(self, project, task, change_set, **kwargs):
         physical_calls.append(task.id)
-        return original_promotion(self, project, task, change_set)
+        return original_promotion(self, project, task, change_set, **kwargs)
 
     monkeypatch.setattr(
         TaskService, "promote_change_set_into_baseline", counted_promotion

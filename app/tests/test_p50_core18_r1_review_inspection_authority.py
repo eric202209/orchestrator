@@ -15,7 +15,7 @@ import pytest
 
 from app.models import Project
 from app.models import Session as SessionModel
-from app.models import Task, TaskExecution, TaskExecutionChangeSet, TaskStatus
+from app.models import Task, TaskExecution, TaskExecutionChangeSet, TaskStatus, User
 from app.services.orchestration.execution.runtime import workspace_snapshot_key
 from app.services.tasks.service import TaskService
 from app.tests.test_project_baseline_regressions import _seed_publication_evidence
@@ -51,7 +51,19 @@ def _candidate(
         (root / "keep.py").write_text(KEEP_BEFORE)
         (root / "old.py").write_text(OLD)
 
-    project = Project(name=name, workspace_path=str(project_root))
+    # The operator owns the project: P50-CORE-19-R1 requires owner or
+    # administrator authority to accept deletions.
+    if db_session.get(User, 1) is None:
+        db_session.add(
+            User(
+                id=1,
+                email="regression@example.com",
+                hashed_password="not-used",
+                is_active=True,
+            )
+        )
+        db_session.flush()
+    project = Project(name=name, workspace_path=str(project_root), user_id=1)
     db_session.add(project)
     db_session.flush()
     task = Task(
@@ -373,19 +385,17 @@ def test_inspected_candidate_is_accepted_and_then_has_no_further_authority(
     inspected = _diff(authenticated_client, task.id, execution.id).json()
     assert inspected["status"] == "complete"
 
-    accept = {"task_execution_id": inspected["task_execution_id"]}
-
-    # The Candidate deletes old.py: the existing deletion guard holds it first.
-    held = authenticated_client.post(f"/api/v1/tasks/{task.id}/accept", json=accept)
-    assert held.status_code == 202, held.text
-    assert held.json()["status"] == "pending_approval"
-    assert (project_root / "old.py").exists()
-    approved = authenticated_client.post(
-        f"/api/v1/permissions/permissions/{held.json()['permission_request_id']}/approve",
-        json={},
-    )
-    assert approved.status_code == 200, approved.text
-
+    # P50-CORE-19-R1: the Candidate deletes old.py, so acceptance carries the
+    # operator's confirmation of the inspected identity and deletion scope.
+    accept = {
+        "task_execution_id": inspected["task_execution_id"],
+        "deletion_confirmation": {
+            "candidate_delta_identity": inspected["identity"][
+                "candidate_delta_identity"
+            ],
+            "deleted_files": inspected["deletion_scope"]["deleted_files"],
+        },
+    }
     accepted = authenticated_client.post(f"/api/v1/tasks/{task.id}/accept", json=accept)
 
     assert accepted.status_code == 200, accepted.text
@@ -413,9 +423,10 @@ def test_inspected_candidate_is_accepted_and_then_has_no_further_authority(
     assert "already been promoted" in refused.text
 
 
-# The deletion guard now holds on both routes (it was absent on /change-set/accept).
+# Without consent, a deleting Candidate is refused on both routes and unchanged
+# (P50-CORE-19-R1 replaced the task-wide delete_file approval hold).
 @pytest.mark.parametrize("route", ACCEPT_ROUTES)
-def test_deleting_candidate_waits_for_deletion_approval_on_both_routes(
+def test_deleting_candidate_requires_deletion_confirmation_on_both_routes(
     authenticated_client, db_session, tmp_path: Path, route: str
 ):
     task, execution, project_root, _ = _candidate(db_session, tmp_path, "del")
@@ -425,6 +436,6 @@ def test_deleting_candidate_waits_for_deletion_approval_on_both_routes(
         f"/api/v1/tasks/{task.id}{route}", json={"task_execution_id": execution.id}
     )
 
-    assert response.status_code == 202, response.text
-    assert response.json()["deleted_files"] == ["old.py"]
+    assert response.status_code in {403, 409}, response.text
+    assert "DELETION_" in response.text
     assert _tree(project_root) == unchanged

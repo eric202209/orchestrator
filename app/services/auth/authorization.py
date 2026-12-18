@@ -26,6 +26,25 @@ def is_admin_user(user: User) -> bool:
     return _is_admin_user(user)
 
 
+def destructive_publication_authority_basis(
+    user: User | None, project: Project | None
+) -> str | None:
+    """Who may authorize deleting files from a published project.
+
+    The same administrator-or-owner rule the Planning review and execution
+    commit routes apply. Project visibility (including the single-user
+    exception for unowned projects) is not destructive authority.
+    """
+
+    if user is None or project is None or not getattr(user, "is_active", True):
+        return None
+    if _is_admin_user(user):
+        return "administrator"
+    if project.user_id is not None and project.user_id == getattr(user, "id", None):
+        return "project_owner"
+    return None
+
+
 def project_access_filter(db: Session, user: User | None):
     """Return the project visibility predicate for authenticated local users.
 

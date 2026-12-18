@@ -18,7 +18,13 @@ from app.schemas.pagination import paginate
 
 from app.database import get_db
 from app.models import Task, TaskStatus, Project, LogEntry, SessionTask, TaskExecution
-from app.schemas import TaskCreate, TaskUpdate, TaskResponse, TaskPromotionRequest
+from app.schemas import (
+    DeletionConfirmation,
+    TaskCreate,
+    TaskPromotionRequest,
+    TaskResponse,
+    TaskUpdate,
+)
 from app.dependencies import get_current_active_user
 from app.services.observability.log_utils import deduplicate_logs
 from app.services.project.name_formatter import humanize_display_name
@@ -44,7 +50,10 @@ from app.services.orchestration.state.session_state import (
     mark_session_running,
     mark_session_stopped,
 )
-from app.services.auth.authorization import project_access_filter
+from app.services.auth.authorization import (
+    destructive_publication_authority_basis,
+    project_access_filter,
+)
 from app.services.project.lifecycle import assert_project_launch_eligible
 from app.services.session.session_runtime_service import ensure_task_workspace
 from app.services.tasks.execution import (
@@ -219,6 +228,7 @@ class TaskChangeSetRejectRequest(BaseModel):
 class TaskChangeSetAcceptRequest(BaseModel):
     task_execution_id: Optional[int] = None
     note: Optional[str] = None
+    deletion_confirmation: Optional[DeletionConfirmation] = None
 
 
 router = APIRouter()
@@ -486,6 +496,11 @@ def _validate_task_execution_for_change_set(
 
 
 CHANGE_SET_EXECUTION_NOT_COMPLETED = "change_set_execution_not_completed"
+CANDIDATE_SUPERSEDED = "CANDIDATE_SUPERSEDED"
+CANDIDATE_WITHDRAWN = "CANDIDATE_WITHDRAWN"
+DELETION_AUTHORITY_REQUIRED = "DELETION_AUTHORITY_REQUIRED"
+DELETION_CONFIRMATION_REQUIRED = "DELETION_CONFIRMATION_REQUIRED"
+DELETION_SCOPE_MISMATCH = "DELETION_SCOPE_MISMATCH"
 
 
 def _current_controlled_worker_identity_binding() -> dict[str, object]:
@@ -564,74 +579,246 @@ def _require_pending_change_set_review(change_set: dict) -> None:
         )
 
 
-def _require_deletion_approval(db: Session, task: Task, change_set: Optional[dict]):
-    """Hold a Candidate that deletes files until a delete_file request is approved.
+def _change_set_already_promoted(change_set: dict) -> bool:
+    """A completed publication; repeating it on /accept is an idempotent no-op."""
 
-    Shared by both accept routes. Returns the 202 pending-approval response, or
-    None when the Candidate deletes nothing or the deletion is approved.
+    return (
+        change_set.get("disposition") == "promoted"
+        and (change_set.get("disposition_metadata") or {}).get("files_copied")
+        is not None
+    )
+
+
+def _deletion_consent(
+    *,
+    project: Project,
+    task: Task,
+    change_set: dict,
+    current_user,
+    confirmation: Optional[DeletionConfirmation],
+) -> Optional[dict]:
+    """The operator's consent to this Candidate's exact deletions, or a refusal.
+
+    The scope comes from the persisted Candidate, not the request. Authority
+    is the existing administrator-or-project-owner rule; the confirmation only
+    states what the operator inspected. The publication owner recomputes the
+    candidate identity under the lock and refuses any mismatch.
     """
 
-    _deleted_files: list = (change_set or {}).get("deleted_files") or []
-    if not _deleted_files:
+    scope = sorted({str(path) for path in (change_set.get("deleted_files") or [])})
+    if not scope:
         return None
-    from app.models import PermissionRequest as _PermReq
-    from app.services.permissions.approval import (
-        PermissionApprovalService as _PermSvc,
-    )
-    from fastapi.responses import JSONResponse as _JSONResponse
-
-    _existing_approval = (
-        db.query(_PermReq)
-        .filter(
-            _PermReq.task_id == task.id,
-            _PermReq.operation_type == "delete_file",
-            _PermReq.status == "approved",
+    basis = destructive_publication_authority_basis(current_user, project)
+    if basis is None:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"{DELETION_AUTHORITY_REQUIRED}: accepting this candidate deletes "
+                f"{len(scope)} published file(s); only the project owner or an "
+                "administrator may authorize that"
+            ),
         )
+    if confirmation is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{DELETION_CONFIRMATION_REQUIRED}: this candidate deletes "
+                f"{len(scope)} published file(s); inspect the complete deletion "
+                "list and confirm it to accept"
+            ),
+        )
+    if sorted(confirmation.deleted_files) != scope:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{DELETION_SCOPE_MISMATCH}: the confirmed deletions are not this "
+                "candidate's deletions; inspect it again"
+            ),
+        )
+    return {
+        "schema": "openclaw.publication.deletion_consent.v1",
+        "actor_user_id": getattr(current_user, "id", None),
+        "actor": _operator_identifier(current_user),
+        "authority_basis": basis,
+        "project_id": project.id,
+        "task_id": task.id,
+        "task_execution_id": int(change_set["task_execution_id"]),
+        "change_set_id": change_set.get("change_set_id"),
+        "candidate_delta_identity": confirmation.candidate_delta_identity,
+        "deleted_files": scope,
+        "review_reason": (change_set.get("review_decision") or {}).get("reason"),
+        "confirmed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _authorize_change_set_acceptance(
+    db: Session,
+    *,
+    task: Task,
+    project: Project,
+    task_execution_id: int,
+    current_user,
+    confirmation: Optional[DeletionConfirmation],
+) -> tuple[dict, Optional[dict]]:
+    """One operator acceptance decision, shared by both accept routes.
+
+    Returns the Change Set and, when it deletes files, the operator's
+    candidate-bound deletion consent. An already promoted Change Set is
+    returned without consent; each route keeps its own repeat behavior.
+    """
+
+    if task.status != TaskStatus.DONE:
+        raise HTTPException(
+            status_code=409, detail="Only completed tasks can be accepted"
+        )
+    active_task = _active_project_task_conflict(db, task)
+    if active_task:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Cannot accept this workspace while another task in the same project "
+                f"is running: #{active_task.plan_position or active_task.id} "
+                f"{active_task.title}. Wait for the active task to finish, then accept."
+            ),
+        )
+    _require_completed_change_set_execution(
+        _validate_task_execution_for_change_set(
+            db, task=task, task_execution_id=task_execution_id
+        )
+    )
+    task_service = TaskService(db)
+    change_set = task_service.get_task_execution_change_set(
+        task_execution_id=task_execution_id
+    )
+    if not change_set:
+        raise HTTPException(
+            status_code=404,
+            detail="No change set recorded for task_execution_id",
+        )
+    if change_set.get("task_id") not in {None, task.id}:
+        raise HTTPException(
+            status_code=409,
+            detail="Change set belongs to a different task",
+        )
+    if change_set.get("task_execution_id") not in {None, task_execution_id}:
+        raise HTTPException(
+            status_code=409,
+            detail="Change set task_execution_id does not match request",
+        )
+    latest_change_set = task_service.get_latest_task_change_set_for_task(task.id)
+    if (
+        _change_set_has_changes(latest_change_set)
+        and latest_change_set.get("task_execution_id") != task_execution_id
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="task_execution_id does not match the latest pending change set",
+        )
+    if _change_set_already_promoted(change_set):
+        return change_set, None
+    # Any later execution of this Task, even an empty or failed one,
+    # supersedes the Candidate; it does not restore an older one.
+    newer_execution = (
+        db.query(TaskExecution.id)
+        .filter(
+            TaskExecution.task_id == task.id,
+            TaskExecution.id > task_execution_id,
+        )
+        .order_by(TaskExecution.id.desc())
         .first()
     )
-    if _existing_approval:
-        return None
-    _perm_req = _PermSvc(db).create_permission_request(
-        project_id=task.project_id,
-        task_id=task.id,
-        operation_type="delete_file",
-        target_path=", ".join(_deleted_files[:5]),
-        description=(
-            f"Promotion blocked: {len(_deleted_files)} deleted file(s) require "
-            "operator approval before workspace is accepted into baseline."
-        ),
-    )
-    db.add(
-        LogEntry(
-            task_id=task.id,
-            level="INFO",
-            message=(
-                f"[PERMISSION_REQUIRED] task={task.id} "
-                f"delete_count={len(_deleted_files)} "
-                f"permission_id={_perm_req.id}"
-            ),
-            log_metadata=json.dumps(
-                {
-                    "deleted_files": _deleted_files,
-                    "permission_request_id": _perm_req.id,
-                }
+    if newer_execution is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{CANDIDATE_SUPERSEDED}: TaskExecution {newer_execution[0]} "
+                f"supersedes TaskExecution {task_execution_id}"
             ),
         )
-    )
-    db.commit()
-    return _JSONResponse(
-        status_code=202,
-        content={
-            "status": "pending_approval",
-            "permission_request_id": _perm_req.id,
-            "message": (
-                f"Promotion blocked: {len(_deleted_files)} file deletion(s) "
-                "require operator approval. Approve the permission request, "
-                "then retry promotion."
+    _require_pending_change_set_review(change_set)
+    if task.workspace_status == "changes_requested":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{CANDIDATE_WITHDRAWN}: changes were requested for this candidate; "
+                "it can no longer be accepted"
             ),
-            "deleted_files": _deleted_files[:10],
-        },
+        )
+    return change_set, _deletion_consent(
+        project=project,
+        task=task,
+        change_set=change_set,
+        current_user=current_user,
+        confirmation=confirmation,
     )
+
+
+def _acceptance_audit(baseline_result: dict, deletion_consent: Optional[dict]) -> dict:
+    """Outcome facts recorded with the operator's accept disposition."""
+
+    audit = {
+        "files_copied": baseline_result.get("files_copied"),
+        "files_deleted": baseline_result.get("files_deleted"),
+        "baseline_path": baseline_result.get("baseline_path"),
+    }
+    if deletion_consent is not None:
+        audit["deletion_consent"] = deletion_consent
+    return audit
+
+
+def _publish_accepted_change_set(
+    db: Session,
+    task_service: TaskService,
+    *,
+    project: Project,
+    task: Task,
+    change_set: dict,
+    task_execution_id: int,
+    deletion_consent: Optional[dict],
+) -> dict:
+    """Publish an accepted Change Set through the shared mutation owner."""
+
+    def _promote() -> dict:
+        return task_service.promote_change_set_into_baseline(
+            project, task, change_set, deletion_consent=deletion_consent
+        )
+
+    try:
+        try:
+            return _promote()
+        except ProjectMutationLockError as exc:
+            if not _clear_terminal_task_mutation_lock(
+                db,
+                task=task,
+                lock_path=exc.lock_path,
+                task_execution_id=task_execution_id,
+            ):
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return _promote()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PathAuthorityError as exc:
+        if exc.code == "publication_partially_applied":
+            # The published project changed but the Candidate is not marked
+            # promoted. Record the unresolved outcome durably for the operator.
+            db.add(
+                LogEntry(
+                    task_id=task.id,
+                    level="ERROR",
+                    message=(
+                        f"[PUBLICATION_UNRESOLVED] task={task.id} "
+                        f"task_execution_id={task_execution_id}"
+                    ),
+                    log_metadata=json.dumps(
+                        {
+                            "outcome": exc.message,
+                            "deletion_consent": deletion_consent,
+                        }
+                    ),
+                )
+            )
+            db.commit()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _active_project_task_conflict(db: Session, task: Task) -> Task | None:
@@ -1901,68 +2088,30 @@ def accept_latest_task_change_set(
             detail="task_execution_id is required to accept a change set",
         )
 
-    task_execution = _validate_task_execution_for_change_set(
+    change_set, deletion_consent = _authorize_change_set_acceptance(
         db,
         task=task,
+        project=project,
         task_execution_id=task_execution_id,
+        current_user=current_user,
+        confirmation=payload.deletion_confirmation,
     )
-    task_service = TaskService(db)
-    change_set = task_service.get_task_execution_change_set(
-        task_execution_id=task_execution_id
-    )
-    if not change_set:
-        raise HTTPException(
-            status_code=404,
-            detail="No change set recorded for task_execution_id",
-        )
-    if change_set.get("task_id") not in {None, task_id}:
-        raise HTTPException(
-            status_code=409,
-            detail="Change set belongs to a different task",
-        )
-    latest_change_set = task_service.get_latest_task_change_set_for_task(task_id)
-    if (
-        _change_set_has_changes(latest_change_set)
-        and latest_change_set.get("task_execution_id") != task_execution_id
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail="task_execution_id does not match the latest pending change set",
-        )
+    # A repeat on this route stays refused, as before.
     _require_pending_change_set_review(change_set)
-    _require_completed_change_set_execution(task_execution)
-    pending_deletion = _require_deletion_approval(db, task, change_set)
-    if pending_deletion is not None:
-        return pending_deletion
+    task_service = TaskService(db)
 
     reason = (payload.note or "operator_accepted_change_set").strip()
-    try:
-        # Physical promotion is the success boundary. Do not persist review or
-        # task promotion state until the existing canonical copy has returned.
-        baseline_result = task_service.promote_change_set_into_baseline(
-            project, task, change_set
-        )
-    except ProjectMutationLockError as exc:
-        if _clear_terminal_task_mutation_lock(
-            db,
-            task=task,
-            lock_path=exc.lock_path,
-            task_execution_id=task_execution_id,
-        ):
-            try:
-                baseline_result = task_service.promote_change_set_into_baseline(
-                    project, task, change_set
-                )
-            except PathAuthorityError as authority_exc:
-                raise HTTPException(
-                    status_code=409, detail=str(authority_exc)
-                ) from authority_exc
-        else:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except PathAuthorityError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # Physical promotion is the success boundary. Do not persist review or
+    # task promotion state until the existing canonical copy has returned.
+    baseline_result = _publish_accepted_change_set(
+        db,
+        task_service,
+        project=project,
+        task=task,
+        change_set=change_set,
+        task_execution_id=task_execution_id,
+        deletion_consent=deletion_consent,
+    )
 
     disposition_record = task_service.mark_task_execution_change_set_disposition(
         task_execution_id=task_execution_id,
@@ -1974,10 +2123,7 @@ def accept_latest_task_change_set(
             task_execution_id=task_execution_id,
             change_set=change_set,
             operator=_operator_identifier(current_user),
-            extra={
-                "files_copied": baseline_result.get("files_copied"),
-                "baseline_path": baseline_result.get("baseline_path"),
-            },
+            extra=_acceptance_audit(baseline_result, deletion_consent),
         ),
         commit=False,
     )
@@ -2144,11 +2290,6 @@ def accept_task_workspace(
 ):
     """Accept a reviewed task workspace into the project baseline."""
     task = require_task_runtime_eligibility(db, task_id, current_user)
-    if task.status != TaskStatus.DONE:
-        raise HTTPException(
-            status_code=409, detail="Only completed tasks can be accepted"
-        )
-
     project = db.query(Project).filter(Project.id == task.project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -2161,111 +2302,65 @@ def accept_task_workspace(
             detail="task_execution_id is required to accept a recorded change set",
         )
 
-    active_task = _active_project_task_conflict(db, task)
-    if active_task:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Cannot accept this workspace while another task in the same project "
-                f"is running: #{active_task.plan_position or active_task.id} "
-                f"{active_task.title}. Wait for the active task to finish, then accept."
-            ),
-        )
-
     accepted_change_set = None
+    deletion_consent = None
     if payload.task_execution_id is not None:
-        _require_completed_change_set_execution(
-            _validate_task_execution_for_change_set(
-                db,
-                task=task,
-                task_execution_id=payload.task_execution_id,
-            )
-        )
-        if (
-            _change_set_has_changes(latest_change_set)
-            and latest_change_set.get("task_execution_id") != payload.task_execution_id
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="task_execution_id does not match the latest pending change set",
-            )
-        accepted_change_set = task_service.get_task_execution_change_set(
-            task_execution_id=payload.task_execution_id
-        )
-        if not accepted_change_set:
-            raise HTTPException(
-                status_code=404,
-                detail="No change set recorded for task_execution_id",
-            )
-        if accepted_change_set.get("task_id") not in {None, task.id}:
-            raise HTTPException(
-                status_code=409,
-                detail="Change set belongs to a different task",
-            )
-        if accepted_change_set.get("task_execution_id") not in {
-            None,
-            payload.task_execution_id,
-        }:
-            raise HTTPException(
-                status_code=409,
-                detail="Change set task_execution_id does not match request",
-            )
-    if not task.task_subfolder and not accepted_change_set:
-        raise HTTPException(
-            status_code=409, detail="Task has no workspace folder to accept"
-        )
-
-    if accepted_change_set:
-        prior_metadata = accepted_change_set.get("disposition_metadata") or {}
-        if (
-            accepted_change_set.get("disposition") == "promoted"
-            and prior_metadata.get("files_copied") is not None
-        ):
-            return task
-        _require_pending_change_set_review(accepted_change_set)
-
-    # File deletion guard — require explicit PermissionRequest approval when the
-    # changeset contains deleted files before allowing promotion to proceed.
-    _changeset_for_guard = accepted_change_set or (
-        latest_change_set if _change_set_has_changes(latest_change_set) else None
-    )
-    pending_deletion = _require_deletion_approval(db, task, _changeset_for_guard)
-    if pending_deletion is not None:
-        return pending_deletion
-
-    try:
-        if accepted_change_set:
-            baseline_result = task_service.promote_change_set_into_baseline(
-                project, task, accepted_change_set
-            )
-        else:
-            baseline_result = task_service.promote_task_into_baseline(project, task)
-    except ProjectMutationLockError as exc:
-        if _clear_terminal_task_mutation_lock(
+        accepted_change_set, deletion_consent = _authorize_change_set_acceptance(
             db,
             task=task,
-            lock_path=exc.lock_path,
+            project=project,
             task_execution_id=payload.task_execution_id,
-        ):
+            current_user=current_user,
+            confirmation=payload.deletion_confirmation,
+        )
+        if _change_set_already_promoted(accepted_change_set):
+            return task
+        baseline_result = _publish_accepted_change_set(
+            db,
+            task_service,
+            project=project,
+            task=task,
+            change_set=accepted_change_set,
+            task_execution_id=payload.task_execution_id,
+            deletion_consent=deletion_consent,
+        )
+    else:
+        # Legacy task_subfolder workspace: a tree copy with no deletions.
+        if task.status != TaskStatus.DONE:
+            raise HTTPException(
+                status_code=409, detail="Only completed tasks can be accepted"
+            )
+        active_task = _active_project_task_conflict(db, task)
+        if active_task:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Cannot accept this workspace while another task in the same "
+                    f"project is running: #{active_task.plan_position or active_task.id} "
+                    f"{active_task.title}. Wait for the active task to finish, then accept."
+                ),
+            )
+        if not task.task_subfolder:
+            raise HTTPException(
+                status_code=409, detail="Task has no workspace folder to accept"
+            )
+        try:
+            baseline_result = task_service.promote_task_into_baseline(project, task)
+        except ProjectMutationLockError as exc:
+            if not _clear_terminal_task_mutation_lock(
+                db, task=task, lock_path=exc.lock_path, task_execution_id=None
+            ):
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             try:
-                if accepted_change_set:
-                    baseline_result = task_service.promote_change_set_into_baseline(
-                        project, task, accepted_change_set
-                    )
-                else:
-                    baseline_result = task_service.promote_task_into_baseline(
-                        project, task
-                    )
+                baseline_result = task_service.promote_task_into_baseline(project, task)
             except PathAuthorityError as authority_exc:
                 raise HTTPException(
                     status_code=409, detail=str(authority_exc)
                 ) from authority_exc
-        else:
+        except FileNotFoundError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except PathAuthorityError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PathAuthorityError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     task.workspace_status = "promoted"
     task.promoted_at = datetime.now(timezone.utc)
     task.promotion_note = (payload.note or "").strip() or None
@@ -2284,10 +2379,7 @@ def accept_task_workspace(
                 task_execution_id=payload.task_execution_id,
                 change_set=accepted_change_set,
                 operator=_operator_identifier(current_user),
-                extra={
-                    "files_copied": baseline_result.get("files_copied"),
-                    "baseline_path": baseline_result.get("baseline_path"),
-                },
+                extra=_acceptance_audit(baseline_result, deletion_consent),
             ),
             commit=False,
         )

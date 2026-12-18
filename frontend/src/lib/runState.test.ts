@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  deriveDeletionReview,
   deriveReviewActions,
   deriveRunState,
   deriveRunStateFromSession,
@@ -119,5 +120,62 @@ describe('getRunStateDisplay', () => {
   it('returns product-facing labels for review states', () => {
     expect(getRunStateDisplay('needs_review').label).toBe('Needs Review');
     expect(getRunStateDisplay('rejected').label).toBe('Changes Requested');
+  });
+});
+
+// P50-CORE-19-R1: deletion consent is derived from the server's complete scope.
+describe('deriveDeletionReview', () => {
+  const diff = {
+    task_id: 1,
+    task_execution_id: 2,
+    change_set_id: 3,
+    disposition: 'captured',
+    identity: { verified: true, refusal: null, candidate_delta_identity: 'sha256:abc' },
+    status: 'incomplete' as const,
+    files: [],
+    files_omitted: 60,
+    limits: { max_files: 50, max_file_bytes: 1, max_diff_chars: 1 },
+    deletion_scope: { deleted_files: ['a.py', 'b.py'], count: 2, complete: true },
+  };
+
+  it('confirms the complete list even when the content preview is truncated', () => {
+    expect(deriveDeletionReview(diff)).toEqual({
+      deletedFiles: ['a.py', 'b.py'],
+      confirmation: { candidate_delta_identity: 'sha256:abc', deleted_files: ['a.py', 'b.py'] },
+      refusal: null,
+    });
+  });
+
+  it('refuses an incomplete or unverified scope', () => {
+    for (const changed of [
+      { deletion_scope: { ...diff.deletion_scope, complete: false } },
+      { identity: { ...diff.identity, verified: false } },
+      { identity: { ...diff.identity, candidate_delta_identity: null } },
+    ]) {
+      const review = deriveDeletionReview({ ...diff, ...changed });
+      expect(review.confirmation).toBeNull();
+      expect(review.refusal).toContain('cannot be established');
+    }
+    expect(deriveDeletionReview(null).refusal).toContain('could not be loaded');
+  });
+
+  it('has nothing to confirm without deletions', () => {
+    const review = deriveDeletionReview({
+      ...diff,
+      deletion_scope: { deleted_files: [], count: 0, complete: true },
+    });
+    expect(review).toEqual({ deletedFiles: [], confirmation: null, refusal: null });
+  });
+});
+
+describe('deriveReviewActions after Request Changes', () => {
+  it('withholds Accept from a withdrawn candidate', () => {
+    const actions = deriveReviewActions({
+      task: { status: 'done', workspace_status: 'changes_requested', task_subfolder: null },
+      changeSet: { changed_count: 2, snapshot_exists: true, disposition: 'captured' },
+      taskExecutionId: 7,
+    });
+    expect(actions.canAccept).toBe(false);
+    expect(actions.canReject).toBe(true);
   });
 });

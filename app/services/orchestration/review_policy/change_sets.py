@@ -353,6 +353,21 @@ def decide_change_set_review(
         if registered_policy["resolution"] == "valid"
         else None
     )
+    # P50-CORE-19-R1: deleting published files needs an operator's
+    # candidate-bound consent, which no automatic path can supply. Hold every
+    # publishable deleting Candidate whole, whatever the workspace policy,
+    # profile, template or registered contract would otherwise release.
+    if (
+        publication_allowed
+        and not held_for_review
+        and (
+            _string_list(payload.get("deleted_files"))
+            or "deleted_files" in warning_flags
+        )
+    ):
+        held_for_review = True
+        warning_allowed_by_profile = False
+        reason = "deletion_consent_required"
     if (
         registered_policy["resolution"] == "valid"
         and not publication_allowed

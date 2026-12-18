@@ -109,6 +109,13 @@ export interface ChangeSetDiffResponse {
   files: ChangeSetDiffFile[];
   files_omitted: number;
   limits: { max_files: number; max_file_bytes: number; max_diff_chars: number };
+  /** The complete deletion scope, never truncated with the content preview. */
+  deletion_scope?: { deleted_files: string[]; count: number; complete: boolean };
+}
+
+export interface DeletionConfirmation {
+  candidate_delta_identity: string;
+  deleted_files: string[];
 }
 
 export interface TaskExecutionChangeSetResponse {

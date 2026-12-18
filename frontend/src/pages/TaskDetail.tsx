@@ -3,7 +3,12 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { projectsAPI, tasksAPI } from '@/api/client';
 import type { Project, Task } from '@/types/api';
-import { deriveReviewActions, deriveRunStateFromTask, getRunStateDisplay } from '@/lib/runState';
+import {
+  deriveDeletionReview,
+  deriveReviewActions,
+  deriveRunStateFromTask,
+  getRunStateDisplay,
+} from '@/lib/runState';
 import { 
   ArrowLeft, 
   ChevronDown,
@@ -17,7 +22,11 @@ import {
   RotateCcw
 } from 'lucide-react';
 import { LoadingSpinner, Button, TextArea, Alert } from '@/components/ui';
-import type { ChangeSetDiffResponse, TaskExecutionChangeSetResponse } from '@/types/api';
+import type {
+  ChangeSetDiffResponse,
+  DeletionConfirmation,
+  TaskExecutionChangeSetResponse,
+} from '@/types/api';
 import { ChangeSetDiffView } from '@/components/ChangeSetDiffView';
 
 function TaskDetail() {
@@ -126,24 +135,47 @@ function TaskDetail() {
 
   const handleAccept = async () => {
     if (!task) return;
+    const candidate = changeSet?.change_set;
+    const executionId = changeSet?.task_execution_id;
+    let deletionConfirmation: DeletionConfirmation | undefined;
+    if (
+      executionId &&
+      ((candidate?.deleted_files || []).length > 0 || Number(candidate?.deleted_count || 0) > 0)
+    ) {
+      // Deletions need explicit consent to this candidate's complete list.
+      let deletion;
+      try {
+        deletion = deriveDeletionReview(
+          (await tasksAPI.getChangeSetDiff(task.id, executionId)).data
+        );
+      } catch (error) {
+        setSaveError(apiErrorMessage(error, 'Failed to load the deletion list'));
+        return;
+      }
+      if (!deletion.confirmation) {
+        setSaveError(deletion.refusal);
+        return;
+      }
+      const confirmed = window.confirm(
+        `Accepting removes these ${deletion.deletedFiles.length} file(s) from the published project:\n\n` +
+          deletion.deletedFiles.join('\n') +
+          '\n\nConfirm these deletions and continue?'
+      );
+      if (!confirmed) return;
+      deletionConfirmation = deletion.confirmation;
+    }
     const note = window.prompt(
       'Accepting publishes these changes into the project files. Optional acceptance note:',
       task.promotion_note || ''
     );
     if (note === null) return;
     try {
-      const response = await tasksAPI.acceptWorkspace(task.id, {
+      await tasksAPI.acceptWorkspace(task.id, {
         note: note || undefined,
-        task_execution_id: changeSet?.task_execution_id || undefined,
+        task_execution_id: executionId || undefined,
+        ...(deletionConfirmation ? { deletion_confirmation: deletionConfirmation } : {}),
       });
       await fetchTask();
-      if (response.status === 202) {
-        // The existing deletion guard holds the candidate until approved.
-        setSaveError(
-          (response.data as unknown as { message?: string })?.message ||
-            'File deletions require approval before these changes can be accepted.'
-        );
-      }
     } catch (error) {
       console.error('Failed to accept task workspace:', error);
       setSaveError(apiErrorMessage(error, 'Failed to accept task workspace'));

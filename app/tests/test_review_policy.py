@@ -55,9 +55,18 @@ def test_change_set_review_policy_preserves_workspace_policy_modes():
 
     assert hold_all["held_for_review"] is True
     assert hold_all["reason"] == "hold_all_review_required"
-    assert auto_publish["held_for_review"] is False
-    assert auto_publish["outcome"] == "auto_promote"
+    # P50-CORE-19-R1: deletions need candidate-bound operator consent, so
+    # auto_publish_all holds a deleting Change Set instead of publishing it.
+    assert auto_publish["held_for_review"] is True
+    assert auto_publish["outcome"] == "hold_for_review"
+    assert auto_publish["reason"] == "deletion_consent_required"
     assert auto_publish["warning_findings"] == ["deleted_files"]
+    non_deleting = decide_change_set_review(
+        {"changed_count": 5, "warning_flags": ["more_than_10_changed_files"]},
+        workspace_review_policy="auto_publish_all",
+    )
+    assert non_deleting["held_for_review"] is False
+    assert non_deleting["outcome"] == "auto_promote"
 
 
 def test_change_set_review_policy_records_evaluator_evidence_as_shadow_only():

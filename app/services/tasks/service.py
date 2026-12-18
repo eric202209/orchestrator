@@ -1637,9 +1637,14 @@ class TaskService:
         change_set: dict,
         *,
         lock_already_held: bool = False,
+        deletion_consent: Optional[dict] = None,
     ) -> dict:
         return self.baselines.promote_change_set_into_baseline(
-            project, task, change_set, lock_already_held=lock_already_held
+            project,
+            task,
+            change_set,
+            lock_already_held=lock_already_held,
+            deletion_consent=deletion_consent,
         )
 
     def change_set_review_diff(

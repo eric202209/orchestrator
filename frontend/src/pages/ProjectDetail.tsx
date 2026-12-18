@@ -6,7 +6,13 @@ import type { ChangeSetReviewDecision, Project, Task, Session, Page } from '../t
 import { ProjectPlannerPanel } from '../components/ProjectPlannerPanel';
 import { HumanGuidanceDashboard } from '../components/HumanGuidanceDashboard';
 import { isLegacyTaskExecutionSession } from '../lib/sessionIdentity';
-import { deriveReviewActions, deriveRunStateFromTask, getRunStateDisplay } from '../lib/runState';
+import {
+  deriveDeletionReview,
+  deriveReviewActions,
+  deriveRunStateFromTask,
+  getRunStateDisplay,
+  type DeletionReview,
+} from '../lib/runState';
 import {
   GitBranch,
   FileText,
@@ -125,6 +131,10 @@ function ProjectDetail() {
   const [acceptTaskExecutionId, setAcceptTaskExecutionId] = useState<number | null>(null);
   const [acceptanceNote, setAcceptanceNote] = useState('');
   const [acceptingWorkspace, setAcceptingWorkspace] = useState(false);
+  // null: the candidate deletes nothing (or the list is still loading).
+  const [acceptDeletionReview, setAcceptDeletionReview] = useState<DeletionReview | null>(null);
+  const [acceptDeletionLoading, setAcceptDeletionLoading] = useState(false);
+  const [acceptDeletionConfirmed, setAcceptDeletionConfirmed] = useState(false);
   const [requestChangesTask, setRequestChangesTask] = useState<Task | null>(null);
   const [requestChangesNote, setRequestChangesNote] = useState('');
   const [requestChangesRerun, setRequestChangesRerun] = useState(true);
@@ -443,30 +453,47 @@ function ProjectDetail() {
       return;
     }
     const pendingChangeSet = pendingChangeSets.find((item) => item.task_id === task.id);
+    const executionId = taskExecutionId || pendingChangeSet?.task_execution_id || null;
     setAcceptTask(task);
-    setAcceptTaskExecutionId(taskExecutionId || pendingChangeSet?.task_execution_id || null);
+    setAcceptTaskExecutionId(executionId);
     setAcceptanceNote(task.promotion_note || '');
+    setAcceptDeletionReview(null);
+    setAcceptDeletionConfirmed(false);
+    const candidate = pendingChangeSets.find(
+      (item) => item.task_id === task.id && item.task_execution_id === executionId
+    )?.change_set;
+    if (
+      executionId &&
+      ((candidate?.deleted_files || []).length > 0 || Number(candidate?.deleted_count || 0) > 0)
+    ) {
+      // Deletions need explicit consent to the candidate's complete list.
+      setAcceptDeletionLoading(true);
+      tasksAPI
+        .getChangeSetDiff(task.id, executionId)
+        .then((response) => setAcceptDeletionReview(deriveDeletionReview(response.data)))
+        .catch(() => setAcceptDeletionReview(deriveDeletionReview(null)))
+        .finally(() => setAcceptDeletionLoading(false));
+    } else {
+      setAcceptDeletionLoading(false);
+    }
   };
 
   const submitAcceptTask = async () => {
     if (!acceptTask || !id) return;
     try {
       setAcceptingWorkspace(true);
+      const deletionConfirmation =
+        acceptDeletionConfirmed && acceptDeletionReview?.confirmation
+          ? acceptDeletionReview.confirmation
+          : undefined;
       const response = await tasksAPI.acceptWorkspace(
         acceptTask.id,
         {
           note: acceptanceNote.trim() || undefined,
           task_execution_id: acceptTaskExecutionId || undefined,
+          ...(deletionConfirmation ? { deletion_confirmation: deletionConfirmation } : {}),
         }
       );
-      if (response.status === 202) {
-        // The existing deletion guard holds the candidate until approved.
-        alert(
-          (response.data as unknown as { message?: string })?.message ||
-            'File deletions require approval before these changes can be accepted.'
-        );
-        return;
-      }
       setTasks((current) =>
         current.map((item) => (item.id === acceptTask.id ? response.data : item))
       );
@@ -1800,6 +1827,12 @@ function ProjectDetail() {
               const acceptBlockedByActiveTask = Boolean(
                 activeProjectTask && activeProjectTask.id !== acceptTask.id
               );
+              const deletionCount = acceptDeletionReview?.deletedFiles.length || 0;
+              const acceptBlockedByDeletion =
+                acceptDeletionLoading ||
+                (acceptDeletionReview !== null &&
+                  (acceptDeletionReview.refusal !== null ||
+                    (deletionCount > 0 && !acceptDeletionConfirmed)));
               const changedFiles = [
                 ...(diff?.added_files || []).map((path) => ({ path, type: 'Added' })),
                 ...(diff?.modified_files || []).map((path) => ({ path, type: 'Modified' })),
@@ -1838,6 +1871,40 @@ function ProjectDetail() {
                       </div>
                     )}
                   </div>
+                  {acceptDeletionLoading && (
+                    <div className="rounded-md border border-[color:var(--oc-border-soft)] p-3 text-xs text-slate-400">
+                      Loading the complete list of files this candidate deletes…
+                    </div>
+                  )}
+                  {acceptDeletionReview && deletionCount > 0 && (
+                    <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-100">
+                      <p className="font-semibold">
+                        Accepting removes {deletionCount} file{deletionCount === 1 ? '' : 's'} from the published project:
+                      </p>
+                      <ul className="mt-2 max-h-40 overflow-y-auto font-mono">
+                        {acceptDeletionReview.deletedFiles.map((path) => (
+                          <li key={path}>{path}</li>
+                        ))}
+                      </ul>
+                      {acceptDeletionReview.confirmation ? (
+                        <label className="mt-3 flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={acceptDeletionConfirmed}
+                            onChange={(event) => setAcceptDeletionConfirmed(event.target.checked)}
+                          />
+                          I confirm deleting these {deletionCount} file{deletionCount === 1 ? '' : 's'}.
+                        </label>
+                      ) : (
+                        <p className="mt-2">{acceptDeletionReview.refusal}</p>
+                      )}
+                    </div>
+                  )}
+                  {acceptDeletionReview && deletionCount === 0 && acceptDeletionReview.refusal && (
+                    <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-100">
+                      {acceptDeletionReview.refusal} Its deletions cannot be confirmed.
+                    </div>
+                  )}
                   {acceptBlockedByActiveTask && (
                     <div className="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100">
                       Wait for the active task to finish before accepting this workspace: {activeProjectTask?.title}
@@ -1870,7 +1937,7 @@ function ProjectDetail() {
                     <button
                       type="button"
                       onClick={submitAcceptTask}
-                      disabled={acceptingWorkspace || acceptBlockedByActiveTask}
+                      disabled={acceptingWorkspace || acceptBlockedByActiveTask || acceptBlockedByDeletion}
                       className="flex-1 rounded-md border border-emerald-500/30 bg-emerald-500/15 px-3 py-2 text-sm text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
                     >
                       {acceptingWorkspace ? 'Accepting...' : 'Accept Changes'}

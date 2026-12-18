@@ -16,6 +16,7 @@ import type {
   TaskSortedLogsResponse,
   TaskExecutionChangeSetResponse,
   ChangeSetDiffResponse,
+  DeletionConfirmation,
   ProjectLogsResponse,
   WorkspaceInfo,
   SessionFilters,
@@ -511,7 +512,11 @@ export const tasksAPI = {
   ) => apiClient.post(`/tasks/${id}/retry`, data || {}),
   acceptWorkspace: (
     id: number,
-    data?: { note?: string; task_execution_id?: number },
+    data?: {
+      note?: string;
+      task_execution_id?: number;
+      deletion_confirmation?: DeletionConfirmation;
+    },
   ) => apiClient.post<Task>(`/tasks/${id}/accept`, data || {}),
   requestWorkspaceChanges: (id: number, note: string) =>
     apiClient.post<Task>(`/tasks/${id}/request-changes`, { note }),

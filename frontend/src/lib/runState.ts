@@ -1,5 +1,7 @@
 import type {
+  ChangeSetDiffResponse,
   ChangeSetReviewDecision,
+  DeletionConfirmation,
   Session,
   Task,
   TaskExecutionChangeSet,
@@ -146,16 +148,66 @@ export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
     (disposition === '' || disposition === 'captured');
   const legacyWorkspace = !hasChanges && Boolean(task.task_subfolder);
 
+  // Request Changes withdraws the candidate from acceptance (backend 409).
+  const withdrawn = normalize(task.workspace_status) === 'changes_requested';
+
   return {
     canAccept:
       done &&
       !published &&
+      !withdrawn &&
       ((candidateOpen && !reviewDecision?.evaluator_pending) || legacyWorkspace),
     canRequestChanges:
       done &&
       !published &&
       ((candidateOpen && changeSet?.snapshot_exists === true) || legacyWorkspace),
     canReject: candidateOpen && !published && normalize(task.status) !== 'running',
+  };
+}
+
+export interface DeletionReview {
+  /** The complete deletion list, from the server's validated candidate. */
+  deletedFiles: string[];
+  /** What Accept sends; null when there is nothing to confirm or it cannot be. */
+  confirmation: DeletionConfirmation | null;
+  /** Why the deletions cannot be confirmed, if they cannot. */
+  refusal: string | null;
+}
+
+/**
+ * The deletion consent a reviewed candidate's diff allows.
+ *
+ * Presentation only: the backend derives the authoritative scope, checks the
+ * operator's authority and recomputes the candidate identity before any write.
+ * A truncated content preview never limits the deletion list, and an
+ * incomplete or unverified scope cannot be confirmed.
+ */
+export function deriveDeletionReview(diff: ChangeSetDiffResponse | null): DeletionReview {
+  const scope = diff?.deletion_scope;
+  if (!diff || !scope) {
+    return {
+      deletedFiles: [],
+      confirmation: null,
+      refusal: 'The deletion list for this candidate could not be loaded.',
+    };
+  }
+  const deletedFiles = [...scope.deleted_files];
+  if (deletedFiles.length === 0) {
+    return { deletedFiles, confirmation: null, refusal: null };
+  }
+  const identity = diff.identity?.candidate_delta_identity;
+  if (!scope.complete || !diff.identity?.verified || !identity) {
+    return {
+      deletedFiles,
+      confirmation: null,
+      refusal:
+        'The complete deletion list for this candidate cannot be established, so its deletions cannot be confirmed.',
+    };
+  }
+  return {
+    deletedFiles,
+    confirmation: { candidate_delta_identity: identity, deleted_files: deletedFiles },
+    refusal: null,
   };
 }
 

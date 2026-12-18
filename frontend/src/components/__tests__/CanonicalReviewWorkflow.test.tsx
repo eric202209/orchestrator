@@ -13,11 +13,13 @@ import { projectsAPI, sessionsAPI, tasksAPI } from '@/api/client';
 import type { Session, Task, TaskExecutionChangeSetResponse } from '@/types/api';
 import product16 from './fixtures/p50_product16_held_candidate_api.json';
 import billingRecorded from './fixtures/p50_core15_billing_held_candidate_api.json';
+import deletionDiff from './fixtures/p50_core19_r1_diff_deletion_scope.json';
 
 vi.mock('@/api/client', () => ({
   tasksAPI: {
     getById: vi.fn(), getChangeSet: vi.fn(), retry: vi.fn(), acceptWorkspace: vi.fn(),
     requestWorkspaceChanges: vi.fn(), rejectChangeSet: vi.fn(), getByProject: vi.fn(),
+    getChangeSetDiff: vi.fn(),
   },
   projectsAPI: { getById: vi.fn(), getWorkspaceOverview: vi.fn() },
   sessionsAPI: { getByProject: vi.fn() },
@@ -234,6 +236,57 @@ describe('ProjectDetail Review Queue with the recorded candidate', () => {
       expect(tasksAPI.requestWorkspaceChanges).toHaveBeenCalledWith(1, 'Also handle tag lists');
       expect(tasksAPI.retry).toHaveBeenCalledWith(1, {
         execution_scope: 'new_session', create_new_session: true, retry_intent: 'request_changes',
+      });
+    } finally { await view.unmount(); }
+  });
+});
+
+// P50-CORE-19-R1: the ProjectDetail accept dialog shows the complete deletion list and
+// requires explicit confirmation before sending candidate-bound consent.
+describe('ProjectDetail accept dialog with a deleting candidate', () => {
+  it('T: Accept stays disabled until the listed deletions are confirmed', async () => {
+    const candidate = {
+      ...product16ChangeSet.change_set,
+      deleted_files: ['old.py'],
+      deleted_count: 1,
+    };
+    (projectsAPI.getById as Mock).mockResolvedValue({ data: { id: 1, name: 'blog-generator', branch: 'main', created_at: '2026-12-17T00:00:00Z', updated_at: '2026-12-17T00:00:00Z' } });
+    (tasksAPI.getByProject as Mock).mockResolvedValue({ data: { items: [product16Task], page: 1, per_page: 25, total: 1, total_pages: 1, has_next: false, has_previous: false } });
+    (tasksAPI.getById as Mock).mockResolvedValue({ data: product16Task });
+    (sessionsAPI.getByProject as Mock).mockResolvedValue({ data: { items: [], page: 1, per_page: 25, total: 0, total_pages: 1, has_next: false, has_previous: false } });
+    (projectsAPI.getWorkspaceOverview as Mock).mockResolvedValue({ data: {
+      counts: { ready: 1 }, baseline: { exists: true, file_count: 0, promoted_task_count: 0, path: null },
+      promoted_tasks: [], ready_task_ids: [1],
+      pending_change_sets: [{
+        task_id: 1, title: product16Task.title, workspace_status: 'ready',
+        task_execution_id: product16ChangeSet.task_execution_id, recorded_at: product16ChangeSet.recorded_at,
+        change_set: candidate, review_decision: product16ChangeSet.review_decision,
+      }],
+    } });
+    (tasksAPI.getChangeSetDiff as Mock).mockResolvedValue({ data: deletionDiff });
+    (tasksAPI.acceptWorkspace as Mock).mockResolvedValue({ status: 200, data: product16Task });
+    const view = await mount(<ProjectDetail />, '/projects/1?tab=review', '/projects/:projectId');
+    try {
+      await view.click('Accept');
+      expect(tasksAPI.getChangeSetDiff).toHaveBeenCalledWith(1, product16ChangeSet.task_execution_id);
+      const text = view.container.textContent || '';
+      expect(text).toContain('Accepting removes 1 file from the published project:');
+      expect(text).toContain('old.py');
+      const acceptButton = () => Array.from(view.container.querySelectorAll('button'))
+        .find((b) => (b.textContent || '').trim() === 'Accept Changes') as HTMLButtonElement;
+      expect(acceptButton().disabled).toBe(true);
+      const checkbox = view.container.querySelector('input[type="checkbox"]') as HTMLInputElement;
+      await act(async () => { checkbox.click(); });
+      expect(acceptButton().disabled).toBe(false);
+      await view.click('Accept Changes');
+      expect(tasksAPI.acceptWorkspace).toHaveBeenCalledWith(1, {
+        // The dialog pre-fills the Task's existing promotion note.
+        note: product16Task.promotion_note || undefined,
+        task_execution_id: product16ChangeSet.task_execution_id,
+        deletion_confirmation: {
+          candidate_delta_identity: deletionDiff.identity.candidate_delta_identity,
+          deleted_files: ['old.py'],
+        },
       });
     } finally { await view.unmount(); }
   });

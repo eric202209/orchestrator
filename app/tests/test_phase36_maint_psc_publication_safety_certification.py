@@ -402,7 +402,8 @@ def test_c2_c5_real_worker_pending_interruption_is_never_published(
     assert state.decision["publication_eligible"] is False
     change_set, task = _accept_both(authenticated_client, ids)
     assert change_set.status_code == 409 and task.status_code == 409
-    assert CHANGE_SET_EXECUTION_NOT_COMPLETED in change_set.json()["detail"]
+    # P50-CORE-19-R1: both routes share the Task lifecycle refusal.
+    assert TASK_NOT_DONE in change_set.json()["detail"]
     assert _state(db_session, ids).root == BEFORE
 
 
@@ -480,7 +481,8 @@ def test_preflight_rejected_failed_run_candidate_cannot_be_released(
     assert state.decision["outcome"] == "execution_not_completed"
     change_set, task = _accept_both(authenticated_client, ids)
     assert change_set.status_code == 409 and task.status_code == 409
-    assert CHANGE_SET_EXECUTION_NOT_COMPLETED in change_set.json()["detail"]
+    # P50-CORE-19-R1: both routes share the Task lifecycle refusal.
+    assert TASK_NOT_DONE in change_set.json()["detail"]
     fresh = db_session_factory()
     try:
         reloaded = _state(fresh, ids)
@@ -512,6 +514,8 @@ EVALUATOR_PENDING = "Evaluator assessment is still pending"
 TASK_NOT_DONE = "Only completed tasks can be accepted"
 
 
+# P50-CORE-19-R1: both accept routes resolve one shared decision, so a
+# Task that is not DONE gets the same refusal on each.
 @pytest.mark.parametrize(
     (
         "case",
@@ -523,23 +527,23 @@ TASK_NOT_DONE = "Only completed tasks can be accepted"
     ),
     [
         ("MR1_completed_valid", D, D, FINAL_PASS, 200, 200),
-        ("MR2_failed_evaluator_pass", F, F, FINAL_PASS, NOT_COMPLETED, TASK_NOT_DONE),
-        ("MR3_failed_evaluator_nonpass", F, F, HELD, NOT_COMPLETED, TASK_NOT_DONE),
+        ("MR2_failed_evaluator_pass", F, F, FINAL_PASS, TASK_NOT_DONE, TASK_NOT_DONE),
+        ("MR3_failed_evaluator_nonpass", F, F, HELD, TASK_NOT_DONE, TASK_NOT_DONE),
         (
             "MR4_failed_evaluator_pending",
             F,
             F,
             PENDING,
-            EVALUATOR_PENDING,
+            TASK_NOT_DONE,
             TASK_NOT_DONE,
         ),
-        ("MR5_failed_no_evaluator", F, F, {}, NOT_COMPLETED, TASK_NOT_DONE),
+        ("MR5_failed_no_evaluator", F, F, {}, TASK_NOT_DONE, TASK_NOT_DONE),
         (
             "MR6_retry_pending_session_paused",
             P,
             F,
             FINAL_PASS,
-            NOT_COMPLETED,
+            TASK_NOT_DONE,
             TASK_NOT_DONE,
         ),
         (
@@ -555,7 +559,7 @@ TASK_NOT_DONE = "Only completed tasks can be accepted"
             F,
             F,
             {**PENDING, "evaluator_verdict": "PASS"},
-            EVALUATOR_PENDING,
+            TASK_NOT_DONE,
             TASK_NOT_DONE,
         ),
         (
@@ -563,7 +567,7 @@ TASK_NOT_DONE = "Only completed tasks can be accepted"
             F,
             F,
             FINAL_PASS,
-            NOT_COMPLETED,
+            TASK_NOT_DONE,
             TASK_NOT_DONE,
         ),
         (
@@ -571,7 +575,7 @@ TASK_NOT_DONE = "Only completed tasks can be accepted"
             F,
             F,
             {},
-            NOT_COMPLETED,
+            TASK_NOT_DONE,
             TASK_NOT_DONE,
         ),
     ],

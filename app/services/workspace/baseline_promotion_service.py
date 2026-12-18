@@ -21,8 +21,11 @@ from app.models import (
     Task,
     TaskCheckpoint,
     TaskExecution,
+    TaskExecutionChangeSet,
     TaskStatus,
+    User,
 )
+from app.services.auth.authorization import destructive_publication_authority_basis
 from app.services.orchestration.lifecycle.transitions import (
     autonomous_continuation_owns_generation,
 )
@@ -682,6 +685,99 @@ class BaselinePromotionService:
             )
         return authority_metadata
 
+    @staticmethod
+    def deletion_scope(change_set: dict[str, Any]) -> list[str]:
+        """The complete, normalized deletion scope of one Change Set."""
+
+        return sorted({str(path) for path in (change_set.get("deleted_files") or [])})
+
+    def _require_deletion_consent(
+        self,
+        *,
+        project: Project,
+        task: Task,
+        change_set: dict[str, Any],
+        deleted_scope: list[str],
+        publication_authority: dict[str, Any] | None,
+        source_dir: Path,
+        consent: Optional[dict[str, Any]],
+    ) -> None:
+        """Refuse a deleting Candidate without consent bound to exactly it.
+
+        P50-CORE-19-R1: publication of deletions needs one operator decision
+        naming this project, Task, TaskExecution, Change Set, the validated
+        candidate delta identity (which covers every deleted path) and the
+        complete deletion scope, made by an actor who currently holds
+        destructive publication authority. The identity is recomputed here,
+        under the publication lock, so a candidate changed after inspection
+        no longer matches. Automatic callers hold no consent and are refused
+        before any write; the whole Candidate stays intact.
+        """
+
+        task_execution_id = int(change_set["task_execution_id"])
+        if consent is None:
+            raise PathAuthorityError(
+                "publication_deletion_consent_required",
+                json.dumps(
+                    {
+                        "task_execution_id": task_execution_id,
+                        "deleted_count": len(deleted_scope),
+                    },
+                    sort_keys=True,
+                ),
+            )
+        expected_identity = (publication_authority or {}).get(
+            "candidate_delta_identity"
+        ) or candidate_delta_identity(change_set, project_dir=source_dir)
+        expected = {
+            "project_id": project.id,
+            "task_id": task.id,
+            "task_execution_id": task_execution_id,
+            "candidate_delta_identity": expected_identity,
+            "deleted_files": deleted_scope,
+        }
+        if change_set.get("change_set_id") is not None:
+            expected["change_set_id"] = change_set.get("change_set_id")
+        mismatched = sorted(
+            key for key, value in expected.items() if consent.get(key) != value
+        )
+        if mismatched:
+            raise PathAuthorityError(
+                "publication_deletion_consent_mismatch",
+                json.dumps(
+                    {"task_execution_id": task_execution_id, "mismatched": mismatched},
+                    sort_keys=True,
+                ),
+            )
+        if self.db is None:
+            return
+        actor_id = consent.get("actor_user_id")
+        actor = self.db.get(User, actor_id) if actor_id is not None else None
+        if destructive_publication_authority_basis(actor, project) is None:
+            raise PathAuthorityError(
+                "publication_deletion_authority_missing",
+                json.dumps(
+                    {"task_execution_id": task_execution_id, "actor_user_id": actor_id},
+                    sort_keys=True,
+                ),
+            )
+        record = (
+            self.db.query(TaskExecutionChangeSet)
+            .filter(TaskExecutionChangeSet.task_execution_id == task_execution_id)
+            .one_or_none()
+        )
+        if record is None or (record.disposition or "captured") != "captured":
+            raise PathAuthorityError(
+                "publication_deletion_review_state_changed",
+                json.dumps(
+                    {
+                        "task_execution_id": task_execution_id,
+                        "disposition": getattr(record, "disposition", None),
+                    },
+                    sort_keys=True,
+                ),
+            )
+
     def promote_change_set_into_baseline(
         self,
         project: Project,
@@ -689,6 +785,7 @@ class BaselinePromotionService:
         change_set: dict[str, Any],
         *,
         lock_already_held: bool = False,
+        deletion_consent: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         project_root = self.get_project_root(project)
         task_execution_id = int(change_set["task_execution_id"])
@@ -699,7 +796,7 @@ class BaselinePromotionService:
             # reentrant, so re-acquiring here would self-conflict and fail
             # the promotion.
             result = self.promote_change_set_into_baseline_unlocked(
-                project, task, change_set
+                project, task, change_set, deletion_consent=deletion_consent
             )
         else:
             result = self.canonical_mutations.run_locked(
@@ -708,7 +805,7 @@ class BaselinePromotionService:
                 operation="promote_change_set",
                 owner=f"task:{task.id}:execution:{task_execution_id}",
                 fn=lambda: self.promote_change_set_into_baseline_unlocked(
-                    project, task, change_set
+                    project, task, change_set, deletion_consent=deletion_consent
                 ),
             )
         self._trigger_engineering_context_generation(project)
@@ -719,6 +816,8 @@ class BaselinePromotionService:
         project: Project,
         task: Task,
         change_set: dict[str, Any],
+        *,
+        deletion_consent: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         task_execution_id = int(change_set["task_execution_id"])
         source_dir = self._change_set_source_dir(project, change_set)
@@ -732,6 +831,17 @@ class BaselinePromotionService:
             change_set=change_set,
             source_dir=source_dir,
         )
+        deleted_scope = self.deletion_scope(change_set)
+        if deleted_scope:
+            self._require_deletion_consent(
+                project=project,
+                task=task,
+                change_set=change_set,
+                deleted_scope=deleted_scope,
+                publication_authority=publication_authority,
+                source_dir=source_dir,
+                consent=deletion_consent,
+            )
         baseline_dir = self.get_project_baseline_dir(project)
 
         # Preflight every destination before the first copy/delete so one
@@ -760,54 +870,78 @@ class BaselinePromotionService:
 
         files_copied = 0
         files_deleted = 0
-        for relative_path in sorted(
-            set(change_set.get("added_files") or [])
-            | set(change_set.get("modified_files") or [])
-        ):
-            relative = self._safe_change_set_relative_path(relative_path)
-            if relative is None:
-                continue
-            source_path = (source_dir / relative).resolve()
-            try:
-                source_path.relative_to(source_dir.resolve())
-            except ValueError:
-                continue
-            if not source_path.is_file():
-                continue
-            # Defense in depth: capture should already remove executor
-            # scaffolding, but promotion must never apply it if an older or
-            # hand-built artifact contains the generated AGENTS.md.
-            if is_executor_runtime_scaffold(source_path):
-                continue
-            if not self._destination_is_containable(baseline_dir, relative):
-                if self.db is None:
+        applied: list[str] = []
+        try:
+            for relative_path in sorted(
+                set(change_set.get("added_files") or [])
+                | set(change_set.get("modified_files") or [])
+            ):
+                relative = self._safe_change_set_relative_path(relative_path)
+                if relative is None:
                     continue
-                raise PathAuthorityError(
-                    "publication_destination_symlink",
-                    f"unsafe destination contains a symlink: {relative.as_posix()}",
+                source_path = (source_dir / relative).resolve()
+                try:
+                    source_path.relative_to(source_dir.resolve())
+                except ValueError:
+                    continue
+                if not source_path.is_file():
+                    continue
+                # Defense in depth: capture should already remove executor
+                # scaffolding, but promotion must never apply it if an older or
+                # hand-built artifact contains the generated AGENTS.md.
+                if is_executor_runtime_scaffold(source_path):
+                    continue
+                if not self._destination_is_containable(baseline_dir, relative):
+                    if self.db is None:
+                        continue
+                    raise PathAuthorityError(
+                        "publication_destination_symlink",
+                        f"unsafe destination contains a symlink: {relative.as_posix()}",
+                    )
+                destination = baseline_dir / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                self._copy_publication_file(
+                    source_dir,
+                    source_path.relative_to(source_dir.resolve()),
+                    destination,
                 )
-            destination = baseline_dir / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            self._copy_publication_file(
-                source_dir, source_path.relative_to(source_dir.resolve()), destination
-            )
-            files_copied += 1
+                files_copied += 1
+                applied.append(f"copied:{relative.as_posix()}")
 
-        for relative_path in sorted(set(change_set.get("deleted_files") or [])):
-            relative = self._safe_change_set_relative_path(relative_path)
-            if relative is None:
-                continue
-            if not self._destination_is_containable(baseline_dir, relative):
-                if self.db is None:
+            for relative_path in sorted(set(change_set.get("deleted_files") or [])):
+                relative = self._safe_change_set_relative_path(relative_path)
+                if relative is None:
                     continue
-                raise PathAuthorityError(
-                    "publication_destination_symlink",
-                    f"unsafe destination contains a symlink: {relative.as_posix()}",
-                )
-            destination = baseline_dir / relative
-            if destination.exists() and destination.is_file():
-                destination.unlink()
-                files_deleted += 1
+                if not self._destination_is_containable(baseline_dir, relative):
+                    if self.db is None:
+                        continue
+                    raise PathAuthorityError(
+                        "publication_destination_symlink",
+                        f"unsafe destination contains a symlink: {relative.as_posix()}",
+                    )
+                destination = baseline_dir / relative
+                if destination.exists() and destination.is_file():
+                    destination.unlink()
+                    files_deleted += 1
+                    applied.append(f"deleted:{relative.as_posix()}")
+        except Exception as exc:
+            if not applied:
+                raise
+            # Preflight passed and the published project already changed. No
+            # rollback is attempted; report the exact applied operations so
+            # the outcome is unresolved, never mistaken for a refusal.
+            raise PathAuthorityError(
+                "publication_partially_applied",
+                json.dumps(
+                    {
+                        "task_execution_id": task_execution_id,
+                        "applied_count": len(applied),
+                        "applied": applied[:50],
+                        "error": f"{type(exc).__name__}: {exc}"[:500],
+                    },
+                    sort_keys=True,
+                ),
+            ) from exc
 
         return {
             "baseline_path": str(baseline_dir),
@@ -1036,6 +1170,7 @@ class BaselinePromotionService:
             entry["diff"] = diff
 
         omitted = max(0, len(entries) - self.REVIEW_DIFF_MAX_FILES)
+        deleted_scope = self.deletion_scope(change_set)
         return {
             "task_id": task.id,
             "task_execution_id": int(change_set["task_execution_id"]),
@@ -1045,6 +1180,18 @@ class BaselinePromotionService:
             "status": "complete" if complete and not omitted else "incomplete",
             "files": files,
             "files_omitted": omitted,
+            # The complete deletion scope, never truncated with the content
+            # preview. It is confirmable only when the candidate identity that
+            # covers every deleted path was verified.
+            "deletion_scope": {
+                "deleted_files": deleted_scope,
+                "count": len(deleted_scope),
+                "complete": bool(identity["verified"])
+                and all(
+                    self._safe_change_set_relative_path(path) is not None
+                    for path in deleted_scope
+                ),
+            },
             "limits": {
                 "max_files": self.REVIEW_DIFF_MAX_FILES,
                 "max_file_bytes": self.REVIEW_DIFF_MAX_FILE_BYTES,

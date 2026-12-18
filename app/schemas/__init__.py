@@ -139,9 +139,21 @@ class TaskUpdate(BaseModel):
     promotion_note: Optional[str] = None
 
 
+class DeletionConfirmation(BaseModel):
+    """The operator's confirmation of one inspected Candidate's deletions.
+
+    The server derives the authoritative scope from the validated Candidate;
+    this only states what the operator was shown. It grants no authority.
+    """
+
+    candidate_delta_identity: Optional[str] = None
+    deleted_files: List[str] = []
+
+
 class TaskPromotionRequest(BaseModel):
     note: Optional[str] = None
     task_execution_id: Optional[int] = None
+    deletion_confirmation: Optional[DeletionConfirmation] = None
 
 
 class TaskResponse(TaskBase):

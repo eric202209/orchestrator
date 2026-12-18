@@ -1,0 +1,73 @@
+{
+  "change_set_id": 1,
+  "deletion_scope": {
+    "complete": true,
+    "count": 1,
+    "deleted_files": [
+      "old.py"
+    ]
+  },
+  "disposition": "captured",
+  "files": [
+    {
+      "before": {
+        "sha256": null,
+        "source": null,
+        "status": "absent"
+      },
+      "candidate": {
+        "sha256": "5d1fc6f214c4a553a434b57e4907035bce52a443774256fed669c744aac6d4b0",
+        "status": "text"
+      },
+      "change": "added",
+      "diff": "--- baseline/new.py\n+++ candidate/new.py\n@@ -0,0 +1 @@\n+NEW = True\n",
+      "limitation": null,
+      "path": "new.py"
+    },
+    {
+      "before": {
+        "sha256": "9520376d21210897e7a59cfc0dd7e399b24bbe34a300a452421bbf9fee51497a",
+        "source": "published_baseline",
+        "status": "text"
+      },
+      "candidate": {
+        "sha256": "339c9145928ef9081f622a72d109ed901959ffb342ece379be727f3ef2120773",
+        "status": "text"
+      },
+      "change": "modified",
+      "diff": "--- baseline/keep.py\n+++ candidate/keep.py\n@@ -1,2 +1,2 @@\n def keep():\n-    return 1\n+    return 2\n",
+      "limitation": null,
+      "path": "keep.py"
+    },
+    {
+      "before": {
+        "sha256": "63322b3a3fe7698a889ae0843b77277ceb31eaabfdf169f067b8e091878eebb0",
+        "source": "published_baseline",
+        "status": "text"
+      },
+      "candidate": {
+        "sha256": null,
+        "status": "absent"
+      },
+      "change": "deleted",
+      "diff": "--- baseline/old.py\n+++ candidate/old.py\n@@ -1 +0,0 @@\n-OLD = True\n",
+      "limitation": null,
+      "path": "old.py"
+    }
+  ],
+  "files_omitted": 0,
+  "identity": {
+    "authority_identity": "d280a75a5a7b1d91f33a406147b9445c224fe19c8bce69401627907629d67f20",
+    "candidate_delta_identity": "sha256:08bf5ebf2baa1384eb5e206a1ac3afd9e9a58c843187eb4b63faf9c610d68ceb",
+    "refusal": null,
+    "verified": true
+  },
+  "limits": {
+    "max_diff_chars": 300000,
+    "max_file_bytes": 256000,
+    "max_files": 50
+  },
+  "status": "complete",
+  "task_execution_id": 1,
+  "task_id": 1
+}

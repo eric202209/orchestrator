@@ -2074,7 +2074,7 @@ def test_runtime_sandboxed_auto_promote_materializes_change_set(
     assert (project_root / "README.md").read_text(encoding="utf-8") == "captured\n"
 
 
-def test_auto_publish_all_policy_publishes_nontrivial_change_set(
+def test_auto_publish_all_policy_holds_deleting_change_set_whole(
     db_session, tmp_path, monkeypatch
 ):
     ctx, execution, project_root, workspace_dir = _seed_legacy_finalize_ctx(
@@ -2124,21 +2124,24 @@ def test_auto_publish_all_policy_publishes_nontrivial_change_set(
         save_orchestration_checkpoint_fn=lambda *args, **kwargs: None,
     )
 
+    # P50-CORE-19-R1: auto_publish_all no longer publishes deletions; the
+    # whole Candidate, including its README edit, is held for consent.
     assert result["status"] == "completed"
-    assert (project_root / "README.md").read_text(encoding="utf-8") == "after\n"
-    assert not (project_root / "old.md").exists()
-    assert ctx.task.workspace_status == "promoted"
-    publish_log = (
-        db_session.query(LogEntry)
-        .filter(LogEntry.task_id == ctx.task_id)
-        .filter(LogEntry.message.like("[ORCHESTRATION] Published task workspace%"))
+    assert (
+        not (project_root / "README.md").exists()
+        or (project_root / "README.md").read_text(encoding="utf-8") != "after\n"
+    )
+    assert ctx.task.workspace_status == "ready"
+    record = (
+        db_session.query(TaskExecutionChangeSet)
+        .filter_by(task_execution_id=execution.id)
         .one()
     )
-    payload = json.loads(publish_log.log_metadata)
-    assert payload["workspace_review_policy"] == "auto_publish_all"
-    assert (
-        "deleted_files" in payload["accepted_change_set"]["change_set"]["warning_flags"]
-    )
+    assert record.disposition == "captured"
+    assert record.review_decision["held_for_review"] is True
+    assert record.review_decision["reason"] == "deletion_consent_required"
+    assert record.review_decision["workspace_review_policy"] == "auto_publish_all"
+    assert record.deleted_files == ["old.md"]
 
 
 def test_evaluator_needs_review_holds_before_auto_publish(
