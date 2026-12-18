@@ -91,7 +91,8 @@ def reseal_executor_test_authority(ctx: Any) -> None:
     """Re-observe existing-file grant baselines after a fixture wrote files.
 
     P47-CORE-25: Execution admission compares each ``existing_mutable`` grant
-    with the Runtime Workspace file before the first mutation.  Production
+    with the Runtime Workspace file before the first mutation; P50-CORE-20-R1
+    extends that fence to ``deletion_authorized`` grants.  Production
     observes that hash when the Plan is accepted; these legacy fixtures mint
     the authority first and write the files afterwards.  A missing file keeps
     its placeholder hash and is still refused.
@@ -117,7 +118,11 @@ def reseal_executor_test_authority(ctx: Any) -> None:
         grants = []
         for grant in authority.grants:
             target = root / grant.path.value
-            if grant.grant_class is GrantClass.EXISTING_MUTABLE and target.is_file():
+            if (
+                grant.grant_class
+                in {GrantClass.EXISTING_MUTABLE, GrantClass.DELETION_AUTHORIZED}
+                and target.is_file()
+            ):
                 grant = PathGrant(
                     path=grant.path,
                     grant_class=grant.grant_class,
