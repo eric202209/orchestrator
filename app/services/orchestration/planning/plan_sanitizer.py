@@ -311,6 +311,9 @@ def _normalize_file_operation(
         "replace_in_file": "replace_in_file",
         "replace": "replace_in_file",
         "mkdir": "mkdir",
+        # P50-CORE-20: the canonical deletion op is part of the shared file-op
+        # contract; dropping it let a Task report an omitted deletion as done.
+        "delete_file": "delete_file",
     }
     op_name = op_aliases.get(raw_op_name)
     if op_name is None:
@@ -328,7 +331,7 @@ def _normalize_file_operation(
         ):
             if key in source:
                 operation[key] = source[key]
-    elif op_name != "mkdir":
+    elif op_name not in {"mkdir", "delete_file"}:
         for key in ("content", "regex"):
             if key in source:
                 operation[key] = source[key]
@@ -521,6 +524,16 @@ def sanitize_common_plan_issues(
                     ):
                         if not step.get("verification"):
                             step["verification"] = top_level_verification
+                    elif str(operation.get("op") or "").strip() not in {
+                        "",
+                        # Discovery's read action changes nothing; dropping
+                        # it cannot omit a mutation.
+                        "read_file",
+                    }:
+                        # Any other op the sanitizer cannot normalize is kept
+                        # as written, so the file-op contract refuses the Plan
+                        # instead of the step silently losing a mutation.
+                        raw_ops.append(dict(operation))
             elif top_level_op := _extract_top_level_file_op(raw_step):
                 raw_ops.append(top_level_op)
             raw_ops.extend(_extract_top_level_named_file_ops(raw_step))

@@ -939,7 +939,13 @@ def test_completion_coordinator_only_reuses_the_plan_identity_helper():
     sources = dict(_production_sources())
     text = sources["orchestration/coordinators/completion_coordinator.py"]
     assert "plan_identity_text" in text
-    assert "accepted_path_authority import (\n    plan_identity_text,\n)" in text
+    # P50-CORE-20: the baseline admission lookup also needs the accepted Plan
+    # digest, from the same single identity authority.
+    assert (
+        "accepted_path_authority import (\n"
+        "    accepted_plan_identity as accepted_plan_digest,\n"
+        "    plan_identity_text,\n)"
+    ) in text
 
 
 def test_reader_helper_has_no_production_callers():

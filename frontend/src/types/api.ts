@@ -124,6 +124,8 @@ export interface TaskExecutionChangeSetResponse {
   change_set: TaskExecutionChangeSet;
   review_decision?: ChangeSetReviewDecision;
   recorded_at: string | null;
+  /** P50-CORE-20: the project's unresolved publication attempt, if any. */
+  publication_unresolved?: Record<string, unknown> | null;
 }
 
 export type TaskStatus =

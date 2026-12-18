@@ -6,6 +6,7 @@ import logging
 import difflib
 import hashlib
 import json
+import os
 import re
 import shutil
 from datetime import UTC, datetime
@@ -40,6 +41,10 @@ from app.services.orchestration.validation.path_authority import (
     publication_scope_violations,
 )
 from app.services.workspace.canonical_mutation_service import CanonicalMutationService
+from app.services.workspace.project_mutation_lock import (
+    clear_publication_attempt,
+    write_publication_attempt,
+)
 from app.services.workspace.workspace_paths import (
     HYDRATION_EXCLUDED_NAMES,
     LEGACY_BASELINE_DIR_NAME,
@@ -58,6 +63,19 @@ from app.services.workspace.workspace_paths import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _destination_state(path: Path) -> tuple[str, str | None]:
+    """Absent, or a regular file's whole-content SHA-256; anything else is opaque."""
+
+    if not os.path.lexists(path):
+        return ("absent", None)
+    if path.is_symlink() or not path.is_file():
+        return ("other", None)
+    try:
+        return ("file", hashlib.sha256(path.read_bytes()).hexdigest())
+    except OSError:
+        return ("unreadable", None)
 
 
 class BaselinePromotionService:
@@ -870,9 +888,36 @@ class BaselinePromotionService:
             )
         baseline_dir.mkdir(parents=True, exist_ok=True)
 
+        # P50-CORE-20: durable intent before the first project write. The
+        # caller clears it only after recording the outcome; a crash, a
+        # partial write or a failed outcome record leaves it in place, and
+        # the project mutation lock then refuses every later writer.
+        project_root = self.get_project_root(project)
+        write_publication_attempt(
+            project_root,
+            {
+                "schema": "openclaw.publication_attempt.v1",
+                "project_id": project.id,
+                "task_id": task.id,
+                "task_execution_id": task_execution_id,
+                "change_set_id": change_set.get("change_set_id"),
+                "candidate_delta_identity": (publication_authority or {}).get(
+                    "candidate_delta_identity"
+                ),
+                "added_files": sorted(change_set.get("added_files") or []),
+                "modified_files": sorted(change_set.get("modified_files") or []),
+                "deleted_files": deleted_scope,
+                "started_at": datetime.now(UTC).isoformat(),
+            },
+        )
         files_copied = 0
         files_deleted = 0
         applied: list[str] = []
+        # P50-CORE-20-R1: the destination an operation is writing and its
+        # state before the write. An operation can change bytes and then raise,
+        # so "nothing recorded as applied" alone does not prove the project is
+        # unchanged.
+        in_flight: dict[str, Any] = {}
         try:
             for relative_path in sorted(
                 set(change_set.get("added_files") or [])
@@ -901,6 +946,10 @@ class BaselinePromotionService:
                         f"unsafe destination contains a symlink: {relative.as_posix()}",
                     )
                 destination = baseline_dir / relative
+                in_flight = {
+                    "path": destination,
+                    "before": _destination_state(destination),
+                }
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 self._copy_publication_file(
                     source_dir,
@@ -923,15 +972,30 @@ class BaselinePromotionService:
                     )
                 destination = baseline_dir / relative
                 if destination.exists() and destination.is_file():
+                    in_flight = {
+                        "path": destination,
+                        "before": _destination_state(destination),
+                    }
                     destination.unlink()
                     files_deleted += 1
                     applied.append(f"deleted:{relative.as_posix()}")
         except Exception as exc:
-            if not applied:
+            if not applied and (
+                not in_flight
+                or (
+                    in_flight["before"][0] in {"absent", "file"}
+                    and _destination_state(in_flight["path"]) == in_flight["before"]
+                )
+            ):
+                # Nothing was written: the project is demonstrably unchanged.
+                clear_publication_attempt(
+                    project_root, task_execution_id=task_execution_id
+                )
                 raise
             # Preflight passed and the published project already changed. No
             # rollback is attempted; report the exact applied operations so
-            # the outcome is unresolved, never mistaken for a refusal.
+            # the outcome is unresolved, never mistaken for a refusal. The
+            # attempt witness stays and blocks the project.
             raise PathAuthorityError(
                 "publication_partially_applied",
                 json.dumps(
@@ -939,6 +1003,11 @@ class BaselinePromotionService:
                         "task_execution_id": task_execution_id,
                         "applied_count": len(applied),
                         "applied": applied[:50],
+                        "in_flight": (
+                            str(in_flight["path"].relative_to(baseline_dir))
+                            if in_flight
+                            else None
+                        ),
                         "error": f"{type(exc).__name__}: {exc}"[:500],
                     },
                     sort_keys=True,
@@ -964,6 +1033,20 @@ class BaselinePromotionService:
                 else {}
             ),
         }
+
+    def complete_publication_attempt(
+        self, project: Project, *, task_execution_id: int
+    ) -> bool:
+        """Clear the attempt witness after the caller recorded success."""
+
+        return clear_publication_attempt(
+            self.get_project_root(project), task_execution_id=task_execution_id
+        )
+
+    def change_set_source_dir(
+        self, project: Project, change_set: dict[str, Any]
+    ) -> Path:
+        return self._change_set_source_dir(project, change_set)
 
     def _change_set_source_dir(
         self, project: Project, change_set: dict[str, Any]

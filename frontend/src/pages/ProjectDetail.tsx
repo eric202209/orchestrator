@@ -137,7 +137,7 @@ function ProjectDetail() {
   const [acceptDeletionConfirmed, setAcceptDeletionConfirmed] = useState(false);
   const [requestChangesTask, setRequestChangesTask] = useState<Task | null>(null);
   const [requestChangesNote, setRequestChangesNote] = useState('');
-  const [requestChangesRerun, setRequestChangesRerun] = useState(true);
+  const [requestChangesRerun, setRequestChangesRerun] = useState(false);
   const [requestChangesSubmitting, setRequestChangesSubmitting] = useState(false);
   const [rejectingChangeSetTaskId, setRejectingChangeSetTaskId] = useState<number | null>(null);
   const [queueingTaskId, setQueueingTaskId] = useState<number | null>(null);
@@ -512,7 +512,7 @@ function ProjectDetail() {
   const openRequestChanges = (task: Task) => {
     setRequestChangesTask(task);
     setRequestChangesNote(task.promotion_note || '');
-    setRequestChangesRerun(true);
+    setRequestChangesRerun(false);
   };
 
   const submitRequestChanges = async () => {
@@ -623,7 +623,7 @@ function ProjectDetail() {
 
   const handleRejectChangeSet = async (taskId: number, taskExecutionId?: number | null) => {
     if (!id) return;
-    const note = window.prompt('Reason for rolling back these changes:', 'needs review');
+    const note = window.prompt('Reason for rejecting these changes:', 'needs review');
     if (note === null) return;
     try {
       setRejectingChangeSetTaskId(taskId);
@@ -1416,7 +1416,7 @@ function ProjectDetail() {
                       className="flex items-center gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs text-red-200 transition-colors hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
-                      {rejectingChangeSetTaskId === item.task_id ? 'Restoring...' : 'Reject & Restore'}
+                      {rejectingChangeSetTaskId === item.task_id ? 'Rejecting...' : 'Reject'}
                     </button>
                     )}
                   </div>

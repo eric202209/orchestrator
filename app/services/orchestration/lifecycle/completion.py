@@ -108,9 +108,25 @@ class TaskCompletionFinalizer:
             and project
             and task.task_subfolder
         ):
-            promoted_workspace_archive_result = (
-                task_service.archive_promoted_task_workspace(project, task)
+            archive_unlocked = getattr(
+                getattr(task_service, "baselines", None),
+                "archive_promoted_task_workspace_unlocked",
+                None,
             )
+            if ctx.runs_in_canonical_baseline and callable(archive_unlocked):
+                # A canonical-root run already holds the project mutation
+                # lock (publication used lock_already_held); re-acquiring it
+                # would self-conflict.
+                promoted_workspace_archive_result = archive_unlocked(
+                    project,
+                    task,
+                    reason="auto_published_to_baseline",
+                    project_root=task_service.get_project_root(project).resolve(),
+                )
+            else:
+                promoted_workspace_archive_result = (
+                    task_service.archive_promoted_task_workspace(project, task)
+                )
             baseline_publish_result["promoted_workspace_archive_result"] = (
                 promoted_workspace_archive_result
             )

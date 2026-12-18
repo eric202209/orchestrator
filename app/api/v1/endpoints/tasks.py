@@ -70,7 +70,7 @@ from app.services.execution.workflow_lifecycle import (
     publisher_from_task,
     require_binding_outcome,
 )
-from app.services.tasks.service import TaskService
+from app.services.tasks.service import ChangeSetRejectRefused, TaskService
 from app.task_intent import normalize_task_intent
 from app.services.tasks.task_deletion import (
     delete_task_owned_graph,
@@ -85,7 +85,12 @@ from app.services.workspace.system_settings import (
     get_effective_agent_model_family,
     get_effective_workspace_review_policy,
 )
-from app.services.workspace.project_mutation_lock import ProjectMutationLockError
+from app.services.workspace.project_mutation_lock import (
+    ProjectMutationLockError,
+    ProjectPublicationUnresolvedError,
+    _pid_is_alive as _lock_owner_pid_is_alive,
+    read_publication_attempt,
+)
 from app.services.orchestration.validation.path_authority import PathAuthorityError
 from app.services.workspace.control_state_paths import (
     ControlStateLocation,
@@ -776,25 +781,20 @@ def _publish_accepted_change_set(
     task_execution_id: int,
     deletion_consent: Optional[dict],
 ) -> dict:
-    """Publish an accepted Change Set through the shared mutation owner."""
+    """Publish an accepted Change Set through the shared mutation owner.
 
-    def _promote() -> dict:
-        return task_service.promote_change_set_into_baseline(
-            project, task, change_set, deletion_consent=deletion_consent
-        )
+    Called only inside ``_run_locked_review_decision``: the decision and the
+    publication share one hold of the project mutation lock.
+    """
 
     try:
-        try:
-            return _promote()
-        except ProjectMutationLockError as exc:
-            if not _clear_terminal_task_mutation_lock(
-                db,
-                task=task,
-                lock_path=exc.lock_path,
-                task_execution_id=task_execution_id,
-            ):
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            return _promote()
+        return task_service.promote_change_set_into_baseline(
+            project,
+            task,
+            change_set,
+            lock_already_held=True,
+            deletion_consent=deletion_consent,
+        )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except PathAuthorityError as exc:
@@ -818,6 +818,58 @@ def _publish_accepted_change_set(
                 )
             )
             db.commit()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _run_locked_review_decision(
+    db: Session,
+    *,
+    task: Task,
+    project: Project,
+    operation: str,
+    task_execution_id: Optional[int],
+    fn,
+):
+    """Decide and act on a Candidate inside one project mutation lock hold.
+
+    P50-CORE-20: Accept, Reject and Request Changes change publication
+    eligibility, and canonical-root execution and publication already hold
+    this lock. Every decision therefore reads fresh state after acquiring it,
+    so a decision made before another one landed is never acted on. A project
+    with an unresolved publication attempt refuses every decision.
+    """
+
+    task_service = TaskService(db)
+    project_root = task_service.get_project_root(project).resolve()
+
+    def _locked():
+        db.expire_all()
+        return fn()
+
+    def _attempt():
+        return task_service.canonical_mutations.run_locked(
+            project,
+            project_root=project_root,
+            operation=operation,
+            owner=f"task:{task.id}:execution:{task_execution_id}",
+            fn=_locked,
+        )
+
+    try:
+        try:
+            return _attempt()
+        except ProjectPublicationUnresolvedError:
+            raise
+        except ProjectMutationLockError as exc:
+            if not _clear_terminal_task_mutation_lock(
+                db,
+                task=task,
+                lock_path=exc.lock_path,
+                task_execution_id=task_execution_id,
+            ):
+                raise
+            return _attempt()
+    except ProjectMutationLockError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -853,6 +905,12 @@ def _clear_terminal_task_mutation_lock(
     except (OSError, json.JSONDecodeError):
         return False
 
+    # P50-CORE-20-R1: a Worker commits its TaskExecution terminal and still
+    # holds the lock for its remaining finalization (witness, archive,
+    # checkpoint). A live recorded owner is never displaced, whatever the
+    # TaskExecution status says; a dead one is already reclaimed by the lock.
+    if "pid" in metadata and _lock_owner_pid_is_alive(metadata.get("pid")):
+        return False
     owner = str(metadata.get("owner") or "")
     owner_parts = owner.split(":")
     if (
@@ -1943,7 +2001,25 @@ def get_latest_task_change_set(
         "change_set": change_set,
         "review_decision": review_decision,
         "recorded_at": latest_change_set.get("recorded_at"),
+        "publication_unresolved": _project_publication_unresolved(
+            db, task_service, task.project_id
+        ),
     }
+
+
+def _project_publication_unresolved(
+    db: Session, task_service: TaskService, project_id: int
+) -> Optional[dict]:
+    """The project's unresolved publication witness, for review diagnostics."""
+
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if project is None:
+        return None
+    try:
+        root = task_service.get_project_root(project)
+    except Exception:
+        return None
+    return read_publication_attempt(root)
 
 
 @router.get("/tasks/{task_id}/change-set/diff")
@@ -2020,52 +2096,63 @@ def reject_latest_task_change_set(
             detail="task_execution_id is required to reject and restore a change set",
         )
 
-    _validate_task_execution_for_change_set(
+    reason = (payload.note or "operator_rejected_change_set").strip()
+
+    def _decide_and_reject():
+        _validate_task_execution_for_change_set(
+            db,
+            task=task,
+            task_execution_id=task_execution_id,
+        )
+        task_service = TaskService(db)
+        change_set = task_service.get_task_execution_change_set(
+            task_execution_id=task_execution_id
+        )
+        if not change_set:
+            raise HTTPException(
+                status_code=404,
+                detail="No change set recorded for task_execution_id",
+            )
+        if change_set.get("task_id") not in {None, task_id}:
+            raise HTTPException(
+                status_code=409,
+                detail="Change set belongs to a different task",
+            )
+        latest_change_set = task_service.get_latest_task_change_set_for_task(task_id)
+        if (
+            _change_set_has_changes(latest_change_set)
+            and latest_change_set.get("task_execution_id") != task_execution_id
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="task_execution_id does not match the latest pending change set",
+            )
+        snapshot_key = (
+            str(change_set.get("snapshot_key"))
+            if change_set.get("snapshot_key")
+            else workspace_snapshot_key(task_id, task_execution_id)
+        )
+        try:
+            return task_service.reject_task_execution_change_set(
+                project,
+                task,
+                task_execution_id=task_execution_id,
+                snapshot_key=snapshot_key,
+                reason=reason or "operator_rejected_change_set",
+                operator=_operator_identifier(current_user),
+                lock_already_held=True,
+            )
+        except ChangeSetRejectRefused as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return _run_locked_review_decision(
         db,
         task=task,
+        project=project,
+        operation="reject_change_set",
         task_execution_id=task_execution_id,
+        fn=_decide_and_reject,
     )
-    task_service = TaskService(db)
-    change_set = task_service.get_task_execution_change_set(
-        task_execution_id=task_execution_id
-    )
-    if not change_set:
-        raise HTTPException(
-            status_code=404,
-            detail="No change set recorded for task_execution_id",
-        )
-    if change_set.get("task_id") not in {None, task_id}:
-        raise HTTPException(
-            status_code=409,
-            detail="Change set belongs to a different task",
-        )
-    latest_change_set = task_service.get_latest_task_change_set_for_task(task_id)
-    if (
-        _change_set_has_changes(latest_change_set)
-        and latest_change_set.get("task_execution_id") != task_execution_id
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail="task_execution_id does not match the latest pending change set",
-        )
-    snapshot_key = (
-        str(change_set.get("snapshot_key"))
-        if change_set and change_set.get("snapshot_key")
-        else workspace_snapshot_key(task_id, task_execution_id)
-    )
-    try:
-        result = task_service.reject_task_execution_change_set(
-            project,
-            task,
-            task_execution_id=task_execution_id,
-            snapshot_key=snapshot_key,
-            reason=(payload.note or "operator_rejected_change_set").strip()
-            or "operator_rejected_change_set",
-            operator=_operator_identifier(current_user),
-        )
-    except ProjectMutationLockError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return result
 
 
 @router.post("/tasks/{task_id}/change-set/accept")
@@ -2088,70 +2175,87 @@ def accept_latest_task_change_set(
             detail="task_execution_id is required to accept a change set",
         )
 
-    change_set, deletion_consent = _authorize_change_set_acceptance(
-        db,
-        task=task,
-        project=project,
-        task_execution_id=task_execution_id,
-        current_user=current_user,
-        confirmation=payload.deletion_confirmation,
-    )
-    # A repeat on this route stays refused, as before.
-    _require_pending_change_set_review(change_set)
-    task_service = TaskService(db)
-
     reason = (payload.note or "operator_accepted_change_set").strip()
-    # Physical promotion is the success boundary. Do not persist review or
-    # task promotion state until the existing canonical copy has returned.
-    baseline_result = _publish_accepted_change_set(
-        db,
-        task_service,
-        project=project,
-        task=task,
-        change_set=change_set,
-        task_execution_id=task_execution_id,
-        deletion_consent=deletion_consent,
-    )
 
-    disposition_record = task_service.mark_task_execution_change_set_disposition(
-        task_execution_id=task_execution_id,
-        disposition="promoted",
-        reason=reason,
-        metadata=build_operator_override_metadata(
-            action="accept",
-            reason=reason,
+    def _decide_and_publish():
+        change_set, deletion_consent = _authorize_change_set_acceptance(
+            db,
+            task=task,
+            project=project,
             task_execution_id=task_execution_id,
-            change_set=change_set,
-            operator=_operator_identifier(current_user),
-            extra=_acceptance_audit(baseline_result, deletion_consent),
-        ),
-        commit=False,
-    )
-    if not disposition_record:
-        raise HTTPException(
-            status_code=404,
-            detail="No change set recorded for task_execution_id",
+            current_user=current_user,
+            confirmation=payload.deletion_confirmation,
         )
+        # A repeat on this route stays refused, as before.
+        _require_pending_change_set_review(change_set)
+        task_service = TaskService(db)
+        # Physical promotion is the success boundary. Do not persist review or
+        # task promotion state until the existing canonical copy has returned.
+        baseline_result = _publish_accepted_change_set(
+            db,
+            task_service,
+            project=project,
+            task=task,
+            change_set=change_set,
+            task_execution_id=task_execution_id,
+            deletion_consent=deletion_consent,
+        )
+        disposition_record = task_service.mark_task_execution_change_set_disposition(
+            task_execution_id=task_execution_id,
+            disposition="promoted",
+            reason=reason,
+            metadata=build_operator_override_metadata(
+                action="accept",
+                reason=reason,
+                task_execution_id=task_execution_id,
+                change_set=change_set,
+                operator=_operator_identifier(current_user),
+                extra=_acceptance_audit(baseline_result, deletion_consent),
+            ),
+            commit=False,
+        )
+        if not disposition_record:
+            raise HTTPException(
+                status_code=404,
+                detail="No change set recorded for task_execution_id",
+            )
+        existing_note = (getattr(task, "promotion_note", None) or "").strip()
+        accept_note = f"Accepted task execution {task_execution_id}: {reason}"
+        task_service.apply_reviewed_task_state(
+            task,
+            task_execution_id=task_execution_id,
+            values={
+                "workspace_status": "promoted",
+                "promoted_at": task.promoted_at or datetime.now(timezone.utc),
+                "promotion_note": (
+                    f"{existing_note}\n{accept_note}" if existing_note else accept_note
+                ),
+                "updated_at": datetime.now(timezone.utc),
+            },
+        )
+        db.commit()
+        # The outcome is durably recorded; only now is the attempt resolved.
+        task_service.complete_publication_attempt(
+            project, task_execution_id=task_execution_id
+        )
+        snapshot_cleanup = task_service.delete_workspace_snapshot(
+            project,
+            snapshot_key=str(
+                change_set.get("snapshot_key")
+                or workspace_snapshot_key(task_id, task_execution_id)
+            ),
+        )
+        db.commit()
+        return change_set, snapshot_cleanup
 
-    snapshot_key = str(
-        change_set.get("snapshot_key")
-        or workspace_snapshot_key(task_id, task_execution_id)
+    change_set, snapshot_cleanup = _run_locked_review_decision(
+        db,
+        task=task,
+        project=project,
+        operation="accept_change_set",
+        task_execution_id=task_execution_id,
+        fn=_decide_and_publish,
     )
-
-    task.workspace_status = "promoted"
-    task.promoted_at = task.promoted_at or datetime.now(timezone.utc)
-    existing_note = (getattr(task, "promotion_note", None) or "").strip()
-    accept_note = f"Accepted task execution {task_execution_id}: {reason}"
-    task.promotion_note = (
-        f"{existing_note}\n{accept_note}" if existing_note else accept_note
-    )
-    task.updated_at = datetime.now(timezone.utc)
-    db.commit()
-
-    snapshot_cleanup = task_service.delete_workspace_snapshot(
-        project, snapshot_key=snapshot_key
-    )
-    db.commit()
     db.refresh(task)
     return {
         "accepted": True,
@@ -2159,7 +2263,7 @@ def accept_latest_task_change_set(
         "workspace_status": task.workspace_status,
         "change_set": change_set,
         "change_set_disposition": (
-            task_service.get_task_execution_change_set(
+            TaskService(db).get_task_execution_change_set(
                 task_execution_id=task_execution_id
             )
         ),
@@ -2276,6 +2380,18 @@ def retry_task(
                 "Open the linked session to monitor it."
             ),
         )
+    # P50-CORE-20-R1: a run in a project with an unresolved publication is
+    # refused by the Worker's lock; refuse before queueing it. The Worker
+    # stays the final safeguard.
+    if _project_publication_unresolved(db, TaskService(db), task.project_id):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "publication_unresolved: a publication into this project did not "
+                "record an outcome. Reconcile the project before running tasks "
+                "(OPERATIONS.md, Unresolved publication)."
+            ),
+        )
 
     return _queue_task_retry(db, task, retry_request=retry_request)
 
@@ -2303,27 +2419,92 @@ def accept_task_workspace(
         )
 
     accepted_change_set = None
-    deletion_consent = None
     if payload.task_execution_id is not None:
-        accepted_change_set, deletion_consent = _authorize_change_set_acceptance(
+        task_execution_id = payload.task_execution_id
+        accept_reason = (
+            payload.note or "operator_accepted_change_set"
+        ).strip() or "operator_accepted_change_set"
+
+        def _decide_and_publish():
+            change_set, deletion_consent = _authorize_change_set_acceptance(
+                db,
+                task=task,
+                project=project,
+                task_execution_id=task_execution_id,
+                current_user=current_user,
+                confirmation=payload.deletion_confirmation,
+            )
+            if _change_set_already_promoted(change_set):
+                return None
+            locked_service = TaskService(db)
+            result = _publish_accepted_change_set(
+                db,
+                locked_service,
+                project=project,
+                task=task,
+                change_set=change_set,
+                task_execution_id=task_execution_id,
+                deletion_consent=deletion_consent,
+            )
+            locked_service.apply_reviewed_task_state(
+                task,
+                task_execution_id=task_execution_id,
+                values={
+                    "workspace_status": "promoted",
+                    "promoted_at": datetime.now(timezone.utc),
+                    "promotion_note": (payload.note or "").strip() or None,
+                    "updated_at": datetime.now(timezone.utc),
+                },
+            )
+            result["accepted_change_set"] = change_set
+            disposition_record = (
+                locked_service.mark_task_execution_change_set_disposition(
+                    task_execution_id=task_execution_id,
+                    disposition="promoted",
+                    reason=accept_reason,
+                    metadata=build_operator_override_metadata(
+                        action="accept",
+                        reason=accept_reason,
+                        task_execution_id=task_execution_id,
+                        change_set=change_set,
+                        operator=_operator_identifier(current_user),
+                        extra=_acceptance_audit(result, deletion_consent),
+                    ),
+                    commit=False,
+                )
+            )
+            if disposition_record:
+                result["accepted_change_set"] = (
+                    locked_service.get_task_execution_change_set(
+                        task_execution_id=disposition_record.task_execution_id
+                    )
+                )
+            locked_service.delete_workspace_snapshot(
+                project,
+                snapshot_key=str(
+                    change_set.get("snapshot_key")
+                    or workspace_snapshot_key(task_id, task_execution_id)
+                ),
+            )
+            db.commit()
+            # The outcome is durably recorded; only now is the attempt resolved.
+            locked_service.complete_publication_attempt(
+                project, task_execution_id=task_execution_id
+            )
+            return change_set, result
+
+        decided = _run_locked_review_decision(
             db,
             task=task,
             project=project,
-            task_execution_id=payload.task_execution_id,
-            current_user=current_user,
-            confirmation=payload.deletion_confirmation,
+            operation="accept_task_workspace",
+            task_execution_id=task_execution_id,
+            fn=_decide_and_publish,
         )
-        if _change_set_already_promoted(accepted_change_set):
+        if decided is None:
+            db.refresh(task)
             return task
-        baseline_result = _publish_accepted_change_set(
-            db,
-            task_service,
-            project=project,
-            task=task,
-            change_set=accepted_change_set,
-            task_execution_id=payload.task_execution_id,
-            deletion_consent=deletion_consent,
-        )
+        accepted_change_set, baseline_result = decided
     else:
         # Legacy task_subfolder workspace: a tree copy with no deletions.
         if task.status != TaskStatus.DONE:
@@ -2346,6 +2527,8 @@ def accept_task_workspace(
             )
         try:
             baseline_result = task_service.promote_task_into_baseline(project, task)
+        except ProjectPublicationUnresolvedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ProjectMutationLockError as exc:
             if not _clear_terminal_task_mutation_lock(
                 db, task=task, lock_path=exc.lock_path, task_execution_id=None
@@ -2353,7 +2536,7 @@ def accept_task_workspace(
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             try:
                 baseline_result = task_service.promote_task_into_baseline(project, task)
-            except PathAuthorityError as authority_exc:
+            except (PathAuthorityError, ProjectMutationLockError) as authority_exc:
                 raise HTTPException(
                     status_code=409, detail=str(authority_exc)
                 ) from authority_exc
@@ -2361,41 +2544,10 @@ def accept_task_workspace(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except PathAuthorityError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-    task.workspace_status = "promoted"
-    task.promoted_at = datetime.now(timezone.utc)
-    task.promotion_note = (payload.note or "").strip() or None
-    task.updated_at = datetime.now(timezone.utc)
-    if accepted_change_set:
-        baseline_result["accepted_change_set"] = accepted_change_set
-        disposition_record = task_service.mark_task_execution_change_set_disposition(
-            task_execution_id=payload.task_execution_id,
-            disposition="promoted",
-            reason=(payload.note or "operator_accepted_change_set").strip()
-            or "operator_accepted_change_set",
-            metadata=build_operator_override_metadata(
-                action="accept",
-                reason=(payload.note or "operator_accepted_change_set").strip()
-                or "operator_accepted_change_set",
-                task_execution_id=payload.task_execution_id,
-                change_set=accepted_change_set,
-                operator=_operator_identifier(current_user),
-                extra=_acceptance_audit(baseline_result, deletion_consent),
-            ),
-            commit=False,
-        )
-        if disposition_record:
-            baseline_result["accepted_change_set"] = (
-                task_service.get_task_execution_change_set(
-                    task_execution_id=disposition_record.task_execution_id
-                )
-            )
-        task_service.delete_workspace_snapshot(
-            project,
-            snapshot_key=str(
-                accepted_change_set.get("snapshot_key")
-                or workspace_snapshot_key(task_id, payload.task_execution_id)
-            ),
-        )
+        task.workspace_status = "promoted"
+        task.promoted_at = datetime.now(timezone.utc)
+        task.promotion_note = (payload.note or "").strip() or None
+        task.updated_at = datetime.now(timezone.utc)
     promoted_workspace_archive_result = task_service.archive_promoted_task_workspace(
         project, task, reason="manual_promotion"
     )
@@ -2436,41 +2588,55 @@ def request_task_workspace_changes(
 ):
     """Mark a completed task workspace as needing follow-up before promotion."""
     task = require_task_runtime_eligibility(db, task_id, current_user)
-    if task.status != TaskStatus.DONE:
-        raise HTTPException(
-            status_code=409,
-            detail="Only a completed Task can enter request-changes review",
-        )
-    if task.workspace_status == "promoted":
-        raise HTTPException(
-            status_code=409,
-            detail="A promoted Task workspace cannot enter request-changes review",
-        )
-    if not task.task_subfolder:
-        # Canonical-root independent-acceptance runs intentionally have no
-        # disposable task subfolder. Their persisted Change Set and pre-run
-        # snapshot are the review workspace boundary instead.
-        latest_change_set = TaskService(db).get_latest_task_change_set_for_task(task.id)
-        latest_payload = (latest_change_set or {}).get("change_set") or {}
-        if not (
-            _change_set_has_changes(latest_change_set)
-            and latest_payload.get("snapshot_exists") is True
-        ):
-            raise HTTPException(
-                status_code=409, detail="Task has no workspace folder to review"
-            )
-
     note = (payload.note or "").strip()
     if not note:
         raise HTTPException(
             status_code=400, detail="A review note is required when requesting changes"
         )
+    project = db.query(Project).filter(Project.id == task.project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
 
-    task.workspace_status = "changes_requested"
-    task.promoted_at = None
-    task.promotion_note = note
-    task.updated_at = datetime.now(timezone.utc)
-    db.commit()
+    def _decide():
+        if task.status != TaskStatus.DONE:
+            raise HTTPException(
+                status_code=409,
+                detail="Only a completed Task can enter request-changes review",
+            )
+        if task.workspace_status == "promoted":
+            raise HTTPException(
+                status_code=409,
+                detail="A promoted Task workspace cannot enter request-changes review",
+            )
+        if not task.task_subfolder:
+            # Canonical-root independent-acceptance runs intentionally have no
+            # disposable task subfolder. Their persisted Change Set and pre-run
+            # snapshot are the review workspace boundary instead.
+            latest_change_set = TaskService(db).get_latest_task_change_set_for_task(
+                task.id
+            )
+            latest_payload = (latest_change_set or {}).get("change_set") or {}
+            if not (
+                _change_set_has_changes(latest_change_set)
+                and latest_payload.get("snapshot_exists") is True
+            ):
+                raise HTTPException(
+                    status_code=409, detail="Task has no workspace folder to review"
+                )
+        task.workspace_status = "changes_requested"
+        task.promoted_at = None
+        task.promotion_note = note
+        task.updated_at = datetime.now(timezone.utc)
+        db.commit()
+
+    _run_locked_review_decision(
+        db,
+        task=task,
+        project=project,
+        operation="request_changes",
+        task_execution_id=None,
+        fn=_decide,
+    )
     db.refresh(task)
     return task
 

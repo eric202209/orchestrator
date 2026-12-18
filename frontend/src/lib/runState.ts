@@ -119,6 +119,8 @@ export interface ReviewActionInput {
   reviewDecision?: Partial<
     Pick<ChangeSetReviewDecision, 'held_for_review' | 'evaluator_pending'>
   > | null;
+  /** An unresolved publication blocks every review decision (backend 409). */
+  publicationUnresolved?: boolean;
 }
 
 export interface ReviewActions {
@@ -138,6 +140,9 @@ export interface ReviewActions {
  */
 export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
   const { task, changeSet, taskExecutionId, reviewDecision } = input;
+  if (input.publicationUnresolved) {
+    return { canAccept: false, canRequestChanges: false, canReject: false };
+  }
   const done = normalize(task.status) === 'done';
   const published = normalize(task.workspace_status) === 'promoted';
   const hasChanges = Number(changeSet?.changed_count || 0) > 0;

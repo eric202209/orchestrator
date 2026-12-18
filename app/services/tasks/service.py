@@ -58,6 +58,14 @@ WORKSPACE_AUDIT_SCAFFOLD_NAMES = {
 }
 
 
+class ChangeSetRejectRefused(RuntimeError):
+    """Reject cannot be applied without touching work it does not own."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(f"{code}: {message}")
+
+
 class TaskService:
     """Service for task operations"""
 
@@ -1040,8 +1048,20 @@ class TaskService:
         snapshot_key: str,
         reason: str = "operator_rejected_change_set",
         operator: Optional[str] = None,
+        lock_already_held: bool = False,
     ) -> dict[str, Any]:
         project_root = self.get_project_root(project).resolve()
+        if lock_already_held:
+            # The caller decided under this project's mutation lock.
+            return self._reject_task_execution_change_set_unlocked(
+                project,
+                task,
+                task_execution_id=task_execution_id,
+                snapshot_key=snapshot_key,
+                reason=reason,
+                operator=operator,
+                project_root=project_root,
+            )
         return self.canonical_mutations.run_locked(
             project,
             project_root=project_root,
@@ -1103,6 +1123,49 @@ class TaskService:
                 "change_set": change_set,
                 "change_set_disposition": change_set,
             }
+        if change_set.get("disposition") == "promoted":
+            # Reverting published work is not Reject; the published files and
+            # their accepted identity stay as they are.
+            raise ChangeSetRejectRefused(
+                "reject_published_change_set",
+                f"TaskExecution {task_execution_id} is already published; "
+                "Reject withdraws only unpublished candidates",
+            )
+        # P50-CORE-20: a canonical-root candidate captured in a Runtime
+        # Workspace was never applied to the published project, so Reject
+        # only withdraws it. Only a legacy candidate executed in the project
+        # root itself is undone by restoring its pre-run snapshot, and only
+        # when no later candidate in this project could be overwritten.
+        target_path = change_set.get("target_path")
+        # A payload without target_path predates runtime workspaces, so it is
+        # the legacy in-root shape and keeps that restore behaviour.
+        candidate_in_project_root = not target_path or (
+            Path(str(target_path)).expanduser().resolve()
+            in {
+                project_root.resolve(),
+                self.get_project_baseline_dir(project).resolve(),
+            }
+        )
+        if candidate_in_project_root:
+            own_id = change_set.get("change_set_id")
+            later_query = self.db.query(TaskExecutionChangeSet.id).filter(
+                TaskExecutionChangeSet.project_id == project.id,
+                TaskExecutionChangeSet.task_execution_id != task_execution_id,
+                TaskExecutionChangeSet.disposition != "rejected",
+            )
+            if own_id is not None:
+                later_query = later_query.filter(TaskExecutionChangeSet.id > own_id)
+            later = later_query.first()
+            if later is not None:
+                raise ChangeSetRejectRefused(
+                    "reject_restore_would_overwrite_later_work",
+                    f"Change Set {later[0]} was captured in this project after "
+                    f"TaskExecution {task_execution_id}; restoring its pre-run "
+                    "snapshot would overwrite that work",
+                )
+            archive_source = project_root
+        else:
+            archive_source = self.baselines.change_set_source_dir(project, change_set)
         archived_at = datetime.now(timezone.utc)
         archive_dir = (
             project_root
@@ -1118,12 +1181,12 @@ class TaskService:
             set(change_set.get("added_files", []))
             | set(change_set.get("modified_files", []))
         ):
-            if not os.path.lexists(project_root / relative):
+            if not os.path.lexists(archive_source / relative):
                 continue
             destination = archive_dir / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             try:
-                copy_regular_file(project_root, Path(relative), destination)
+                copy_regular_file(archive_source, Path(relative), destination)
             except WorkspaceCopyRefused as exc:
                 # A link must not block the rejection that removes it.
                 not_archived.append({"path": relative, "reason": exc.reason})
@@ -1142,13 +1205,19 @@ class TaskService:
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         manifest_path.chmod(0o666)
 
-        restore_result = self.snapshots.restore_workspace_snapshot_unlocked(
-            project,
-            project_root,
-            snapshot_key=snapshot_key,
-            preserve_project_root_rules=True,
-            project_root=project_root,
-        )
+        if candidate_in_project_root:
+            restore_result = self.snapshots.restore_workspace_snapshot_unlocked(
+                project,
+                project_root,
+                snapshot_key=snapshot_key,
+                preserve_project_root_rules=True,
+                project_root=project_root,
+            )
+        else:
+            restore_result = {
+                "restored": False,
+                "reason": "candidate_never_published",
+            }
         snapshot_cleanup = self.delete_workspace_snapshot(
             project, snapshot_key=snapshot_key
         )
@@ -1173,16 +1242,22 @@ class TaskService:
             commit=False,
         )
 
-        task.workspace_status = "changes_requested"
-        task.promoted_at = None
-        task.updated_at = archived_at
         existing_note = (getattr(task, "promotion_note", None) or "").strip()
         reject_note = (
             f"Rejected task execution {task_execution_id}; "
             f"archived candidate changes at {archive_dir}"
         )
-        task.promotion_note = (
-            f"{existing_note}\n{reject_note}" if existing_note else reject_note
+        self.apply_reviewed_task_state(
+            task,
+            task_execution_id=task_execution_id,
+            values={
+                "workspace_status": "changes_requested",
+                "promoted_at": None,
+                "updated_at": archived_at,
+                "promotion_note": (
+                    f"{existing_note}\n{reject_note}" if existing_note else reject_note
+                ),
+            },
         )
         self.db.commit()
         self.db.refresh(task)
@@ -1231,6 +1306,32 @@ class TaskService:
         if task.status == TaskStatus.RUNNING:
             return "in_progress"
         return "isolated"
+
+    def apply_reviewed_task_state(
+        self, task: Task, *, task_execution_id: int, values: dict
+    ) -> bool:
+        """Write a review decision's Task state while its execution is latest.
+
+        P50-CORE-20-R1: the decision is recorded on its own Change Set either
+        way, but a newer TaskExecution committed while the decision ran owns
+        the Task's state, so one conditional UPDATE never overwrites it.
+        """
+
+        newer_execution = (
+            self.db.query(TaskExecution.id)
+            .filter(
+                TaskExecution.task_id == task.id,
+                TaskExecution.id > int(task_execution_id),
+            )
+            .exists()
+        )
+        updated = (
+            self.db.query(Task)
+            .filter(Task.id == task.id, ~newer_execution)
+            .update(values, synchronize_session=False)
+        )
+        self.db.expire(task, list(values))
+        return bool(updated)
 
     def sync_workspace_status(self, task: Task, commit: bool = True) -> bool:
         if not task:
@@ -1645,6 +1746,13 @@ class TaskService:
             change_set,
             lock_already_held=lock_already_held,
             deletion_consent=deletion_consent,
+        )
+
+    def complete_publication_attempt(
+        self, project: Project, *, task_execution_id: int
+    ) -> bool:
+        return self.baselines.complete_publication_attempt(
+            project, task_execution_id=task_execution_id
         )
 
     def change_set_review_diff(

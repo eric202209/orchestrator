@@ -745,10 +745,12 @@ def test_mutation_failure_after_first_write_is_recorded_unresolved(
     )
     assert "injected deletion failure" in witness.log_metadata
     assert "old.py" in witness.log_metadata
-    # A retry is refused by the baseline preflight instead of re-applying.
+    # A retry is refused instead of re-applying.
     monkeypatch.setattr(Path, "unlink", real_unlink)
     retry = _accept(
         authenticated_client, "/accept", task.id, execution.id, confirmation
     )
     assert retry.status_code == 409, retry.text
-    assert "publication_baseline_conflict" in retry.text
+    # P50-CORE-20: the durable publication witness refuses the retry before
+    # the baseline preflight can run.
+    assert "publication_unresolved" in retry.text

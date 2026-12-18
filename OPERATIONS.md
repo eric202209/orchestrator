@@ -206,6 +206,54 @@ Acceptance returns `409` in these cases:
 
 Do not copy files by hand to bypass a conflict.
 
+### Deleting files
+
+A Task deletes a file only when its description has a line of its own naming the
+exact file:
+
+```text
+Delete: notes/legacy_io.py
+May delete: notes/old_util.py, notes/unused.py
+```
+
+- `Delete:` both allows and requires the deletion. A Plan that leaves the file out
+  is repaired, and a result that keeps the file is not completed.
+- `May delete:` only allows it.
+- List exact paths, relative to the project. Directories, wildcards, absolute
+  paths, `..`, `.git` and `.agent` are refused. So is a description that also
+  says not to delete a listed file. Prose such as "delete the old module" does
+  not allow any deletion.
+- The file must exist and must have been read in full during Planning. If it
+  changes before execution, the run stops.
+- A result that deletes files is always held for review, even with
+  `auto_publish_all`. To accept it, confirm the exact list of deleted files.
+
+### Unresolved publication
+
+Before it copies anything, publication writes `.agent/publication-attempt.json`
+in the project. It removes the file after it has recorded the outcome. If the
+file is still there, a publication was interrupted. The project files may be
+partly published. Accept, Reject, Request Changes and new runs in the project
+are then refused with `publication_unresolved`, and the Task page shows
+**Publication unresolved**.
+
+**Deleting the witness file is not recovery.** Before you remove it, the project
+files, the Change Set, its outcome and its records must all agree. Use the
+witness (Task, execution, Change Set, added, modified and deleted files), the
+Change Set files under the runtime control directory, `git status` and
+`git diff` in the project, and the Task page.
+
+Then decide which case applies:
+
+| Case | What you establish | Then |
+|---|---|---|
+| A. Restore | The project matches its state before the attempt. Revert the listed files with Git, or from your backup. | Delete the witness. The Change Set is still held, so you can accept or reject it again. |
+| B. Complete | You want the publication finished. | Restore first, as in A. Then delete the witness and use Accept for the same execution. Accept publishes the Change Set and records the outcome. Do not finish the copy by hand: Accept then refuses with `publication_baseline_conflict`, and nothing records the result. |
+| C. Already recorded | The Change Set is `promoted` and the files match it. Only the witness is left. | Delete the witness. |
+| D. Uncertain | You cannot establish A or C, including when the files were finished by hand. | Leave the witness in place. The project stays blocked. |
+
+Do not edit database rows by hand. There is no automatic recovery.
+
 ## Stop, Retry and Recovery
 
 **Stop.** After a successful Stop, the Session stays stopped and later results are

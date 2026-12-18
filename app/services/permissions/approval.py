@@ -388,6 +388,7 @@ class PermissionApprovalService:
         project_id: Optional[int] = None,
         session_id: Optional[int] = None,
         limit: int = 50,
+        project_ids: Optional[List[int]] = None,
     ) -> List:
         """
         Get pending permission requests
@@ -408,6 +409,9 @@ class PermissionApprovalService:
 
         if project_id:
             query = query.filter(PermissionRequest.project_id == project_id)
+
+        if project_ids is not None:
+            query = query.filter(PermissionRequest.project_id.in_(list(project_ids)))
 
         if session_id:
             query = query.filter(PermissionRequest.session_id == session_id)

@@ -26,6 +26,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any, Iterable, Mapping
 
 from app.services.orchestration.operations.file_ops_contract import (
@@ -55,13 +58,125 @@ ACCEPTED_PLAN_STATUSES = frozenset({"accepted", "warning"})
 MAXIMUM_SCOPE_SCHEMA_VERSION = "maximum-scope/1"
 
 # The structured file operations through which an accepted Plan requests
-# mutation of an existing source-grounded path.  ``delete_file`` is deliberately
-# absent: Plan validation grants no deletion authority today (see
-# ``build_accepted_path_authority``).  ``mkdir`` is absent because grants are
+# mutation of an existing source-grounded path.  ``delete_file`` is absent: its
+# grant needs an operator deletion declaration as well (P50-CORE-20-R1, see
+# ``operator_deletion_declaration``).  ``mkdir`` is absent because grants are
 # file-granular and there are no directory grants.
 PLAN_MUTATION_OPS = frozenset(
     {"write_file", "append_file", "replace_in_file", "create_file"}
 )
+
+# P50-CORE-20-R1: the only source of deletion authority.  A line of the
+# persisted operator-authored Task description, on its own:
+#
+#     Delete: notes/legacy_io.py            (required and authorized)
+#     May delete: notes/a.py, notes/b.py    (authorized, not required)
+#
+# Exact workspace-relative file paths only (backticks or quotes allowed),
+# separated by commas or spaces.  Prose such as "delete the legacy module" or
+# a path merely mentioned grants nothing.
+_DELETION_DECLARATION_RE = re.compile(
+    r"^[ \t]*(?P<may>may[ \t]+)?delete[ \t]*:[ \t]*(?P<body>.*?)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_DELETION_PROHIBITION_RE = re.compile(
+    r"\b(?:do\s+not|don't|never|must\s+not)\s+(?:delete|remove)\b(?P<rest>[^\n]*)",
+    re.IGNORECASE,
+)
+_DELETION_WILDCARD_CHARS = frozenset("*?[]{}")
+
+
+@dataclass(frozen=True)
+class DeletionDeclaration:
+    """Operator deletion authority read from the persisted Task description.
+
+    ``authorized`` may be deleted in the isolated candidate; ``required`` must
+    be deleted by the accepted Plan.  ``refusal`` names why a declaration that
+    is present grants nothing (ambiguous, contradictory or unsupported).
+    """
+
+    authorized: frozenset[str] = frozenset()
+    required: frozenset[str] = frozenset()
+    refusal: str | None = None
+
+
+def _deletion_declaration_path(token: str) -> str | None:
+    from app.services.workspace.workspace_paths import is_hydration_excluded_path
+
+    text = token.strip().strip("`'\"")
+    if (
+        not text
+        or text.endswith("/")
+        or text.startswith("/")
+        or any(char in _DELETION_WILDCARD_CHARS for char in text)
+    ):
+        return None
+    try:
+        path = declare(strip_current_directory_prefix(text.replace("\\", "/")))
+    except PathDeclarationError:
+        return None
+    parts = PurePosixPath(path.value).parts
+    if ".git" in parts or is_hydration_excluded_path(PurePosixPath(path.value)):
+        return None
+    return path.value
+
+
+def operator_deletion_declaration(description: Any) -> DeletionDeclaration:
+    """Parse the operator's explicit deletion declaration, fail-closed.
+
+    Only the persisted Task description is an input: never the assembled
+    prompt, a Plan, a repair answer or repository content.  Any unsupported
+    path (directory, wildcard, absolute, traversal, orchestration metadata),
+    an empty declaration, or a path the same text also forbids deleting
+    refuses the whole declaration.
+    """
+
+    text = str(description or "")
+    matches = list(_DELETION_DECLARATION_RE.finditer(text))
+    if not matches:
+        return DeletionDeclaration()
+    authorized: set[str] = set()
+    required: set[str] = set()
+    for match in matches:
+        tokens = [item for item in re.split(r"[,\s]+", match.group("body")) if item]
+        if not tokens:
+            return DeletionDeclaration(refusal="deletion_declaration_empty")
+        for token in tokens:
+            path = _deletion_declaration_path(token)
+            if path is None:
+                return DeletionDeclaration(
+                    refusal=f"deletion_declaration_path_unsupported:{token[:120]}"
+                )
+            authorized.add(path)
+            if not match.group("may"):
+                required.add(path)
+    declared_text = text
+    for match in reversed(matches):
+        declared_text = declared_text[: match.start()] + declared_text[match.end() :]
+    for prohibition in _DELETION_PROHIBITION_RE.finditer(declared_text):
+        rest = prohibition.group("rest")
+        if any(
+            re.search(rf"(?<![\w./-]){re.escape(p)}(?![\w/-])", rest)
+            for p in authorized
+        ):
+            return DeletionDeclaration(refusal="deletion_declaration_contradicted")
+    return DeletionDeclaration(
+        authorized=frozenset(authorized), required=frozenset(required)
+    )
+
+
+def plan_deletion_paths(plan: Any) -> set[str]:
+    """Paths the Plan requests a canonical ``delete_file`` operation on."""
+
+    return {
+        _normalized_plan_path(operation.get("path"))
+        for step in plan or []
+        if isinstance(step, Mapping)
+        for operation in step.get("ops") or []
+        if isinstance(operation, Mapping)
+        and str(operation.get("op") or "").strip() == "delete_file"
+        and _normalized_plan_path(operation.get("path"))
+    }
 
 
 def _canonical_json(payload: Any) -> bytes:
@@ -188,7 +303,11 @@ def _provenance_for(
     not duplicated in provenance.
     """
 
-    if relative_path in task_explicit_scope_paths:
+    if (
+        relative_path in task_explicit_scope_paths
+        # A deletion grant exists only through the operator's own declaration.
+        or grant_class is GrantClass.DELETION_AUTHORIZED
+    ):
         return GrantProvenance.TASK_EXPLICIT_SCOPE
     if grant_class in {GrantClass.EXISTING_MUTABLE, GrantClass.CREATION_AUTHORIZED}:
         return GrantProvenance.ACCEPTED_PLAN
@@ -215,6 +334,7 @@ def build_accepted_path_authority(
     accepted_creation_paths: Iterable[Any] = (),
     accepted_existing_mutation_paths: Iterable[Any] = (),
     existing_source_hashes: Mapping[str, str] | None = None,
+    deletion_authorized_paths: Iterable[Any] = (),
 ) -> tuple[AcceptedPathAuthority, tuple[str, ...]]:
     """Freeze the grant an accepted Plan carries.
 
@@ -245,14 +365,17 @@ def build_accepted_path_authority(
         granted: the Plan must request, the validator must grant.
 
     ``deletion_authorized``
-        never constructed.  Plan validation performs no deterministic deletion
-        authorization today — ``delete_file`` is a supported op shape but no
-        source-grounding or task rule grants it, and the class additionally
-        requires a baseline content hash that no deletion decision produces.
-        Inferring deletion authority from a later observation (a missing file, a
-        Change Set ``deleted_files`` entry, Execution behaviour) is exactly the
-        category error this contract exists to remove, so the limitation is left
-        explicit rather than papered over.
+        P50-CORE-20-R1 (bounded revision of the Phase 33C "never constructed"
+        rule): only for a path that the accepted Plan requests with a canonical
+        ``delete_file``, that ``deletion_authorized_paths`` (the operator's
+        explicit declaration, :func:`operator_deletion_declaration`) names
+        exactly, and that is source-grounded ``SOURCE_STATUS_EXISTING`` with a
+        whole-file hash (observed, or a complete record), the same fence as
+        ``existing_mutable``.  Any other Plan deletion still fails closed.
+        Deletion authority is never inferred from a later observation (a
+        missing file, a Change Set ``deleted_files`` entry, Execution
+        behaviour), and the grant authorizes only the isolated candidate:
+        publication still needs candidate-bound consent.
 
     ``accepted_creation_paths`` and ``accepted_existing_mutation_paths`` are
     narrow facts returned by the existing Plan Validator contract.  They cover
@@ -277,20 +400,25 @@ def build_accepted_path_authority(
         str(path) for path in (creation_requested_paths or ()) if str(path)
     }
     mutation_paths = plan_mutation_paths(plan)
-    deletion_paths = {
-        _normalized_plan_path(operation.get("path"))
-        for step in plan or []
-        if isinstance(step, Mapping)
-        for operation in step.get("ops") or []
-        if isinstance(operation, Mapping)
-        and str(operation.get("op") or "").strip() == "delete_file"
-        and _normalized_plan_path(operation.get("path"))
+    deletion_paths = plan_deletion_paths(plan)
+    operator_deletions = {
+        strip_current_directory_prefix(str(path).strip().replace("\\", "/"))
+        for path in (deletion_authorized_paths or ())
+        if str(path).strip()
     }
-    if deletion_paths:
+    undeclared_deletions = deletion_paths - operator_deletions
+    if undeclared_deletions:
         raise PathGrantError(
             "deletion_authorization_unavailable",
-            "delete_file has no deterministic Plan-validation authorization: "
-            + ", ".join(sorted(deletion_paths)[:8]),
+            "delete_file is not covered by the operator's deletion declaration: "
+            + ", ".join(sorted(undeclared_deletions)[:8]),
+        )
+    conflicting_deletions = deletion_paths & mutation_paths
+    if conflicting_deletions:
+        raise PathGrantError(
+            "deletion_target_also_mutated",
+            "a Plan cannot both delete and write the same path: "
+            + ", ".join(sorted(conflicting_deletions)[:8]),
         )
     mkdir_paths = {
         _normalized_plan_path(operation.get("path"))
@@ -313,7 +441,16 @@ def build_accepted_path_authority(
         source_paths.add(relative_path)
         status = getattr(item, "status", None)
         baseline_content_hash: str | None
-        if status == SOURCE_STATUS_EXISTING:
+        if status == SOURCE_STATUS_EXISTING and relative_path in deletion_paths:
+            baseline_content_hash = (existing_source_hashes or {}).get(
+                relative_path
+            ) or (
+                getattr(item, "content_hash", None) if _complete_record(item) else None
+            )
+            if baseline_content_hash is None:
+                continue  # reported below as missing deletion evidence
+            grant_class = GrantClass.DELETION_AUTHORIZED
+        elif status == SOURCE_STATUS_EXISTING:
             baseline_content_hash = getattr(item, "content_hash", None) or None
             if relative_path in mutation_paths:
                 # An undeclarable target is denied by absence below; its
@@ -363,6 +500,17 @@ def build_accepted_path_authority(
             )
         )
 
+    missing_deletion_evidence = deletion_paths - {
+        grant.path.value
+        for grant in grants
+        if grant.grant_class is GrantClass.DELETION_AUTHORIZED
+    }
+    if missing_deletion_evidence:
+        raise PathGrantError(
+            "deletion_source_evidence_missing",
+            "delete_file target lacks existing-file source grounding with a "
+            "whole-file hash: " + ", ".join(sorted(missing_deletion_evidence)[:8]),
+        )
     existing_mutable_paths = {
         grant.path.value
         for grant in grants

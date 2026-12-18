@@ -35,7 +35,6 @@ from app.dependencies import get_current_active_user
 from app.models import (
     InterventionRequest,
     LogEntry,
-    PermissionRequest,
     Project,
     Session as SessionModel,
     SessionTask,
@@ -66,10 +65,6 @@ class MobileTaskPositionBody(BaseModel):
 class MobileWorkspaceReviewBody(BaseModel):
     action: str  # "promote" or "request_changes"
     note: Optional[str] = None
-
-
-class MobilePermissionApproveBody(BaseModel):
-    auto_approve_same: bool = False
 
 
 class MobileInterventionReplyBody(BaseModel):
@@ -145,11 +140,6 @@ TASK_REPORT_RE = re.compile(r"^task_report_\d+\.md$", re.IGNORECASE)
 
 def _status_value(value: object) -> str:
     return value.value if hasattr(value, "value") else str(value)
-
-
-def _normalize_permission_status(value: object) -> str:
-    normalized = _status_value(value).lower()
-    return "rejected" if normalized == "denied" else normalized
 
 
 def _serialize_mobile_intervention(req) -> dict[str, Any]:
@@ -1536,6 +1526,7 @@ def reject_mobile_latest_task_change_set(
     """Archive candidate files and restore the pre-run snapshot using mobile auth."""
     _log_mobile_request(request, "reject_task_change_set", task_id=task_id)
     from app.services.orchestration.execution.runtime import workspace_snapshot_key
+    from app.services.tasks.service import ChangeSetRejectRefused
     from app.services.workspace.project_mutation_lock import ProjectMutationLockError
 
     task = db.query(Task).filter(Task.id == task_id).first()
@@ -1590,7 +1581,7 @@ def reject_mobile_latest_task_change_set(
             or "mobile_rejected_change_set",
             operator="mobile",
         )
-    except ProjectMutationLockError as exc:
+    except (ProjectMutationLockError, ChangeSetRejectRefused) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -1799,98 +1790,11 @@ def trigger_mobile_replan(
     return trigger_replan(db, session_id)
 
 
-# ── US5: Permission List / Approve / Reject ───────────────────
-
-
-@router.get("/mobile/permissions")
-def list_mobile_permissions(
-    request: Request,
-    status: Optional[str] = Query(default=None),
-    db: Session = Depends(get_db),
-):
-    """List permission requests, optionally filtered by status (T057)."""
-    _log_mobile_request(request, "list_permissions", status=status)
-    query = db.query(PermissionRequest).order_by(
-        PermissionRequest.created_at.desc().nullslast(),
-        PermissionRequest.id.desc(),
-    )
-    if status:
-        normalized_status = status.lower()
-        internal_status = (
-            "denied" if normalized_status == "rejected" else normalized_status
-        )
-        if internal_status not in {"pending", "approved", "denied", "expired"}:
-            raise HTTPException(status_code=400, detail=f"Invalid status: {status}")
-        query = query.filter(PermissionRequest.status == internal_status)
-
-    permissions = query.limit(100).all()
-    return {
-        "permissions": [
-            {
-                "id": p.id,
-                "operation_type": p.operation_type,
-                "description": p.description,
-                "status": _normalize_permission_status(p.status),
-                "session_id": p.session_id,
-                "session_name": p.session.name if p.session else None,
-                "expires_at": p.expires_at.isoformat() if p.expires_at else None,
-                "created_at": p.created_at.isoformat() if p.created_at else None,
-            }
-            for p in permissions
-        ],
-        "total": len(permissions),
-    }
-
-
-@router.post("/mobile/permissions/{request_id}/approve")
-async def approve_mobile_permission(
-    request_id: int,
-    body: MobilePermissionApproveBody,
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    """Approve a permission request via mobile (T058)."""
-    _log_mobile_request(request, "approve_permission", request_id=request_id)
-    from app.services.permissions.approval import PermissionApprovalService
-
-    service = PermissionApprovalService(db)
-    try:
-        permission = service.approve_permission(
-            request_id=request_id,
-            approved_by="mobile",
-            auto_approve_same=body.auto_approve_same,
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    return {
-        "request_id": permission.id,
-        "status": permission.status,
-        "message": "Permission approved",
-    }
-
-
-@router.post("/mobile/permissions/{request_id}/reject")
-async def reject_mobile_permission(
-    request_id: int,
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    """Reject a permission request via mobile (T059)."""
-    _log_mobile_request(request, "reject_permission", request_id=request_id)
-    from app.services.permissions.approval import PermissionApprovalService
-
-    service = PermissionApprovalService(db)
-    try:
-        permission = service.deny_permission(request_id=request_id)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    return {
-        "request_id": permission.id,
-        "status": "rejected",
-        "message": "Permission rejected",
-    }
+# P50-CORE-20 / P50-CORE-20-R1: the mobile PermissionRequest routes (list,
+# approve, reject) are retired. The shared gateway key names no actor and
+# grants no project authority, so an unscoped list disclosed every project's
+# requests; no production client consumed it. Project-scoped reads remain at
+# /api/v1/permissions under the authenticated web actor.
 
 
 # ── HG-P4d: Mobile Human Guidance Routes ─────────────────────────────────────

@@ -68,6 +68,7 @@ from app.services.orchestration.state.persistence import (
 from app.services.orchestration.state.session_state import mark_session_paused
 from app.services.orchestration.types import OrchestrationRunContext, ValidationVerdict
 from app.services.orchestration.validation.accepted_path_authority import (
+    accepted_plan_identity as accepted_plan_digest,
     plan_identity_text,
 )
 from app.services.orchestration.validation.candidate_checks import (
@@ -425,6 +426,12 @@ class CompletionCoordinator:
 
         if hasattr(db, "commit"):
             db.commit()
+        if publication_result.get("status") == "published" and hasattr(
+            task_service, "complete_publication_attempt"
+        ):
+            task_service.complete_publication_attempt(
+                project, task_execution_id=int(change_set["task_execution_id"])
+            )
 
         publication_status = publication_result.get("status")
         terminal_classification = {
@@ -665,7 +672,9 @@ class CompletionCoordinator:
         baseline_admission = accepted_baseline_admission(
             orchestration_state,
             task_execution_id=ctx.task_execution_id,
-            accepted_plan_identity=_completion_plan_identity(orchestration_state.plan),
+            # The admission record binds the accepted Plan's digest (the same
+            # value Execution's Debug Feedback passes), not its canonical text.
+            accepted_plan_identity=accepted_plan_digest(orchestration_state.plan),
         )
 
         def _gating_completion_evidence(*, rebuild: bool = False) -> Dict[str, Any]:
@@ -1893,6 +1902,20 @@ class CompletionCoordinator:
                 execute_orchestration_task_delay_fn=execute_orchestration_task_delay_fn,
             ),
         )
+        # P50-CORE-20: finalize_success committed the promoted disposition;
+        # only now is the automatic publication attempt resolved.
+        if (
+            project is not None
+            and ctx.task_execution_id
+            and baseline_publish_result
+            and baseline_publish_result.get("materialization_mode")
+            == "captured_change_set"
+            and hasattr(task_service, "complete_publication_attempt")
+        ):
+            task_service.complete_publication_attempt(
+                project, task_execution_id=ctx.task_execution_id
+            )
+
         from app.services.orchestration.working_memory import write_working_memory
 
         _checkpointed(

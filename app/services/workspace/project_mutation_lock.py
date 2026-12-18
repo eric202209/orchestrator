@@ -24,6 +24,95 @@ class ProjectMutationLockError(RuntimeError):
         )
 
 
+class ProjectPublicationUnresolvedError(ProjectMutationLockError):
+    """A publication attempt in this project root has no recorded outcome.
+
+    P50-CORE-20: the published files may be partially or wholly changed while
+    the Change Set is not recorded as promoted. No canonical-root writer,
+    execution, publication or Reject may use or restore this tree until an
+    operator reconciles it and removes the witness. It subclasses the lock
+    conflict so existing callers refuse without retry or recovery reruns.
+    """
+
+    def __init__(self, *, project_id: int, operation: str, lock_path: Path):
+        witness_path = publication_attempt_path(lock_path.parent.parent.parent)
+        self.witness_path = witness_path
+        self.witness = read_publication_attempt(lock_path.parent.parent.parent)
+        RuntimeError.__init__(
+            self,
+            f"{PUBLICATION_UNRESOLVED}: a publication into this project has no "
+            "recorded outcome; the project files may be partially published. "
+            "Reconcile them manually, then remove the witness. "
+            f"project_id={project_id} operation={operation} witness={witness_path}",
+        )
+        self.project_id = project_id
+        self.operation = operation
+        self.lock_path = lock_path
+
+
+PUBLICATION_UNRESOLVED = "publication_unresolved"
+PUBLICATION_ATTEMPT_RELATIVE_PATH = Path(".agent") / "publication-attempt.json"
+
+
+def publication_attempt_path(project_root: Path) -> Path:
+    return Path(project_root).resolve() / PUBLICATION_ATTEMPT_RELATIVE_PATH
+
+
+def read_publication_attempt(project_root: Path) -> Optional[dict]:
+    """The durable publication-attempt witness of a project root, if any."""
+
+    path = publication_attempt_path(project_root)
+    if path.parent.is_symlink():
+        # P50-CORE-20-R1: a redirected control directory cannot prove that no
+        # attempt is unresolved; fail closed instead of reading through it.
+        return {"unreadable": True, "reason": "control_directory_symlink"}
+    if not os.path.lexists(path):
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except (OSError, ValueError):
+        value = {}
+    # An unreadable witness is still a witness: fail closed.
+    return value if isinstance(value, dict) and value else {"unreadable": True}
+
+
+def write_publication_attempt(project_root: Path, attempt: dict) -> Path:
+    """Durably record a publication attempt before its first project write."""
+
+    path = publication_attempt_path(project_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink() or not path.parent.is_dir():
+        raise OSError(
+            f"publication witness directory is not a real directory: {path.parent}"
+        )
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(attempt, handle, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    try:
+        path.chmod(0o666)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+    return path
+
+
+def clear_publication_attempt(project_root: Path, *, task_execution_id: int) -> bool:
+    """Remove the witness once the attempt's outcome is durably recorded."""
+
+    current = read_publication_attempt(project_root)
+    if not current or current.get("task_execution_id") != task_execution_id:
+        return False
+    publication_attempt_path(project_root).unlink(missing_ok=True)
+    return True
+
+
 def _lock_path_for_project_root(project_root: Path) -> Path:
     resolved_root = project_root.resolve()
     workspace_key = hashlib.sha256(str(resolved_root).encode("utf-8")).hexdigest()[:16]
@@ -157,6 +246,10 @@ def project_mutation_lock(
         pass
 
     try:
+        if read_publication_attempt(project_root) is not None:
+            raise ProjectPublicationUnresolvedError(
+                project_id=project_id, operation=operation, lock_path=lock_path
+            )
         yield lock_path
     finally:
         try:

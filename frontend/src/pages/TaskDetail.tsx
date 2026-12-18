@@ -42,7 +42,7 @@ function TaskDetail() {
   const [rerunningTask, setRerunningTask] = useState(false);
   const [requestChangesOpen, setRequestChangesOpen] = useState(false);
   const [requestChangesNote, setRequestChangesNote] = useState('');
-  const [requestChangesRerun, setRequestChangesRerun] = useState(true);
+  const [requestChangesRerun, setRequestChangesRerun] = useState(false);
   const [requestChangesSubmitting, setRequestChangesSubmitting] = useState(false);
   const [changeSet, setChangeSet] = useState<TaskExecutionChangeSetResponse | null>(null);
   const [changeSetRejecting, setChangeSetRejecting] = useState(false);
@@ -185,7 +185,7 @@ function TaskDetail() {
   const openRequestChanges = () => {
     if (!task) return;
     setRequestChangesNote(task.promotion_note || '');
-    setRequestChangesRerun(true);
+    setRequestChangesRerun(false);
     setRequestChangesOpen(true);
   };
 
@@ -275,7 +275,7 @@ function TaskDetail() {
 
   const handleRejectChangeSet = async () => {
     if (!task || !changeSet?.task_execution_id) return;
-    const note = window.prompt('Reason for rolling back these changes:', 'needs review');
+    const note = window.prompt('Reason for rejecting these changes:', 'needs review');
     if (note === null) return;
     try {
       setSaveError(null);
@@ -349,8 +349,10 @@ function TaskDetail() {
         changeSet: latestChangeSet,
         taskExecutionId: changeSet?.task_execution_id,
         reviewDecision,
+        publicationUnresolved: Boolean(changeSet?.publication_unresolved),
       })
     : null;
+  const publicationUnresolved = changeSet?.publication_unresolved ?? null;
   const executedChecks = taskBehaviorVerification?.executed_commands || [];
   const stepResults = taskBehaviorVerification?.step_verification_results || [];
   const renderChangeSetFiles = (label: string, files: string[]) => {
@@ -627,6 +629,23 @@ function TaskDetail() {
                   Accepted {new Date(task.promoted_at).toLocaleString()}
                 </p>
               )}
+              {publicationUnresolved && (
+                <div className="mt-3 rounded-md border border-red-500/40 bg-red-500/10 p-3">
+                  <p className="text-sm font-medium text-red-200">Publication unresolved</p>
+                  <p className="mt-1 text-xs text-red-100/80">
+                    A publication into this project
+                    {publicationUnresolved.task_execution_id != null
+                      ? ` (execution ${String(publicationUnresolved.task_execution_id)})`
+                      : ''}{' '}
+                    did not record an outcome, so the project files may be partially published.
+                    Accept, Reject, Request Changes and new runs in this project are refused, so
+                    running this task again is not offered. Removing the publication witness
+                    (.agent/publication-attempt.json) alone is not recovery: an operator first
+                    reconciles the project files with the recorded candidate and outcome (see the
+                    manual reconciliation procedure in OPERATIONS.md).
+                  </p>
+                </div>
+              )}
               {heldForReview && (
                 <div className="mt-3 rounded-md border border-amber-500/30 bg-amber-500/10 p-3">
                   <p className="text-sm font-medium text-amber-200">Held for review</p>
@@ -637,7 +656,7 @@ function TaskDetail() {
                   <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs text-amber-100/80">
                     <li>Accept publishes these changes into the project files.</li>
                     <li>Request Changes records your note. If you queue a new run, it starts from the current project files, not from these held changes, and receives your note and the changed-file list.</li>
-                    <li>Reject &amp; Restore archives these changes and restores the pre-run snapshot.</li>
+                    <li>Reject withdraws and archives these changes. The project files are not changed.</li>
                   </ul>
                   {verificationInsufficient && (
                     <div className="mt-3 rounded border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-100">
@@ -671,7 +690,7 @@ function TaskDetail() {
                 </div>
               )}
               <div className="mt-4 flex flex-wrap gap-2">
-                {task.status !== 'running' && (
+                {task.status !== 'running' && !publicationUnresolved && (
                   <div className="flex items-center overflow-hidden rounded-md border border-primary-500/40">
                     <Button
                       size="sm"
@@ -735,7 +754,7 @@ function TaskDetail() {
                       className="gap-2 border-red-500/40 text-red-200 hover:bg-red-500/10"
                     >
                       <RotateCcw className="h-4 w-4" />
-                      {changeSetRejecting ? 'Restoring...' : 'Reject & Restore'}
+                      {changeSetRejecting ? 'Rejecting...' : 'Reject'}
                     </Button>
                   )}
                 </div>

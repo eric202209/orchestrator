@@ -1057,7 +1057,10 @@ def require_unchanged_mutation_baselines(
     drifted = [
         grant.path.value
         for grant in authority.grants
-        if grant.grant_class is GrantClass.EXISTING_MUTABLE
+        # P50-CORE-20-R1: a deletion grant is fenced the same way, so a file
+        # that changed after Plan acceptance is never deleted.
+        if grant.grant_class
+        in {GrantClass.EXISTING_MUTABLE, GrantClass.DELETION_AUTHORIZED}
         and (
             (observation := observe(Path(workspace), grant.path)).symlink_segment
             or observation.content_sha256 != grant.baseline_content_hash

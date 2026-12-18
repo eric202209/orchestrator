@@ -56,6 +56,8 @@ from .accepted_path_authority import (
     ACCEPTED_PLAN_STATUSES,
     accepted_plan_identity,
     build_accepted_path_authority,
+    operator_deletion_declaration,
+    plan_deletion_paths,
     plan_mutation_paths,
 )
 from .path_authority import (
@@ -650,7 +652,8 @@ def _observed_mutation_source_hashes(
     root = Path(workspace)
     if not workspace or not root.is_absolute():
         return {}
-    mutation_paths = plan_mutation_paths(plan)
+    # P50-CORE-20-R1: a deletion grant needs the same whole-file baseline.
+    mutation_paths = plan_mutation_paths(plan) | plan_deletion_paths(plan)
     hashes: dict[str, str] = {}
     for item in getattr(source_materialization, "files", ()) or ():
         relative_path = str(getattr(item, "relative_path", "") or "")
@@ -2867,6 +2870,25 @@ class ValidatorService:
                 )
                 details["task_scope_violation_paths"] = out_of_scope[:20]
 
+        # P50-CORE-20-R1: only the operator's explicit declaration in the
+        # persisted Task description authorizes (and, for "Delete:", requires)
+        # deleting a file. An unusable declaration grants nothing and refuses
+        # the Plan; a required deletion the Plan omits is repairable, so a
+        # repair cannot turn the omission into an ordinary completion.
+        deletion_declaration = operator_deletion_declaration(description)
+        if deletion_declaration.refusal:
+            rejected.append(deletion_declaration.refusal)
+            details["deletion_declaration_refused"] = deletion_declaration.refusal
+        missing_required_deletions = sorted(
+            deletion_declaration.required - plan_deletion_paths(plan)
+        )
+        if missing_required_deletions:
+            repairable.append(
+                "required_deletion_missing: the Task's Delete: declaration requires "
+                f"delete_file for {missing_required_deletions[:8]}"
+            )
+            details["required_deletion_missing"] = missing_required_deletions[:20]
+
         # Phase 34-A: ACCEPTED_STEP_EXECUTION_CAPABILITY_COMPLETE.  A mutating
         # step is only admissible when a channel that can actually perform the
         # mutation exists under the resolved execution topology.  Callers that
@@ -3599,6 +3621,7 @@ class ValidatorService:
                         existing_source_hashes=_observed_mutation_source_hashes(
                             accepted_plan, source_materialization
                         ),
+                        deletion_authorized_paths=deletion_declaration.authorized,
                     )
                 except PathAuthorityError as exc:
                     # A contradictory grant set is not downgraded to a warning
@@ -3849,6 +3872,14 @@ class ValidatorService:
             description,
             task_prompt,
         )
+        # P50-CORE-20-R1: a file the operator declared for deletion is not a
+        # core file that must exist (the required-deletion check below owns it).
+        declared_deletions = operator_deletion_declaration(description).authorized
+        expected_core_files = [
+            path_text
+            for path_text in expected_core_files
+            if strip_current_directory_prefix(path_text) not in declared_deletions
+        ]
         candidate_files = cls._iter_candidate_files(project_dir, expected_core_files)
         nested_matches = cls._find_nested_expected_file_matches(
             project_dir, expected_core_files
@@ -4231,6 +4262,23 @@ class ValidatorService:
             "has_independent_regression_test": has_independent_regression_test,
             "verification_insufficient": False,
         }
+        # P50-CORE-20-R1: a "Delete:" declaration is a deterministic
+        # obligation; a candidate that does not delete the file is not done.
+        if isinstance(change_set, dict):
+            candidate_deletions = {
+                strip_current_directory_prefix(str(path).replace("\\", "/"))
+                for path in change_set.get("deleted_files") or []
+            }
+            missing_deletions = sorted(
+                operator_deletion_declaration(description).required
+                - candidate_deletions
+            )
+            if missing_deletions:
+                details["required_deletion_not_in_candidate"] = missing_deletions[:20]
+                rejected.append(
+                    "required_deletion_not_in_candidate: the Task's Delete: "
+                    f"declaration requires deleting {missing_deletions[:8]}"
+                )
         if not contract["summary_generated"]:
             rejected.append("Completion contract requires a generated task summary")
         if (
@@ -4579,10 +4627,6 @@ class ValidatorService:
         details["validation_evidence"][
             "task_behavior_verification"
         ] = task_behavior_verification
-        fresh_bootstrap_exempt_from_task_behavior_hold = bool(
-            fresh_bootstrap_generated_test_evidence
-            and not requires_independent_evidence
-        )
         if (
             task_behavior_verification["status"]
             in {
@@ -4594,12 +4638,11 @@ class ValidatorService:
                 "model_declared_behavioral_check_passed",
             }
             and not verification_insufficient
-            # Preserve the established first-task bootstrap exception: when
-            # an empty workspace generated both implementation and tests, the
-            # generated tests are the only available evidence. They remain
-            # model-declared (not independently authoritative), but the
-            # existing policy does not impose the independent-evidence hold.
-            and not fresh_bootstrap_exempt_from_task_behavior_hold
+            # P50-CORE-20: a fresh bootstrap's generated tests stay acceptable
+            # Completion evidence (requires_independent_evidence above), but
+            # they are model-declared, not independent acceptance, so they no
+            # longer release this hold. fresh_bootstrap_generated_test_evidence
+            # remains recorded as a diagnostic.
         ):
             verification_insufficient = True
             limitation = task_behavior_verification.get("limitation") or (

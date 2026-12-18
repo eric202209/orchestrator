@@ -70,7 +70,7 @@ describe('TaskDetail with recorded canonical-root candidates', () => {
     expect(product16Task.task_subfolder).toBeNull();
     const view = await renderTaskDetail(product16Task, product16ChangeSet);
     try {
-      expect(view.buttons()).toEqual(expect.arrayContaining(['Accept Changes', 'Request Changes', 'Reject & Restore']));
+      expect(view.buttons()).toEqual(expect.arrayContaining(['Accept Changes', 'Request Changes', 'Reject']));
       const text = view.container.textContent || '';
       expect(text).toContain('Needs Review');
       expect(text).not.toContain('Accepted');
@@ -108,28 +108,61 @@ describe('TaskDetail with recorded canonical-root candidates', () => {
     } finally { await view.unmount(); }
   });
 
-  it('I: Request Changes keeps the note and queues the request_changes retry', async () => {
+  it('I: Request Changes keeps the note and queues no run unless asked (P50-CORE-20)', async () => {
     vi.mocked(tasksAPI.requestWorkspaceChanges).mockResolvedValue({ data: product16Task } as never);
     vi.mocked(tasksAPI.retry).mockResolvedValue({ data: {} } as never);
     const view = await renderTaskDetail(product16Task, product16ChangeSet);
     try {
       await view.click('Request Changes');
+      const rerun = view.container.querySelector('input[type=checkbox]') as HTMLInputElement;
+      expect(rerun.checked).toBe(false);
       const textarea = Array.from(view.container.querySelectorAll('textarea')).pop()!;
       await act(async () => { setTextArea(textarea, 'Also handle tag lists'); });
       await view.click('Save Request');
       expect(tasksAPI.requestWorkspaceChanges).toHaveBeenCalledWith(1, 'Also handle tag lists');
+      expect(tasksAPI.retry).not.toHaveBeenCalled();
+    } finally { await view.unmount(); }
+  });
+
+  it('I: an explicitly selected rerun queues the request_changes retry', async () => {
+    vi.mocked(tasksAPI.requestWorkspaceChanges).mockResolvedValue({ data: product16Task } as never);
+    vi.mocked(tasksAPI.retry).mockResolvedValue({ data: {} } as never);
+    const view = await renderTaskDetail(product16Task, product16ChangeSet);
+    try {
+      await view.click('Request Changes');
+      const rerun = view.container.querySelector('input[type=checkbox]') as HTMLInputElement;
+      await act(async () => { rerun.click(); });
+      const textarea = Array.from(view.container.querySelectorAll('textarea')).pop()!;
+      await act(async () => { setTextArea(textarea, 'Also handle tag lists'); });
+      await view.click('Save Request');
       expect(tasksAPI.retry).toHaveBeenCalledWith(1, {
         execution_scope: 'new_session', create_new_session: true, retry_intent: 'request_changes',
       });
     } finally { await view.unmount(); }
   });
 
-  it('J: Reject & Restore uses the recorded execution identity', async () => {
+  it('an unresolved publication offers no review action and explains why (P50-CORE-20)', async () => {
+    const view = await renderTaskDetail(product16Task, {
+      ...product16ChangeSet,
+      publication_unresolved: { task_execution_id: 9 },
+    } as never);
+    try {
+      expect(view.container.textContent).toContain('Publication unresolved');
+      const buttons = view.buttons();
+      // P50-CORE-20-R1: no run that the Worker would refuse is offered either.
+      for (const label of ['Accept Changes', 'Request Changes', 'Reject', 'Run Again', 'Run']) {
+        expect(buttons).not.toContain(label);
+      }
+      expect(view.container.textContent).toContain('alone is not recovery');
+    } finally { await view.unmount(); }
+  });
+
+  it('J: Reject uses the recorded execution identity', async () => {
     vi.spyOn(window, 'prompt').mockReturnValue('wrong approach');
     vi.mocked(tasksAPI.rejectChangeSet).mockResolvedValue({ data: {} } as never);
     const view = await renderTaskDetail(product16Task, product16ChangeSet);
     try {
-      await view.click('Reject & Restore');
+      await view.click('Reject');
       expect(tasksAPI.rejectChangeSet).toHaveBeenCalledWith(1, {
         task_execution_id: product16ChangeSet.task_execution_id, note: 'wrong approach',
       });
@@ -151,7 +184,7 @@ describe('TaskDetail with recorded canonical-root candidates', () => {
       const buttons = view.buttons();
       expect(buttons).not.toContain('Accept Changes');
       expect(buttons).not.toContain('Request Changes');
-      expect(buttons).not.toContain('Reject & Restore');
+      expect(buttons).not.toContain('Reject');
       if (_label === 'accepted') expect(view.container.textContent).toContain('Accepted');
       else expect(view.container.textContent).not.toContain('Accepted');
     } finally { await view.unmount(); }
@@ -168,7 +201,7 @@ describe('TaskDetail with recorded canonical-root candidates', () => {
     const view = await renderTaskDetail(legacy, empty);
     try {
       expect(view.buttons()).toEqual(expect.arrayContaining(['Accept Changes', 'Request Changes']));
-      expect(view.buttons()).not.toContain('Reject & Restore');
+      expect(view.buttons()).not.toContain('Reject');
     } finally { await view.unmount(); }
   });
 });
@@ -228,8 +261,11 @@ describe('ProjectDetail Review Queue with the recorded candidate', () => {
     (tasksAPI.retry as Mock).mockResolvedValue({ data: {} });
     const view = await mount(<ProjectDetail />, '/projects/1?tab=review', '/projects/:projectId');
     try {
-      expect(view.buttons()).toEqual(expect.arrayContaining(['Accept', 'Request Changes', 'Reject & Restore']));
+      expect(view.buttons()).toEqual(expect.arrayContaining(['Accept', 'Request Changes', 'Reject']));
       await view.click('Request Changes');
+      const rerun = Array.from(view.container.querySelectorAll('input[type=checkbox]')).pop() as HTMLInputElement;
+      expect(rerun.checked).toBe(false);
+      await act(async () => { rerun.click(); });
       const textarea = Array.from(view.container.querySelectorAll('textarea')).pop()!;
       await act(async () => { setTextArea(textarea, 'Also handle tag lists'); });
       await view.click('Save Request');

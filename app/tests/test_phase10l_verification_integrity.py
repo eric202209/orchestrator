@@ -923,7 +923,9 @@ def test_recovery_rerun_fresh_bootstrap_passes_end_to_end(tmp_path: Path):
     evidence = verdict.details["validation_evidence"]
     assert evidence["fresh_bootstrap_generated_test_evidence"] is True
     assert evidence["requires_independent_evidence"] is False
-    assert evidence["verification_insufficient"] is False
+    # P50-CORE-20: generated bootstrap tests are accepted Completion evidence
+    # but no longer release the auto-promotion hold.
+    assert evidence["verification_insufficient"] is True
 
 
 def test_genuine_repair_task_still_requires_independent_evidence(tmp_path: Path):
@@ -1212,5 +1214,7 @@ def test_neutraltools_flat_layout_recovery_rerun_scenario3_t1_shape(tmp_path: Pa
         evidence["fresh_bootstrap_generated_test_evidence"] is True
     ), "Scenario 3 T1 recovery rerun must get fresh_bootstrap exemption"
     assert evidence["requires_independent_evidence"] is False
-    assert evidence["verification_insufficient"] is False
+    # P50-CORE-20: generated bootstrap tests are accepted Completion evidence
+    # but no longer release the auto-promotion hold.
+    assert evidence["verification_insufficient"] is True
     assert verdict.accepted is True
