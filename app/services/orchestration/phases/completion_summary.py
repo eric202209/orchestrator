@@ -116,22 +116,17 @@ async def _call_planning_lane(
     return str(result.get("output") or "").strip()
 
 
-def _deterministic_task_summary(orchestration_state: Any) -> str:
-    changed_files = list(
-        dict.fromkeys(
-            path
-            for result in (getattr(orchestration_state, "execution_results", []) or [])
-            for path in (getattr(result, "files_changed", []) or [])
-            if str(path).strip()
-        )
-    )
+def _deterministic_task_summary(
+    orchestration_state: Any, effective_changed_files: list[str] | None = None
+) -> str:
+    changed_files = list(effective_changed_files or [])
     completed_steps = sum(
         1
         for result in (getattr(orchestration_state, "execution_results", []) or [])
         if getattr(result, "status", "") == "success"
     )
     total_steps = len(getattr(orchestration_state, "plan", []) or [])
-    file_summary = ", ".join(changed_files[:10]) if changed_files else "none recorded"
+    file_summary = ", ".join(changed_files[:10]) if changed_files else "none"
     return (
         "Task execution finished. "
         f"Completed steps: {completed_steps}/{total_steps}. "
@@ -143,13 +138,16 @@ def _generate_task_summary_with_fallback(
     *,
     ctx: OrchestrationRunContext,
     summary_prompt: str,
+    effective_changed_files: list[str] | None = None,
 ) -> dict[str, Any]:
     if os.getenv("ORCHESTRATOR_GENERATE_LLM_TASK_SUMMARY", "").lower() not in {
         "1",
         "true",
         "yes",
     }:
-        det = _deterministic_task_summary(ctx.orchestration_state)
+        det = _deterministic_task_summary(
+            ctx.orchestration_state, effective_changed_files
+        )
         return {
             "status": "completed",
             "output": det,
@@ -171,7 +169,9 @@ def _generate_task_summary_with_fallback(
         )
         summary_result = {"status": "completed", "output": output}
     except Exception as exc:
-        fallback_summary = _deterministic_task_summary(ctx.orchestration_state)
+        fallback_summary = _deterministic_task_summary(
+            ctx.orchestration_state, effective_changed_files
+        )
         ctx.emit_live(
             "WARN",
             "[ORCHESTRATION] Task summary generation failed; using deterministic completion summary",
@@ -191,7 +191,9 @@ def _generate_task_summary_with_fallback(
         }
 
     if not isinstance(summary_result, dict):
-        det = _deterministic_task_summary(ctx.orchestration_state)
+        det = _deterministic_task_summary(
+            ctx.orchestration_state, effective_changed_files
+        )
         return {
             "status": "completed",
             "output": det,
@@ -201,14 +203,21 @@ def _generate_task_summary_with_fallback(
         }
     if not str(summary_result.get("output") or "").strip():
         summary_result = dict(summary_result)
-        det = _deterministic_task_summary(ctx.orchestration_state)
+        det = _deterministic_task_summary(
+            ctx.orchestration_state, effective_changed_files
+        )
         summary_result["output"] = det
         summary_result["pn_summary"] = det
         summary_result["fallback"] = True
         summary_result.setdefault("status", "completed")
     else:
-        # LLM produced content: WM gets LLM output; progress_notes gets deterministic.
+        # The final operator projection is deterministic; the model output is
+        # retained as operation commentary, not effective-change authority.
+        summary_result["model_output"] = summary_result["output"]
+        summary_result["output"] = _deterministic_task_summary(
+            ctx.orchestration_state, effective_changed_files
+        )
         summary_result["pn_summary"] = _deterministic_task_summary(
-            ctx.orchestration_state
+            ctx.orchestration_state, effective_changed_files
         )
     return summary_result

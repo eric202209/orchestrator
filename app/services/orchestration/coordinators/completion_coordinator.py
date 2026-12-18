@@ -35,6 +35,7 @@ from app.services.orchestration.execution.runtime import (
 )
 from app.services.orchestration.lifecycle.completion import TaskCompletionFinalizer
 from app.services.orchestration.phases.completion_summary import (
+    _deterministic_task_summary,
     _generate_task_summary_with_fallback,
 )
 from app.services.orchestration.phases.completion_deterministic_repair import (
@@ -173,6 +174,18 @@ def _step_changed_files(orchestration_state: Any) -> list[dict[str, Any]]:
         }
         for result in (orchestration_state.execution_results or [])
     ]
+
+
+def _effective_change_paths(change_set: Any) -> list[str] | None:
+    if not isinstance(change_set, dict):
+        return None
+    return sorted(
+        {
+            str(path)
+            for key in ("added_files", "modified_files", "deleted_files")
+            for path in (change_set.get(key) or [])
+        }
+    )
 
 
 def _step_verification_results(orchestration_state: Any) -> list[dict[str, Any]]:
@@ -639,11 +652,32 @@ class CompletionCoordinator:
             coordinator="CompletionCoordinator",
         )
 
-        summary_prompt = assemble_task_summary_prompt(ctx)
-        summary_result = _generate_task_summary_with_fallback(
-            ctx=ctx,
-            summary_prompt=summary_prompt,
-        )
+        _gating_change_set_cache: list[Any] = [
+            _build_gating_change_set(
+                task_service=task_service,
+                project=project,
+                task=task,
+                task_execution_id=ctx.task_execution_id,
+                project_dir=orchestration_state.project_dir,
+                preserve_project_root_rules=runs_in_canonical_baseline,
+                logger=logger,
+            )
+        ]
+        effective_changed_files = _effective_change_paths(_gating_change_set_cache[0])
+        if effective_changed_files is None:
+            summary_prompt = assemble_task_summary_prompt(ctx)
+            summary_result = _generate_task_summary_with_fallback(
+                ctx=ctx, summary_prompt=summary_prompt
+            )
+        else:
+            summary_prompt = assemble_task_summary_prompt(
+                ctx, effective_changed_files=effective_changed_files
+            )
+            summary_result = _generate_task_summary_with_fallback(
+                ctx=ctx,
+                summary_prompt=summary_prompt,
+                effective_changed_files=effective_changed_files,
+            )
         wm_summary = summary_result.get("output", "")
         pn_summary = summary_result.get("pn_summary", wm_summary)
         reported_changed_files = list(
@@ -668,7 +702,6 @@ class CompletionCoordinator:
         # read-only here — the persisted one is not created until after
         # verification — so the gating validation and its revalidations judge
         # candidate-changed lines instead of pre-existing baseline debt.
-        _gating_change_set_cache: list[Any] = []
         baseline_admission = accepted_baseline_admission(
             orchestration_state,
             task_execution_id=ctx.task_execution_id,
@@ -1090,6 +1123,18 @@ class CompletionCoordinator:
                     commit=False,
                 ),
             )
+
+        # Completion repair may have changed the candidate after the first
+        # read-only delta. Refresh the final operator projection from the
+        # persisted Change Set, which owns the final baseline comparison.
+        effective_changed_files = _effective_change_paths(task_change_set)
+        if completion_validation.profile in {"implementation", "integration"}:
+            wm_summary = _deterministic_task_summary(
+                orchestration_state, effective_changed_files
+            )
+            pn_summary = wm_summary
+        elif summary_result.get("model_output"):
+            wm_summary = summary_result["model_output"]
 
         if task_change_set:
             completion_validation = _checkpointed(
@@ -1938,7 +1983,7 @@ class CompletionCoordinator:
         _checkpointed(
             "post_write_checker",
             lambda: run_post_write_check_if_enabled(
-                ctx, reported_changed_files=reported_changed_files
+                ctx, reported_changed_files=effective_changed_files or []
             ),
         )
 

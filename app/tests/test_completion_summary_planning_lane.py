@@ -70,6 +70,21 @@ class TestGenerateWithFallback:
         assert result["fallback"] is True
         assert "Task execution finished" in result["output"]
 
+    def test_final_summary_uses_effective_paths_not_executed_writes(self):
+        from types import SimpleNamespace
+
+        state = SimpleNamespace(
+            execution_results=[
+                SimpleNamespace(status="success", files_changed=["recipe.py"]),
+                SimpleNamespace(status="success", files_changed=["recipe.py"]),
+            ],
+            plan=[{}, {}],
+        )
+        assert "Changed files: none" in _deterministic_task_summary(state, [])
+        assert "Changed files: recipe.py" in _deterministic_task_summary(
+            state, ["recipe.py"]
+        )
+
     def test_flag_on_calls_repair_registry_not_execution_runtime(self):
         ctx = _make_ctx()
         ctx.runtime_service = MagicMock()
@@ -81,7 +96,11 @@ class TestGenerateWithFallback:
                 )
 
         ctx.runtime_service.execute_task.assert_not_called()
-        assert result["output"] == "LLM generated summary"
+        assert (
+            result["output"]
+            == "Task execution finished. Completed steps: 0/0. Changed files: none."
+        )
+        assert result["model_output"] == "LLM generated summary"
         assert result.get("fallback") is not True
 
     def test_planning_lane_exception_triggers_fallback(self):

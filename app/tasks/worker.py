@@ -3883,9 +3883,12 @@ def execute_orchestration_task(
                         alert_message=failure_reason[:2000],
                     )
             db.commit()
-            if failure_reason == TerminalReason.VERIFICATION_FAILED:
-                # Terminal; a paused Session keeps its workflow OPEN.
-                close_task_workflow(db, task_execution_id, reason="verification_failed")
+            # Session availability is independent of this attempt's terminal
+            # workflow. The budget owner enforces quiescence for any active
+            # child and makes repeated closure idempotent.
+            close_task_workflow(
+                db, task_execution_id, reason="returned_terminal_failure"
+            )
         elif step_loop_result.get("status") == "completed":
             _emit_task1_product_event(
                 "task1_execution_succeeded",

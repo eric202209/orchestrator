@@ -818,6 +818,49 @@ def test_12_failed_terminal_completion_closes(r3b, enforced):
     assert _workflow_row(path, workflow.workflow_uuid)[0] == "CLOSED"
 
 
+def test_terminal_failure_closes_once_without_refunding_and_resume_refuses(
+    r3b, enforced, monkeypatch
+):
+    from fastapi import HTTPException
+    from app.services.session.session_lifecycle_service import resume_session_lifecycle
+
+    path, _, db = r3b
+    _, session, task = _graph(db, status="paused")
+    execution, workflow = _root(db, session, task)
+    assert _reserve(db, workflow, execution).outcome is BudgetOutcome.RESERVED
+    before = _workflow_row(path, workflow.workflow_uuid)
+    assert before[3] == 1
+    _set_status(db, execution, TaskStatus.FAILED)
+    assert (
+        wl.close_task_workflow(db, execution.id, reason="returned_terminal_failure")
+        is BudgetOutcome.CLOSED
+    )
+    closed = _workflow_row(path, workflow.workflow_uuid)
+    assert closed[0] == "CLOSED"
+    assert closed[1] == before[1]
+    assert closed[3] == 1
+    assert (
+        wl.close_task_workflow(db, execution.id, reason="returned_terminal_failure")
+        is BudgetOutcome.ALREADY_CLOSED
+    )
+    assert _workflow_row(path, workflow.workflow_uuid) == closed
+
+    # Product admission must be independent of the optional budget policy.
+    monkeypatch.setattr(settings, "WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", False)
+    before_count = db.query(TaskExecution).count()
+    before_instance = session.instance_id
+    for _ in range(2):
+        with pytest.raises(HTTPException) as raised:
+            asyncio.run(resume_session_lifecycle(db, session.id))
+        assert raised.value.status_code == 409
+        assert "terminated" in raised.value.detail
+    db.refresh(session)
+    assert session.status == "paused"
+    assert session.instance_id == before_instance
+    assert db.query(TaskExecution).count() == before_count
+    assert _workflow_row(path, workflow.workflow_uuid) == closed
+
+
 def test_13_retry_pending_keeps_workflow_open(r3b, enforced):
     path, _, db = r3b
     _, session, task = _graph(db)

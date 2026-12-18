@@ -3198,3 +3198,110 @@ def test_baseline_publish_post_promotion_uses_actual_current_files(tmp_path):
         "Published baseline is missing current task files: app/time_utils.py"
         in verdict.reasons
     )
+
+
+def test_implementation_noop_uses_effective_change_set(tmp_path):
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "recipe.py").write_text("def recipe():\n    return 1\n")
+    evidence = {
+        "summary_generated": True,
+        "execution_results_count": 2,
+        "reported_changed_files": ["recipe.py"],
+        "change_set": {
+            "changed_count": 0,
+            "added_files": [],
+            "modified_files": [],
+            "deleted_files": [],
+        },
+    }
+    verdict = ValidatorService.validate_task_completion(
+        project_dir=project_dir,
+        plan=[
+            {
+                "step_number": 1,
+                "description": "Implement recipe change",
+                "ops": [
+                    {
+                        "op": "write_file",
+                        "path": "recipe.py",
+                        "content": "def recipe():\n    return 1\n",
+                    }
+                ],
+                "expected_files": ["recipe.py"],
+                "commands": [],
+            }
+        ],
+        task_prompt="Change recipe.py implementation to return 2.",
+        execution_profile="full_lifecycle",
+        completion_evidence=evidence,
+    )
+    assert verdict.accepted is False
+    assert (
+        "No effective implementation change was produced relative to the baseline"
+        in verdict.reasons
+    )
+    assert verdict.details["effective_change_count"] == 0
+
+
+def test_verification_only_empty_change_set_is_not_noop_failure(tmp_path):
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "recipe.py").write_text("def recipe():\n    return 1\n")
+    verdict = ValidatorService.validate_task_completion(
+        project_dir=project_dir,
+        plan=[],
+        task_prompt="Verify the existing recipe implementation.",
+        execution_profile="full_lifecycle",
+        workflow_stage="validate",
+        completion_evidence={
+            "summary_generated": True,
+            "change_set": {
+                "changed_count": 0,
+                "added_files": [],
+                "modified_files": [],
+                "deleted_files": [],
+            },
+        },
+    )
+    assert (
+        "No effective implementation change was produced relative to the baseline"
+        not in verdict.reasons
+    )
+
+
+def test_real_change_set_distinguishes_identical_and_reverted_writes(
+    db_session, tmp_path
+):
+    ctx, execution, _project_root, workspace_dir = _seed_legacy_finalize_ctx(
+        db_session, tmp_path
+    )
+    source = workspace_dir / "recipe.py"
+    source.write_bytes(b"def recipe():\n    return 1\n")
+    snapshot_key = workspace_snapshot_key(ctx.task_id, execution.id)
+    ctx.task_service.create_workspace_snapshot(
+        ctx.project,
+        workspace_dir,
+        snapshot_key=snapshot_key,
+        preserve_project_root_rules=False,
+    )
+
+    def change_set():
+        return ctx.task_service.build_task_execution_change_set(
+            ctx.project,
+            ctx.task,
+            task_execution_id=execution.id,
+            snapshot_key=snapshot_key,
+            target_dir=workspace_dir,
+            preserve_project_root_rules=False,
+        )
+
+    source.write_bytes(b"def recipe():\n    return 1\n")
+    assert change_set()["changed_count"] == 0
+    source.write_bytes(b"def recipe():\n    return 2\n")
+    source.write_bytes(b"def recipe():\n    return 1\n")
+    assert change_set()["changed_count"] == 0
+    source.write_bytes(b"def recipe():\n    return 2\n")
+    effective = change_set()
+    assert effective["changed_count"] == 1
+    assert effective["modified_files"] == ["recipe.py"]

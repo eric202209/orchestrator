@@ -1196,12 +1196,16 @@ def assemble_debugging_prompt(
     )
 
 
-def assemble_task_summary_prompt(ctx: OrchestrationContext) -> str:
+def assemble_task_summary_prompt(
+    ctx: OrchestrationContext, *, effective_changed_files: Optional[List[str]] = None
+) -> str:
     from app.services.orchestration.phases.completion_summary import (
         build_workspace_evidence_block,
     )
 
-    changed_files = list(ctx.orchestration_state.changed_files or [])
+    changed_files = (
+        list(effective_changed_files) if effective_changed_files is not None else []
+    )
     project_dir = ctx.orchestration_state.project_dir
     workspace_evidence = build_workspace_evidence_block(changed_files, project_dir)
     raw_prompt = PromptTemplates.build_task_summary(
@@ -1222,12 +1226,12 @@ def assemble_task_summary_prompt(ctx: OrchestrationContext) -> str:
         execution_mode="task_summary",
         prompt_body=raw_prompt,
         instructions=[
-            "Ground the summary in the actual completed steps and changed files.",
+            "Ground final changed-file claims in the effective Change Set paths above.",
             "Do not claim work that was not completed.",
         ],
         context={
             "Execution Profile": ctx.execution_profile,
-            "Changed Files Count": len(ctx.orchestration_state.changed_files),
+            "Changed Files Count": len(changed_files),
             "Debug Attempt Count": len(ctx.orchestration_state.debug_attempts),
         },
         expected_output="A concise completion summary for operators.",

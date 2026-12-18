@@ -4019,6 +4019,20 @@ class ValidatorService:
             project_dir,
         )
         change_set = completion_evidence.get("change_set")
+        # A successful mutation operation is not evidence of a delivered
+        # implementation. The baseline-aware Change Set is the authority for
+        # effective changes; an already-satisfied requirement needs separate
+        # task-grounded evidence, which this contract does not currently carry.
+        if (
+            profile == "implementation"
+            and not artifact_only_completion
+            and isinstance(change_set, dict)
+            and int(change_set.get("changed_count") or 0) == 0
+        ):
+            rejected.append(
+                "No effective implementation change was produced relative to the baseline"
+            )
+            details["effective_change_count"] = 0
         observed_scope: tuple[str, ...] = ()
         authorized_scope: tuple[str, ...] = ()
         verification_scope: tuple[str, ...] = ()
