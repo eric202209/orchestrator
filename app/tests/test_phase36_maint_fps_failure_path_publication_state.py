@@ -30,7 +30,6 @@ from app.models import (
 )
 from app.services.orchestration.execution.runtime import workspace_snapshot_key
 from app.services.tasks.service import TaskService
-from app.api.v1.endpoints.tasks import CHANGE_SET_EXECUTION_NOT_COMPLETED
 from app.services.workspace.changeset_service import EXECUTION_NOT_COMPLETED_OUTCOME
 from app.tests.test_phase36_maint_gr7_candidate_semantic_verification_authority import (
     _Runtime,
@@ -136,7 +135,9 @@ def test_r1_r3_r9_planning_failure_is_not_publishable(
     # rejection is pinned on completed executions in the PSC suite).
     response = _accept(authenticated_client, task, execution)
     assert response.status_code == 409
-    assert CHANGE_SET_EXECUTION_NOT_COMPLETED in response.json()["detail"]
+    # P50-CORE-19-R1: both accept routes share one decision; a Task that is
+    # not DONE is refused first, before any write.
+    assert "Only completed tasks can be accepted" in response.json()["detail"]
     assert _record(db_session, execution.id).disposition == "captured"
 
 
@@ -174,7 +175,9 @@ def test_r2_r4_unvalidated_candidate_cannot_be_accepted(
     _assert_not_publishable(_record(db_session, execution.id).review_decision)
     response = _accept(authenticated_client, task, execution)
     assert response.status_code == 409
-    assert CHANGE_SET_EXECUTION_NOT_COMPLETED in response.json()["detail"]
+    # P50-CORE-19-R1: both accept routes share one decision; a Task that is
+    # not DONE is refused first, before any write.
+    assert "Only completed tasks can be accepted" in response.json()["detail"]
     assert (root / "app.py").exists()
     assert _record(db_session, execution.id).disposition == "captured"
 
@@ -242,7 +245,9 @@ def test_r6_r10_pending_evaluator_marker_survives_failed_recapture(
     _assert_not_publishable(decision)
     response = _accept(authenticated_client, task, execution)
     assert response.status_code == 409
-    assert "Evaluator assessment is still pending" in response.json()["detail"]
+    # P50-CORE-19-R1: both accept routes share one decision; a Task that is
+    # not DONE is refused first, before any write.
+    assert "Only completed tasks can be accepted" in response.json()["detail"]
 
 
 def test_r7_r8_rejected_change_set_cannot_be_accepted(

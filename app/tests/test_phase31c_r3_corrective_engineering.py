@@ -108,7 +108,7 @@ def _promotion_service_double():
         canonical_mutations=_Mutations(),
     )
 
-    def _unlocked(project, task, change_set):
+    def _unlocked(project, task, change_set, **_kwargs):
         calls["unlocked"] += 1
         return {"files_copied": 1}
 

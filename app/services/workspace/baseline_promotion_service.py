@@ -831,17 +831,6 @@ class BaselinePromotionService:
             change_set=change_set,
             source_dir=source_dir,
         )
-        deleted_scope = self.deletion_scope(change_set)
-        if deleted_scope:
-            self._require_deletion_consent(
-                project=project,
-                task=task,
-                change_set=change_set,
-                deleted_scope=deleted_scope,
-                publication_authority=publication_authority,
-                source_dir=source_dir,
-                consent=deletion_consent,
-            )
         baseline_dir = self.get_project_baseline_dir(project)
 
         # Preflight every destination before the first copy/delete so one
@@ -866,6 +855,19 @@ class BaselinePromotionService:
             change_set=change_set,
             publication_authority=publication_authority,
         )
+        # The existing preflight reports drift first; consent is checked
+        # before the first write either way.
+        deleted_scope = self.deletion_scope(change_set)
+        if deleted_scope:
+            self._require_deletion_consent(
+                project=project,
+                task=task,
+                change_set=change_set,
+                deleted_scope=deleted_scope,
+                publication_authority=publication_authority,
+                source_dir=source_dir,
+                consent=deletion_consent,
+            )
         baseline_dir.mkdir(parents=True, exist_ok=True)
 
         files_copied = 0
