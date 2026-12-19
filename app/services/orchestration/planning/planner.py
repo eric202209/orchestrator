@@ -1626,12 +1626,13 @@ class PlannerService:
         max_excerpt_chars: int = 900,
     ) -> List[str]:
         hints: List[str] = []
+        stale_by_path: dict[str, dict[str, Any]] = {}
         root = Path(project_dir).resolve()
         for index, step in enumerate(plan or [], start=1):
-            if len(hints) >= max_hints or not isinstance(step, dict):
+            if not isinstance(step, dict):
                 break
             for operation_index, operation in enumerate(step.get("ops") or [], start=1):
-                if len(hints) >= max_hints or not isinstance(operation, dict):
+                if not isinstance(operation, dict):
                     break
                 if str(operation.get("op") or "").strip() != "replace_in_file":
                     continue
@@ -1669,12 +1670,39 @@ class PlannerService:
                 if old_text in content:
                     continue
                 excerpt = content[:max_excerpt_chars].replace("\n", "\\n")
-                hints.append(
-                    "step "
-                    f"{index} op {operation_index} replace_in_file old text not found in {rel_path}. "
-                    "Use exact text from current file excerpt or choose a different "
-                    f"operation. Current file excerpt: {excerpt}"
+                record = stale_by_path.setdefault(
+                    rel_path,
+                    {"excerpt": excerpt, "positions": []},
                 )
+                record["positions"].append((index, operation_index))
+        for rel_path, record in stale_by_path.items():
+            if len(hints) >= max_hints:
+                break
+            positions = record["positions"]
+            if len(positions) == 1:
+                prefix = (
+                    f"step {positions[0][0]} op {positions[0][1]} "
+                    "replace_in_file old text not found in "
+                )
+            else:
+                rendered_positions = ", ".join(
+                    f"(step={step_index}, op={operation_index})"
+                    for step_index, operation_index in positions
+                )
+                prefix = (
+                    "candidate operation positions "
+                    f"[{rendered_positions}] share replace_in_file old text not found in "
+                )
+            ambiguity = (
+                " Positional operation identity is unavailable for this path."
+                if len(positions) > 1
+                else ""
+            )
+            hints.append(
+                f"{prefix}{rel_path}.{ambiguity} Use exact text from current file "
+                "excerpt or choose a different operation. Current file excerpt: "
+                f"{record['excerpt']}"
+            )
         return hints
 
     @staticmethod

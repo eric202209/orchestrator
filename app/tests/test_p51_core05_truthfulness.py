@@ -152,13 +152,16 @@ def test_stale_repair_does_not_invent_same_path_operation_identity(tmp_path: Pat
         ]
     )
 
+    stale_hints = PlannerService.stale_replace_repair_hints(
+        json.loads(malformed), tmp_path
+    )
+    assert len(stale_hints) == 1
+
     prompt = build_compact_stale_replace_repair_prompt(
         task_description="Update module.",
         malformed_output=malformed,
         project_dir=tmp_path,
-        rejection_reasons=[
-            "replace_in_file old text not found in module.py",
-        ],
+        rejection_reasons=stale_hints,
     )
 
     assert "Rejected operation: positional operation identity unavailable" in prompt
