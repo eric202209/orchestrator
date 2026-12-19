@@ -118,7 +118,12 @@ def test_assemble_task_summary_prompt_uses_active_adaptation_profile(
         lambda db=None: "openai_responses_default",
     )
 
-    payload = json.loads(assemble_task_summary_prompt(ctx))
+    # P51-VERIFY-03-R2: changed files come from the effective Change Set.
+    payload = json.loads(
+        assemble_task_summary_prompt(
+            ctx, effective_changed_files=["src/auth.py", "tests/test_auth.py"]
+        )
+    )
 
     assert payload["execution_mode"] == "task_summary"
     assert payload["context"]["Changed Files Count"] == 2

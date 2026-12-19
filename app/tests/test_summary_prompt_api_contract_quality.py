@@ -173,7 +173,7 @@ class TestFallbackBehaviorUnchanged:
         state.plan = []
         summary = _deterministic_task_summary(state)
         assert "Completed steps: 0/0" in summary
-        assert "Changed files: none recorded" in summary
+        assert "Changed files: none." in summary
 
     def test_deterministic_summary_lists_changed_files(self):
         from app.services.orchestration.prompt_templates import StepResult
@@ -184,7 +184,8 @@ class TestFallbackBehaviorUnchanged:
         state = MagicMock()
         state.execution_results = [result]
         state.plan = [{"step_number": 1}]
-        summary = _deterministic_task_summary(state)
+        # P51-VERIFY-03-R2: listed paths come from the effective Change Set.
+        summary = _deterministic_task_summary(state, ["src/parser.py"])
         assert "src/parser.py" in summary
 
     def test_exception_in_llm_call_uses_deterministic(self):

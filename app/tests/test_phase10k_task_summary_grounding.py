@@ -272,7 +272,10 @@ class TestDeterministicFallbackDoesNotOverclaim:
         state = MagicMock()
         state.execution_results = [result]
         state.plan = [{"step_number": 1}]
-        summary = _deterministic_task_summary(state)
+        # P51-VERIFY-03-R2: listed paths come from the effective Change Set,
+        # not from executed writes.
+        assert "Changed files: none" in _deterministic_task_summary(state)
+        summary = _deterministic_task_summary(state, ["looptools/__init__.py"])
         assert "looptools/__init__.py" in summary
         assert "Completed steps: 1/1" in summary
 
@@ -340,7 +343,10 @@ class TestWorkingMemoryStoresGroundedSummary:
                 result = _generate_task_summary_with_fallback(
                     ctx=ctx, summary_prompt="p"
                 )
-        assert result["output"] == llm_text
+        # P51-VERIFY-03-R2: the final projection is deterministic; model text
+        # is retained as commentary only.
+        assert result["output"].startswith("Task execution finished.")
+        assert result["model_output"] == llm_text
         assert result.get("fallback") is not True
 
     def test_pn_summary_is_deterministic_even_with_llm_output(self):

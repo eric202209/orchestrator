@@ -4023,11 +4023,27 @@ class ValidatorService:
         # implementation. The baseline-aware Change Set is the authority for
         # effective changes; an already-satisfied requirement needs separate
         # task-grounded evidence, which this contract does not currently carry.
+        effective_change_count: Optional[int] = None
+        if isinstance(change_set, dict):
+            if "changed_count" in change_set:
+                effective_change_count = int(change_set.get("changed_count") or 0)
+            elif any(
+                key in change_set
+                for key in ("added_files", "modified_files", "deleted_files")
+            ):
+                # Partial projections without the producer's count: derive
+                # the count from the effective path lists, never assume zero.
+                effective_change_count = len(
+                    {
+                        str(path)
+                        for key in ("added_files", "modified_files", "deleted_files")
+                        for path in (change_set.get(key) or [])
+                    }
+                )
         if (
             profile == "implementation"
             and not artifact_only_completion
-            and isinstance(change_set, dict)
-            and int(change_set.get("changed_count") or 0) == 0
+            and effective_change_count == 0
         ):
             rejected.append(
                 "No effective implementation change was produced relative to the baseline"

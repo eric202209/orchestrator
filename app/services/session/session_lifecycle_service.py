@@ -2141,18 +2141,17 @@ async def resume_session_lifecycle(
         raise HTTPException(status_code=400, detail="Session is not resumable")
 
     # Resume is continuation, never authorization for a new root after a
-    # terminal Task Execution. Keep this product boundary with enforcement off
-    # as well: the budget subsystem is optional, terminality is not.
+    # terminal Task Execution failure. Keep this product boundary with
+    # enforcement off as well: the budget subsystem is optional, terminality is
+    # not. CANCELLED is not refused: operator Pause normalizes a live attempt
+    # to CANCELLED, and Pause/Resume must continue it.
     latest_execution = (
         db.query(TaskExecution)
         .filter(TaskExecution.session_id == session_id)
         .order_by(TaskExecution.id.desc())
         .first()
     )
-    if latest_execution is not None and latest_execution.status in {
-        TaskStatus.FAILED,
-        TaskStatus.CANCELLED,
-    }:
+    if latest_execution is not None and latest_execution.status == TaskStatus.FAILED:
         raise HTTPException(
             status_code=409,
             detail="Previous workflow terminated; this Session cannot resume it",

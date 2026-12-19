@@ -522,7 +522,9 @@ def test_br1_legacy_resume_uses_accepted_generation_and_dispatch(
         tmp_path,
         session_status="paused",
         task_status=TaskStatus.PENDING,
-        execution_status=TaskStatus.FAILED,
+        # P51-VERIFY-03-R2: a FAILED latest attempt refuses Resume;
+        # legacy Resume continues after a non-failed one.
+        execution_status=TaskStatus.DONE,
     )
     link.status = TaskStatus.PENDING
     db_session.commit()

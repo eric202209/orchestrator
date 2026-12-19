@@ -117,6 +117,29 @@ def _admit_successor(db, session_id, transport):
     return paused, resumed, session
 
 
+def _rotate_after_terminal_failure(db, session_id):
+    """Operator pause rotates the generation after a FAILED attempt.
+
+    P51-VERIFY-03-R2: Resume refuses after a terminal Task Execution failure,
+    so no successor attempt is admitted; the rotated generation still fences
+    the predecessor's stale restore.
+    """
+
+    from fastapi import HTTPException
+
+    session = db.query(SessionModel).filter_by(id=session_id).one()
+    before = session.instance_id
+    if session.status != "paused":
+        asyncio.run(pause_session_lifecycle(db, session_id))
+    with pytest.raises(HTTPException) as excinfo:
+        asyncio.run(resume_session_lifecycle(db, session_id))
+    assert excinfo.value.status_code == 409
+    db.expire_all()
+    session = db.query(SessionModel).filter_by(id=session_id).one()
+    assert session.instance_id != before
+    return session
+
+
 def _successor_writes(workspace):
     (workspace / "file.txt").write_text("generation-two")
     (workspace / "successor-only.txt").write_text("must-survive")
@@ -213,7 +236,7 @@ def test_er7_r3_read_only_discovery_restore_preserves_successor_workspace(
 
     def _finalize_then_successor(**kwargs):
         _finalize_planning_terminal_failure(**kwargs)
-        _admit_successor(db_session, session.id, transport)
+        _rotate_after_terminal_failure(db_session, session.id)
         _successor_writes(workspace)
         snapshots.append(_manifest(workspace))
 
@@ -252,7 +275,7 @@ def test_er7_r4_post_finalizer_window_cannot_destroy_successor_workspace(
     assert old.status == TaskStatus.FAILED
     assert old.worker_pid is None
 
-    _admit_successor(db_session, session.id, transport)
+    _rotate_after_terminal_failure(db_session, session.id)
     _successor_writes(workspace)
     before = _manifest(workspace)
 
