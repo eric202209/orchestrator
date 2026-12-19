@@ -822,6 +822,34 @@ class AcceptanceAuthorityRefusal(ValueError):
     """An execution cannot prove which persisted text has acceptance authority."""
 
 
+def _refresh_worker_admission_state(
+    db,
+    *,
+    task_id: int,
+    session_id: int,
+    task_execution_id: Optional[int],
+) -> tuple[Optional[Task], Optional[SessionModel], Optional[TaskExecution]]:
+    """Reload admission rows after the canonical project lock is acquired."""
+
+    db.expire_all()
+    task = db.query(Task).populate_existing().filter(Task.id == task_id).first()
+    session = (
+        db.query(SessionModel)
+        .populate_existing()
+        .filter(SessionModel.id == session_id)
+        .first()
+    )
+    task_execution = (
+        db.query(TaskExecution)
+        .populate_existing()
+        .filter(TaskExecution.id == task_execution_id)
+        .first()
+        if task_execution_id is not None
+        else None
+    )
+    return task, session, task_execution
+
+
 def _resolve_worker_acceptance_authority(
     db,
     *,
@@ -2090,32 +2118,6 @@ def execute_orchestration_task(
         if task_execution is not None:
             db.refresh(task_execution)
         task_execution = get_task_execution(db, task_execution_id)
-        (
-            acceptance_task_prompt,
-            acceptance_authority_status,
-            prompt,
-        ) = _resolve_worker_acceptance_authority(
-            db,
-            task=task,
-            session=session,
-            task_execution=task_execution,
-            task_execution_id=task_execution_id,
-            session_id=session_id,
-            task_id=task_id,
-            prompt=prompt,
-            expected_session_instance_id=_claimed_session_instance_id,
-            celery_task_id=getattr(getattr(self, "request", None), "id", None),
-            continuation_claimed=continuation_claimed,
-            continuation_kind=continuation_kind,
-        )
-        # Phase 40E-4R3B-1: under enforcement the claimed attempt must own an
-        # OPEN workflow bound in this generation, refused before any provider
-        # request (retry-exempt). Disabled: None, with no database access.
-        _workflow_identity = require_dispatch_identity(
-            db,
-            task_execution=task_execution,
-            session_instance_id=_claimed_session_instance_id,
-        )
 
         claimed_details = _build_claimed_details(
             session_instance_id=session.instance_id,
@@ -2239,6 +2241,47 @@ def execute_orchestration_task(
             )
             mutation_lock_context.__enter__()
             project_mutation_lock_context = mutation_lock_context
+
+        if runs_in_canonical_baseline and project:
+            # Review mutations commit under this same lock. Refresh the ORM
+            # identity map after acquiring it so a pre-lock read cannot grant
+            # execution authority over a newer Request Changes decision.
+            task, session, task_execution = _refresh_worker_admission_state(
+                db,
+                task_id=task_id,
+                session_id=session_id,
+                task_execution_id=task_execution_id,
+            )
+        (
+            acceptance_task_prompt,
+            acceptance_authority_status,
+            prompt,
+        ) = _resolve_worker_acceptance_authority(
+            db,
+            task=task,
+            session=session,
+            task_execution=task_execution,
+            task_execution_id=task_execution_id,
+            session_id=session_id,
+            task_id=task_id,
+            prompt=prompt,
+            expected_session_instance_id=_claimed_session_instance_id,
+            celery_task_id=getattr(getattr(self, "request", None), "id", None),
+            continuation_claimed=continuation_claimed,
+            continuation_kind=continuation_kind,
+        )
+        # The orchestration state was allocated before the lock so a lock
+        # acquisition failure cannot fall back to a task-subfolder path. Its
+        # authoritative task text is updated only after admission resolves.
+        orchestration_state.task_description = prompt
+        # Phase 40E-4R3B-1: under enforcement the claimed attempt must own an
+        # OPEN workflow bound in this generation, refused before any provider
+        # request (retry-exempt). Disabled: None, with no database access.
+        _workflow_identity = require_dispatch_identity(
+            db,
+            task_execution=task_execution,
+            session_instance_id=_claimed_session_instance_id,
+        )
         if project:
             task_service.ensure_project_gitignore_guard(project)
         if runs_in_canonical_baseline and project:
