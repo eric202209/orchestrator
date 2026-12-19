@@ -114,8 +114,11 @@ class TestFlagOnLLMSuccess:
                 result = _generate_task_summary_with_fallback(
                     ctx=ctx, summary_prompt="p"
                 )
+        # P51-VERIFY-03-R2: the final projection is deterministic; model text
+        # is retained as commentary in model_output.
+        assert result["output"].startswith("Task execution finished.")
         assert (
-            result["output"]
+            result["model_output"]
             == "Detailed LLM: parse_number() -> dict {ok, value, error}"
         )
 
@@ -137,7 +140,10 @@ class TestFlagOnLLMSuccess:
                 result = _generate_task_summary_with_fallback(
                     ctx=ctx, summary_prompt="p"
                 )
-        assert result["pn_summary"] != result["output"]
+        # P51-VERIFY-03-R2: output and pn_summary share the deterministic
+        # projection; only model_output carries the LLM text.
+        assert result["pn_summary"] == result["output"]
+        assert result["model_output"] == "Rich LLM narrative"
 
     def test_no_fallback_flag(self):
         ctx = _make_ctx()
@@ -177,7 +183,9 @@ class TestFlagOnPersistenceOff:
                     ctx=ctx, summary_prompt="p"
                 )
         assert "Task execution finished" in result["pn_summary"]
-        assert result["pn_summary"] != result["output"]
+        # P51-VERIFY-03-R2: model text never replaces the deterministic output.
+        assert result["pn_summary"] == result["output"]
+        assert result["model_output"] == "LLM content"
 
 
 # ---------------------------------------------------------------------------

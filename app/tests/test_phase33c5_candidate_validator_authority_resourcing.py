@@ -167,7 +167,13 @@ def test_authorized_mutation_missing_from_delta_stays_in_verification_scope(
         authority,
     )
 
-    assert result.status in {"accepted", "warning"}
+    # P51-VERIFY-03-R2: an empty implementation delta is a no-op rejection;
+    # the authorized path still stays in verification scope.
+    assert result.status == "rejected"
+    assert (
+        "No effective implementation change was produced relative to the baseline"
+        in result.reasons
+    )
     assert result.details["authorized_scope"] == [expected]
     assert result.details["observed_scope"] == []
     assert result.details["verification_scope"] == [expected]

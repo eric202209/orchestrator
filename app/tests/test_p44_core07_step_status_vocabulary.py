@@ -90,7 +90,10 @@ def test_r1_persisted_step_results_summarize_as_three_of_three():
     restored = [restore_step_result(item) for item in R1_STEP_RESULTS]
     assert [r.status for r in restored] == ["success"] * 3
 
-    summary = _deterministic_task_summary(_state(restored, R1_PLAN))
+    # P51-VERIFY-03-R2: changed files come from the effective Change Set.
+    summary = _deterministic_task_summary(
+        _state(restored, R1_PLAN), ["clockfmt/format.py", "tests/test_format.py"]
+    )
 
     assert "Completed steps: 3/3." in summary, summary
     assert "Changed files: clockfmt/format.py, tests/test_format.py." in summary
@@ -191,6 +194,5 @@ def test_serialize_restore_round_trip_preserves_success_count():
 def test_empty_step_collection_summary_is_unchanged():
     summary = _deterministic_task_summary(_state([], []))
     assert summary == (
-        "Task execution finished. "
-        "Completed steps: 0/0. Changed files: none recorded."
+        "Task execution finished. " "Completed steps: 0/0. Changed files: none."
     )
