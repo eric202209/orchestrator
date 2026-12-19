@@ -205,7 +205,7 @@ def test_te412_clean_git_candidate_is_not_rejected_by_unsupported_command(
     assert seen
 
 
-def test_contained_new_trailing_whitespace_remains_a_repairable_finding(
+def test_contained_new_trailing_whitespace_is_an_advisory_finding(
     contained, tmp_path, monkeypatch
 ):
     context, seen = contained
@@ -220,11 +220,11 @@ def test_contained_new_trailing_whitespace_remains_a_repairable_finding(
 
     assert spy.calls == []
     [finding] = [f for f in verdict.findings if f.source == "git_diff_check"]
-    assert finding.rule_id == "candidate_diff_check_failed"
-    assert (finding.category, finding.severity) == ("static", "error")
-    assert (finding.attribution, finding.repairable) == ("candidate_introduced", True)
+    assert finding.rule_id == "candidate_diff_check_whitespace_advisory"
+    assert (finding.category, finding.severity) == ("static", "warning")
+    assert (finding.attribution, finding.repairable) == ("candidate_introduced", False)
     assert "pkg/tally.py:6: trailing whitespace." in finding.evidence["output"]
-    assert verdict.status != "accepted"
+    assert verdict.status == "accepted"
     assert {tool for tool, _ in seen} <= {"pytest", "compileall"}
 
 
@@ -619,5 +619,6 @@ def test_non_contained_mode_still_runs_the_existing_git_command(tmp_path, monkey
     )
     assert "git diff --check -- pkg/tally.py" in run.commands_run
     [finding] = [f for f in run.findings if f.source == "git_diff_check"]
-    assert finding.rule_id == "candidate_diff_check_failed"
+    assert finding.rule_id == "candidate_diff_check_whitespace_advisory"
+    assert finding.repairable is False
     assert finding.evidence["command"] == "git diff --check -- pkg/tally.py"

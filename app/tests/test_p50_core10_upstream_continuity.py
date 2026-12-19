@@ -125,7 +125,7 @@ VARIANTS = {
     "compact_retry": (
         ["missing required field"],
         {"_compact_no_output_retry": True},
-        "Repair this invalid plan into 2 to 4 executable steps.",
+        "Repair this invalid plan into one to four executable steps.",
     ),
     "compact_observation": (
         ["missing required field"],

@@ -152,6 +152,7 @@ class OllamaRuntime:
         *,
         planning: bool = False,
         invocation_options: RuntimeInvocationOptions | None = None,
+        diagnostic_metadata: dict[str, Any] | None = None,
     ) -> str:
         exact_contract = invocation_options is not None
         base_url = self._base_url
@@ -250,7 +251,12 @@ class OllamaRuntime:
         lease = admit_provider_request(
             self.db,
             identity=getattr(self, "workflow_identity", None),
-            stage=("planning" if planning else "provider_invocation"),
+            stage=(
+                diagnostic_metadata.get("stage")
+                if isinstance(diagnostic_metadata, dict)
+                else None
+            )
+            or ("planning" if planning else "provider_invocation"),
             runtime_role=str(self.backend_role or "legacy"),
             timeout_seconds=effective_timeout,
             task_execution_id=getattr(self, "task_execution_id", None),
@@ -356,6 +362,7 @@ class OllamaRuntime:
             "user": prompt,
             "timeout": timeout_seconds,
             "planning": planning,
+            "diagnostic_metadata": diagnostic_metadata,
         }
         if invocation_options is not None:
             chat_kwargs["invocation_options"] = invocation_options
@@ -381,6 +388,9 @@ class OllamaRuntime:
             "user": prompt,
             "timeout": timeout_seconds,
             "planning": session_prefix == "planning",
+            "diagnostic_metadata": {
+                "stage": str(session_prefix or "provider_invocation").replace("-", "_")
+            },
         }
         if invocation_options is not None:
             chat_kwargs["invocation_options"] = invocation_options

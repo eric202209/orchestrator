@@ -312,7 +312,7 @@ def test_non_python_repair_keeps_task_check_without_python_preference(
     for prompt in (repair, compact):
         assert "npm run build" in prompt
         assert render_repair_verification_contract() in prompt
-        assert "2 to 4" in prompt
+        assert "one to four" in prompt
         assert "prefer python3 -m pytest" not in prompt.lower()
 
 

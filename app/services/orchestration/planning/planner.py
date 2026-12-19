@@ -30,7 +30,10 @@ from ..policy import (
     ULTRA_MINIMAL_PLANNING_TIMEOUT_SECONDS,
 )
 from app.config import settings
-from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+from app.services.agents.runtime_invocation import (
+    RuntimeInvocationOptions,
+    planning_repair_invocation_options,
+)
 from app.services.execution.workflow_lifecycle import (
     ReservationStatus,
     WorkflowResourceExhausted,
@@ -2251,7 +2254,7 @@ class PlannerService:
             from app.services.orchestration.validation.validator import ValidatorService
 
             response_schema = ValidatorService._planning_response_json_schema()
-        invocation_options = RuntimeInvocationOptions(
+        invocation_options = planning_repair_invocation_options(
             timeout_seconds=float(repair_timeout),
             no_output_timeout_seconds=float(
                 PlannerService._effective_planning_repair_no_output_timeout(
@@ -2260,7 +2263,6 @@ class PlannerService:
             ),
             max_output_tokens=2048,
             temperature=0.0,
-            reasoning_enabled=(not settings.PLANNING_REPAIR_DISABLE_THINKING),
             stream=False,
             response_schema=response_schema,
             provider_response_evidence_path=response_evidence_path,

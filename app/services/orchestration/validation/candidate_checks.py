@@ -444,6 +444,55 @@ def discover_candidate_static_policy(project_dir: Path) -> CandidateStaticPolicy
     )
 
 
+def _whitespace_requirement_is_applicable(
+    *,
+    task_prompt: str,
+    acceptance_task_prompt: str | None,
+    static_policy: CandidateStaticPolicy,
+) -> bool:
+    """Admit blocking whitespace only from existing explicit policy signals."""
+
+    task_text = " ".join(
+        str(value or "") for value in (task_prompt, acceptance_task_prompt)
+    ).lower()
+    requirement_markers = (
+        "trailing whitespace",
+        "trailing spaces",
+        "whitespace check",
+        "git diff --check",
+        "clean diff",
+        "format the code",
+        "formatting command",
+        "formatting requirement",
+    )
+    if not any(marker in task_text for marker in requirement_markers):
+        return bool(static_policy.black_admitted or static_policy.flake8_admitted)
+
+    # A mention is not an admission. Preserve explicit negative instructions
+    # and historical/context-only references as non-applicable; interpreting
+    # arbitrary natural language beyond these bounded forms belongs to the
+    # existing acceptance owner, not Candidate Validation.
+    negative_patterns = (
+        r"\b(?:do not|don't|never|avoid)\b.{0,100}(?:git diff --check|format|trailing whitespace|whitespace)",
+        r"\b(?:preserve|keep)\b.{0,100}(?:trailing spaces|trailing whitespace)",
+        r"\b(?:historical|previously|formerly|context only)\b.{0,100}(?:git diff --check|format|trailing whitespace|whitespace)",
+        r"(?:git diff --check|format|trailing whitespace|whitespace).{0,100}\b(?:historical|previously|formerly|context only)\b",
+    )
+    if any(re.search(pattern, task_text) for pattern in negative_patterns):
+        return bool(static_policy.black_admitted or static_policy.flake8_admitted)
+
+    positive_patterns = (
+        r"\b(?:acceptance|requirement|required|must|strict|enforce)\b.{0,100}(?:git diff --check|format|trailing whitespace|whitespace|clean diff)",
+        r"\b(?:run|execute|apply|ensure)\b.{0,60}(?:git diff --check|format the code|clean diff)",
+        r"\b(?:no|without)\s+trailing whitespace\b",
+    )
+    return bool(
+        any(re.search(pattern, task_text) for pattern in positive_patterns)
+        or static_policy.black_admitted
+        or static_policy.flake8_admitted
+    )
+
+
 def candidate_delta_identity(
     change_set: Mapping[str, Any], *, project_dir: Path | None = None
 ) -> str:
@@ -810,6 +859,71 @@ def _diff_check_line_report(path: str, number: int, line: bytes) -> list[str]:
     return report
 
 
+def _classify_diff_check_output(output: str) -> str:
+    """Classify complete diff-check diagnostics before display truncation."""
+
+    classifications: set[str] = set()
+    for line in str(output or "").splitlines():
+        # In-process output echoes the offending source line with ``+``.
+        # It is evidence, not a second diagnostic, and may resemble one.
+        if not line or line.startswith("+"):
+            continue
+        if "leftover conflict marker" in line:
+            classifications.add("conflict_marker")
+        elif any(
+            marker in line
+            for marker in (
+                "trailing whitespace.",
+                "space before tab in indent.",
+                "new blank line at EOF.",
+            )
+        ):
+            classifications.add("generic_whitespace")
+        else:
+            return "unknown"
+    if classifications == {"generic_whitespace"}:
+        return "generic_whitespace"
+    if classifications == {"conflict_marker"}:
+        return "conflict_marker"
+    if classifications:
+        return "mixed_blocking"
+    return "unknown"
+
+
+def _diff_check_finding(
+    *,
+    output: str,
+    evidence: Mapping[str, Any],
+    whitespace_blocking: bool = False,
+) -> CandidateFinding:
+    classification = _classify_diff_check_output(output)
+    advisory = classification == "generic_whitespace" and not whitespace_blocking
+    return CandidateFinding(
+        rule_id=(
+            "candidate_diff_check_whitespace_advisory"
+            if advisory
+            else "candidate_diff_check_failed"
+        ),
+        source="git_diff_check",
+        category="static",
+        severity="warning" if advisory else "error",
+        attribution="candidate_introduced",
+        repairable=not advisory,
+        message=(
+            "Candidate-scoped diff check found advisory whitespace findings"
+            if advisory
+            else "Candidate-scoped git diff check failed"
+        ),
+        evidence={
+            **evidence,
+            "classification": classification,
+            "whitespace_blocking": whitespace_blocking,
+            "output": str(output or "")[:_COMMAND_OUTPUT_LIMIT],
+            "output_truncated": len(str(output or "")) > _COMMAND_OUTPUT_LIMIT,
+        },
+    )
+
+
 def _diff_check_trailing_blank(data: bytes) -> int:
     """Port of git diff.c ``count_trailing_blank`` (default rules)."""
 
@@ -934,7 +1048,11 @@ def _diff_check_inputs(
 
 
 def _in_process_diff_check(
-    *, project_dir: Path, change_set: Mapping[str, Any], paths: Sequence[str]
+    *,
+    project_dir: Path,
+    change_set: Mapping[str, Any],
+    paths: Sequence[str],
+    whitespace_blocking: bool = False,
 ) -> CandidateFinding | None:
     """Contained-mode ``git diff --check``: one finding, or None when clean."""
 
@@ -968,18 +1086,10 @@ def _in_process_diff_check(
         )
     if not problems:
         return None
-    return CandidateFinding(
-        rule_id="candidate_diff_check_failed",
-        source="git_diff_check",
-        category="static",
-        severity="error",
-        attribution="candidate_introduced",
-        repairable=True,
-        message="Candidate-scoped git diff check failed",
-        evidence={
-            **evidence,
-            "output": "\n".join(problems)[:_COMMAND_OUTPUT_LIMIT],
-        },
+    return _diff_check_finding(
+        output="\n".join(problems),
+        evidence=evidence,
+        whitespace_blocking=whitespace_blocking,
     )
 
 
@@ -1507,6 +1617,11 @@ def validate_candidate_delta(
             command="", source="candidate_python_unavailable", paths=()
         )
     static_policy = discover_candidate_static_policy(project_dir)
+    whitespace_blocking = _whitespace_requirement_is_applicable(
+        task_prompt=task_prompt,
+        acceptance_task_prompt=acceptance_task_prompt,
+        static_policy=static_policy,
+    )
     commands_run: list[str] = []
     focused_returncode: int | None = None
     focused_pytest_result: dict[str, Any] | None = None
@@ -1723,6 +1838,7 @@ def validate_candidate_delta(
                     project_dir=project_dir,
                     change_set=change_set,
                     paths=observed_paths,
+                    whitespace_blocking=whitespace_blocking,
                 )
                 if diff_finding is not None:
                     findings.append(diff_finding)
@@ -1734,7 +1850,12 @@ def validate_candidate_delta(
                 commands_run.append(command)
                 start_error = None
                 try:
-                    returncode, output = _run_command(
+                    # Classification must see the complete diagnostic.  Only
+                    # the retained evidence excerpt is capped by
+                    # ``_diff_check_finding``; classifying ``_run_command``'s
+                    # excerpt would allow a blocking finding beyond the
+                    # display limit to become an ambiguous result.
+                    returncode, full_output = _execute_command(
                         project_dir=project_dir,
                         command=command,
                         timeout_seconds=timeout_seconds,
@@ -1760,20 +1881,40 @@ def validate_candidate_delta(
                             },
                         )
                     )
-                elif returncode != 0:
+                elif returncode is None:
+                    timed_out_output = _with_timeout_marker(
+                        full_output, timeout_seconds
+                    )
                     findings.append(
                         CandidateFinding(
-                            rule_id="candidate_diff_check_failed",
+                            rule_id="git_diff_check_infrastructure_failure",
                             source="git_diff_check",
-                            category="static",
+                            category="infrastructure",
                             severity="error",
-                            attribution="candidate_introduced",
-                            repairable=True,
-                            message="Candidate-scoped git diff check failed",
+                            attribution="unknown",
+                            repairable=False,
+                            message=(
+                                "Candidate-scoped git diff check did not complete"
+                            ),
+                            evidence={
+                                "command": command,
+                                "returncode": None,
+                                "paths": list(changed_paths),
+                                "output": timed_out_output[:_COMMAND_OUTPUT_LIMIT],
+                                "output_truncated": len(timed_out_output)
+                                > _COMMAND_OUTPUT_LIMIT,
+                                "infrastructure_failure": "timeout",
+                            },
+                        )
+                    )
+                elif returncode != 0:
+                    findings.append(
+                        _diff_check_finding(
+                            output=full_output,
+                            whitespace_blocking=whitespace_blocking,
                             evidence={
                                 "command": command,
                                 "returncode": returncode,
-                                "output": output,
                                 "paths": list(changed_paths),
                             },
                         )

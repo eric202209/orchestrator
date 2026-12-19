@@ -152,6 +152,12 @@ def _official_openai_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return translated
 
 
+def _known_local_reasoning_route(model_family: str) -> bool:
+    """Return whether the existing model identity establishes local controls."""
+
+    return str(model_family or "").strip().lower().startswith("qwen")
+
+
 _PROVIDER_ERROR_MAX_CHARS = 500
 _PROVIDER_ERROR_SECRET_PATTERNS = (
     re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/=-]+"),
@@ -607,6 +613,12 @@ class OpenAIChatCompletionsRuntime:
             headers["Authorization"] = f"Bearer {api_key}"
 
         exact_contract = invocation_options is not None
+        request_base_url = self._invocation_base_url(invocation_options)
+        official_endpoint = (
+            urlsplit(f"{request_base_url}/chat/completions").hostname
+            == _OFFICIAL_OPENAI_HOSTNAME
+        )
+        local_reasoning_route = _known_local_reasoning_route(self._model_name())
         if exact_contract:
             messages = [{"role": "user", "content": user}]
             if invocation_options.system_prompt is not None:
@@ -625,7 +637,9 @@ class OpenAIChatCompletionsRuntime:
             }
             if invocation_options.max_output_tokens is not None:
                 payload["max_tokens"] = invocation_options.max_output_tokens
-            if invocation_options.reasoning_enabled is False:
+            if invocation_options.reasoning_enabled is False and (
+                official_endpoint or local_reasoning_route
+            ):
                 payload.update(
                     {
                         "think": False,
@@ -683,9 +697,7 @@ class OpenAIChatCompletionsRuntime:
             else timeout_seconds
         )
 
-        request_url = (
-            f"{self._invocation_base_url(invocation_options)}" "/chat/completions"
-        )
+        request_url = f"{request_base_url}" "/chat/completions"
         untransformed_payload = dict(payload)
         official_translation_applied = (
             urlsplit(request_url).hostname == _OFFICIAL_OPENAI_HOSTNAME
@@ -956,6 +968,7 @@ class OpenAIChatCompletionsRuntime:
                     if capture is not None:
                         capture.record_response_decode_failure(str(exc))
                     raise
+                observed_response = inspect_chat_completion_response(body)
                 if capture is not None:
                     choices = body.get("choices") if isinstance(body, dict) else None
                     first_choice = (
@@ -970,11 +983,7 @@ class OpenAIChatCompletionsRuntime:
                         response_model=(
                             body.get("model") if isinstance(body, dict) else None
                         ),
-                        finish_reason=(
-                            first_choice.get("finish_reason")
-                            if isinstance(first_choice, dict)
-                            else None
-                        ),
+                        finish_reason=(observed_response.get("finish_reason")),
                         usage=(body.get("usage") if isinstance(body, dict) else None),
                         provider_error=(
                             provider_error_details if provider_error_details else None
@@ -1057,8 +1066,12 @@ class OpenAIChatCompletionsRuntime:
                             str(body.get("id") or "") if isinstance(body, dict) else ""
                         ),
                         "provider_response_model": response_model or None,
-                        "finish_reason": inspect_chat_completion_response(body)[
-                            "finish_reason"
+                        "finish_reason": observed_response["finish_reason"],
+                        "response_outcome_classification": observed_response[
+                            "termination_classification"
+                        ],
+                        "reasoning_only_exhaustion": observed_response[
+                            "reasoning_only_exhaustion"
                         ],
                         "provider_response_sha256": hashlib.sha256(
                             response_body
@@ -1098,6 +1111,10 @@ class OpenAIChatCompletionsRuntime:
                 try:
                     content = _extract_chat_completion_content(body)
                 except Exception as exc:
+                    provider_diagnostics["response_outcome_classification"] = (
+                        "ordinary_malformed_output"
+                    )
+                    provider_diagnostics["reasoning_only_exhaustion"] = False
                     if capture is not None:
                         capture.record_error(
                             layer="content_extraction", reason=str(exc)
@@ -1385,6 +1402,9 @@ class OpenAIChatCompletionsRuntime:
             user=prompt,
             timeout_seconds=timeout_seconds,
             invocation_options=invocation_options,
+            diagnostic_metadata={
+                "stage": str(session_prefix or "provider_invocation").replace("-", "_")
+            },
         )
         return {
             "status": "completed",

@@ -95,11 +95,20 @@ class CandidateValidationResult:
         details: Optional[Dict[str, Any]] = None,
     ) -> "CandidateValidationResult":
         blockers = [finding for finding in findings if finding.severity == "error"]
+        status_warnings = [
+            finding
+            for finding in findings
+            if finding.severity == "warning"
+            and not (
+                finding.evidence.get("classification") == "generic_whitespace"
+                and finding.evidence.get("whitespace_blocking") is False
+            )
+        ]
         if any(not finding.repairable for finding in blockers):
             status = "rejected"
         elif blockers:
             status = "repair_required"
-        elif any(finding.severity == "warning" for finding in findings):
+        elif status_warnings:
             status = "warning"
         else:
             status = "accepted"

@@ -4619,7 +4619,11 @@ class ValidatorService:
             ]
             for finding in candidate_checks.findings:
                 if finding.severity != "error":
-                    warnings.append(finding.message)
+                    if not (
+                        finding.evidence.get("classification") == "generic_whitespace"
+                        and finding.evidence.get("whitespace_blocking") is False
+                    ):
+                        warnings.append(finding.message)
                 elif finding.repairable:
                     repairable.append(finding.message)
                 else:

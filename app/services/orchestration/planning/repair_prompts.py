@@ -1228,7 +1228,7 @@ Strict output schema: description, commands, verification, expected_files;
 optional step_number, rollback, and ops. Array order is authoritative.
 
 Rules:
-1. Use 2 to 4 steps; keep required actions and checks.
+1. Use one to four steps; keep required actions and checks.
 2. {ops_contract}
 2x. {operation_choice_contract}
 {existing_file_mutation_rule}2a. Shell fallback limits: {shell_fallback_limits}
@@ -2845,7 +2845,7 @@ Rules: output 2-4 JSON steps with description, commands, verification, expected_
         return f"""Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
 
-Repair this invalid plan into 2 to 4 executable steps.
+Repair this invalid plan into one to four executable steps.
 {task_objective_line}
 {guidance_block + chr(10) if guidance_block else ""}Validation errors:
 {reason_lines or "- malformed or non-runnable planning output"}

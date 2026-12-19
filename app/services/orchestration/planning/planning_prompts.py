@@ -291,7 +291,7 @@ Rules:
 2. Use relative paths only in shell commands and expected_files
 3. If a step will later need file-read or file-write tools, keep the planned path relative; the executor will expand it to an absolute path under {display_project_dir}
 4. Do not use absolute paths, .., or ~
-5. Return 2 to 4 small sequential steps; preserve every required action and check
+5. Use one to four small sequential steps; preserve every required action and check
 6. Each step must include description, commands, verification, and expected_files; optional keys are step_number, rollback, and ops
 7. Array order is authoritative. If step_number is supplied, Orchestrator normalizes it to the positional sequence before execution.
 8. Do not invent extra keys inside step objects
@@ -440,7 +440,7 @@ Workflow:
 {workflow_guidance or "No explicit workflow phases."}
 
 Requirements:
-1. 2 to 4 steps only
+1. Use one to four steps only
 2. Use short relative shell commands only, and keep expected_files relative
 3. If a step will later use file-read or file-write tools, keep that path relative in the plan; execution will expand it under {display_project_dir}
 4. {ops_contract}

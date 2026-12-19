@@ -124,6 +124,19 @@ def inspect_chat_completion_response(body: Any) -> dict[str, Any]:
         )
     if isinstance(first, Mapping) and first.get("finish_reason") is not None:
         result["finish_reason"] = str(first["finish_reason"])[:255]
+    visible = str(result["visible_content"] or "").strip()
+    reasoning = str(result["reasoning_content"] or "").strip()
+    if result["finish_reason"] == "length":
+        result["termination_classification"] = (
+            "truncated_visible_output" if visible else "output_limit_no_usable_answer"
+        )
+        result["reasoning_only_exhaustion"] = bool(not visible and reasoning)
+    elif result["finish_reason"]:
+        result["termination_classification"] = "provider_completed"
+        result["reasoning_only_exhaustion"] = False
+    else:
+        result["termination_classification"] = "unknown_termination_reason"
+        result["reasoning_only_exhaustion"] = False
     return result
 
 

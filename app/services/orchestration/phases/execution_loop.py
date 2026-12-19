@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import uuid
@@ -61,7 +62,7 @@ from app.services.orchestration.diagnostics.signature_guard import (
 )
 from app.services.orchestration.execution import ExecutorService
 from app.services.agents.agent_backends import ExecutionTopology
-from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+from app.services.agents.runtime_invocation import debug_repair_invocation_options
 from app.services.orchestration.execution.sandbox_gateway import (
     SandboxExecutionContext,
 )
@@ -2273,6 +2274,7 @@ def execute_step_loop(
                 ),
                 details={
                     "phase": "debugging",
+                    "stage": "debug_repair",
                     "step_index": step_index + 1,
                     "attempt": current_attempt,
                 },
@@ -3004,6 +3006,7 @@ def execute_step_loop(
                 "diagnostic_label": BOUNDED_DEBUG_REPAIR_DIAGNOSTIC_LABEL,
                 "diagnostic_metadata": {
                     "phase": "debugging",
+                    "stage": "debug_repair",
                     **diagnostic_label_alias_details(
                         BOUNDED_DEBUG_REPAIR_DIAGNOSTIC_LABEL
                     ),
@@ -3028,6 +3031,25 @@ def execute_step_loop(
                     **debug_source_api_contract_metadata,
                 },
             }
+
+            # The primary runtime may already be an invocation-options-aware
+            # adapter. Preserve its runtime role and add only Debug Repair's
+            # semantic contract; legacy runtimes retain their old call shape.
+            try:
+                primary_execute_parameters = inspect.signature(
+                    runtime_service.execute_task
+                ).parameters
+            except (TypeError, ValueError, AttributeError):
+                primary_execute_parameters = {}
+            if "invocation_options" in primary_execute_parameters:
+                debug_runtime_kwargs["invocation_options"] = (
+                    debug_repair_invocation_options(
+                        timeout_seconds=float(DEBUG_TIMEOUT_SECONDS),
+                        max_output_tokens=2048,
+                        temperature=0.0,
+                        stream=False,
+                    )
+                )
 
             _ensure_role_owned_debug_repair_runtime()
         elif is_diff_scoped_debug_repair_mode(debug_prompt_mode):
@@ -3175,11 +3197,10 @@ def execute_step_loop(
                     "provider_response_evidence_path"
                 ),
             }
-            options = RuntimeInvocationOptions(
+            options = debug_repair_invocation_options(
                 timeout_seconds=float(DEBUG_TIMEOUT_SECONDS),
                 max_output_tokens=2048,
                 temperature=0.0,
-                reasoning_enabled=(not settings.DEBUG_REPAIR_DISABLE_THINKING),
                 stream=False,
                 **evidence_options,
             )

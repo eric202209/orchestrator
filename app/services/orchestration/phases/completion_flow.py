@@ -704,11 +704,14 @@ def _attempt_completion_repair(
     _cr_active_runtime = _cr_fast_runtime if _cr_fast_runtime else ctx.runtime_service
     _cr_active_profile = _cr_fast_profile if _cr_fast_profile else "default"
     completion_evidence_status = "disabled"
+    from app.services.agents.runtime_invocation import (
+        RuntimeInvocationOptions,
+        completion_repair_invocation_options,
+    )
 
     try:
         invocation_kwargs: dict[str, Any] = {}
         if settings.PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE:
-            from app.services.agents.runtime_invocation import RuntimeInvocationOptions
             from app.services.observability.planning_provider_evidence import (
                 planning_response_evidence_target_from_runtime,
             )
@@ -743,7 +746,7 @@ def _attempt_completion_repair(
                         "task_execution_id": ctx.task_execution_id,
                         "stage": "completion_repair",
                     },
-                    "invocation_options": RuntimeInvocationOptions(
+                    "invocation_options": completion_repair_invocation_options(
                         max_output_tokens=COMPLETION_REPAIR_MAX_OUTPUT_TOKENS,
                         provider_response_evidence_path=target[0],
                         provider_response_evidence_correlation_id=target[1],
@@ -765,15 +768,19 @@ def _attempt_completion_repair(
                 "openai_responses_api",
                 "direct_ollama",
             }:
-                from app.services.agents.runtime_invocation import (
-                    RuntimeInvocationOptions,
-                )
-
-                invocation_kwargs = {
-                    "invocation_options": RuntimeInvocationOptions(
-                        max_output_tokens=COMPLETION_REPAIR_MAX_OUTPUT_TOKENS,
+                # The Responses adapter rejects non-null chat reasoning
+                # controls. Preserve its prior max-token-only contract while
+                # resolving the omitted intent for adapters that support it.
+                options = (
+                    RuntimeInvocationOptions(
+                        max_output_tokens=COMPLETION_REPAIR_MAX_OUTPUT_TOKENS
                     )
-                }
+                    if backend_name == "openai_responses_api"
+                    else completion_repair_invocation_options(
+                        max_output_tokens=COMPLETION_REPAIR_MAX_OUTPUT_TOKENS
+                    )
+                )
+                invocation_kwargs = {"invocation_options": options}
         repair_plan_result = asyncio.run(
             _cr_active_runtime.execute_task(
                 repair_prompt,

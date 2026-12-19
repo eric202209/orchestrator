@@ -146,3 +146,64 @@ class RuntimeInvocationOptions:
                 self.response_schema,
             )
         )
+
+
+def _repair_invocation_options(
+    *,
+    disable_thinking: bool,
+    reasoning_enabled: bool | None,
+    options: Mapping[str, object],
+) -> RuntimeInvocationOptions:
+    if reasoning_enabled is None:
+        reasoning_enabled = not disable_thinking
+    return RuntimeInvocationOptions(
+        reasoning_enabled=reasoning_enabled,
+        **dict(options),
+    )
+
+
+def completion_repair_invocation_options(
+    *, reasoning_enabled: bool | None = None, **options: object
+) -> RuntimeInvocationOptions:
+    """Build the existing Completion Repair contract once.
+
+    Completion Repair uses the established Planning Repair reasoning setting
+    because both are bounded repair roles.  An explicit caller value remains
+    authoritative; the helper only resolves the previously omitted value.
+    """
+
+    from app.config import settings
+
+    return _repair_invocation_options(
+        disable_thinking=settings.PLANNING_REPAIR_DISABLE_THINKING,
+        reasoning_enabled=reasoning_enabled,
+        options=options,
+    )
+
+
+def planning_repair_invocation_options(
+    *, reasoning_enabled: bool | None = None, **options: object
+) -> RuntimeInvocationOptions:
+    """Build Planning Repair's existing bounded invocation contract."""
+
+    from app.config import settings
+
+    return _repair_invocation_options(
+        disable_thinking=settings.PLANNING_REPAIR_DISABLE_THINKING,
+        reasoning_enabled=reasoning_enabled,
+        options=options,
+    )
+
+
+def debug_repair_invocation_options(
+    *, reasoning_enabled: bool | None = None, **options: object
+) -> RuntimeInvocationOptions:
+    """Build the Debug Repair contract while preserving its setting override."""
+
+    from app.config import settings
+
+    return _repair_invocation_options(
+        disable_thinking=settings.DEBUG_REPAIR_DISABLE_THINKING,
+        reasoning_enabled=reasoning_enabled,
+        options=options,
+    )
