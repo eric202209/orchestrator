@@ -167,6 +167,15 @@ def _repair_prompt_budget() -> int:
     return _effective_repair_prompt_max_chars()
 
 
+def _repair_relative_path(value: Any) -> str:
+    """Normalize an explicit current-directory prefix without losing dot dirs."""
+
+    normalized = str(value or "").strip().replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return Path(normalized).as_posix() if normalized else ""
+
+
 def _compact_repair_observation_block(observation_block: str) -> str:
     """Keep bounded advisory facts when the fail-safe repair floor is tight.
 
@@ -1476,7 +1485,7 @@ class PlannerService:
                 is not ReplaceOperationMode.LEGACY_REPLACE
             ):
                 continue
-            rel_path = str(operation.get("path") or "").strip().lstrip("./")
+            rel_path = _repair_relative_path(operation.get("path"))
             old_text = operation.get("old")
             if old_text is None:
                 old_text = operation.get("old_text")
@@ -1617,12 +1626,11 @@ class PlannerService:
         max_excerpt_chars: int = 900,
     ) -> List[str]:
         hints: List[str] = []
-        seen_targets: set[str] = set()
         root = Path(project_dir).resolve()
         for index, step in enumerate(plan or [], start=1):
             if len(hints) >= max_hints or not isinstance(step, dict):
                 break
-            for operation in step.get("ops") or []:
+            for operation_index, operation in enumerate(step.get("ops") or [], start=1):
                 if len(hints) >= max_hints or not isinstance(operation, dict):
                     break
                 if str(operation.get("op") or "").strip() != "replace_in_file":
@@ -1632,13 +1640,10 @@ class PlannerService:
                     is not ReplaceOperationMode.LEGACY_REPLACE
                 ):
                     continue
-                rel_path = str(operation.get("path") or "").strip().lstrip("./")
+                rel_path = _repair_relative_path(operation.get("path"))
                 old_text = operation.get("old")
                 if not rel_path or not isinstance(old_text, str) or not old_text:
                     continue
-                if rel_path in seen_targets:
-                    continue
-                seen_targets.add(rel_path)
                 path = (root / rel_path).resolve()
                 try:
                     path.relative_to(root)
@@ -1666,7 +1671,7 @@ class PlannerService:
                 excerpt = content[:max_excerpt_chars].replace("\n", "\\n")
                 hints.append(
                     "step "
-                    f"{index} replace_in_file old text not found in {rel_path}. "
+                    f"{index} op {operation_index} replace_in_file old text not found in {rel_path}. "
                     "Use exact text from current file excerpt or choose a different "
                     f"operation. Current file excerpt: {excerpt}"
                 )
@@ -1685,7 +1690,7 @@ class PlannerService:
         for index, step in enumerate(plan or [], start=1):
             if len(hints) >= max_hints or not isinstance(step, dict):
                 break
-            for operation in step.get("ops") or []:
+            for operation_index, operation in enumerate(step.get("ops") or [], start=1):
                 if len(hints) >= max_hints or not isinstance(operation, dict):
                     break
                 if str(operation.get("op") or "").strip() != "replace_in_file":
@@ -1695,7 +1700,7 @@ class PlannerService:
                     is not ReplaceOperationMode.LEGACY_REPLACE
                 ):
                     continue
-                rel_path = str(operation.get("path") or "").strip().lstrip("./")
+                rel_path = _repair_relative_path(operation.get("path"))
                 old_text = operation.get("old")
                 if not rel_path or not isinstance(old_text, str) or not old_text:
                     continue
@@ -1705,14 +1710,14 @@ class PlannerService:
                 except ValueError:
                     hints.append(
                         "patch_strategy_fallback_required: "
-                        f"step {index} target escapes workspace ({rel_path}); "
+                        f"step {index} op {operation_index} target escapes workspace ({rel_path}); "
                         "do not retry this replace_in_file operation"
                     )
                     continue
                 if not path.is_file():
                     hints.append(
                         "patch_strategy_fallback_required: "
-                        f"step {index} target is missing ({rel_path}); "
+                        f"step {index} op {operation_index} replace_in_file target missing: {rel_path}; "
                         "do not retry this replace_in_file operation"
                     )
                     continue
@@ -1723,7 +1728,7 @@ class PlannerService:
                 except OSError:
                     hints.append(
                         "patch_strategy_fallback_required: "
-                        f"step {index} target is unreadable ({rel_path}); "
+                        f"step {index} op {operation_index} replace_in_file target unreadable: {rel_path}; "
                         "do not retry this replace_in_file operation"
                     )
                     continue
@@ -1738,7 +1743,7 @@ class PlannerService:
                 )
                 hints.append(
                     "patch_strategy_fallback_required: "
-                    f"step {index} replace_in_file old text is still absent in "
+                    f"step {index} op {operation_index} replace_in_file old text not found in "
                     f"{rel_path}. Exact-text patching is exhausted for this target; "
                     "do not emit another replace_in_file for the same missing old "
                     "text or same target. Use ops.write_file with complete preserved "

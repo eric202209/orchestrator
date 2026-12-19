@@ -2440,7 +2440,7 @@ def _build_stale_replace_target_preservation_guidance(
                     continue
                 path = _resolve_repair_source_path(
                     project_dir=project_dir,
-                    path=str(operation.get("path") or "").strip().lstrip("./"),
+                    path=_repair_relative_path(operation.get("path")),
                 )
                 if path.startswith("src/") and path not in existing_source_paths:
                     existing_source_paths.append(path)
@@ -2472,7 +2472,7 @@ def _build_stale_replace_target_preservation_guidance(
 
 
 def _resolve_repair_source_path(*, project_dir: Path, path: str) -> str:
-    candidate = str(path or "").strip().lstrip("./")
+    candidate = _repair_relative_path(path)
     if not candidate:
         return ""
     if candidate.startswith("src/"):
@@ -3186,20 +3186,31 @@ def _compact_task_objective(task_description: str, maximum_chars: int = 420) -> 
     return objective[:maximum_chars].rsplit(" ", 1)[0].rstrip()
 
 
+def _repair_relative_path(value: Any) -> str:
+    """Normalize only an explicit ``./`` prefix; preserve dot-named folders."""
+
+    normalized = str(value or "").strip().replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return Path(normalized).as_posix() if normalized else ""
+
+
 def _operation_indexes_by_path(plan: list[Any]) -> dict[str, tuple[int, ...]]:
     indexes: dict[str, list[int]] = {}
     for fallback_index, step in enumerate(plan, start=1):
         if not isinstance(step, dict):
             continue
-        raw_index = step.get("step_number")
-        step_index = raw_index if isinstance(raw_index, int) else fallback_index
+        # The rejected provider array is the only identity available to this
+        # fallback.  Provider-supplied step_number values are advisory and may
+        # be stale or misleading after normalization.
+        step_index = fallback_index
         for operation in step.get("ops") or []:
             if not isinstance(operation, dict):
                 continue
             path = str(operation.get("path") or "").strip().replace("\\", "/")
             if not path:
                 continue
-            normalized = Path(path).as_posix().lstrip("./")
+            normalized = _repair_relative_path(path)
             indexes.setdefault(normalized, [])
             if step_index not in indexes[normalized]:
                 indexes[normalized].append(step_index)
@@ -3361,7 +3372,7 @@ def build_minimum_safe_stale_replace_repair_envelope(
     if not isinstance(parsed_plan, list):
         return None
     rejected_paths = _rejected_mutating_operation_paths(
-        malformed_output, rejection_reasons
+        malformed_output, rejection_reasons, parsed_plan=parsed_plan
     )
     if not rejected_paths:
         return None
@@ -3378,12 +3389,13 @@ def build_minimum_safe_stale_replace_repair_envelope(
     if not source_block or not required_records:
         return None
     operation_indexes = _operation_indexes_by_path(parsed_plan)
-    target_path = _extract_stale_replace_target_path(
+    target_path, target_identity = _extract_stale_replace_target_identity(
         malformed_output=malformed_output,
         rejection_reasons=rejection_reasons,
+        parsed_plan=parsed_plan,
     )
     step_indexes = operation_indexes.get(target_path, ())
-    scope_paths = tuple(plan_target_paths(malformed_output))
+    scope_paths = tuple(plan_target_paths(parsed_plan))
     minified_plan = json.dumps(parsed_plan, ensure_ascii=False, separators=(",", ":"))
     parts = [
         _RepairPromptPart(
@@ -3424,8 +3436,8 @@ def build_minimum_safe_stale_replace_repair_envelope(
             section_name="validator_findings_and_immediate_repair_issues",
             content=(
                 "Validator finding: stale_replace_in_file_old_text. Rejected "
-                f"operation: step {','.join(str(value) for value in step_indexes) or '?'}"
-                f", replace_in_file, {target_path}.\n"
+                f"operation: {target_identity}, replace_in_file, "
+                f"{target_path or 'path unavailable'}.\n"
             ),
             required=True,
             classification="MUST_RETAIN_VERBATIM",
@@ -3548,21 +3560,28 @@ def build_compact_stale_replace_repair_prompt(
 
     bootstrap_task_type = planning_bootstrap_task_type(task_description)
 
-    target_path = _extract_stale_replace_target_path(
+    try:
+        parsed_plan = json.loads(str(malformed_output or ""))
+    except (TypeError, ValueError):
+        parsed_plan = None
+    target_path, target_identity = _extract_stale_replace_target_identity(
         malformed_output=malformed_output,
         rejection_reasons=rejection_reasons,
+        parsed_plan=parsed_plan,
     )
     if source_materialization is None and project_dir is not None:
         try:
             source_materialization = materialize_planner_source_context(
                 project_dir,
                 task_description=task_description,
-                expected_paths=plan_target_paths(malformed_output),
+                expected_paths=plan_target_paths(
+                    parsed_plan if isinstance(parsed_plan, list) else malformed_output
+                ),
             )
         except (OSError, TypeError, ValueError):
             source_materialization = None
     rejected_operation_paths = _rejected_mutating_operation_paths(
-        malformed_output, rejection_reasons
+        malformed_output, rejection_reasons, parsed_plan=parsed_plan
     )
     source_materialization_blocks = (
         [
@@ -3653,11 +3672,16 @@ def build_compact_stale_replace_repair_prompt(
                 excerpt,
             ),
         )
-        target_line = target_path or "target path from invalid plan"
+        target_line = target_path or "target path unavailable"
+        identity_line = (
+            f"Rejected operation: {target_identity}, replace_in_file, {target_line}"
+            if target_path
+            else "Rejected operation: positional identity unavailable; preserve the Validator finding without inventing a location"
+        )
         excerpt_block = (
-            f"Current file excerpt:\nCurrent file excerpt for {target_line}:\n{excerpt}\n"
+            f"{identity_line}\nCurrent file excerpt:\nCurrent file excerpt for {target_line}:\n{excerpt}\n"
             if excerpt
-            else f"Current target path: {target_line}\n"
+            else f"{identity_line}\nCurrent target path: {target_line}\n"
         )
         return f"""Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
@@ -4190,50 +4214,123 @@ def _build_compound_stale_replace_repair_guidance(
     )
 
 
-def _extract_stale_replace_target_path(
+def _extract_stale_replace_target_identity(
     *,
     malformed_output: str,
     rejection_reasons: Optional[list[str]],
-) -> str:
-    try:
-        parsed = json.loads(str(malformed_output or ""))
-    except Exception:
-        parsed = None
-    paths: list[str] = []
+    parsed_plan: Any = None,
+) -> tuple[str, str]:
+    parsed = parsed_plan
+    if not isinstance(parsed, list):
+        try:
+            parsed = json.loads(str(malformed_output or ""))
+        except Exception:
+            parsed = None
+    replace_operations: list[tuple[int, int, str]] = []
     if isinstance(parsed, list):
-        for step in parsed:
+        for step_position, step in enumerate(parsed, start=1):
             if not isinstance(step, dict):
                 continue
-            for operation in step.get("ops") or []:
+            for operation_position, operation in enumerate(
+                step.get("ops") or [], start=1
+            ):
                 if not isinstance(operation, dict):
                     continue
                 if str(operation.get("op") or "") != "replace_in_file":
                     continue
-                path = str(operation.get("path") or "").strip().lstrip("./")
-                if path and path not in paths:
-                    paths.append(path)
-    if paths:
-        return paths[0]
+                path = _repair_relative_path(operation.get("path"))
+                if path:
+                    replace_operations.append((step_position, operation_position, path))
 
     combined = "\n".join(str(reason or "") for reason in (rejection_reasons or []))
+    # A positional hint emitted by the existing stale-replacement owner is
+    # authoritative only after it is joined back to the exact raw operation it
+    # names.  This prevents the first raw replace from impersonating a later
+    # rejected operation.
+    identity_matches: list[tuple[int, int, str]] = []
+    for match in re.finditer(
+        r"\bstep\s+(\d+)\s+op(?:eration)?\s+(\d+)\b.*?"
+        r"old text not found in\s+([^\s]+)",
+        combined,
+        flags=re.IGNORECASE,
+    ):
+        try:
+            step_position = int(match.group(1))
+            operation_position = int(match.group(2))
+        except ValueError:
+            continue
+        if not isinstance(parsed, list) or not (1 <= step_position <= len(parsed)):
+            continue
+        step = parsed[step_position - 1]
+        operations = step.get("ops") if isinstance(step, dict) else None
+        if not isinstance(operations, list) or not (
+            1 <= operation_position <= len(operations)
+        ):
+            continue
+        operation = operations[operation_position - 1]
+        if not isinstance(operation, dict) or str(operation.get("op") or "") != (
+            "replace_in_file"
+        ):
+            continue
+        hinted_path = _repair_relative_path(match.group(3).rstrip(".,;"))
+        operation_path = _repair_relative_path(operation.get("path"))
+        if hinted_path and hinted_path == operation_path:
+            identity_matches.append((step_position, operation_position, operation_path))
+    if len(set(identity_matches)) == 1:
+        step_position, operation_position, path = identity_matches[0]
+        return path, f"step {step_position} op {operation_position}"
+
     match = re.search(
         r"(?:old text not found in|target missing:)\s+([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)",
         combined,
     )
     if match:
-        return match.group(1).strip().lstrip("./")
-    return ""
+        hinted_path = _repair_relative_path(match.group(1).rstrip(".,;"))
+        # A path-only finding is usable for source selection when it occurs in
+        # exactly one raw replace operation.  Otherwise preserve the source
+        # evidence without inventing a precise operation identity.
+        matching_operations = [
+            item for item in replace_operations if item[2] == hinted_path
+        ]
+        if len(matching_operations) == 1:
+            step_position, operation_position, path = matching_operations[0]
+            return path, f"step {step_position} op {operation_position}"
+        if matching_operations:
+            return hinted_path, "positional operation identity unavailable"
+    if len(replace_operations) == 1:
+        step_position, operation_position, path = replace_operations[0]
+        return path, f"step {step_position} op {operation_position}"
+    return "", "positional operation identity unavailable"
+
+
+def _extract_stale_replace_target_path(
+    *,
+    malformed_output: str,
+    rejection_reasons: Optional[list[str]],
+    parsed_plan: Any = None,
+) -> str:
+    target_path, _target_identity = _extract_stale_replace_target_identity(
+        malformed_output=malformed_output,
+        rejection_reasons=rejection_reasons,
+        parsed_plan=parsed_plan,
+    )
+    return target_path
 
 
 def _rejected_mutating_operation_paths(
-    malformed_output: str, rejection_reasons: Optional[list[str]]
+    malformed_output: str,
+    rejection_reasons: Optional[list[str]],
+    *,
+    parsed_plan: Any = None,
 ) -> tuple[str, ...]:
     """Use rejected operation paths as repair authority, not task hints."""
 
-    try:
-        parsed = json.loads(str(malformed_output or ""))
-    except (TypeError, ValueError):
-        parsed = None
+    parsed = parsed_plan
+    if not isinstance(parsed, list):
+        try:
+            parsed = json.loads(str(malformed_output or ""))
+        except (TypeError, ValueError):
+            parsed = None
     paths: list[str] = []
     if isinstance(parsed, list):
         for step in parsed:
@@ -4248,16 +4345,18 @@ def _rejected_mutating_operation_paths(
                     "append_file",
                 }:
                     continue
-                path = str(operation.get("path") or "").strip().replace("\\", "/")
+                path = _repair_relative_path(operation.get("path"))
                 candidate = Path(path)
                 if path and not candidate.is_absolute() and ".." not in candidate.parts:
-                    normalized = candidate.as_posix().lstrip("./")
+                    normalized = candidate.as_posix()
                     if normalized and normalized not in paths:
                         paths.append(normalized)
     if paths:
         return tuple(paths)
     target = _extract_stale_replace_target_path(
-        malformed_output=malformed_output, rejection_reasons=rejection_reasons
+        malformed_output=malformed_output,
+        rejection_reasons=rejection_reasons,
+        parsed_plan=parsed,
     )
     return (target,) if target else ()
 

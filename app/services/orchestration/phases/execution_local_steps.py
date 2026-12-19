@@ -26,6 +26,9 @@ from app.services.orchestration.validation.local_command_policy import (
     _local_shell_command_paths_are_safe,
 )
 from app.services.orchestration.validation.validator import ValidatorService
+from app.services.orchestration.planning.plan_sanitizer import (
+    _verification_is_meaningful,
+)
 from app.services.orchestration.validation.workspace_guard import (
     TaskWorkspaceViolationError,
     assert_no_workspace_cd_escape,
@@ -597,12 +600,14 @@ def _execute_read_only_inspection_step(
     *,
     project_dir: Path,
     commands: list[Any],
+    verification_command: Any = None,
     execution_topology: ExecutionTopology | None = None,
 ) -> dict[str, Any] | None:
     if not commands or not all(
         _is_read_only_inspection_command(str(c)) for c in commands
     ):
         return None
+    meaningful_verification = _verification_is_meaningful(verification_command)
 
     outputs: list[str] = []
     for command in commands:
@@ -639,7 +644,10 @@ def _execute_read_only_inspection_step(
         "status": "completed",
         "output": "\n\n".join(outputs),
         "verification_output": "",
-        "skip_declared_verification": True,
+        # Weak presence probes remain inspection metadata.  A meaningful
+        # behavioral check stays on the existing assessment path, which
+        # executes it and records its verification evidence after inspection.
+        "skip_declared_verification": not meaningful_verification,
         "files_changed": [],
     }
 

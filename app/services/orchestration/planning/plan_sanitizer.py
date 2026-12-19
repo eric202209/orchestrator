@@ -429,6 +429,31 @@ def _looks_like_read_only_inspection(description: str, commands: List[str]) -> b
     )
 
 
+def _verification_is_meaningful(command: Any) -> bool:
+    """Separate behavioral checks from weak file/directory-presence probes."""
+
+    text = str(command or "").strip().lower()
+    if not text:
+        return False
+    from app.services.orchestration.validation.validator import ValidatorService
+
+    if ValidatorService._verification_is_weak(text):
+        return False
+    presence_markers = (
+        "pathlib.path(",
+        "os.path.exists",
+        "os.path.isdir",
+        "os.path.isfile",
+        ".exists()",
+        ".is_dir()",
+        ".is_file()",
+        "test -e ",
+        "test -f ",
+        "test -d ",
+    )
+    return not any(marker in text for marker in presence_markers)
+
+
 def sanitize_common_plan_issues(
     plan: Optional[List[Dict[str, Any]]],
 ) -> List[Dict[str, Any]]:
@@ -581,10 +606,16 @@ def sanitize_common_plan_issues(
             and _looks_like_read_only_inspection(description_for_intent, commands)
         ):
             expected_files = []
-            verification = "python -c " + json.dumps(
-                "import pathlib,sys; "
-                "sys.exit(0 if pathlib.Path('.').exists() else 1)"
-            )
+            # An inspection must not turn a meaningful behavioral obligation
+            # into a workspace-existence check.  Weak/generated presence checks
+            # retain the historical skip route; a real check remains attached
+            # to the step and is executed by the normal command/verification
+            # path instead.
+            if not _verification_is_meaningful(verification):
+                verification = "python -c " + json.dumps(
+                    "import pathlib,sys; "
+                    "sys.exit(0 if pathlib.Path('.').exists() else 1)"
+                )
         if (
             not commands
             and isinstance(verification, str)
