@@ -131,10 +131,7 @@ def inspect_chat_completion_response(body: Any) -> dict[str, Any]:
             "truncated_visible_output" if visible else "output_limit_no_usable_answer"
         )
         result["reasoning_only_exhaustion"] = bool(not visible and reasoning)
-    elif result["finish_reason"]:
-        result["termination_classification"] = "provider_completed"
-        result["reasoning_only_exhaustion"] = False
-    else:
+    elif not result["finish_reason"]:
         result["termination_classification"] = "unknown_termination_reason"
         result["reasoning_only_exhaustion"] = False
     return result

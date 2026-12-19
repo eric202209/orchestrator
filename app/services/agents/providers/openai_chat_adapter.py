@@ -1067,12 +1067,12 @@ class OpenAIChatCompletionsRuntime:
                         ),
                         "provider_response_model": response_model or None,
                         "finish_reason": observed_response["finish_reason"],
-                        "response_outcome_classification": observed_response[
-                            "termination_classification"
-                        ],
-                        "reasoning_only_exhaustion": observed_response[
-                            "reasoning_only_exhaustion"
-                        ],
+                        "response_outcome_classification": observed_response.get(
+                            "termination_classification", "provider_completed"
+                        ),
+                        "reasoning_only_exhaustion": observed_response.get(
+                            "reasoning_only_exhaustion", False
+                        ),
                         "provider_response_sha256": hashlib.sha256(
                             response_body
                         ).hexdigest(),

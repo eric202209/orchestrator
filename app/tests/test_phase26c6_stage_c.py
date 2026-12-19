@@ -151,16 +151,22 @@ def test_supported_adapters_preserve_repair_chat_contract(
         "Authorization": "Bearer repair-secret",
         "Content-Type": "application/json",
     }
-    assert record["json"] == {
+    expected_body = {
         "model": "repair-model",
         "messages": [{"role": "user", "content": "repair bytes"}],
         "temperature": 0.0,
         "max_tokens": 2048,
         "stream": False,
-        "think": False,
-        "enable_thinking": False,
-        "chat_template_kwargs": {"enable_thinking": False},
     }
+    if backend == "direct_ollama":
+        expected_body.update(
+            {
+                "think": False,
+                "enable_thinking": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+        )
+    assert record["json"] == expected_body
 
 
 def test_openai_chat_repair_retains_redacted_response_shape_observability(
@@ -278,7 +284,9 @@ def test_debug_repair_uses_debug_role_and_preserves_fallback_model(
     assert result["role"] == "debug_repair"
     assert result["model_family"] == "repair-fallback-model"
     assert _Client.captured[-1]["url"] == "http://debug-gateway/v1/chat/completions"
-    assert _Client.captured[-1]["json"]["think"] is False
+    assert "think" not in _Client.captured[-1]["json"]
+    assert "enable_thinking" not in _Client.captured[-1]["json"]
+    assert "chat_template_kwargs" not in _Client.captured[-1]["json"]
 
 
 def test_completion_summary_uses_repair_role_and_adapter_extraction(

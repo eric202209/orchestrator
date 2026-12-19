@@ -115,9 +115,6 @@ def test_other_endpoints_keep_the_existing_request(db_session, monkeypatch, base
         "temperature": 0.0,
         "stream": False,
         "max_tokens": 2048,
-        "think": False,
-        "enable_thinking": False,
-        "chat_template_kwargs": {"enable_thinking": False},
         "response_format": {"type": "json_object"},
     }
 

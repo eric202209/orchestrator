@@ -362,8 +362,12 @@ class OllamaRuntime:
             "user": prompt,
             "timeout": timeout_seconds,
             "planning": planning,
-            "diagnostic_metadata": diagnostic_metadata,
         }
+        # Preserve the legacy _chat call shape when no diagnostic metadata was
+        # supplied. Some existing runtimes and test doubles intentionally
+        # implement that legacy signature.
+        if diagnostic_metadata is not None:
+            chat_kwargs["diagnostic_metadata"] = diagnostic_metadata
         if invocation_options is not None:
             chat_kwargs["invocation_options"] = invocation_options
         output = await self._chat(**chat_kwargs)

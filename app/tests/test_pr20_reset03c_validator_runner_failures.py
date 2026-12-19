@@ -172,7 +172,7 @@ def test_git_diff_check_start_failure_is_distinct_from_diff_failure(
     assert finding.evidence["paths"] == ["README.md"]
 
 
-def test_git_diff_check_real_failure_keeps_static_rule(tmp_path):
+def test_git_diff_check_real_whitespace_failure_is_advisory(tmp_path):
     root = _project(tmp_path, "ok")
     _git_init(root)
     (root / "README.md").write_text("trailing   \n", encoding="utf-8")
@@ -180,8 +180,8 @@ def test_git_diff_check_real_failure_keeps_static_rule(tmp_path):
     run = _validate(root, ["README.md"], include_static_checks=True)
 
     [finding] = run.findings
-    assert finding.rule_id == "candidate_diff_check_failed"
-    assert (finding.category, finding.repairable) == ("static", True)
+    assert finding.rule_id == "candidate_diff_check_whitespace_advisory"
+    assert (finding.category, finding.repairable) == ("static", False)
     assert finding.evidence["returncode"] not in (0, None)
 
 
