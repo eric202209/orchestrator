@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.config import settings
 from app.models import Project, Session as SessionModel, Task, TaskExecution
 from app.models import TaskStatus
 from app.services.orchestration.phases.planning_support import (
@@ -235,6 +236,9 @@ def test_reverse_import_facts_keep_excluding_tests_by_default(tmp_path):
 def _second_repair_prompt(monkeypatch, tmp_path, *, supply_tests: bool) -> str:
     """The bootstrap-targeted Repair prompt for the retained first Repair Plan."""
 
+    # PRODUCT-24 ran with the deployment repair context (200,000 tokens); CI has
+    # no .env, and the unset default renders the compact Repair prompt instead.
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 200_000)
     root = _project(tmp_path, CASE["baseline_files"])
     if not supply_tests:
         monkeypatch.setattr(rod, "required_test_importers", lambda *a, **k: ())
