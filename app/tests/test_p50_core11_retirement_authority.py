@@ -17,7 +17,6 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     build_bounded_debug_repair_prompt_with_metadata,
     build_debug_feedback_envelope,
 )
-from app.services.orchestration.execution import step_support
 from app.services.orchestration.phases import completion_flow
 from app.services.orchestration.planning import repair_prompts
 from app.services.orchestration.planning.plan_sanitizer import (
@@ -154,42 +153,6 @@ def test_sanitizer_keeps_a_malformed_obligation_for_the_typed_refusal(tmp_path, 
     assert step["verification"] == value
     with pytest.raises(TaskVerificationShapeViolation):
         normalize_step(step, tmp_path, logging.getLogger("t"), 1)
-
-
-@pytest.mark.parametrize("value", MALFORMED)
-def test_self_correction_with_malformed_verification_is_one_failed_attempt(
-    tmp_path, monkeypatch, value
-):
-    calls, logs = [], []
-
-    async def execute_task(prompt, **_kwargs):
-        calls.append(prompt)
-        step = {"commands": ["python -m pytest -q"], "verification": value}
-        return {"status": "completed", "output": json.dumps(step)}
-
-    monkeypatch.setattr(
-        step_support, "render_adapted_runtime_prompt", lambda *a, **k: "repair"
-    )
-    repaired = step_support.repair_step_commands_with_self_correction(
-        runtime_service=SimpleNamespace(execute_task=execute_task),
-        db=None,
-        session_id=1,
-        task_id=1,
-        session_instance_id=None,
-        task_prompt="t",
-        step={"description": "d", "commands": []},
-        step_index=0,
-        project_dir=tmp_path,
-        prior_results_summary="",
-        project_context="",
-        logger_obj=logging.getLogger("t"),
-        extract_structured_text=str,
-        normalize_step=normalize_step,
-        record_live_log=lambda *args, **_kwargs: logs.append(args[4]),
-    )
-    assert repaired is None
-    assert len(calls) == 1
-    assert any("self-correction refused" in text for text in logs)
 
 
 # --- Compact repair: the command contract is never silently left out -------------

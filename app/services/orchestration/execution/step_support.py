@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import re
@@ -10,23 +9,14 @@ import shlex
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from sqlalchemy.orm import Session
-
 from app.services.orchestration.error_handler import error_handler
-from app.services.orchestration.context.assembly import render_adapted_runtime_prompt
-from app.services.orchestration.types import FailureEnvelope
 from app.services.orchestration.operations.file_ops_contract import (
     operation_has_file_op_path,
-    render_supported_file_ops,
 )
 from app.services.orchestration.execution.structured_op_repair import (
     extract_wrapped_assistant_text,
     normalize_replacement_ops,
 )
-from app.services.orchestration.validation.workspace_guard import (
-    TaskVerificationShapeViolation,
-)
-from app.services.workspace.path_display import render_workspace_path_for_prompt
 
 _SHELL_BUILTIN_COMMAND_TOKENS = frozenset(
     {
@@ -154,285 +144,27 @@ def is_runnable_shell_command_fix(command_text: str) -> bool:
     )
 
 
-def step_needs_command_repair(step: Dict[str, Any]) -> bool:
+def execution_step_invariant_violation(step: Dict[str, Any]) -> Optional[str]:
+    """Return the smallest execution refusal for a non-runnable step.
+
+    Accepted Plans may intentionally use deterministic file operations with no
+    shell command. Everything else must carry a typed command array with at
+    least one non-blank command. This is an execution invariant, not a second
+    Plan validation pipeline.
+    """
+
     commands = step.get("commands", [])
     ops = step.get("ops", [])
-    if isinstance(ops, list) and any(
+    has_file_ops = isinstance(ops, list) and any(
         operation_has_file_op_path(operation) for operation in ops
-    ):
-        return False
+    )
     if not isinstance(commands, list):
-        return True
-    return not any(str(command or "").strip() for command in commands)
-
-
-def build_step_repair_prompt(
-    task_prompt: str,
-    step: Dict[str, Any],
-    step_index: int,
-    project_dir: Path,
-    prior_results_summary: str,
-    project_context: str,
-    failure_envelope: Optional[FailureEnvelope] = None,
-) -> str:
-    prompt_project_dir = render_workspace_path_for_prompt(project_dir)
-    failure_block = (
-        "\n\nNormalized execution error:\n"
-        + failure_envelope.to_prompt_block(max_chars=1800)
-        if failure_envelope is not None
-        else ""
-    )
-    return f"""Repair this execution step so it becomes machine-runnable JSON. Return JSON object only.
-
-Task:
-{task_prompt[:2000]}
-
-Current step index:
-{step_index + 1}
-
-Current step JSON:
-{json.dumps(step, indent=2)[:4000]}
-
-Project context:
-{project_context[:3000]}
-
-Prior completed results:
-{prior_results_summary[:2000]}
-
-{failure_block}
-
-Rules:
-1. Working directory is {prompt_project_dir}
-2. Use relative paths only
-3. Do not use .., ~, or absolute paths
-4. commands must be a JSON array of runnable shell strings, not prose instructions
-5. commands may be empty when ops contains deterministic file operations
-6. Optional ops may contain these operation objects: {render_supported_file_ops()}
-7. Prefer ops write_file entries for file rewrites, and use other ops for routine deterministic file changes; do not use heredoc rewrites
-8. verification and rollback may be null
-9. expected_files must be a JSON array
-10. Keep the step intent the same
-11. Output JSON object only, no prose
-12. If expected_files already exist but are empty or stubbed, use ops write_file entries to write real content into those files
-13. Use verification stronger than file-existence checks for implementation-heavy steps
-
-Example:
-{{
-  "step_number": 1,
-  "description": "Create a small configuration file",
-  "commands": [],
-  "ops": [
-    {{"op": "write_file", "path": "src/config.js", "content": "export const ready = true;\\n"}}
-  ],
-  "verification": "node -e \"import('./src/config.js').then(m => {{ if (!m.ready) process.exit(1) }})\"",
-  "rollback": null,
-  "expected_files": ["src/config.js"]
-}}
-"""
-
-
-def repair_step_commands_with_self_correction(
-    *,
-    runtime_service: Any,
-    db: Session,
-    session_id: int,
-    task_id: int,
-    session_instance_id: Optional[str],
-    task_prompt: str,
-    step: Dict[str, Any],
-    step_index: int,
-    project_dir: Path,
-    prior_results_summary: str,
-    project_context: str,
-    logger_obj: logging.Logger,
-    extract_structured_text: Callable[[Any], str],
-    normalize_step: Callable[
-        [Dict[str, Any], Path, logging.Logger, int], Dict[str, Any]
-    ],
-    record_live_log: Callable[..., None],
-    failure_envelope: Optional[FailureEnvelope] = None,
-) -> Optional[Dict[str, Any]]:
-    repair_prompt = build_step_repair_prompt(
-        task_prompt=task_prompt,
-        step=step,
-        step_index=step_index,
-        project_dir=project_dir,
-        prior_results_summary=prior_results_summary,
-        project_context=project_context,
-        failure_envelope=failure_envelope,
-    )
-    repair_prompt = render_adapted_runtime_prompt(
-        db,
-        objective="Repair a malformed execution step so it becomes machine-runnable.",
-        execution_mode="step_repair",
-        prompt_body=repair_prompt,
-        instructions=[
-            "Keep the step intent the same.",
-            "Return JSON only.",
-        ],
-        context={
-            "Project Directory": render_workspace_path_for_prompt(project_dir),
-            "Step Index": step_index + 1,
-        },
-        expected_output="JSON object containing the repaired step fields.",
-    )
-    repair_result: dict[str, Any] = {}
-    primary_error: Exception | None = None
-    try:
-        repair_result = asyncio.run(
-            runtime_service.execute_task(repair_prompt, timeout_seconds=120)
-        )
-    except Exception as exc:
-        primary_error = exc
-
-    repair_runtime_fallback = False
-    primary_output = str((repair_result or {}).get("output") or "").strip()
-    primary_output_is_structured = False
-    if primary_output and primary_error is None:
-        try:
-            primary_data = json.loads(extract_structured_text(primary_output))
-            primary_output_is_structured = isinstance(primary_data, dict)
-        except (TypeError, ValueError):
-            pass
-    if (
-        primary_error is not None
-        or not primary_output
-        or not primary_output_is_structured
-        or (repair_result or {}).get("error")
-    ):
-        # A failed primary execution lane can return an empty response before
-        # the parser sees anything.  Give the existing role-owned repair lane
-        # one bounded attempt; this is provider/model agnostic and preserves
-        # the same strict JSON contract below.
-        try:
-            from app.services.agents.agent_runtime import (
-                BackendRole,
-                create_agent_runtime,
-            )
-            from app.services.execution.workflow_lifecycle import (
-                propagate_workflow_identity,
-            )
-
-            runtime_context = getattr(runtime_service, "runtime_executor_context", None)
-            if getattr(runtime_service, "execution_cwd_override", None) and (
-                runtime_context is None
-            ):
-                raise RuntimeError(
-                    "Sandboxed step repair cannot construct a provider runtime "
-                    "without the parent RuntimeExecutorContext"
-                )
-
-            if getattr(runtime_service, "runtime_configuration", None) is not None:
-                fallback_runtime = create_agent_runtime(
-                    db, session_id, task_id, role=BackendRole.DEBUG_REPAIR
-                )
-                if fallback_runtime is not runtime_service:
-                    for attribute in ("project_id", "task_execution_id"):
-                        if hasattr(runtime_service, attribute) and hasattr(
-                            fallback_runtime, attribute
-                        ):
-                            setattr(
-                                fallback_runtime,
-                                attribute,
-                                getattr(runtime_service, attribute),
-                            )
-                    propagate_workflow_identity(
-                        runtime_service, fallback_runtime, BackendRole.DEBUG_REPAIR
-                    )
-                    if runtime_context is not None and hasattr(
-                        fallback_runtime, "bind_runtime_workspace"
-                    ):
-                        fallback_runtime.bind_runtime_workspace(
-                            runtime_context,
-                            runner_agent_id=getattr(
-                                runtime_service, "_runtime_runner_agent_id", None
-                            ),
-                        )
-                    try:
-                        repair_result = asyncio.run(
-                            fallback_runtime.execute_task(
-                                repair_prompt, timeout_seconds=120
-                            )
-                        )
-                    finally:
-                        if hasattr(
-                            fallback_runtime, "release_runtime_workspace_binding"
-                        ):
-                            fallback_runtime.release_runtime_workspace_binding()
-                    repair_runtime_fallback = True
-        except Exception:
-            # Preserve the primary failure/empty result so the existing
-            # strict parser and diagnostic record remain authoritative.
-            pass
-
-    if primary_error is not None and not repair_runtime_fallback:
-        raise primary_error
-    repair_output = extract_structured_text(repair_result.get("output", "{}"))
-    success, repair_data, strategy_info = error_handler.attempt_json_parsing(
-        repair_output, context="step_repair"
-    )
-    if not success or not isinstance(repair_data, dict):
-        logger_obj.warning(
-            "[ORCHESTRATION] Step %s self-correction failed to parse: %s",
-            step_index + 1,
-            strategy_info,
-        )
-        record_live_log(
-            db,
-            session_id,
-            task_id,
-            "WARN",
-            f"[ORCHESTRATION] Step {step_index + 1} self-correction failed: {strategy_info}",
-            session_instance_id=session_instance_id,
-            metadata={
-                "phase": "step_validation",
-                "strategy": strategy_info,
-                "repair_runtime_fallback": repair_runtime_fallback,
-            },
-        )
-        return None
-
-    try:
-        repaired_step = normalize_step(
-            repair_data, project_dir, logger_obj, step_index + 1
-        )
-    except TaskVerificationShapeViolation as exc:
-        record_live_log(
-            db,
-            session_id,
-            task_id,
-            "WARN",
-            f"[ORCHESTRATION] Step {step_index + 1} self-correction refused: {exc}",
-            session_instance_id=session_instance_id,
-            metadata={"phase": "step_validation"},
-        )
-        return None
-    if step_needs_command_repair(repaired_step):
-        record_live_log(
-            db,
-            session_id,
-            task_id,
-            "WARN",
-            f"[ORCHESTRATION] Step {step_index + 1} self-correction returned no runnable commands",
-            session_instance_id=session_instance_id,
-            metadata={"phase": "step_validation"},
-        )
-        return None
-
-    record_live_log(
-        db,
-        session_id,
-        task_id,
-        "INFO",
-        f"[ORCHESTRATION] Step {step_index + 1} repaired by self-correction",
-        session_instance_id=session_instance_id,
-        metadata={
-            "phase": "step_validation",
-            "strategy": strategy_info,
-            "repair_runtime_fallback": repair_runtime_fallback,
-        },
-    )
-    return repaired_step
+        return "commands must be an array"
+    if any(not isinstance(command, str) for command in commands):
+        return "commands must contain only strings"
+    if not has_file_ops and not any(command.strip() for command in commands):
+        return "step has no runnable command or deterministic file operation"
+    return None
 
 
 def coerce_execution_step_result(

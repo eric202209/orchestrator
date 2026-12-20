@@ -91,9 +91,8 @@ from app.services.orchestration.execution.step_dispatch import (
 from app.services.orchestration.execution.step_support import (
     coerce_debug_step_result,
     coerce_execution_step_result,
+    execution_step_invariant_violation,
     is_runnable_shell_command_fix,
-    repair_step_commands_with_self_correction,
-    step_needs_command_repair,
 )
 from app.services.execution.workflow_lifecycle import is_workflow_dispatch_refusal
 from app.services.orchestration.prompt_optimization import optimize_prompt
@@ -1011,90 +1010,34 @@ def execute_step_loop(
         rollback_command = step.get("rollback")
         expected_files = step.get("expected_files", [])
 
-        if step_needs_command_repair(step):
-            repaired_step = None
-            for repair_attempt in range(1, 3):
-                emit_live(
-                    "WARN",
-                    (
-                        f"[ORCHESTRATION] Step {step_index + 1} has no runnable commands; "
-                        f"attempting self-correction ({repair_attempt}/2)"
-                    ),
-                    metadata={
-                        "phase": "step_validation",
-                        "step_index": step_index + 1,
-                        "attempt": repair_attempt,
-                    },
-                )
-                repaired_step = repair_step_commands_with_self_correction(
-                    runtime_service=runtime_service,
-                    db=db,
-                    session_id=session_id,
-                    task_id=task_id,
-                    session_instance_id=session.instance_id if session else None,
-                    task_prompt=prompt,
-                    step=step,
-                    step_index=step_index,
-                    project_dir=orchestration_state.project_dir,
-                    prior_results_summary=orchestration_state.prior_results_summary(),
-                    project_context=orchestration_state.project_context,
-                    logger_obj=logger,
-                    extract_structured_text=extract_structured_text,
-                    normalize_step=normalize_step,
-                    record_live_log=record_live_log_fn,
-                    failure_envelope=FailureEnvelope(
-                        session_id=session_id,
-                        task_id=task_id,
-                        phase="step_validation",
-                        step_index=step_index + 1,
-                        root_cause="malformed_prompt_output",
-                        input={"step": dict(step or {})},
-                        output={},
-                    ),
-                )
-                if repaired_step is not None:
-                    orchestration_state.plan[step_index] = repaired_step
-                    step = repaired_step
-                    task.steps = json.dumps(orchestration_state.plan)
-                    save_orchestration_checkpoint(
-                        db, session_id, task_id, prompt, orchestration_state
-                    )
-                    db.commit()
-                    break
-
-            if repaired_step is None:
-                manual_gate_message = (
-                    f"Step {step_index + 1} generated empty or invalid commands twice. "
-                    "Manual review is required before execution can continue."
-                )
-                orchestration_state.status = OrchestrationStatus.ABORTED
-                orchestration_state.abort_reason = manual_gate_message
-                mark_task_attempt_failed(
-                    task=task,
-                    session_task_link=session_task_link,
-                    task_execution=_get_task_execution(db, ctx.task_execution_id),
-                    error_message=manual_gate_message,
-                    completed_at=datetime.now(timezone.utc),
-                )
-                mark_session_paused(
-                    session,
-                    alert_level="error",
-                    alert_message=manual_gate_message,
-                )
-                db.commit()
-                restore_workspace_snapshot_if_needed("manual review gate")
-                write_project_state_snapshot_fn(db, project, task, session_id)
-                return {
-                    "status": "failed",
-                    "reason": TerminalReason.MANUAL_REVIEW_REQUIRED,
-                }
-
-            step_description = step.get("description", f"Step {step_index + 1}")
-            step_commands = step.get("commands", [])
-            step_ops = step.get("ops", [])
-            verification_command = step.get("verification")
-            rollback_command = step.get("rollback")
-            expected_files = step.get("expected_files", [])
+        invariant_violation = execution_step_invariant_violation(step)
+        if invariant_violation:
+            refusal_message = (
+                f"Accepted Plan step {step_index + 1} refused: {invariant_violation}. "
+                "Post-acceptance model substitution is not permitted; manual review "
+                "is required before execution can continue."
+            )
+            orchestration_state.status = OrchestrationStatus.ABORTED
+            orchestration_state.abort_reason = refusal_message
+            mark_task_attempt_failed(
+                task=task,
+                session_task_link=session_task_link,
+                task_execution=_get_task_execution(db, ctx.task_execution_id),
+                error_message=refusal_message,
+                completed_at=datetime.now(timezone.utc),
+            )
+            mark_session_paused(
+                session,
+                alert_level="error",
+                alert_message=refusal_message,
+            )
+            db.commit()
+            restore_workspace_snapshot_if_needed("accepted step invariant refusal")
+            write_project_state_snapshot_fn(db, project, task, session_id)
+            return {
+                "status": "failed",
+                "reason": TerminalReason.MANUAL_REVIEW_REQUIRED,
+            }
 
         scope_violations: list = []
         post_structured_op_mutations: list = []

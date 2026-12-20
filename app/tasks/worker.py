@@ -3157,58 +3157,67 @@ def execute_orchestration_task(
                     _clear_resume_execution_state(compatibility_error)
 
             if orchestration_state.plan:
-                orchestration_state.plan = _normalize_plan_with_live_logging(
-                    db,
-                    session_id,
-                    task_id,
-                    orchestration_state.plan,
-                    orchestration_state.project_dir,
-                    logger,
-                    session.instance_id,
-                    "Checkpoint restore",
-                )
-                resume_plan_verdict = ValidatorService.validate_plan(
-                    orchestration_state.plan,
-                    output_text=json.dumps(orchestration_state.plan),
-                    task_prompt=prompt,
-                    execution_profile=execution_profile,
-                    project_dir=orchestration_state.project_dir,
-                    title=task.title if task else None,
-                    description=task.description if task else None,
-                    validation_severity=active_policy.validation_severity,
-                    workflow_stage=getattr(task, "workflow_stage", None),
-                    is_first_ordered_task=getattr(task, "plan_position", None) == 1,
-                    planner_contract=planner_contract,
-                    intent_mode=intent_mode,
-                )
-                _record_validation_verdict(
-                    db,
-                    session_id,
-                    task_id,
-                    orchestration_state,
-                    resume_plan_verdict.verdict,
-                )
-                db.commit()
-                if not resume_plan_verdict.accepted:
-                    resume_error = (
-                        "Checkpoint plan failed validation on resume: "
-                        + "; ".join(resume_plan_verdict.reasons[:3])
+                try:
+                    normalized_resume_plan = _normalize_plan_with_live_logging(
+                        db,
+                        session_id,
+                        task_id,
+                        orchestration_state.plan,
+                        orchestration_state.project_dir,
+                        logger,
+                        session.instance_id,
+                        "Checkpoint restore",
                     )
-                    logger.warning(
-                        "[ORCHESTRATION] %s Falling back to a fresh replan from the current workspace.",
-                        resume_error,
+                    resume_plan_verdict = ValidatorService.validate_plan(
+                        normalized_resume_plan,
+                        output_text=json.dumps(normalized_resume_plan),
+                        task_prompt=prompt,
+                        execution_profile=execution_profile,
+                        project_dir=orchestration_state.project_dir,
+                        title=task.title if task else None,
+                        description=task.description if task else None,
+                        validation_severity=active_policy.validation_severity,
+                        workflow_stage=getattr(task, "workflow_stage", None),
+                        is_first_ordered_task=getattr(task, "plan_position", None) == 1,
+                        planner_contract=planner_contract,
+                        intent_mode=intent_mode,
                     )
-                    emit_live(
-                        "WARN",
-                        "[ORCHESTRATION] Resume checkpoint plan failed validation; falling back to a fresh replan from the current workspace",
-                        metadata={
-                            "phase": "resume",
-                            "reason": "invalid_resume_plan",
-                            "validation_status": resume_plan_verdict.status,
-                            "reasons": resume_plan_verdict.reasons[:10],
-                        },
+                    orchestration_state.plan = normalized_resume_plan
+                    _record_validation_verdict(
+                        db,
+                        session_id,
+                        task_id,
+                        orchestration_state,
+                        resume_plan_verdict.verdict,
                     )
-                    _clear_resume_execution_state(resume_error)
+                    db.commit()
+                    if not resume_plan_verdict.accepted:
+                        resume_error = (
+                            "Checkpoint plan failed validation on resume: "
+                            + "; ".join(resume_plan_verdict.reasons[:3])
+                        )
+                        logger.warning(
+                            "[ORCHESTRATION] %s Falling back to a fresh replan from the current workspace.",
+                            resume_error,
+                        )
+                        emit_live(
+                            "WARN",
+                            "[ORCHESTRATION] Resume checkpoint plan failed validation; falling back to a fresh replan from the current workspace",
+                            metadata={
+                                "phase": "resume",
+                                "reason": "invalid_resume_plan",
+                                "validation_status": resume_plan_verdict.status,
+                                "reasons": resume_plan_verdict.reasons[:10],
+                            },
+                        )
+                        _clear_resume_execution_state(resume_error)
+                except Exception:
+                    # Resume never executes a checkpoint Plan whose
+                    # normalization, validation, verdict recording or commit
+                    # did not complete. Let the existing outer failure owner
+                    # reconcile the terminal lifecycle with no retained Plan.
+                    orchestration_state.plan = []
+                    raise
 
             resumed_from_checkpoint = bool(orchestration_state.plan)
             if resumed_from_checkpoint:
@@ -3401,7 +3410,7 @@ def execute_orchestration_task(
                 stored_plan_payload = json.loads(task.steps)
                 stored_plan = _extract_plan_steps(stored_plan_payload)
                 if stored_plan:
-                    orchestration_state.plan = _normalize_plan_with_live_logging(
+                    normalized_stored_plan = _normalize_plan_with_live_logging(
                         db,
                         session_id,
                         task_id,
@@ -3412,8 +3421,8 @@ def execute_orchestration_task(
                         "Stored task plan",
                     )
                     stored_plan_verdict = ValidatorService.validate_plan(
-                        orchestration_state.plan,
-                        output_text=json.dumps(orchestration_state.plan),
+                        normalized_stored_plan,
+                        output_text=json.dumps(normalized_stored_plan),
                         task_prompt=prompt,
                         execution_profile=execution_profile,
                         project_dir=orchestration_state.project_dir,
@@ -3425,6 +3434,7 @@ def execute_orchestration_task(
                         planner_contract=planner_contract,
                         intent_mode=intent_mode,
                     )
+                    orchestration_state.plan = normalized_stored_plan
                     _record_validation_verdict(
                         db,
                         session_id,
@@ -3467,6 +3477,11 @@ def execute_orchestration_task(
                             },
                         )
             except Exception as stored_plan_error:
+                # A stored Plan is only an execution input after normalization,
+                # verdict recording and commit all complete. Never let a
+                # partially admitted in-memory Plan bypass the existing
+                # pre-acceptance planning owner.
+                orchestration_state.plan = []
                 logger.warning(
                     "[ORCHESTRATION] Failed to reuse stored plan for task %s: %s",
                     task_id,

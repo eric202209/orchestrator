@@ -3,7 +3,6 @@
 import pytest
 
 from app.services.orchestration.execution.step_support import (
-    build_step_repair_prompt,
     _infer_debug_payload_from_text,
     is_runnable_shell_command_fix,
     normalize_runnable_shell_command_fix,
@@ -677,27 +676,6 @@ def test_command_fix_strips_short_run_label_before_validation():
         "cd /tmp/example && node -e \"console.log('patched')\""
     )
     assert is_runnable_shell_command_fix(command) is True
-
-
-def test_step_repair_prompt_requires_runnable_commands_and_write_file_ops(tmp_path):
-    prompt = build_step_repair_prompt(
-        task_prompt="Fix the failing test",
-        step={
-            "step_number": 1,
-            "description": "Repair source",
-            "commands": ["pytest tests/"],
-            "verification": "pytest tests/",
-            "expected_files": ["src/app.py"],
-        },
-        step_index=0,
-        project_dir=tmp_path,
-        prior_results_summary="",
-        project_context="",
-    )
-
-    assert "runnable shell strings, not prose instructions" in prompt
-    assert "Prefer ops write_file entries for file rewrites" in prompt
-    assert "do not use heredoc rewrites" in prompt
 
 
 def test_debug_repair_prompt_rejects_prose_commands_and_heredoc_rewrites():

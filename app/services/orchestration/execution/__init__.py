@@ -19,12 +19,7 @@ from .runtime import (
     snapshot_workspace_before_run,
     write_project_state_snapshot,
 )
-from .step_support import (
-    build_step_repair_prompt,
-    coerce_execution_step_result,
-    repair_step_commands_with_self_correction,
-    step_needs_command_repair,
-)
+from .step_support import coerce_execution_step_result
 
 __all__ = [
     "ExecutorService",
@@ -42,8 +37,5 @@ __all__ = [
     "restore_workspace_after_abort",
     "snapshot_workspace_before_run",
     "write_project_state_snapshot",
-    "build_step_repair_prompt",
     "coerce_execution_step_result",
-    "repair_step_commands_with_self_correction",
-    "step_needs_command_repair",
 ]

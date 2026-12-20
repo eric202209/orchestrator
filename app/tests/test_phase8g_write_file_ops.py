@@ -5,7 +5,7 @@ import pytest
 from app.services.orchestration.execution.executor import ExecutorService
 from app.services.orchestration.execution.step_support import (
     coerce_execution_step_result,
-    step_needs_command_repair,
+    execution_step_invariant_violation,
 )
 from app.services.orchestration.phases.execution_loop import (
     _execute_simple_verification_step,
@@ -2382,8 +2382,8 @@ def test_phase8k_executor_rejects_unsupported_op(tmp_path):
     assert "unsupported op" in result["output"]
 
 
-def test_ops_only_step_does_not_need_command_repair():
-    assert step_needs_command_repair(_ops_only_step()) is False
+def test_ops_only_step_has_no_execution_invariant_violation():
+    assert execution_step_invariant_violation(_ops_only_step()) is None
 
 
 def test_plan_sanitizer_preserves_write_file_ops():

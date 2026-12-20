@@ -1313,8 +1313,10 @@ class OpenAIChatCompletionsRuntime:
         contract they already use on this entrypoint: ``execute_task()`` is
         reached by repair only to repair step-shaped output
         (``step_support.py``, ``execution_loop.py``), while reasoning-shaped
-        repair goes through ``invoke_prompt()``, which is unconditionally
-        generic. Role-less legacy callers keep the historical label heuristic.
+        bounded Debug Repair uses ``execute_task()`` for the established
+        execution contract, while reasoning-shaped repair goes through
+        ``invoke_prompt()``, which is unconditionally generic. Role-less
+        legacy callers keep the historical label heuristic.
         """
 
         if self.backend_role == _PLANNING_ROLE:

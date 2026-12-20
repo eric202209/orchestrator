@@ -3,99 +3,13 @@
 from __future__ import annotations
 
 import json
-import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
-from app.services.orchestration.execution.step_support import (
-    repair_step_commands_with_self_correction,
-)
 from scripts.maintenance.phase31_certification_facts import (
     assemble_repair_telemetry_from_live_run,
     assemble_timing_facts_from_live_run,
 )
-
-
-class _EmptyPrimaryRuntime:
-    runtime_configuration = object()
-
-    async def execute_task(self, prompt, timeout_seconds=120):
-        return {"output": "", "error": "primary lane returned no output"}
-
-
-class _RoleRepairRuntime:
-    async def execute_task(self, prompt, timeout_seconds=120):
-        return {
-            "output": json.dumps(
-                {
-                    "description": "repair the malformed step",
-                    "commands": ["python -m pytest -q"],
-                    "verification": "python -m pytest -q",
-                }
-            )
-        }
-
-
-def test_step_repair_uses_role_owned_lane_after_empty_primary_output(
-    monkeypatch, tmp_path
-):
-    fallback = _RoleRepairRuntime()
-    monkeypatch.setattr(
-        "app.services.agents.agent_runtime.create_agent_runtime",
-        lambda *args, **kwargs: fallback,
-    )
-    logs = []
-    db = MagicMock()
-    db.query.return_value.filter.return_value.first.return_value = None
-
-    repaired = repair_step_commands_with_self_correction(
-        runtime_service=_EmptyPrimaryRuntime(),
-        db=db,
-        session_id=1,
-        task_id=2,
-        session_instance_id="instance",
-        task_prompt="repair the step",
-        step={"description": "repair", "commands": []},
-        step_index=0,
-        project_dir=tmp_path,
-        prior_results_summary="",
-        project_context="",
-        logger_obj=logging.getLogger("phase31c-r1-test"),
-        extract_structured_text=lambda value: str(value or ""),
-        normalize_step=lambda data, *_args: data,
-        record_live_log=lambda *args, **kwargs: logs.append(kwargs.get("metadata")),
-    )
-
-    assert repaired["commands"] == ["python -m pytest -q"]
-    assert logs[-1]["repair_runtime_fallback"] is True
-
-
-def test_step_repair_single_model_keeps_strict_json_path(tmp_path):
-    logs = []
-    db = MagicMock()
-    db.query.return_value.filter.return_value.first.return_value = None
-
-    repaired = repair_step_commands_with_self_correction(
-        runtime_service=_RoleRepairRuntime(),
-        db=db,
-        session_id=1,
-        task_id=2,
-        session_instance_id="instance",
-        task_prompt="repair the step",
-        step={"description": "repair", "commands": []},
-        step_index=0,
-        project_dir=tmp_path,
-        prior_results_summary="",
-        project_context="",
-        logger_obj=logging.getLogger("phase31c-r1-single-model-test"),
-        extract_structured_text=lambda value: str(value or ""),
-        normalize_step=lambda data, *_args: data,
-        record_live_log=lambda *args, **kwargs: logs.append(kwargs.get("metadata")),
-    )
-
-    assert repaired["commands"] == ["python -m pytest -q"]
-    assert logs[-1]["repair_runtime_fallback"] is False
 
 
 def test_certification_helpers_expose_structured_repair_and_plan_timing(monkeypatch):
