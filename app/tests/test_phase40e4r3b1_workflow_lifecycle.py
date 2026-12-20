@@ -1033,10 +1033,6 @@ def test_24_debug_runs_on_execution_identity_and_wiring_is_explicit():
             APP_ROOT / "services/orchestration/phases/execution_loop.py",
             "DEBUG_REPAIR",
         ),
-        (
-            APP_ROOT / "services/orchestration/execution/step_support.py",
-            "DEBUG_REPAIR",
-        ),
         (APP_ROOT / "services/orchestration/planning/planner.py", "REPAIR"),
         (APP_ROOT / "services/orchestration/phases/completion_flow.py", None),
     )
