@@ -1720,6 +1720,9 @@ class RefreshTests(PinOwnerTestCase):
         result = tooling.run_start_worker_only_launcher(
             root, root / "candidate-pin.json"
         )
+        # The fixture's fake worker writes this marker asynchronously. Wait for
+        # that write before TemporaryDirectory teardown removes its parent.
+        self._wait_for_worker_argv(root)
         self.assertEqual(result["launch"], "LAUNCH_ATTEMPTED")
         self.assertEqual(worker_pid_file.read_text(), "999999\n")
         self.assertEqual(ready_log.read_text(), "worker ready from yesterday\n")
