@@ -1,0 +1,50 @@
+{
+  "baseline_files": {
+    "stock/__init__.py": "\"\"\"Small inventory reporting helpers.\"\"\"\n\nfrom .inventory import low_stock_skus\n\n__all__ = [\"low_stock_skus\"]\n",
+    "stock/catalog.py": "\"\"\"A sample catalog consumed by the report.\"\"\"\n\nSAMPLE_RECORDS = [\n    {\"sku\": \"mug\", \"quantity\": 2},\n    {\"sku\": \"pen\", \"quantity\": 8},\n    {\"sku\": \"mug\", \"quantity\": 1},\n]\n",
+    "stock/inventory.py": "\"\"\"Inventory quantities used by stock reports.\"\"\"\n\n\ndef low_stock_skus(records: list[dict[str, object]], threshold: int) -> list[str]:\n    \"\"\"Return SKUs whose recorded quantity is at or below threshold.\"\"\"\n    return [\n        str(record[\"sku\"])\n        for record in records\n        if int(record[\"quantity\"]) <= threshold\n    ]\n",
+    "stock/report.py": "\"\"\"Presentation of inventory alerts.\"\"\"\n\nfrom .inventory import low_stock_skus\n\n\ndef low_stock_line(records: list[dict[str, object]], threshold: int) -> str:\n    skus = low_stock_skus(records, threshold)\n    return \"Low stock: \" + (\", \".join(skus) if skus else \"none\")\n",
+    "tests/test_inventory.py": "from stock.inventory import low_stock_skus\nfrom stock.report import low_stock_line\n\n\ndef test_simple_low_stock():\n    records = [{\"sku\": \"mug\", \"quantity\": 2}, {\"sku\": \"pen\", \"quantity\": 8}]\n    assert low_stock_skus(records, 3) == [\"mug\"]\n\n\ndef test_report_line():\n    assert low_stock_line([{\"sku\": \"mug\", \"quantity\": 2}], 3) == \"Low stock: mug\"\n"
+  },
+  "discovery_action": {
+    "action": "read_file",
+    "path": "stock/inventory.py"
+  },
+  "discovery_raw_body_sha256": "8d405f57560fd2659e9a8b26d0e03a480ff6520ff7a2171cdb87de08296c8dc4",
+  "first_repair_arbitration_reason": "repair_candidate_rejected_by_bootstrap_contract",
+  "first_repair_plan": [
+    {
+      "commands": [],
+      "description": "Implement low_stock_skus to handle duplicates by summing quantities, raise ValueError for negative quantities, and preserve first-appearance order.",
+      "expected_files": [
+        "stock/inventory.py"
+      ],
+      "ops": [
+        {
+          "new": "def low_stock_skus(records: list[dict[str, object]], threshold: int) -> list[str]:\n    \"\"\"Return SKUs whose recorded quantity is at or below threshold.\"\"\"\n    sku_quantities: dict[str, int] = {}\n    sku_order: list[str] = []\n    for record in records:\n        sku = str(record[\"sku\"])\n        quantity = int(record[\"quantity\"])\n        if quantity < 0:\n            raise ValueError(f\"Negative quantity for SKU {sku}\")\n        if sku not in sku_quantities:\n            sku_order.append(sku)\n        sku_quantities[sku] = sku_quantities.get(sku, 0) + quantity\n    return [\n        sku\n        for sku in sku_order\n        if sku_quantities[sku] <= threshold\n    ]",
+          "old": "def low_stock_skus(records: list[dict[str, object]], threshold: int) -> list[str]:\n    \"\"\"Return SKUs whose recorded quantity is at or below threshold.\"\"\"\n    return [\n        str(record[\"sku\"])\n        for record in records\n        if int(record[\"quantity\"]) <= threshold\n    ]",
+          "op": "replace_in_file",
+          "path": "stock/inventory.py"
+        }
+      ],
+      "rollback": null,
+      "step_number": 1,
+      "verification": null
+    },
+    {
+      "commands": [
+        "python -m pytest -q tests/test_inventory.py"
+      ],
+      "description": "Verify the requested change",
+      "expected_files": [],
+      "ops": [],
+      "rollback": null,
+      "step_number": 2,
+      "verification": "python -m pytest -q tests/test_inventory.py"
+    }
+  ],
+  "first_repair_raw_sha256": "b15d694366242ffdb51706d325f3b364dc3c19bca4254770e4bc27c168998d81",
+  "source": "P51-PRODUCT-24 Project 274 / Session 350 / Task 401 / TaskExecution 497",
+  "task_file_sha256": "2dc2a564d6d4f72cf2830dda6823751c184b9baa0c1ebc93a70f2913560e2794",
+  "task_file_text": "Update low_stock_skus so duplicate records for the same SKU are summed before comparing against the threshold. A SKU is low stock when its combined quantity is less than or equal to the threshold. Return each low-stock SKU once in order of first appearance, reject a negative quantity with ValueError, and leave the input records unchanged. Add focused tests for the new behavior and run the project tests.\n"
+}

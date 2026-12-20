@@ -64,14 +64,16 @@ def is_test_path(path: str) -> bool:
     )
 
 
+def _import_fact_file(path: str) -> bool:
+    if not path.endswith(PYTHON_SUFFIXES + SCRIPT_SUFFIXES):
+        return False
+    return not any(part in _GENERATED_SEGMENTS for part in path.split("/")[:-1])
+
+
 def is_import_fact_source(path: str) -> bool:
     """Return whether ``path`` may anchor or provide a reverse-import fact."""
 
-    if not path.endswith(PYTHON_SUFFIXES + SCRIPT_SUFFIXES):
-        return False
-    if any(part in _GENERATED_SEGMENTS for part in path.split("/")[:-1]):
-        return False
-    return not is_test_path(path)
+    return _import_fact_file(path) and not is_test_path(path)
 
 
 def _read_source(root: Path, relative: str) -> str | None:
@@ -295,12 +297,17 @@ def _anchor_token(anchor: str) -> str:
 
 
 def reverse_import_neighbors(
-    project_dir: Path, tracked_paths: Iterable[str], anchors: Iterable[str]
+    project_dir: Path,
+    tracked_paths: Iterable[str],
+    anchors: Iterable[str],
+    *,
+    test_importers: bool = False,
 ) -> dict[str, tuple[str, ...]]:
     """Map each anchor to the sorted non-test tracked files that import it.
 
-    Exactly one hop: only the anchors' direct importers are reported, and an
-    importer is never itself expanded.
+    With ``test_importers`` the importers are instead the test files.  Exactly
+    one hop: only the anchors' direct importers are reported, and an importer
+    is never itself expanded.
     """
 
     root = Path(project_dir).resolve()
@@ -318,7 +325,7 @@ def reverse_import_neighbors(
     resolve_python = _python_resolver(tracked)
     resolve_script = _script_resolver(root, tracked)
     for importer in sorted(tracked):
-        if not is_import_fact_source(importer):
+        if not _import_fact_file(importer) or is_test_path(importer) != test_importers:
             continue
         is_python = importer.endswith(PYTHON_SUFFIXES)
         tokens, anchor_set = (

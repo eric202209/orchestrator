@@ -3122,8 +3122,8 @@ def _build_requested_test_target_guidance(
     else:
         lines.append(
             f"Test mutation (authorized): extend a materialized existing test "
-            f"with append_file or replace_in_file, or use write_file at a new "
-            f"path following the existing convention, such as {location}. A new "
+            f"with append_file or replace_in_file, or use write_file at "
+            f"{location}. A new "
             "path must not already exist and must be listed in that step's "
             "expected_files. The tests must exercise the behaviour the Task "
             "objective describes; verify with pytest."

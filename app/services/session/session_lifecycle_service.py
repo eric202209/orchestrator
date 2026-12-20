@@ -2113,6 +2113,25 @@ async def request_human_intervention_lifecycle(
     )
 
 
+def latest_execution_refuses_resume(db: Session, session_id: int) -> bool:
+    """Whether Resume refuses this Session: its latest Task Execution FAILED.
+
+    Resume is continuation, never authorization for a new root after a
+    terminal Task Execution failure. Keep this product boundary with
+    enforcement off as well: the budget subsystem is optional, terminality is
+    not. CANCELLED is not refused: operator Pause normalizes a live attempt
+    to CANCELLED, and Pause/Resume must continue it.
+    """
+
+    latest_execution = (
+        db.query(TaskExecution)
+        .filter(TaskExecution.session_id == session_id)
+        .order_by(TaskExecution.id.desc())
+        .first()
+    )
+    return latest_execution is not None and latest_execution.status == TaskStatus.FAILED
+
+
 async def resume_session_lifecycle(
     db: Session,
     session_id: int,
@@ -2140,18 +2159,7 @@ async def resume_session_lifecycle(
     if not resume_transition.allowed:
         raise HTTPException(status_code=400, detail="Session is not resumable")
 
-    # Resume is continuation, never authorization for a new root after a
-    # terminal Task Execution failure. Keep this product boundary with
-    # enforcement off as well: the budget subsystem is optional, terminality is
-    # not. CANCELLED is not refused: operator Pause normalizes a live attempt
-    # to CANCELLED, and Pause/Resume must continue it.
-    latest_execution = (
-        db.query(TaskExecution)
-        .filter(TaskExecution.session_id == session_id)
-        .order_by(TaskExecution.id.desc())
-        .first()
-    )
-    if latest_execution is not None and latest_execution.status == TaskStatus.FAILED:
+    if latest_execution_refuses_resume(db, session_id):
         raise HTTPException(
             status_code=409,
             detail="Previous workflow terminated; this Session cannot resume it",

@@ -24,6 +24,7 @@ from app.services.orchestration.planning.direct_import_grounding import (
     DirectImportExpansion,
     direct_first_party_imports,
     declared_deletion_importers,
+    required_test_importers,
 )
 from app.services.orchestration.planning.source_materialization import (
     HINT_AUTHORITY_DISCOVERY_QUERY,
@@ -1007,16 +1008,33 @@ def prepare_discovery_context(
     # P51-CORE-02: bounded one-hop supporting source for Planning, added after
     # every Discovery decision so it changes none of them.  R2: the direct
     # importers of an operator-declared deletion target.  R3: the direct
-    # first-party imports of a completed implementation read.  Never expected:
-    # a Plan edit of one is granted only through ordinary acceptance.
+    # first-party imports of a completed implementation read.  P51-CORE-26:
+    # when the Task requires test work, the existing tests that directly import
+    # that read or the expected source.  Never expected: a Plan edit of one is
+    # granted only through ordinary acceptance.
     project_root = Path(ctx.orchestration_state.project_dir)
     deletion_importers = declared_deletion_importers(
         project_root, getattr(getattr(ctx, "task", None), "description", None)
     )
-    read_imports = (
-        _completed_read_imports(project_root, ctx.read_only_observation)
+    reads = (
+        _completed_implementation_reads(ctx.read_only_observation)
         if observation_source is not None
         else ()
+    )
+    read_imports = _direct_imports_of(project_root, reads)
+    test_importers = required_test_importers(
+        project_root,
+        ctx.prompt,
+        (
+            *reads,
+            *(
+                str(item.relative_path)
+                for item in materialization.files
+                if bool(getattr(item, "expected", False))
+                and getattr(item, "status", None) == SOURCE_STATUS_EXISTING
+                and not is_test_path(str(item.relative_path))
+            ),
+        ),
     )
 
     def with_additions(paths: tuple[str, ...]) -> Any:
@@ -1035,10 +1053,15 @@ def prepare_discovery_context(
 
     materialization, supplied, dropped = _admit_supporting_additions(
         materialization,
-        (*deletion_importers.resolved, *read_imports),
+        (*deletion_importers.resolved, *read_imports, *test_importers),
         with_additions,
     )
-    if deletion_importers.resolved or deletion_importers.suppressed or read_imports:
+    if (
+        deletion_importers.resolved
+        or deletion_importers.suppressed
+        or read_imports
+        or test_importers
+    ):
         emit_phase_event(
             ctx.orchestration_state,
             ctx.emit_live,
@@ -1052,6 +1075,7 @@ def prepare_discovery_context(
                     deletion_importers.suppressed
                 ),
                 "completed_read_imports": list(read_imports),
+                "required_test_importers": list(test_importers),
                 "supplied": list(supplied),
                 "dropped_to_keep_existing_source": list(dropped),
             },
@@ -1079,18 +1103,14 @@ def _still_shown(before: tuple[Any, bool, int], after: Any) -> bool:
     return after[1] if before[1] else after[2] >= before[2]
 
 
-def _completed_read_imports(
-    project_dir: Path, observation: DiscoveryObservation | None
+def _completed_implementation_reads(
+    observation: DiscoveryObservation | None,
 ) -> tuple[str, ...]:
-    """Direct first-party imports of completed, untruncated implementation reads.
-
-    P51-CORE-02 (R3): the 40C-2 rule named files already get, through the same
-    owner and cap.  One hop; imports are never followed further.
-    """
+    """Paths of completed, untruncated implementation ``read_file`` actions."""
 
     if observation is None:
         return ()
-    reads = tuple(
+    return tuple(
         path
         for item in _observation_items(observation)
         if item.action == "read_file"
@@ -1100,6 +1120,15 @@ def _completed_read_imports(
         for path in item.paths
         if not _support_only_path(path)
     )
+
+
+def _direct_imports_of(project_dir: Path, reads: tuple[str, ...]) -> tuple[str, ...]:
+    """Direct first-party imports of completed, untruncated implementation reads.
+
+    P51-CORE-02 (R3): the 40C-2 rule named files already get, through the same
+    owner and cap.  One hop; imports are never followed further.
+    """
+
     if not reads:
         return ()
     try:

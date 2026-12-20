@@ -144,6 +144,11 @@ def test_accept_with_frontend_identifiers_publishes_only_the_scratch_candidate(
 def test_request_changes_keeps_feedback_and_queues_from_the_published_baseline(
     authenticated_client, db_session, tmp_path: Path, monkeypatch
 ):
+    # This legacy review fixture has no workflow-budget tables. Keep its
+    # dispatch contract independent of a deployment-level budget pilot.
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", False)
     task, execution, project_root = _canonical_candidate(db_session, tmp_path, "rc")
 
     changed = authenticated_client.post(

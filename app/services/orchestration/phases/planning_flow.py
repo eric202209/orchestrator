@@ -89,6 +89,7 @@ from app.services.orchestration.phases.read_only_fallbacks import (
     _read_only_stage_fallback_plan,
 )
 from app.services.orchestration.phases.planning_repair_arbitration_control import (
+    _attach_failed_repair_triplet_evidence,
     arbitrate_planning_repair_candidate,
     handle_initial_truncated_multistep_plan,
     handle_truncated_plan_after_minimal_retry,
@@ -2190,6 +2191,20 @@ def execute_planning_phase(
                 # instead of looping through more repair calls (prevents the
                 # plan→error→repair→retry chain from burning minutes of budget).
                 emit_final_repair_outcome_summary(ctx, retry_state, plan_verdict)
+                if retry_state.repair_prompt_used:
+                    # P51-CORE-26: the last Repair candidate passed arbitration,
+                    # so only the Validator refused it; keep its existing
+                    # redacted triplet instead of dropping it.
+                    _attach_failed_repair_triplet_evidence(
+                        ctx=ctx,
+                        arbitration={
+                            "arbitration_action": "validator_rejected_after_repair",
+                            "repair_attempts": retry_state.consecutive_failures,
+                            "validation_reasons": list(plan_verdict.reasons or [])[:5],
+                        },
+                        previous_plan=previous_plan_for_repair_arbitration,
+                        output_text=output_text,
+                    )
                 ctx.orchestration_state.status = OrchestrationStatus.ABORTED
                 ctx.orchestration_state.abort_reason = (
                     "Planning validation failed after repair: "

@@ -2530,6 +2530,13 @@ def get_session_recovery_context_payload(
     for action in actions:
         if action["action"] in ("retry_task",) and failed_task_id is not None:
             action["task_id"] = failed_task_id
+    # P51-CORE-26: never recommend a Resume its owner would refuse.
+    from app.services.session.session_lifecycle_service import (
+        latest_execution_refuses_resume,
+    )
+
+    if latest_execution_refuses_resume(db, session_id):
+        actions = [action for action in actions if action["action"] != "resume"]
 
     # --- project branch ---
     project = db.query(Project).filter(Project.id == session.project_id).first()

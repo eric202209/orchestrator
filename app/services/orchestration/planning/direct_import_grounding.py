@@ -303,3 +303,50 @@ def declared_deletion_importers(
     return DeletionImporterExpansion(
         resolved=tuple(resolved), suppressed=tuple(suppressed)
     )
+
+
+def required_test_importers(
+    project_dir: Path, task_text: Any, anchors: Iterable[str]
+) -> tuple[str, ...]:
+    """Existing tests that directly import ``anchors``, when tests are required.
+
+    P51-CORE-26 (C1).  Only the canonical explicit test-writing requirement
+    asks for them; otherwise nothing is supplied.  One hop through the
+    existing reverse import facility, an anchor over the orientation fan-in
+    cap supplies none, and the total is the existing direct-import limit.
+    The caller materializes them as supporting evidence only: an import
+    relationship grants no authority.
+    """
+
+    # Deferred: the validation and orientation modules import planning.
+    from app.services.orchestration.planning.orientation_import_facts import (
+        reverse_import_neighbors,
+    )
+    from app.services.orchestration.planning.repository_orientation import (
+        IMPORT_NEIGHBOR_FANIN_CAP,
+        product_path_listing,
+    )
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        explicit_test_writing_requirement,
+    )
+
+    anchors = tuple(anchors)
+    if (
+        not anchors
+        or not explicit_test_writing_requirement(str(task_text or "")).required
+    ):
+        return ()
+    root = Path(project_dir).resolve()
+    listed, _scope, unavailable = product_path_listing(
+        root, non_git_workspace_fallback=True
+    )
+    if unavailable is not None:
+        return ()
+    files = tuple(path for path in listed if not path.endswith("/"))
+    fan_in = reverse_import_neighbors(root, files, anchors, test_importers=True)
+    resolved: list[str] = []
+    for anchor in anchors:
+        importers = fan_in.get(anchor, ())
+        if len(importers) <= IMPORT_NEIGHBOR_FANIN_CAP:
+            resolved.extend(path for path in importers if path not in resolved)
+    return tuple(resolved[:MAX_DIRECT_IMPORT_FILES])
