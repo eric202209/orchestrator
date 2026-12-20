@@ -1700,6 +1700,14 @@ _RECOVERY_STATUS_LABELS: Dict[str, str] = {
 }
 
 _RECOVERY_ACTION_MAP: Dict[str, List[Dict[str, Any]]] = {
+    "resource_exhaustion": [
+        {
+            "label": "Open diagnostics",
+            "action": "diagnostics",
+            "variant": "primary",
+            "task_id": None,
+        },
+    ],
     "repair_budget_exhausted": [
         {
             "label": "Retry last task",
@@ -2440,6 +2448,17 @@ def get_session_recovery_context_payload(
         awaiting_review = (
             resolved_status == "completed" and task.workspace_status == "ready"
         )
+        reviewable_candidate = (
+            awaiting_review
+            and changeset is not None
+            and changeset.disposition == "captured"
+            and bool(changeset.snapshot_exists)
+            and bool(
+                (changeset.added_files or [])
+                or (changeset.modified_files or [])
+                or (changeset.deleted_files or [])
+            )
+        )
 
         task_progress.append(
             {
@@ -2450,6 +2469,7 @@ def get_session_recovery_context_payload(
                 "repair_attempts": repair_attempts,
                 "committed": committed,
                 "awaiting_review": awaiting_review,
+                "reviewable_candidate": reviewable_candidate,
                 "validation_evidence": validation_evidence,
                 "error_message": str(task.error_message or "")[:500] or None,
                 "failure_category": (
@@ -2736,7 +2756,15 @@ def get_session_digest_payload(
     cp_id = recovery["last_checkpoint_id"]
     cp_age = recovery["last_checkpoint_age_minutes"]
 
-    awaiting_review = sum(1 for t in recovery["tasks"] if t.get("awaiting_review"))
+    awaiting_review = sum(
+        1
+        for t in recovery["tasks"]
+        if t.get(
+            "reviewable_candidate"
+            if recovery.get("stop_category") == "resource_exhaustion"
+            else "awaiting_review"
+        )
+    )
 
     # Build summary sentence. Execution completion is not acceptance or
     # publication, so the summary names retained changes awaiting review.

@@ -13,7 +13,13 @@ from pathlib import Path
 
 from app.models import Project
 from app.models import Session as SessionModel
-from app.models import SessionTask, Task, TaskExecution, TaskStatus
+from app.models import (
+    SessionTask,
+    Task,
+    TaskExecution,
+    TaskExecutionChangeSet,
+    TaskStatus,
+)
 from app.services.session import session_inspection_service as inspection
 from app.services.tasks.service import TaskService
 from app.services.orchestration.execution.runtime import workspace_snapshot_key
@@ -282,3 +288,82 @@ def test_stopped_session_keeps_its_recovery_actions(db_session, tmp_path: Path):
 
     labels = [action["label"] for action in recovery["recommended_actions"]]
     assert "Resume from checkpoint" in labels
+
+
+def test_exhausted_session_recommends_diagnostics_without_uncaptured_review(
+    db_session, tmp_path: Path
+):
+    session = _completed_session(db_session, tmp_path, ["ready"])
+    session.status = "failed"
+    task = db_session.query(Task).filter(Task.project_id == session.project_id).one()
+    task.status = TaskStatus.FAILED
+    db_session.add(
+        TaskExecution(
+            session_id=session.id,
+            task_id=task.id,
+            attempt_number=1,
+            status=TaskStatus.FAILED,
+            failure_category="resource_exhaustion",
+        )
+    )
+    db_session.commit()
+
+    recovery = inspection.get_session_recovery_context_payload(db_session, session.id)
+    digest = inspection.get_session_digest_payload(db_session, session.id)
+
+    assert [a["action"] for a in recovery["recommended_actions"]] == ["diagnostics"]
+    assert digest["next_actions"] == ["Open diagnostics"]
+
+
+def test_exhausted_session_recommends_only_captured_candidate_review(
+    db_session, tmp_path: Path
+):
+    session = _completed_session(db_session, tmp_path, ["ready"])
+    session.status = "failed"
+    task = db_session.query(Task).filter(Task.project_id == session.project_id).one()
+    execution = TaskExecution(
+        session_id=session.id,
+        task_id=task.id,
+        attempt_number=1,
+        status=TaskStatus.DONE,
+    )
+    db_session.add(execution)
+    db_session.flush()
+    db_session.add(
+        TaskExecutionChangeSet(
+            project_id=session.project_id,
+            task_id=task.id,
+            session_id=session.id,
+            task_execution_id=execution.id,
+            base_snapshot_key="base",
+            snapshot_exists=True,
+            modified_files=["candidate.py"],
+            disposition="captured",
+        )
+    )
+    db_session.commit()
+
+    # The resource failure belongs to a later Task in the same Session.
+    failed = Task(
+        project_id=session.project_id, title="failed", status=TaskStatus.FAILED
+    )
+    db_session.add(failed)
+    db_session.flush()
+    db_session.add(SessionTask(session_id=session.id, task_id=failed.id))
+    db_session.add(
+        TaskExecution(
+            session_id=session.id,
+            task_id=failed.id,
+            attempt_number=1,
+            status=TaskStatus.FAILED,
+            failure_category="resource_exhaustion",
+        )
+    )
+    db_session.commit()
+
+    recovery = inspection.get_session_recovery_context_payload(db_session, session.id)
+    digest = inspection.get_session_digest_payload(db_session, session.id)
+
+    assert [a["action"] for a in recovery["recommended_actions"]] == ["diagnostics"]
+    assert "Resume from checkpoint" not in digest["next_actions"]
+    assert digest["next_actions"][0].startswith("Review the held changes")
