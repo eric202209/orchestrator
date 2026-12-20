@@ -13,6 +13,10 @@ import json
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from app.services.orchestration.operations.file_ops_contract import (
+    strip_current_directory_prefix,
+)
+
 
 PLANNER_CONTRACT_ID = "ST23-PLANNER-001"
 PLANNER_CONTRACT_VERSION = "v1"
@@ -318,7 +322,7 @@ def planner_contract_source_paths(
         return ()
     return tuple(
         dict.fromkeys(
-            str(path).strip().replace("\\", "/").lstrip("./")
+            strip_current_directory_prefix(str(path).strip().replace("\\", "/"))
             for path in values
             if str(path).strip()
         )
@@ -352,7 +356,7 @@ def planner_contract_test_paths(
         return ()
     return tuple(
         dict.fromkeys(
-            str(path).strip().replace("\\", "/").lstrip("./")
+            strip_current_directory_prefix(str(path).strip().replace("\\", "/"))
             for path in values
             if str(path).strip()
         )

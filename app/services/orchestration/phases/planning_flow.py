@@ -141,6 +141,7 @@ from app.services.orchestration.phases.planning_support import (
     _emit_repair_outcome_if_pending,
     emit_final_repair_outcome_summary,
     _finalize_planning_terminal_failure,
+    refuse_immutable_planner_contract,
     _finalize_planning_timeout_failure,
     _get_targeted_second_repair_reason,
     _is_repairable_malformed_shell_quoting_violation,
@@ -248,6 +249,10 @@ def execute_planning_phase(
         return _terminalize_open_planning_circuit(
             ctx=ctx, retry_state=retry_state, planning_result={}
         )
+
+    contract_refusal = refuse_immutable_planner_contract(ctx)
+    if contract_refusal is not None:
+        return contract_refusal
 
     ctx.workflow_profile = get_workflow_profile(
         ctx.execution_profile,

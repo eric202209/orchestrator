@@ -392,6 +392,24 @@ def _registered_planner_contract_resolution(
     }
 
 
+def immutable_planner_contract_failure(
+    planner_contract: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Identify caller-owned failures using the existing authoritative resolver.
+
+    Applicability belongs to the caller. An absent ordinary mapping is not a
+    registration failure; unknown-only limitations retain their existing route.
+    """
+    if not isinstance(planner_contract, Mapping):
+        return None
+    resolution = _registered_planner_contract_resolution(planner_contract)
+    if resolution["status"] == "unregistered_contract":
+        return resolution
+    if resolution["status"] == "incomplete" and resolution["missing_facts"]:
+        return resolution
+    return None
+
+
 def _strict_bootstrap_classification(
     *,
     source_expectation: str,

@@ -1,0 +1,68 @@
+{
+  "task": "Change the report total display so large values use compact thousands notation while ordinary values retain their current decimal form. Preserve the shared numeric behavior, update the focused verification, and run python -m pytest -q tests/test_report.py. Do not add dependencies.",
+  "source": {
+    "src/__init__.py": "\"\"\"T1 acquisition-sensitive fixture package.\"\"\"\n",
+    "src/report.py": "from .formatting import render_total\n\n\ndef render_total_report(value):\n    return render_total(value)\n",
+    "src/formatting.py": "from .units import normalize_amount\n\n\ndef render_total(value):\n    amount = normalize_amount(value)\n    return f\"total:{amount:.1f}\"\n",
+    "src/units.py": "def normalize_amount(value):\n    return float(value)\n",
+    "tests/test_report.py": "from src.report import render_total_report\n\n\ndef test_existing_decimal_total():\n    assert render_total_report(\"12\") == \"total:12.0\"\n"
+  },
+  "reference": [
+    {
+      "step_number": 1,
+      "description": "Update compact total formatting and its focused verification.",
+      "commands": [],
+      "expected_files": [
+        "tests/test_report.py"
+      ],
+      "rollback": "Restore the three fixture files from the frozen baseline.",
+      "ops": [
+        {
+          "op": "replace_in_file",
+          "path": "src/units.py",
+          "old": "def normalize_amount(value):\n    return float(value)\n",
+          "new": "def normalize_amount(value):\n    return float(value)\n\n\ndef display_amount(value):\n    amount = normalize_amount(value)\n    if abs(amount) >= 1000:\n        return f\"{amount / 1000:.1f}k\"\n    return f\"{amount:.1f}\"\n"
+        },
+        {
+          "op": "replace_in_file",
+          "path": "src/formatting.py",
+          "old": "from .units import normalize_amount\n\n\ndef render_total(value):\n    amount = normalize_amount(value)\n    return f\"total:{amount:.1f}\"\n",
+          "new": "from .units import display_amount\n\n\ndef render_total(value):\n    return f\"total:{display_amount(value)}\"\n"
+        },
+        {
+          "op": "replace_in_file",
+          "path": "tests/test_report.py",
+          "old": "def test_existing_decimal_total():\n    assert render_total_report(\"12\") == \"total:12.0\"\n",
+          "new": "def test_existing_decimal_total():\n    assert render_total_report(\"12\") == \"total:12.0\"\n    assert render_total_report(1250) == \"total:1.2k\"\n"
+        }
+      ],
+      "verification": "python -m pytest -q tests/test_report.py"
+    }
+  ],
+  "incorrect": [
+    {
+      "description": "Update render_total to use compact thousands notation for large values while preserving decimal form for ordinary values",
+      "ops": [
+        {
+          "op": "replace_in_file",
+          "path": "src/formatting.py",
+          "old": "from .units import normalize_amount\n\n\ndef render_total(value):\n    amount = normalize_amount(value)\n    return f\"total:{amount:.1f}\"",
+          "new": "from .units import normalize_amount\n\n\ndef render_total(value):\n    amount = normalize_amount(value)\n    if abs(amount) >= 1000:\n        return f\"total:{amount:,.1f}\".replace(\",\", \"\")\n    return f\"total:{amount:.1f}\""
+        }
+      ],
+      "commands": [],
+      "verification": null,
+      "expected_files": [
+        "src/formatting.py"
+      ]
+    },
+    {
+      "description": "Run focused verification on test_report.py",
+      "commands": [
+        "python -m pytest -q tests/test_report.py"
+      ],
+      "verification": "python -m pytest -q tests/test_report.py",
+      "expected_files": []
+    }
+  ]
+}

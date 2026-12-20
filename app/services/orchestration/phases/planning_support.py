@@ -58,6 +58,7 @@ from app.services.orchestration.operations.file_ops_contract import (
 )
 from app.services.orchestration.validation.validator import (
     MAX_PLANNING_COMMAND_CHARS,
+    READ_ONLY_WORKFLOW_STAGES,
     ValidatorService,
 )
 from app.services.orchestration.prompt_templates import OrchestrationStatus
@@ -325,9 +326,13 @@ def _repair_planning_output(
     through, so it mints the one evidence identity for the candidate this call
     produces.  ``planning_repair_evidence_seq`` is carried on the run context
     and consumed by the arbitration writer that persists the failed triplet for
-    that same candidate, which is always the most recent generation.  Nothing
-    here changes what is repaired, retried, or arbitrated.
+    that same candidate, which is always the most recent generation. Immutable
+    caller-owned failures are settled before a candidate identity is minted.
     """
+    refusal = refuse_immutable_planner_contract(ctx)
+    if refusal is not None:
+        raise RuntimeError(refusal["reason"])
+
     from app.task_intent import render_create_only_guidance
 
     ctx.planning_repair_evidence_seq = (
@@ -451,6 +456,49 @@ def _coerce_output_text(
     if isinstance(output_text, str):
         output_text = re.sub(r"^\s*```(?:json)?\s*|\s*```$", "", output_text.strip())
     return output_text
+
+
+def refuse_immutable_planner_contract(
+    ctx: OrchestrationRunContext,
+) -> dict[str, Any] | None:
+    """Settle an applicable caller-owned blocker before any model dispatch."""
+    from app.services.orchestration.phases.planning_task1_bootstrap import (
+        is_first_ordered_task,
+    )
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        immutable_planner_contract_failure,
+    )
+
+    if (
+        not is_first_ordered_task(ctx.task)
+        or _planning_validation_profile(ctx) != "implementation"
+        or ctx.workflow_stage in READ_ONLY_WORKFLOW_STAGES
+        or (ctx.workflow_stage is None and ctx.execution_profile == "review_only")
+    ):
+        return None
+    resolution = immutable_planner_contract_failure(ctx.planner_contract)
+    if resolution is None:
+        return None
+    reason = "repair_candidate_rejected_by_bootstrap_contract"
+    message = (
+        "Task 1 bootstrap requires a registered planner contract with explicit "
+        "source/test facts: " + resolution["reason"]
+    )
+    ctx.orchestration_state.plan = []
+    ctx.orchestration_state.status = OrchestrationStatus.ABORTED
+    ctx.orchestration_state.abort_reason = message
+    emit_phase_event(
+        ctx.orchestration_state,
+        ctx.emit_live,
+        level="ERROR",
+        phase="planning",
+        message=message,
+        details={"reason": reason, "planner_contract_resolution": resolution},
+    )
+    _finalize_planning_terminal_failure(
+        ctx=ctx, failure_type=reason, failure_reason=message
+    )
+    return {"status": "failed", "reason": reason}
 
 
 def _validate_planning_plan(
