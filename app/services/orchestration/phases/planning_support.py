@@ -462,6 +462,10 @@ def refuse_immutable_planner_contract(
     ctx: OrchestrationRunContext,
 ) -> dict[str, Any] | None:
     """Settle an applicable caller-owned blocker before any model dispatch."""
+    # Ordinary Repair contexts need not carry bootstrap Task metadata.
+    if ctx.planner_contract is None:
+        return None
+
     from app.services.orchestration.phases.planning_task1_bootstrap import (
         is_first_ordered_task,
     )
