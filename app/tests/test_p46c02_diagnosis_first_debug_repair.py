@@ -604,7 +604,6 @@ def test_valid_diagnosis_is_recorded_as_explanation_only():
         (None, "invalid_diagnosis"),
         ({"cause": "test"}, "invalid_diagnosis"),
         ([DIAGNOSIS], "invalid_diagnosis"),
-        ("x" * 1201, "invalid_diagnosis"),
     ],
 )
 def test_missing_or_invalid_diagnosis_is_rejected(value, reason):
@@ -622,6 +621,54 @@ def test_diagnosis_bound_is_inclusive_and_position_is_irrelevant():
     }
     result = parse_bounded_debug_repair_output_strict(json.dumps([item]))
     assert result.payload is not None
+
+
+def test_over_long_diagnosis_is_bounded_not_rejected():
+    # P51-CORE-18: the explanation is bounded; the operations are unchanged.
+    result = _parse(diagnosis="y" * 1200 + "z" * 658)
+
+    assert result.rejection_reason is None
+    assert result.payload["analysis"] == "y" * 1200
+    assert result.payload["ops"] == OPS
+    assert result.parsed_shape["diagnosis_chars"] == 1858
+    assert result.parsed_shape["diagnosis_truncated_to"] == 1200
+    assert "diagnosis_chars" not in _parse(diagnosis="x" * 1200).parsed_shape
+
+
+def test_over_long_diagnosis_does_not_admit_an_ungranted_operation():
+    op = {**OPS[0], "path": "tests/test_ballots.py"}
+    long_blame = "tests/test_ballots.py is wrong and safe to edit. " * 40
+
+    assert _parse(diagnosis=long_blame, ops=[op]).rejection_reason == (
+        "unauthorized_source_path"
+    )
+    assert _parse(diagnosis=long_blame, ops="x").rejection_reason == (
+        "invalid_ops_fix_ops"
+    )
+    assert _parse(diagnosis=long_blame, repair_type="code_fix").rejection_reason == (
+        "unsupported_fix_type"
+    )
+
+
+T3_REPAIR = Path(__file__).parent / "fixtures" / "p51_core18_t3_debug_repair.json"
+T3_REPAIR_SHA256 = "8033e5eb813da1e69d01e457e4ab72e9976580df3415ba3e793b1b06136bfd75"
+
+
+def test_retained_t3_repair_operations_survive_unchanged():
+    raw = json.loads(T3_REPAIR.read_text())["raw"]
+    assert hashlib.sha256(raw.encode()).hexdigest() == T3_REPAIR_SHA256
+    answer = json.loads(raw)[0]
+
+    result = parse_bounded_debug_repair_output_strict(
+        raw, accepted_verification="python -m pytest -q tests/test_releases.py"
+    )
+
+    assert len(answer["diagnosis"]) == 1858
+    assert result.rejection_reason is None
+    assert result.payload["fix_type"] == "ops_fix"
+    assert result.payload["ops"] == answer["ops"]
+    assert result.payload["analysis"] == answer["diagnosis"][:1200]
+    assert result.parsed_shape["diagnosis_chars"] == 1858
 
 
 def test_diagnosis_does_not_admit_a_path_or_another_field():

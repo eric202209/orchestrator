@@ -2895,12 +2895,10 @@ def parse_bounded_debug_repair_output_strict(
     if "diagnosis" not in item:
         return _debug_repair_normalization_rejected(parsed_data, "missing_diagnosis")
     diagnosis = item["diagnosis"]
-    if (
-        not isinstance(diagnosis, str)
-        or not diagnosis.strip()
-        or len(diagnosis) > _BOUNDED_DEBUG_REPAIR_DIAGNOSIS_MAX_CHARS
-    ):
+    if not isinstance(diagnosis, str) or not diagnosis.strip():
         return _debug_repair_normalization_rejected(parsed_data, "invalid_diagnosis")
+    # P51-CORE-18: an over-long explanation is bounded by _repair_explanation,
+    # not a reason to discard the operations; raw length stays attributable.
     if ops_shape:
         if fix_type != "ops_fix":
             return _debug_repair_normalization_rejected(
@@ -2913,13 +2911,19 @@ def parse_bounded_debug_repair_output_strict(
     elif not isinstance(item.get("title"), str) or not item["title"].strip():
         return _debug_repair_normalization_rejected(parsed_data, "missing_title")
 
-    return normalize_bounded_debug_repair_payload_detailed(
+    result = normalize_bounded_debug_repair_payload_detailed(
         parsed_data,
         envelope=envelope,
         source_edit_context=source_edit_context,
         authorized_generated_test_paths=authorized_generated_test_paths,
         accepted_verification=accepted_verification,
     )
+    if len(diagnosis) > _BOUNDED_DEBUG_REPAIR_DIAGNOSIS_MAX_CHARS:
+        result.parsed_shape["diagnosis_chars"] = len(diagnosis)
+        result.parsed_shape["diagnosis_truncated_to"] = (
+            _BOUNDED_DEBUG_REPAIR_DIAGNOSIS_MAX_CHARS
+        )
+    return result
 
 
 def _repair_explanation(item: Mapping[str, Any]) -> str:
