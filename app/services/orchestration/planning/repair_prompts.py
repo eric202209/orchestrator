@@ -25,6 +25,7 @@ from app.services.orchestration.planning.prompt_contracts import (
     render_existing_file_write_contract,
     render_ops_first_contract,
     render_required_test_work,
+    render_step_output_contract,
     render_shell_fallback_limits,
     render_test_scaffold_contract,
     render_repair_verification_contract,
@@ -1224,8 +1225,7 @@ Repair the plan, not the task. Preserve valid steps.
 {current_source_context_block + chr(10) if current_source_context_block else ""}
 {current_structure_capsule + chr(10) if current_structure_capsule else ""}
 {validation_guidance_block + chr(10) if validation_guidance_block else ""}
-Strict output schema: description, commands, verification, expected_files;
-optional step_number, rollback, and ops. Array order is authoritative.
+Strict output schema: {render_step_output_contract()}
 
 Rules:
 1. Use one to four steps; keep required actions and checks.
@@ -2787,7 +2787,7 @@ No prose or markdown. Repair the plan.
 Validation errors:
 {reason_lines or '- malformed or non-runnable planning output'}
 
-Rules: output 2-4 JSON steps with description, commands, verification, expected_files, and optional ops. Use supplied evidence and relative paths only. Keep source materialization separate from the advisory observation. {"A whole-file write requires complete GR2-grounded source and complete replacement content. " if targeted_source_edit_repair else "Never fabricate whole-file replacements. "}{verification_contract} JSON only."""
+Rules: output 2-4 JSON steps satisfying: {render_step_output_contract()} Use supplied evidence and relative paths only. Keep source materialization separate from the advisory observation. {"A whole-file write requires complete GR2-grounded source and complete replacement content. " if targeted_source_edit_repair else "Never fabricate whole-file replacements. "}{verification_contract} JSON only."""
 
     if "## READ-ONLY OBSERVATION" in guidance_block:
         observation_guidance_candidates = [guidance_block]
@@ -2855,8 +2855,7 @@ Repair this invalid plan into one to four executable steps.
 {validation_guidance_block + chr(10) if validation_guidance_block else ""}
 {current_source_api_contract_block + chr(10) if current_source_api_contract_block else ""}
 Schema per step:
-description, commands, verification, expected_files; optional step_number,
-rollback, and ops. Array order is authoritative.
+{render_step_output_contract()}
 
 Rules:
 - commands: shell strings <=900 chars.
@@ -2969,7 +2968,7 @@ Required repair:
 - Use existing source modules and public symbols named above.
 - Do not introduce a different Python CLI/web framework.
 - Use ops.write_file or ops.replace_in_file for Python source edits.
-- Return only valid JSON step objects with description, commands, verification, expected_files, and optional step_number, rollback, and ops.
+- Return only valid JSON step objects satisfying: {render_step_output_contract()}
 - {verification_contract}
 - Relative paths only; no heredocs, background processes, dev servers, absolute paths, prose, or markdown.
 """
@@ -3511,8 +3510,7 @@ def build_minimum_safe_stale_replace_repair_envelope(
             _RepairPromptPart(
                 section_name="json_schema_and_output_format",
                 content=(
-                    "Output schema: each step requires description, commands, verification, "
-                    "expected_files; step_number, rollback, and ops are optional. "
+                    "Output schema: " + render_step_output_contract() + " "
                     "write_file/"
                     "append_file content and replace_in_file old/new must be valid escaped "
                     "JSON strings.\n"
@@ -3709,7 +3707,7 @@ Required repair:
 {stale_verification_guidance}
 - Return the minimum number of steps required; do not assume a fixed number of steps.
 - Preserve every valid source-file materialization operation (write_file, append_file, replace_in_file) from the rejected plan; if the rejected plan modified N source files, the repaired plan must modify those same N source files. Dropping one is plan corruption unless a rejection reason requires it.
-- Each step must contain: description, commands, verification, expected_files; optional step_number, rollback, and ops. Array order is authoritative.
+- {render_step_output_contract()}
 - {json_content_contract}
 - Relative paths only. No absolute paths, parent traversal, background processes, prose commands, markdown, or extra keys.
 - No heredocs, multiline shell file bodies, or nested python -c one-liners for file writes.

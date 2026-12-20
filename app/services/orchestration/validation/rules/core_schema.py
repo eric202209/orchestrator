@@ -34,6 +34,18 @@ PLAN_REQUIRED_STEP_FIELDS = frozenset(
         "expected_files",
     }
 )
+# These are the fields a provider must emit before the Engine completes the
+# accepted Plan. ``step_number`` follows array order and ``rollback`` defaults
+# to ``None``; ``ops`` is route-dependent and defaults to an absent/empty list.
+# Keep those fields in the canonical accepted schema above, but do not make the
+# model serialize them on every route.
+PLAN_PROVIDER_REQUIRED_STEP_FIELDS = frozenset(
+    {
+        "description",
+        "verification",
+        "expected_files",
+    }
+)
 PLAN_SUPPORTED_SOURCE_OPS = frozenset(CONTENT_FILE_OPS | {"replace_in_file"})
 
 
@@ -73,7 +85,17 @@ def planning_response_json_schema() -> Dict[str, Any]:
         "items": {
             "type": "object",
             "properties": step_properties,
-            "required": sorted(PLAN_REQUIRED_STEP_FIELDS | {"ops"}),
+            "required": sorted(PLAN_PROVIDER_REQUIRED_STEP_FIELDS),
+            # A command-producing step must declare its command channel. A
+            # structured-edit step can omit the mechanically empty commands
+            # array when it supplies at least one accepted file operation.
+            "anyOf": [
+                {"required": ["commands"]},
+                {
+                    "required": ["ops"],
+                    "properties": {"ops": {"minItems": 1}},
+                },
+            ],
             "additionalProperties": False,
         },
     }

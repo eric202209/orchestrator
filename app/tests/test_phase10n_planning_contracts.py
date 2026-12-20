@@ -88,9 +88,32 @@ def test_phase10n_minimal_planning_prompt_prefers_source_when_tests_exist(
     assert "tests/test_cli.py" in prompt
     assert "main(['--uppercase', 'hello']) == 0" in prompt
     assert "src/small_cli/cli.py" in prompt
-    assert "prefer source edits under src/" in prompt.lower()
+    assert "prefer editing the source they import" in prompt.lower()
     assert "Preserve them." in prompt
     assert len(prompt) < 12000
+
+
+def test_minimal_planning_prompt_uses_test_imports_without_assuming_src_layout(
+    tmp_path: Path,
+):
+    source = tmp_path / "stock" / "inventory.py"
+    source.parent.mkdir()
+    source.write_text("def low_stock_skus(items): return []\n", encoding="utf-8")
+    test = tmp_path / "tests" / "test_inventory.py"
+    test.parent.mkdir()
+    test.write_text(
+        "from stock.inventory import low_stock_skus\n"
+        "def test_empty(): assert low_stock_skus([]) == []\n",
+        encoding="utf-8",
+    )
+
+    prompt = PlannerService.build_minimal_planning_prompt(
+        "Fix low_stock_skus", tmp_path, workspace_has_existing_files=True
+    )
+
+    assert "stock/inventory.py" in prompt
+    assert "prefer editing the source they import" in prompt.lower()
+    assert "prefer source edits under src/" not in prompt.lower()
 
 
 def test_phase10n_test_scaffold_failure_classifier_uses_specific_buckets():

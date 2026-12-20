@@ -23,6 +23,7 @@ from app.services.orchestration.planning.prompt_contracts import (
     render_final_verification_rule as _render_final_verification_rule,
     render_ops_first_contract as _render_ops_first_contract,
     render_required_test_work as _render_required_test_work,
+    render_step_output_contract as _render_step_output_contract,
     render_source_edit_decision_contract as _render_source_edit_decision_contract,
     render_shell_fallback_limits as _render_shell_fallback_limits,
     render_test_scaffold_contract as _render_test_scaffold_contract,
@@ -292,7 +293,7 @@ Rules:
 3. If a step will later need file-read or file-write tools, keep the planned path relative; the executor will expand it to an absolute path under {display_project_dir}
 4. Do not use absolute paths, .., or ~
 5. Use one to four small sequential steps; preserve every required action and check
-6. Each step must include description, commands, verification, and expected_files; optional keys are step_number, rollback, and ops
+6. {_render_step_output_contract()}
 7. Array order is authoritative. If step_number is supplied, Orchestrator normalizes it to the positional sequence before execution.
 8. Do not invent extra keys inside step objects
 9. `commands` must be an array of strings; it may be empty when `ops` contains deterministic file operations
@@ -315,7 +316,7 @@ Rules:
 25. Implementation-heavy steps: verify behavior or content from current workspace evidence in admitted forms; inline Python follows the capability contract's exact limits.
 26. {sequence_rule}
 27. If a scaffold command is genuinely required, run it in the current workspace and use `ops` for any follow-up source edits.
-28. For Python projects with existing tests, preserve those tests unless coverage is missing; prefer source edits under src/ that make the existing assertions pass.
+28. For Python projects, preserve existing tests unless coverage is missing; prefer editing the source they import to satisfy existing assertions.
 29. Do not rewrite Python tests to satisfy imports or behavior when the source module can be fixed instead.
 
 Invalid outputs:
@@ -448,7 +449,7 @@ Requirements:
 {existing_file_mutation_rule}{source_edit_decision_rule}5. Shell fallback limits: {shell_fallback_limits}
 6. {verification_contract}
 6a. {test_scaffold_contract}
-{ultra_required_test_rule}7. Each step must contain description, commands, verification, and expected_files; optional keys are step_number, rollback, and ops
+{ultra_required_test_rule}7. {_render_step_output_contract()}
 8. Array order is authoritative; any supplied step_number is normalized to 1, 2, 3... before execution
 9. commands must be a JSON array of shell strings; it may be empty when `ops` contains deterministic file operations
 10. verification must be one shell string or null; rollback is optional and, when supplied, must be one shell string or null

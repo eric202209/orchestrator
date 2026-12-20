@@ -298,7 +298,8 @@ def test_planning_prompt_subtracts_only_proven_positional_and_rollback_fields(tm
         workspace_has_existing_files=True,
     )
 
-    assert "optional keys are step_number, rollback, and ops" in prompt
+    assert "structured ops" in prompt
+    assert "step_number/rollback optional" in prompt
     assert "Array order is authoritative" in prompt
     assert "workspace snapshots own restoration" in prompt
     assert "expected_files" in prompt

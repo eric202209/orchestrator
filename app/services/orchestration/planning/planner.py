@@ -145,12 +145,12 @@ STALE_REPLACE_REPAIR_TIMEOUT_SECONDS = 120.0
 WORKSPACE_PLAN_REFERENCE_RE = re.compile(
     r"(?i)(?:^|[\s`'\"(])(?:[A-Za-z0-9_./-]*/)?plan\.json(?:$|[\s`'\":,.)])"
 )
+# The provider-facing contract intentionally excludes Engine-owned or
+# route-dependent fields. Normalization restores the canonical accepted Plan
+# shape before Validator/APA/Execution consume it.
 PLANNING_STEP_REQUIRED_KEYS = (
-    "step_number",
     "description",
-    "commands",
     "verification",
-    "rollback",
     "expected_files",
 )
 
@@ -1824,11 +1824,16 @@ class PlannerService:
                 continue
             missing = [key for key in PLANNING_STEP_REQUIRED_KEYS if key not in step]
             allowed_step_keys = set(PLANNING_STEP_REQUIRED_KEYS)
-            allowed_step_keys.add("ops")
+            allowed_step_keys.update({"commands", "step_number", "rollback", "ops"})
             extra = [key for key in step.keys() if key not in allowed_step_keys]
             if missing:
                 violations.append(
                     f"step {index} missing required keys: {', '.join(missing)}"
+                )
+            ops = step.get("ops")
+            if "commands" not in step and not (isinstance(ops, list) and len(ops) > 0):
+                violations.append(
+                    f"step {index} missing required keys: commands or non-empty ops"
                 )
             if extra:
                 violations.append(f"step {index} has extra keys: {', '.join(extra)}")

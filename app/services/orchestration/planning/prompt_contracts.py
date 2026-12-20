@@ -16,6 +16,15 @@ OPERATOR_GUIDANCE_PRECEDENCE_LINE = (
 )
 
 
+def render_step_output_contract() -> str:
+    """Describe the provider shape without requiring route-inapplicable fields."""
+
+    return (
+        "Each step needs description, verification, expected_files; use commands "
+        "or structured ops. step_number/rollback optional; array order controls."
+    )
+
+
 def extract_operator_guidance_block(project_context: str | None) -> str:
     """Return the rendered Operator Guidance block from project context, if any."""
 

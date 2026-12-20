@@ -388,4 +388,46 @@ def test_planner_contract_violations_allow_optional_ops_key():
         ],
     )
 
+
+def test_planner_contract_violations_allow_engine_owned_optional_keys():
+    violations = PlannerService.describe_planning_contract_violations(
+        output_text="[]",
+        parse_success=True,
+        strategy_info="",
+        extracted_plan=[
+            {
+                "description": "Create source file",
+                "commands": [],
+                "verification": "python -m pytest -q tests",
+                "expected_files": ["app.py"],
+            }
+        ],
+    )
+
+    assert not any("missing required keys" in item for item in violations)
+
+
+def test_planner_contract_violations_allow_structured_edit_without_commands():
+    violations = PlannerService.describe_planning_contract_violations(
+        output_text="[]",
+        parse_success=True,
+        strategy_info="",
+        extracted_plan=[
+            {
+                "description": "Create source file",
+                "verification": "python -m pytest -q tests",
+                "expected_files": ["app.py"],
+                "ops": [
+                    {
+                        "op": "write_file",
+                        "path": "app.py",
+                        "content": "print('ok')\n",
+                    }
+                ],
+            }
+        ],
+    )
+
+    assert not any("commands or non-empty ops" in item for item in violations)
+
     assert not any("extra keys: ops" in violation for violation in violations)

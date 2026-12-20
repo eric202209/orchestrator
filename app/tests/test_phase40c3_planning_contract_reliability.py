@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from app.config import settings
 from app.services.agents.agent_backends import BackendCapabilities
@@ -27,6 +28,7 @@ from app.services.orchestration.validation.rules.core_execution_capability impor
 )
 from app.services.orchestration.validation.rules.core_schema import (
     PLAN_REQUIRED_STEP_FIELDS,
+    PLAN_PROVIDER_REQUIRED_STEP_FIELDS,
     PLAN_SUPPORTED_SOURCE_OPS,
     planning_response_json_schema,
     validate_plan_schema,
@@ -280,7 +282,16 @@ def test_planning_repair_prompt_retains_actionable_capability_contract(
 def test_json_schema_mode_is_derived_from_plan_schema_and_provider_adapter():
     schema = planning_response_json_schema()
     step_schema = schema["items"]
-    assert set(step_schema["required"]) == PLAN_REQUIRED_STEP_FIELDS | {"ops"}
+    assert set(step_schema["required"]) == PLAN_PROVIDER_REQUIRED_STEP_FIELDS
+    assert PLAN_REQUIRED_STEP_FIELDS - PLAN_PROVIDER_REQUIRED_STEP_FIELDS == {
+        "commands",
+        "rollback",
+        "step_number",
+    }
+    assert "commands" not in step_schema["required"]
+    assert "ops" not in step_schema["required"]
+    assert len(step_schema["anyOf"]) == 2
+    Draft202012Validator.check_schema(schema)
     assert step_schema["additionalProperties"] is False
     operation_schema = step_schema["properties"]["ops"]["items"]["anyOf"]
     operation_names = {
@@ -289,6 +300,56 @@ def test_json_schema_mode_is_derived_from_plan_schema_and_provider_adapter():
     assert operation_names == PLAN_SUPPORTED_SOURCE_OPS
     assert "delete_file" not in operation_names
     assert _structured_response_format(schema)["type"] == "json_schema"
+
+
+def test_provider_plan_contract_allows_engine_owned_optional_fields():
+    provider_step = {
+        "description": "Create source file",
+        "commands": ["python -m pytest -q tests"],
+        "verification": "python -m pytest -q tests",
+        "expected_files": ["app.py"],
+    }
+    result = validate_plan_schema([provider_step])
+
+    assert set(planning_response_json_schema()["items"]["required"]) == {
+        "description",
+        "verification",
+        "expected_files",
+    }
+    assert result["valid"] is False
+    assert result["details"]["missing_required_fields"][1] == [
+        "rollback",
+        "step_number",
+    ]
+
+    accepted = PlannerService.sanitize_common_plan_issues([provider_step])
+    accepted_result = validate_plan_schema(accepted)
+
+    assert accepted_result["valid"] is True
+    assert accepted[0]["step_number"] == 1
+    assert accepted[0]["rollback"] is None
+
+
+def test_provider_plan_contract_allows_structured_edit_without_empty_commands():
+    structured_step = {
+        "description": "Create source file",
+        "verification": "python -m pytest -q tests",
+        "expected_files": ["app.py"],
+        "ops": [
+            {
+                "op": "write_file",
+                "path": "app.py",
+                "content": "print('ok')\n",
+            }
+        ],
+    }
+    schema = planning_response_json_schema()
+    Draft202012Validator(schema).validate([structured_step])
+
+    accepted = PlannerService.sanitize_common_plan_issues([structured_step])
+
+    assert accepted[0]["commands"] == ["python -m pytest -q tests"]
+    assert validate_plan_schema(accepted)["valid"] is True
 
 
 def test_repair_requests_schema_only_from_verified_chat_adapter(
