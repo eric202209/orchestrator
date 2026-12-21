@@ -131,10 +131,29 @@ Values can come from three places:
   `PLANNER_MODEL` and the review policy. If a change in `.env` has no effect,
   check Settings.
 
+The role-routing settings above control the worker's coding runtimes. Protocol
+v2 Planning Sessions have a separate provider selector: `PLANNING_PROVIDER` is
+not derived from `AGENT_BACKEND` and defaults to `openclaw` for compatibility.
+If a direct-only deployment uses Protocol v2 Planning Sessions, add these
+settings explicitly:
+
+```ini
+PLANNING_PROVIDER=direct_openai_compatible
+PLANNING_DIRECT_MODEL=<model-name>
+```
+
+`PLANNING_DIRECT_BASE_URL` and `PLANNING_DIRECT_API_KEY` remain the
+planning-owned endpoint and key for that provider. The role-based planning
+runtime continues to take its model from `PLANNER_MODEL`, then `AGENT_MODEL`;
+`PLANNING_DIRECT_MODEL` is not a replacement for those role settings. Leave
+`PLANNING_PROVIDER=openclaw` when OpenClaw is intentionally selected.
+
 ### Recommended: one OpenAI-compatible server
 
-This is the configuration type used for the live-verified deployment, and the
-one in `.env.example`. Replace the URL, model name and context size.
+This configures one OpenAI-compatible server for the role-based coding runtime,
+and is the configuration type used in `.env.example`. Replace the URL, model
+name and context size. It does not select the separate Protocol v2 provider;
+use the `PLANNING_PROVIDER` note above if those sessions must also be direct.
 
 ```ini
 AGENT_BACKEND=openai_chat_completions
@@ -159,6 +178,12 @@ PLANNING_REPAIR_CONTEXT_TOKENS=32768
 these blank or absent, as in `.env.example`: `PLANNING_BACKEND`,
 `EXECUTION_BACKEND`, and every `DEBUG_REPAIR_` and `COMPLETION_REPAIR_` setting
 for a backend, model, URL or key. Keep `LOW_RESOURCE_SINGLE_MODEL=False`.
+
+If the deployment intentionally uses one direct endpoint and one generation
+model for every model-requiring role, the existing opt-in
+`LOW_RESOURCE_SINGLE_MODEL=True` path can reduce role-specific overrides. It
+does not select `PLANNING_PROVIDER`; configure Protocol v2 separately when it
+is used. Keep the default `False` for role-specific or hybrid deployments.
 
 **Addresses.** Use URLs that the API and worker can reach. `127.0.0.1` is correct
 only if the model server runs in the same environment. Inside a container it
