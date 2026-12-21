@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import time
 from datetime import datetime
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict
@@ -17,8 +17,10 @@ from app.database import get_db
 from app.dependencies import get_current_active_user
 from app.models import KnowledgeItem
 from app.schemas.knowledge import KnowledgeContext, KnowledgeType
-from app.services.knowledge.knowledge_service import KnowledgeService
 from app.services.observability import runtime_queue_metrics
+
+if TYPE_CHECKING:
+    from app.services.knowledge.knowledge_service import KnowledgeService
 
 router = APIRouter()
 
@@ -94,6 +96,8 @@ def _sha256(content: str) -> str:
 
 
 def _get_knowledge_service() -> KnowledgeService:
+    from app.services.knowledge.knowledge_service import KnowledgeService
+
     return KnowledgeService(
         qdrant_url=settings.QDRANT_URL,
         collection_name=settings.QDRANT_COLLECTION_NAME,

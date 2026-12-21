@@ -59,6 +59,27 @@ def test_knowledge_ingest_script_help_imports_from_unrelated_cwd(tmp_path):
     assert "--qdrant-url" in result.stdout
 
 
+def test_api_entrypoint_defers_qdrant_sdk_until_knowledge_use():
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; import app.main; "
+                "assert 'qdrant_client' not in sys.modules; "
+                "assert 'app.services.knowledge.knowledge_service' not in sys.modules"
+            ),
+        ],
+        cwd=REPO_ROOT,
+        env=_clean_subprocess_env(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert probe.returncode == 0, probe.stderr
+
+
 def test_wsl_ollama_launcher_contract():
     launcher = REPO_ROOT / "scripts" / "wsl-ollama-start.sh"
 

@@ -19,7 +19,6 @@ from app.services.knowledge.knowledge_lifecycle_service import (
     KnowledgeNotFoundError,
     UnknownFieldError,
 )
-from app.services.knowledge.knowledge_service import KnowledgeService
 from app.services.knowledge.knowledge_sync_service import (
     KnowledgeSyncError,
     KnowledgeSyncService,
@@ -35,6 +34,8 @@ _drilldown = KnowledgeUsageDrilldownService()
 
 
 def _build_sync_service() -> KnowledgeSyncService:
+    from app.services.knowledge.knowledge_service import KnowledgeService
+
     ksvc = KnowledgeService(
         qdrant_url=settings.QDRANT_URL,
         collection_name=settings.QDRANT_COLLECTION_NAME,

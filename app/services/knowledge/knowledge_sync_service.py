@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timezone
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy.orm import Session
 
 from app.models import KnowledgeItem, KnowledgeLifecycleEvent
 from app.services.knowledge.knowledge_lifecycle_service import KnowledgeNotFoundError
-from app.services.knowledge.knowledge_service import KnowledgeService
+
+if TYPE_CHECKING:
+    from app.services.knowledge.knowledge_service import KnowledgeService
 
 
 def _utcnow() -> datetime:
