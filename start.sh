@@ -1019,21 +1019,21 @@ PY
 start_qdrant() {
     echo -e "${BLUE}🔍 Starting Qdrant...${NC}"
 
-    if ! require_port_available 127.0.0.1 "${QDRANT_PORT}"; then
-        return 1
-    fi
-
     local QDRANT_BIN="${QDRANT_BIN_DIR}/qdrant"
     local QDRANT_STORAGE="${QDRANT_DATA_DIR}/qdrant"
-    if ! mkdir -p "${QDRANT_STORAGE}"; then
-        echo -e "${RED}❌ Qdrant storage path is unavailable.${NC}" >&2
-        return 1
-    fi
-
     if [ ! -x "${QDRANT_BIN}" ]; then
         echo -e "${RED}❌ Qdrant binary not found at ${QDRANT_BIN} — knowledge layer unavailable${NC}"
         echo ""
         return 0
+    fi
+
+    if ! require_port_available 127.0.0.1 "${QDRANT_PORT}"; then
+        return 1
+    fi
+
+    if ! mkdir -p "${QDRANT_STORAGE}"; then
+        echo -e "${RED}❌ Qdrant storage path is unavailable.${NC}" >&2
+        return 1
     fi
 
     if ! cd "${QDRANT_HOME}"; then

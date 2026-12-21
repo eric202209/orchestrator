@@ -80,6 +80,41 @@ def test_api_entrypoint_defers_qdrant_sdk_until_knowledge_use():
     assert probe.returncode == 0, probe.stderr
 
 
+def test_native_start_skips_qdrant_port_admission_when_binary_is_absent(tmp_path):
+    script = """
+source ./start.sh
+QDRANT_HOME="$1"
+QDRANT_BIN_DIR="$QDRANT_HOME/bin"
+QDRANT_DATA_DIR="$QDRANT_HOME/data"
+QDRANT_SNAPSHOTS_DIR="$QDRANT_HOME/snapshots"
+QDRANT_PORT=6333
+mkdir -p "$QDRANT_BIN_DIR"
+require_port_available() { return 1; }
+start_qdrant
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "bash", str(tmp_path)],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "knowledge layer unavailable" in result.stdout
+
+
+def test_windows_compose_does_not_make_qdrant_a_service_prerequisite():
+    compose = (REPO_ROOT / "docker-compose.windows.yml").read_text(encoding="utf-8")
+
+    for service in ("orchestrator", "celery_worker"):
+        start = compose.index(f"  {service}:")
+        block_end = compose.index("\n    volumes:", start)
+        block = compose[start:block_end]
+        depends_on = block.split("depends_on:", 1)[1].split("\n    ", 1)[0]
+        assert "qdrant" not in depends_on
+
+
 def test_wsl_ollama_launcher_contract():
     launcher = REPO_ROOT / "scripts" / "wsl-ollama-start.sh"
 

@@ -544,8 +544,10 @@ install -m 0755 /path/to/extracted/qdrant qdrant/bin/qdrant
 ollama pull nomic-embed-text
 ```
 
-`start.sh` runs Qdrant itself and needs port `6333` to be free, even if Qdrant is
-not installed. Do not also start the Qdrant service in `docker-compose.yml`.
+When the native Qdrant binary is present, `start.sh` runs it and needs port `6333`
+to be free. If the binary is absent, startup continues without a Qdrant process
+and Knowledge retrieval is degraded through its existing fallback behavior. Do
+not also start the Qdrant service in `docker-compose.yml`.
 
 ```ini
 EMBEDDING_PROVIDER=ollama

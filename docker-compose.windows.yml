@@ -45,7 +45,6 @@ services:
       - ORCHESTRATOR_CONFIG_SHA256=${ORCHESTRATOR_CONFIG_SHA256:-unknown}
     depends_on:
       - redis
-      - qdrant
     volumes:
       - ./orchestrator.db:/app/orchestrator.db
       # SQLite WAL sidecars must be shared by API and worker containers; the
@@ -95,7 +94,6 @@ services:
       - ORCHESTRATOR_CONFIG_SHA256=${ORCHESTRATOR_CONFIG_SHA256:-unknown}
     depends_on:
       - redis
-      - qdrant
     volumes:
       - ./orchestrator.db:/app/orchestrator.db
       - ./orchestrator.db-wal:/app/orchestrator.db-wal
