@@ -202,6 +202,54 @@ def test_low_confidence_failure_memory_does_not_halt_after_retries(
     assert db_session.query(InterventionRequest).count() == 0
 
 
+def test_automatic_failure_knowledge_can_be_intentionally_disabled(
+    db_session, monkeypatch
+):
+    _project, session, task, ctx = _make_knowledge_halt_fixture(db_session)
+    monkeypatch.setattr(
+        "app.config.settings.KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED",
+        False,
+        raising=False,
+    )
+    constructions = []
+
+    class _UnexpectedKnowledgeService:
+        def __init__(self, *args, **kwargs):
+            constructions.append((args, kwargs))
+
+        def retrieve(self, **kwargs):
+            raise AssertionError("automatic Knowledge retrieval should be skipped")
+
+    monkeypatch.setattr(
+        "app.services.knowledge.knowledge_service.KnowledgeService",
+        _UnexpectedKnowledgeService,
+    )
+
+    halted = failure_flow._apply_knowledge_halt(
+        ctx=ctx,
+        exc=RuntimeError("generic transient backend failure"),
+        retry_count=3,
+        session_id=session.id,
+        task_id=task.id,
+        logger=logging.getLogger(__name__),
+    )
+
+    db_session.refresh(task)
+    assert halted is False
+    assert task.status == TaskStatus.RUNNING
+    assert constructions == []
+
+    recorded = failure_flow.record_failure_knowledge_for_stopped_session(
+        db=db_session,
+        session_id=session.id,
+        task_id=task.id,
+        failure_reason="orphaned runtime",
+        logger=logging.getLogger(__name__),
+    )
+    assert recorded is False
+    assert constructions == []
+
+
 def test_knowledge_context_high_confidence_stop_retry_failure_memory_can_halt():
     ctx = _knowledge_context(
         confidence=1.0,

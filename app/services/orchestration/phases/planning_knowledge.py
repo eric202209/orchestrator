@@ -6,6 +6,13 @@ from app.schemas.knowledge import KnowledgeContext
 from app.services.orchestration.types import OrchestrationRunContext
 
 
+def automatic_knowledge_retrieval_enabled() -> bool:
+    """Return whether automatic coding-workflow Knowledge retrieval is enabled."""
+    from app.config import settings
+
+    return bool(settings.KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED)
+
+
 def _retrieve_knowledge(
     ctx: OrchestrationRunContext,
     trigger_phase: str,
@@ -14,6 +21,8 @@ def _retrieve_knowledge(
     failure_signature: str | None = None,
 ) -> KnowledgeContext | None:
     """Retrieve knowledge context; returns None on any error so failures don't break the flow."""
+    if not automatic_knowledge_retrieval_enabled():
+        return None
     try:
         from app.config import settings
         from app.services.knowledge.knowledge_service import KnowledgeService

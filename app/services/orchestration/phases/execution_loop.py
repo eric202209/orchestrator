@@ -683,6 +683,12 @@ def _retrieve_debug_repair_knowledge(
     debug_inputs: DebugPromptInputs,
     logger: logging.Logger,
 ) -> Optional[KnowledgeContext]:
+    from app.services.orchestration.phases.planning_knowledge import (
+        automatic_knowledge_retrieval_enabled,
+    )
+
+    if not automatic_knowledge_retrieval_enabled():
+        return None
     db = getattr(ctx, "db", None)
     if db is None:
         return None

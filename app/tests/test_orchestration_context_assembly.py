@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from app.services.orchestration.context.assembly import (
     DebugPromptInputs,
@@ -356,6 +357,35 @@ def test_debug_knowledge_usage_logged_only_for_filtered_injected_context(monkeyp
     assert usage_calls
     assert usage_calls[0]["used_in_prompt"] is True
     assert usage_calls[0]["context"].retrieved_items == filtered.retrieved_items
+
+
+def test_debug_repair_knowledge_can_be_intentionally_disabled(monkeypatch):
+    monkeypatch.setattr(
+        "app.config.settings.KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED",
+        False,
+        raising=False,
+    )
+    ctx = SimpleNamespace(db=object())
+    debug_inputs = DebugPromptInputs(
+        step_description="Run tests",
+        error_message="AssertionError",
+        command_output="FAILED tests/test_main.py::test_value",
+        verification_output="",
+        attempt_number=1,
+        max_attempts=2,
+    )
+
+    with patch(
+        "app.services.knowledge.knowledge_service.KnowledgeService"
+    ) as service_cls:
+        result = execution_loop._retrieve_debug_repair_knowledge(
+            ctx,
+            debug_inputs,
+            logger=SimpleNamespace(debug=lambda *_args, **_kwargs: None),
+        )
+
+    assert result is None
+    service_cls.assert_not_called()
 
 
 def test_progress_notes_filter_stale_file_references_against_live_workspace(tmp_path):

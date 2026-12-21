@@ -79,6 +79,17 @@ def test_settings_accepts_short_runtime_config_names():
     assert settings.WORKSPACE_REVIEW_POLICY == "hold_all"
 
 
+def test_settings_supports_intentional_automatic_knowledge_non_use():
+    from app.config import Settings
+
+    settings = Settings(
+        _env_file=None,
+        KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED=False,
+    )
+
+    assert settings.KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED is False
+
+
 def test_settings_keeps_legacy_orchestrator_env_aliases():
     from app.config import Settings
 

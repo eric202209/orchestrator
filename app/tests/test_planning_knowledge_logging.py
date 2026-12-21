@@ -207,6 +207,32 @@ def test_validation_knowledge_retrieval_uses_failure_reason_query(mem_db):
     )
 
 
+def test_automatic_knowledge_retrieval_can_be_intentionally_disabled(
+    mem_db, monkeypatch
+):
+    monkeypatch.setattr(
+        "app.config.settings.KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED",
+        False,
+        raising=False,
+    )
+    ctx = MagicMock()
+    ctx.prompt = "Build a test page"
+    ctx.db = mem_db
+    ctx.logger = logging.getLogger("test.disabled_knowledge_retrieval")
+
+    with patch(
+        "app.services.knowledge.knowledge_service.KnowledgeService"
+    ) as service_cls:
+        result = _retrieve_knowledge(
+            ctx,
+            trigger_phase="planning",
+            knowledge_types=["format_guide", "task_example"],
+        )
+
+    assert result is None
+    service_cls.assert_not_called()
+
+
 def test_knowledge_usage_logged_before_planning_llm_timeout(mem_db, monkeypatch):
     """KnowledgeUsageLog rows must survive even if the LLM call raises TimeoutError.
 

@@ -402,6 +402,12 @@ def _apply_knowledge_halt(
         return False
 
     try:
+        from app.services.orchestration.phases.planning_knowledge import (
+            automatic_knowledge_retrieval_enabled,
+        )
+
+        if not automatic_knowledge_retrieval_enabled():
+            return False
         from app.config import settings
         from app.services.knowledge import failure_signature_service, usage_log_service
         from app.services.knowledge.knowledge_service import KnowledgeService
@@ -502,6 +508,12 @@ def record_failure_knowledge_for_stopped_session(
     hard time-limit kill). Never modifies task or session status.
     """
     try:
+        from app.services.orchestration.phases.planning_knowledge import (
+            automatic_knowledge_retrieval_enabled,
+        )
+
+        if not automatic_knowledge_retrieval_enabled():
+            return False
         from app.config import settings
         from app.services.knowledge import failure_signature_service, usage_log_service
         from app.services.knowledge.knowledge_service import KnowledgeService

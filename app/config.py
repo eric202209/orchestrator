@@ -439,6 +439,9 @@ class Settings(BaseSettings):
     KNOWLEDGE_CONTENT_MAX_CHARS: int = 800
     KNOWLEDGE_MAX_ITEMS: int = 3
     KNOWLEDGE_MAX_TOTAL_CHARS: int = 2000
+    # Automatic coding-workflow retrieval can be intentionally disabled while
+    # preserving explicit Knowledge library operations and readiness checks.
+    KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED: bool = True
 
     # Local Ollama model. Set this per machine to a model actually pulled on
     # the host Ollama server when direct_ollama is used.

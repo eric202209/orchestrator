@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 
 from app.models import KnowledgeItem
+from app.schemas.knowledge import KnowledgeContext, RecommendedAction
 
 
 def _make_item(
@@ -106,6 +107,49 @@ def test_knowledge_library_list_includes_sync_fields(
     assert "sync_required_at" in item
     assert "last_synced_at" in item
     assert "last_sync_error" in item
+
+
+def test_explicit_knowledge_query_remains_available_when_automatic_retrieval_disabled(
+    authenticated_client, monkeypatch
+):
+    monkeypatch.setattr(
+        "app.config.settings.KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED",
+        False,
+    )
+    calls = []
+    expected = KnowledgeContext(
+        retrieved_items=[],
+        query="explicit query",
+        trigger_phase="planning",
+        retrieval_reason="no_results",
+        confidence=0.0,
+        matched_failure_memory=False,
+        recommended_action=RecommendedAction.none,
+    )
+
+    class _ManualKnowledgeService:
+        def retrieve(self, **kwargs):
+            calls.append(kwargs)
+            return expected
+
+    monkeypatch.setattr(
+        "app.api.v1.endpoints.knowledge._get_knowledge_service",
+        lambda: _ManualKnowledgeService(),
+    )
+
+    response = authenticated_client.post(
+        "/api/v1/knowledge/query",
+        json={
+            "query": "explicit query",
+            "trigger_phase": "planning",
+            "knowledge_types": ["format_guide"],
+            "top_k": 1,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["query"] == "explicit query"
+    assert calls and calls[0]["query"] == "explicit query"
 
 
 def test_knowledge_library_list_sync_status_defaults_to_synced(

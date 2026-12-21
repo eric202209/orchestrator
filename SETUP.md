@@ -534,6 +534,13 @@ To confirm that it works, see [Health and Readiness](OPERATIONS.md#health-and-re
 Knowledge retrieval needs Qdrant and an embedding model. Without them, the
 Orchestrator still runs, but retrieval is degraded.
 
+Automatic Knowledge retrieval during Planning, Planning Repair, Debug Repair
+and automatic failure-memory handling is enabled by default. If a deployment
+does not require that coding-workflow capability, set
+`KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED=false`. This skips automatic Qdrant,
+embedding-client and SQLite retrieval work while preserving explicit Knowledge
+listing, ingestion, synchronization, search, and readiness operations.
+
 **Linux.** Download Qdrant from its
 [releases](https://github.com/qdrant/qdrant/releases) and place the executable
 where `start.sh` expects it:
@@ -650,6 +657,7 @@ together.
 | `OLLAMA_EMBEDDING_MODEL` | `nomic-embed-text` | Embedding model. |
 | `EMBEDDING_DIM` | `0` | `0` selects the size automatically. |
 | `QDRANT_URL` | `http://localhost:6333` | WSL Compose sets it. |
+| `KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED` | `true` | Automatic coding-workflow Knowledge retrieval; explicit Knowledge operations remain available when `false`. |
 
 Keep `ONE_SHOT_EXECUTION_ENABLED=false`. It belongs to a separate executor that
 is not ready for use.
