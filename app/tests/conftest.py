@@ -390,6 +390,20 @@ def reset_runtime_flags():
         clear_auth_rate_limits()
 
 
+@pytest.fixture(autouse=True)
+def explicit_resource_enforcement_scope(request, monkeypatch):
+    """Keep non-resource provider seams independent of the active ``.env``.
+
+    Marked modules test routing/readiness and provide their own provider
+    transports. They do not test workflow identity, budget admission,
+    reservation, or settlement, so their intended disabled mode is explicit
+    and local to those modules.
+    """
+
+    if request.node.get_closest_marker("resource_enforcement_disabled"):
+        monkeypatch.setattr(settings, "WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", False)
+
+
 @pytest.fixture()
 def qdrant_memory(monkeypatch):
     """Set QDRANT_URL to ':memory:' for tests that instantiate KnowledgeService via settings."""

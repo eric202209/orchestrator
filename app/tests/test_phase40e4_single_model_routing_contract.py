@@ -196,6 +196,7 @@ def _chat_response(model: str) -> dict:
     }
 
 
+@pytest.mark.resource_enforcement_disabled
 def test_single_model_request_records_correlated_route_and_response_identity(
     db_session, monkeypatch
 ):
@@ -297,6 +298,7 @@ def test_single_model_auth_does_not_inherit_generic_openai_credential(
     assert runtime._invocation_api_key(RuntimeInvocationOptions()) == ""
 
 
+@pytest.mark.resource_enforcement_disabled
 def test_single_model_request_fails_closed_on_response_model_substitution(
     db_session, monkeypatch
 ):

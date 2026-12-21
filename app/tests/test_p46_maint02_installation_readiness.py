@@ -168,6 +168,7 @@ def _invoke_as_the_role_owner_does(db, role):
     return asyncio.run(runtime.execute_task("prompt", timeout_seconds=5))
 
 
+@pytest.mark.resource_enforcement_disabled
 @pytest.mark.parametrize("role", list(BackendRole))
 @pytest.mark.parametrize("backend", sorted(SUPPORTED_ROLES))
 def test_role_readiness_matches_invocation(
@@ -211,6 +212,7 @@ def test_openclaw_readiness_keeps_the_containment_refusal_reason(
     assert entry["error"].startswith("generated_code_containment_required:")
 
 
+@pytest.mark.resource_enforcement_disabled
 def test_responses_repair_registry_fallback_stays_available(
     db_session, monkeypatch, configured_roles
 ):
