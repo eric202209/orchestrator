@@ -106,7 +106,8 @@ def test_minimal_and_ultra_retries_keep_the_same_pl3_field_contract(tmp_path):
 
     for prompt in (minimal, ultra):
         assert "CURRENT SOURCE MATERIALIZATION" in prompt
-        assert "optional keys are step_number, rollback, and ops" in prompt
+        assert "structured ops" in prompt
+        assert "step_number/rollback optional" in prompt
         assert '"step_number": 1' not in prompt
         assert '"rollback":' not in prompt
         assert "rollback must always be present" not in prompt

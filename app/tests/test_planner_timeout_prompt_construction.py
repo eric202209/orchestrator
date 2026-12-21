@@ -276,7 +276,8 @@ def test_minimal_and_ultra_minimal_planning_prompts_include_contract_example():
         assert '"commands": ["rg --files . | sort"]' in prompt
         assert "optional" in prompt
         assert "ops" in prompt
-        assert "optional keys are step_number, rollback, and ops" in prompt
+        assert "structured ops" in prompt
+        assert "step_number/rollback optional" in prompt
         assert prompt.count("No prose.") == 1
 
 

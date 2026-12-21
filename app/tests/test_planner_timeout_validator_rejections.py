@@ -189,10 +189,9 @@ def test_minimal_planning_prompt_requires_real_content_and_strong_verification()
     assert "workspace-content assertion with a failure signal" in prompt
     assert "If a scaffold command is genuinely required" in prompt
     assert "use `ops` for any follow-up source edits" in prompt
-    assert (
-        "Each step must include description, commands, verification, and expected_files; optional keys are step_number, rollback, and ops"
-        in prompt
-    )
+    assert "description, verification, expected_files" in prompt
+    assert "structured ops" in prompt
+    assert "step_number/rollback optional" in prompt
     assert "Array order is authoritative" in prompt
     assert "workspace snapshots own restoration" in prompt
 
