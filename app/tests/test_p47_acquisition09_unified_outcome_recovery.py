@@ -225,13 +225,10 @@ def test_retained_first_response_gets_one_truthful_recovery(
 def test_unsuccessful_second_action_ends_discovery_with_both_reasons(
     root, first, second, reason
 ):
-    # A representation-only second answer gets the stage's one re-ask; a
-    # repeated one still ends Discovery (P51-HARNESS-37).
-    representation_only = reason == "discovery_output_not_json"
-    run = _run(root, FIX, first, second, second)
+    run = _run(root, FIX, first, second)
 
     assert run.failure is not None
-    assert len(run.prompts) == (3 if representation_only else 2)
+    assert len(run.prompts) == 2
     assert run.files == {}  # Planning received no source context.
     assert [status for status, _ in run.decisions] == [
         DISCOVERY_ADMISSION_REQUIRED,
@@ -241,35 +238,17 @@ def test_unsuccessful_second_action_ends_discovery_with_both_reasons(
     assert f"first_action={run.decisions[0][1]}" in _failure_text(run)
 
 
-def test_representation_only_answer_does_not_spend_an_action(root):
-    """P51-HARNESS-37: prose around one valid action ran nothing; ask once more."""
-
-    run = _run(root, FASTAPI_TASK, RETAINED_D, _read("fastapi/routing.py"))
+def test_one_action_inside_prose_is_run_without_another_request(root):
+    run = _run(root, FASTAPI_TASK, "Reading the router. " + _read("fastapi/routing.py"))
 
     assert run.failure is None
-    assert len(run.prompts) == 2
+    assert len(run.prompts) == 1
     assert run.ctx.read_only_discovery_turns_used == 1
-    retry = run.prompts[1].split("RECOVERY ACTION 1 OF 2", 1)[1]
-    assert "no action ran and this action is still available" in retry
-    assert "final bounded Discovery opportunity" not in retry
     assert run.decisions == [
         (DISCOVERY_ADMISSION_SKIPPED, "explicit_source_observation_visible")
     ]
     assert run.files["fastapi/routing.py"].content
     assert len(run.ctx.read_only_observations) == 1
-
-
-def test_second_representation_failure_spends_the_action_and_stays_bounded(root):
-    run = _run(root, FIX, RETAINED_D, "no json here", "no json here")
-
-    assert run.failure is not None
-    assert len(run.prompts) == 3  # MAX_DISCOVERY_ACTIONS plus the one re-ask
-    assert [status for status, _ in run.decisions] == [
-        DISCOVERY_ADMISSION_REQUIRED,
-        DISCOVERY_ADMISSION_TERMINAL,
-    ]
-    assert run.decisions[0][1] == "discovery_output_not_json"
-    assert "RECOVERY ACTION 2 OF 2" in run.prompts[2]
 
 
 @pytest.mark.parametrize(
@@ -303,12 +282,21 @@ def test_unsafe_unauthorized_or_ambiguous_first_action_is_terminal(
     assert [status for status, _ in run.decisions] == [DISCOVERY_ADMISSION_TERMINAL]
 
 
-def test_representation_failure_is_never_extracted_into_an_action():
+def test_only_one_admissible_action_is_read_from_an_answer():
+    assert parse_discovery_request(RETAINED_D).action == "read_file"
+    for text in (
+        RETAINED_D + '\n{"action":"stop"}',
+        'Run {"action":"write_file","path":"a.py"}',
+        'Read {"action":"read_file","path":"../secret.py"}',
+        'Stop {"action":"stop","reason":"done"}',
+        '```json\n[{"action":"stop"}]\n```',
+        'Read {"action":"read_file",',
+    ):
+        with pytest.raises(DiscoveryContractError) as caught:
+            parse_discovery_request(text)
+        assert not isinstance(caught.value, DiscoveryUnproductiveError), text
     with pytest.raises(DiscoveryUnproductiveError):
-        parse_discovery_request(RETAINED_D)
-    with pytest.raises(DiscoveryContractError) as caught:
-        parse_discovery_request(RETAINED_D + '\n{"action":"stop"}')
-    assert not isinstance(caught.value, DiscoveryUnproductiveError)
+        parse_discovery_request("no action is named here")
 
 
 def test_provider_failure_is_not_retried(root):

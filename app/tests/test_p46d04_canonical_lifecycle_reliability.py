@@ -341,11 +341,12 @@ def test_normal_execution_is_held_then_promoted_unless_stale(
 
 
 @pytest.mark.parametrize("force", [False, True])
-@pytest.mark.parametrize("call", [6, 7, 8, 9])
+@pytest.mark.parametrize("call", [4, 5])
 def test_stop_during_a_candidate_check_is_final(world, monkeypatch, call, force):
-    """Calls 6-9 are candidate pytest/compileall, before and after the capture.
+    """Calls 4-5 are the candidate pytest and compileall.
 
-    (Call 1 is the P47-CORE-22 baseline verification admission in Planning.)
+    Call 1 is the P47-CORE-22 baseline verification admission in Planning and
+    calls 2-3 are the two steps; no check is repeated for an unchanged candidate.
 
     The Launcher still reports SUCCESS, so only attempt authority can reject
     the late result. On entry non-force Stop returned 500, and after a force
@@ -401,7 +402,7 @@ def test_stop_during_completion_repair_is_final(world, monkeypatch):
     from app.services.orchestration.phases import completion_flow
 
     launcher = _launcher(monkeypatch)
-    launcher.fail_from = 6  # the first candidate check (P47-CORE-22 shift)
+    launcher.fail_from = 4  # the first candidate check
     stops = []
 
     def repair(**_kwargs):

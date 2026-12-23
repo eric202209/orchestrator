@@ -699,12 +699,12 @@ Rules:
 3. description must be non-empty. "ops" must be a non-empty JSON array of structured file operations.
 4. Each op must have "op" (write_file, append_file, or replace_in_file), "path" (relative to workspace root), and op-specific fields: "content" for write_file/append_file; "old" and "new" for replace_in_file.
 5. "verification" must be safe: `python[3] -m compileall <.py/dir>`, `pytest`/`python[3] -m pytest <test>`, or `npm run build`. Relative; forbid `..`, `~`, absolute paths, flags, and metacharacters. Avoid `black`/`flake8`; Candidate reruns.
-6. Do not use a "commands" key. Use ops only. The repair_step wrapper is canonical.
+6. Do not use a "commands" key.
 7. Prefer replace_in_file for targeted in-place edits in files marked [COMPLETE]; use write_file only to create a new file or fully overwrite a file marked [COMPLETE].
-8. Use relative paths only; no absolute paths, "..", or "~". Do not return prose, markdown, comments, lists, plans, or fenced code.
+8. Use relative paths only; no absolute paths, "..", or "~".
 9. Touch only relevant existing files, unless explicitly creating a required file. expected_files must list every file written.
 10. For replace_in_file, copy old character-for-character from a file marked [COMPLETE] in CURRENT FILE CONTENT. Do not invent or guess old text. Never emit replace_in_file or write_file for an existing file marked [TRUNCATED] or missing from CURRENT FILE CONTENT: its full content is not visible, so any edit would be a guess.
 11. Use only methods, attributes (including no invented attributes such as .tasks), and signatures in SOURCE API CONTRACT/CURRENT FILE CONTENT; match argument shapes. Implement any shown NotImplementedError with the same signature.
-12. Resolve every actionable repairable finding represented above. One operation may resolve multiple findings; do not omit an independent objective merely because another objective was repaired.
+12. Resolve every actionable repairable finding represented above. One operation may resolve multiple findings.
 13. directly address the reported expected/actual mismatch; do not make a cosmetic-only change.
 """

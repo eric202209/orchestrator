@@ -88,6 +88,7 @@ DISCOVERY_PROVIDER_TIMEOUT_SECONDS = 120
 DISCOVERY_MAX_OUTPUT_TOKENS = 2048
 MAX_DISCOVERY_ACTIONS = 2
 MAX_SOURCE_LOCATIONS = 8
+MAX_RECOVERY_HITS = 12
 
 DISCOVERY_ADMISSION_SKIPPED = "SKIPPED_SUFFICIENT_GROUNDING"
 DISCOVERY_ADMISSION_REQUIRED = "REQUIRED_MISSING_GROUNDING"
@@ -101,10 +102,6 @@ DISCOVERY_PATH_MISSING = "discovery_path_missing"
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _COMMAND_SYNTAX_RE = re.compile(r"(?:&&|\|\||;|\$\(|`|[<>])")
 _SEARCH_LINE_RE = re.compile(r"^(.+?):([0-9]+):(.*)$")
-_DISCOVERY_JSON_FENCE_RE = re.compile(
-    r"\A```(?P<language>json)?[ \t]*\r?\n" r"(?P<body>.*)\r?\n```[ \t]*\Z",
-    re.IGNORECASE | re.DOTALL,
-)
 _DISCOVERY_POSIX_ABSOLUTE_PATH_RE = re.compile(r"(?<![\w:\\])/(?:[^\s\"'`<>]+)")
 _DISCOVERY_WINDOWS_ABSOLUTE_PATH_RE = re.compile(
     r"(?<![\w])[A-Za-z]:[\\/](?:[^\s\"'`<>]+)"
@@ -498,9 +495,9 @@ def assess_discovery_recovery_admission(
 
     The same decision covers evidence, an empty search, a failed but safe action
     and an explicit stop.  Deterministic materialization and import reuse run
-    first.  ``REQUIRED`` means source is still missing: the caller spends the
-    remaining action or, when none remains, fails closed.  ``target_included``
-    alone is not sufficient.
+    first.  ``REQUIRED`` means source is missing or only partly shown and an
+    action remains; missing source without one fails closed.  Partial source is
+    a fact, not proof of relevance: the model decides whether to look further.
     """
 
     if normalize_task_intent(intent_mode) == TaskIntentMode.CREATE_ONLY.value:
@@ -508,7 +505,12 @@ def assess_discovery_recovery_admission(
             DISCOVERY_ADMISSION_SKIPPED, "typed_create_only_intent"
         )
     latest = _observation_items(observation)[-1]
-    if latest.status == OBSERVATION_FAILED and not latest.missing_paths:
+    has_evidence = observation.has_evidence
+    if (
+        latest.status == OBSERVATION_FAILED
+        and not latest.missing_paths
+        and not has_evidence
+    ):
         # An unreadable answer says nothing about the workspace.
         return DiscoveryAdmission(
             DISCOVERY_ADMISSION_REQUIRED, latest.reason or "discovery_action_failed"
@@ -548,7 +550,6 @@ def assess_discovery_recovery_admission(
         _task_declares_new_implementation_file(prompt)
         and not existing_expected_implementation
     )
-    has_evidence = observation.has_evidence
     if declares_new_file and (
         not has_evidence or _observation_is_support_only(observation)
     ):
@@ -585,40 +586,32 @@ def assess_discovery_recovery_admission(
         return DiscoveryAdmission(
             DISCOVERY_ADMISSION_REQUIRED, latest.reason or "discovery_observation_empty"
         )
-    read_observations = tuple(
+    partial_source = (
+        DiscoveryAdmission(DISCOVERY_ADMISSION_REQUIRED, "partial_source_shown")
+        if len(_observation_items(observation)) < MAX_DISCOVERY_ACTIONS
+        else DiscoveryAdmission(
+            DISCOVERY_ADMISSION_SKIPPED, "partial_source_after_action_bound"
+        )
+    )
+    has_search_region = _has_search_region(records)
+    reads = [
         item
         for item in _observation_items(observation)
-        if item.action == "read_file" and bool(item.content)
-    )
-    if read_observations and records:
-        # A prefix-only read is factual evidence, but it is not sufficient
-        # source continuity for an implementation change.  Preserve the
-        # existing bounded action opportunity so the next action can search
-        # for the actual region.  A complete read keeps the CORE-14 fast path.
-        if any(item.truncated for item in read_observations):
-            has_search_region = _has_search_region(records)
-            if (
-                not has_search_region
-                and len(_observation_items(observation)) < MAX_DISCOVERY_ACTIONS
-            ):
-                return DiscoveryAdmission(
-                    DISCOVERY_ADMISSION_REQUIRED,
-                    "truncated_source_observation_requires_region_recovery",
-                )
-            if not has_search_region:
-                return DiscoveryAdmission(
-                    DISCOVERY_ADMISSION_SKIPPED,
-                    "truncated_source_observation_after_action_bound",
-                )
-        else:
+        if item.action == "read_file" and item.content
+    ]
+    if reads and records:
+        if not any(item.truncated for item in reads):
             return DiscoveryAdmission(
                 DISCOVERY_ADMISSION_SKIPPED, "explicit_source_observation_visible"
             )
+        if not has_search_region:
+            return partial_source
 
-    semantic_authorities = {
+    # Only a name the Task or its contract states can settle the target; a match
+    # for the model's own search words is one more partial view.
+    stated_authorities = {
         HINT_AUTHORITY_TASK_DESCRIPTION,
         HINT_AUTHORITY_PLANNER_CONTRACT,
-        HINT_AUTHORITY_DISCOVERY_QUERY,
     }
     deterministic_paths = set(deterministic_implementation_paths)
     if any(
@@ -633,26 +626,21 @@ def assess_discovery_recovery_admission(
         bool(getattr(item, "target_hint", None))
         and int(getattr(item, "target_match_count", 0) or 0) > 0
         and bool(getattr(item, "target_included", False))
-        and (
-            getattr(item, "target_hint_authority", None) in semantic_authorities
-            or getattr(item, "target_hint_authority", None)
-            == HINT_AUTHORITY_DISCOVERY_OBSERVATION
-        )
-        for item in records
-    ) or any(
-        # P47-CORE-14: a visible search-hit region from the shared projection
-        # carries the same observation authority as a matched target window.
-        getattr(item, "selection_strategy", None) == SELECTION_SELECTED_REGIONS
-        and any(
-            getattr(span, "origin", None) == REGION_ORIGIN_SEARCH_HIT
-            for span in getattr(item, "spans", ()) or ()
-        )
+        and getattr(item, "target_hint_authority", None) in stated_authorities
         for item in records
     )
     if grounded:
         return DiscoveryAdmission(
             DISCOVERY_ADMISSION_SKIPPED, "implementation_region_grounded"
         )
+    if has_search_region or any(
+        item.target_hint
+        and item.target_included
+        and item.target_hint_authority
+        in {HINT_AUTHORITY_DISCOVERY_QUERY, HINT_AUTHORITY_DISCOVERY_OBSERVATION}
+        for item in records
+    ):
+        return partial_source
     return DiscoveryAdmission(DISCOVERY_ADMISSION_REQUIRED, IMPLEMENTATION_NOT_GROUNDED)
 
 
@@ -705,13 +693,6 @@ def _existing_source_locations(project_dir: Path) -> tuple[str, ...]:
     )
 
 
-_REPRESENTATION_RETRY_CONTEXT = (
-    "RECOVERY CONDITION: the previous response was not exactly one bare JSON "
-    "object, so no action ran and this action is still available. Return only "
-    "the JSON object, without any other text."
-)
-
-
 def _recovery_prompt_context(
     observation: DiscoveryObservation,
     admission: DiscoveryAdmission,
@@ -751,10 +732,14 @@ def _recovery_prompt_context(
         ]
     else:
         condition = (
-            "the first valid Discovery observation did not establish a semantic "
-            "implementation region."
+            "the first action found the lines below; Planning will be shown source "
+            "around them. A match does not prove that this is the code to change. "
+            'If it is, return {"action":"stop"}.'
         )
-        facts = []
+        facts = [
+            f"{hit.path}:{hit.line_number}: {hit.snippet.strip()[:100]}"
+            for hit in observation.hits[:MAX_RECOVERY_HITS]
+        ]
         for item in _observation_items(observation):
             if item.action == "read_file" and item.truncated:
                 condition = (
@@ -903,47 +888,23 @@ def prepare_discovery_context(
         source_locations = _existing_source_locations(project_dir)
         outcomes: list[DiscoveryObservation] = []
         decision = admission
-        representation_retry_used = False
         for sequence in range(1, MAX_DISCOVERY_ACTIONS + 1):
             recovery_context = (
                 _recovery_prompt_context(outcomes[0], decision, source_locations)
                 if outcomes
                 else ""
             )
-            retry = False
             try:
-                while True:
-                    try:
-                        observation = run_discovery_stage(
-                            ctx=ctx,
-                            planning_timeout_seconds=planning_timeout_seconds,
-                            extract_structured_text=extract_structured_text,
-                            planner_service=planner_service,
-                            emit_phase_event=emit_phase_event,
-                            explicit_paths=explicit_paths,
-                            action_sequence=sequence,
-                            recovery_context=recovery_context,
-                            representation_retry=retry,
-                        )
-                    except DiscoveryUnproductiveError as exc:
-                        # P51-HARNESS-37: an answer whose only defect is its
-                        # representation ran no action, so it does not spend
-                        # one.  The re-ask is still a budgeted provider request,
-                        # allowed once per stage; a second such answer counts.
-                        if (
-                            representation_retry_used
-                            or exc.request is not None
-                            or exc.missing_paths
-                        ):
-                            raise
-                        representation_retry_used = retry = True
-                        recovery_context = "\n".join(
-                            filter(
-                                None, (_REPRESENTATION_RETRY_CONTEXT, recovery_context)
-                            )
-                        )
-                        continue
-                    break
+                observation = run_discovery_stage(
+                    ctx=ctx,
+                    planning_timeout_seconds=planning_timeout_seconds,
+                    extract_structured_text=extract_structured_text,
+                    planner_service=planner_service,
+                    emit_phase_event=emit_phase_event,
+                    explicit_paths=explicit_paths,
+                    action_sequence=sequence,
+                    recovery_context=recovery_context,
+                )
             except DiscoveryUnproductiveError as exc:
                 observation = _unproductive_observation(exc)
             except (DiscoveryContractError, TimeoutError, OSError) as exc:
@@ -1299,45 +1260,35 @@ def _default_discovery_capture_path(ctx: Any) -> Path | None:
         return None
 
 
-def _not_json_error(text: str) -> DiscoveryContractError:
-    """Classify non-JSON output without ever extracting an action from it.
+def _sole_json_object(text: str) -> Any:
+    """Decode the one JSON object of an answer that also carries prose or a fence.
 
-    It is a pure representation failure only for plain prose, or prose around
-    exactly one object that would itself pass the complete action contract.
-    Anything undecodable, ambiguous or inadmissible stays terminal.
+    The complete action contract still decides whether it is admissible.  Two
+    objects are ambiguous and an undecodable one is unusable: both stay terminal.
+    Without any object no action was named, so the next one may be used.
     """
 
-    decoder = json.JSONDecoder()
-    objects = 0
     position = text.find("{")
-    while position >= 0:
-        try:
-            payload, end = decoder.raw_decode(text, position)
-            parse_discovery_request(json.dumps(payload))
-        except (ValueError, RecursionError):
-            return DiscoveryContractError("discovery_output_not_json")
-        objects += 1
-        position = text.find("{", end)
-    if objects > 1:
-        return DiscoveryContractError("discovery_output_not_json")
-    return DiscoveryUnproductiveError("discovery_output_not_json")
+    if position < 0:
+        raise DiscoveryUnproductiveError("discovery_output_not_json")
+    try:
+        payload, end = json.JSONDecoder().raw_decode(text, position)
+    except (ValueError, RecursionError) as exc:
+        raise DiscoveryContractError("discovery_output_not_json") from exc
+    listed = text[:position].rstrip().endswith("[")
+    if listed or "{" in text[end:]:
+        raise DiscoveryContractError("discovery_output_not_json")
+    return payload
 
 
 def parse_discovery_request(output_text: str) -> DiscoveryRequest:
     text = str(output_text or "").strip()
     if not text:
         raise DiscoveryContractError("discovery_output_empty")
-    if text.startswith("```"):
-        match = _DISCOVERY_JSON_FENCE_RE.fullmatch(text)
-        if match is None:
-            raise _not_json_error(text)
-        text = match.group("body").strip()
-        if not text:
-            raise DiscoveryContractError("discovery_output_not_json")
     try:
         payload = json.loads(text)
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise _not_json_error(text) from exc
+    except (ValueError, RecursionError):
+        payload = _sole_json_object(text)
     if not isinstance(payload, dict):
         raise DiscoveryContractError("discovery_output_not_object")
 
@@ -1435,10 +1386,8 @@ def run_discovery_stage(
     capture_path: str | Path | None = None,
     action_sequence: int = 1,
     recovery_context: str = "",
-    representation_retry: bool = False,
 ) -> DiscoveryObservation:
     used = int(getattr(ctx, "read_only_discovery_turns_used", 0) or 0)
-    retry_used = getattr(ctx, "read_only_discovery_representation_retry", False) is True
     if action_sequence > MAX_DISCOVERY_ACTIONS:
         raise DiscoveryContractError("discovery_action_limit_exceeded")
     if (
@@ -1447,14 +1396,7 @@ def run_discovery_stage(
         and used == 0
     ):
         raise DiscoveryContractError("discovery_turn_already_used")
-    if representation_retry:
-        # P51-HARNESS-37: the previous answer for this action executed nothing.
-        # Ask once more for the same action; one such request per stage.
-        if retry_used or action_sequence != used:
-            raise DiscoveryContractError("discovery_representation_retry_unavailable")
-        ctx.read_only_discovery_representation_retry = True
-        retry_used = True
-    elif action_sequence != used + 1:
+    if action_sequence != used + 1:
         raise DiscoveryContractError(
             "discovery_turn_already_used"
             if action_sequence <= used
@@ -1466,8 +1408,6 @@ def run_discovery_stage(
         raise DiscoveryContractError("read_only_discovery_runtime_unavailable")
     ctx.read_only_discovery_completed = True
     ctx.read_only_discovery_turns_used = action_sequence
-    # Each provider request keeps its own capture record.
-    capture_sequence = action_sequence + (1 if retry_used else 0)
     orientation = derive_repository_orientation(
         Path(ctx.orchestration_state.project_dir),
         ctx.prompt,
@@ -1494,7 +1434,7 @@ def run_discovery_stage(
         try:
             DiscoveryContractCapture(
                 capture_path,
-                action_sequence=capture_sequence,
+                action_sequence=action_sequence,
                 invocation_id=invocation_attempt_id,
             ).record_discovery_request(
                 user_prompt=prompt,
@@ -1516,7 +1456,6 @@ def run_discovery_stage(
             "max_discovery_turns": 1,
             "max_discovery_actions": MAX_DISCOVERY_ACTIONS,
             "discovery_action_sequence": action_sequence,
-            "representation_retry": representation_retry,
             "prompt_chars": len(prompt),
             **orientation.as_details(),
         },
@@ -1556,7 +1495,7 @@ def run_discovery_stage(
         "response_mode": "structured_json",
         "max_discovery_turns": 1,
         "max_discovery_actions": MAX_DISCOVERY_ACTIONS,
-        "discovery_action_sequence": capture_sequence,
+        "discovery_action_sequence": action_sequence,
         "invocation_attempt_id": invocation_attempt_id,
     }
     if capture_path is not None:
@@ -1592,7 +1531,7 @@ def run_discovery_stage(
             try:
                 capture = DiscoveryContractCapture.load(
                     capture_path,
-                    action_sequence=capture_sequence,
+                    action_sequence=action_sequence,
                     invocation_id=invocation_attempt_id,
                 )
                 capture.record_runtime_output(result)
@@ -1619,7 +1558,7 @@ def run_discovery_stage(
     capture = (
         DiscoveryContractCapture.load(
             capture_path,
-            action_sequence=capture_sequence,
+            action_sequence=action_sequence,
             invocation_id=invocation_attempt_id,
         )
         if capture_path is not None
@@ -1629,7 +1568,7 @@ def run_discovery_stage(
         if capture_path is not None:
             capture = DiscoveryContractCapture.load(
                 capture_path,
-                action_sequence=capture_sequence,
+                action_sequence=action_sequence,
                 invocation_id=invocation_attempt_id,
             )
             capture.record_runtime_output(result.get("output"))

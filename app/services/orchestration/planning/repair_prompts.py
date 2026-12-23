@@ -1235,21 +1235,14 @@ Rules:
 2b. {verification_contract}
 2c. {test_scaffold_contract}
 2d. {json_content_contract}
-{required_test_rule}3. Ensure each step has a runnable execution channel allowed by the resolved runtime.
-4. expected_files: relative path array.
-5. Relative paths only; no absolute, .., ~, frontend/src/frontend/src, backend/src/backend/src; rooted exactly once.
-6. No nested project folder; use workspace.
-7. No background processes, &, nohup, disown, or dev servers.
-8. No prose, markdown, or extra keys.
-10. expected_files steps must write real content; no touch-only scaffold step.
+{required_test_rule}3. expected_files: relative path array. Such a step must write real content.
+5. Relative paths only; no absolute, .., ~, or nested project folder.
 11. Verification has no `echo` or `cd /... &&` wrappers.
-12. No /root/write_file.py, /tmp helpers, absolute helper scripts, outside files.
-13. If scaffolding is required, run it in the current workspace and use ops for follow-up edits.
-14. Stale replace fixes: use only identifiers/paths present in current evidence. Do not invent helper variables.
-15. No heredocs, multiline shell file bodies, or nested python -c one-liners for file writes; use ops.write_file or ops.replace_in_file instead.
-16. No pass, TODO, empty function stubs, or comment-only bodies; write_file content must be behaviorally complete; if full repair is impossible in one pass, make the first implementation step concrete.
+14. Use only identifiers/paths present in current evidence. Do not invent helper variables.
+15. Write files with ops, never through shell or python -c.
+16. No pass, TODO, empty function stubs, or comment-only bodies.
 17. Each step is a separate JSON object. Never merge steps.
-18. Do not remove, comment out, or weaken existing test assertions; test-modifying ops must preserve all original assertions unless the task explicitly requests test changes.
+18. Do not remove, comment out, or weaken existing test assertions unless the task requests it; keep new tests of the requested behavior.
 """
 
     prompt_metadata: dict[str, Any] = {
@@ -1513,7 +1506,6 @@ def build_python_test_source_context_block(
     ]
     existing_contract_guidance = _build_existing_test_contract_repair_guidance(
         project_dir=project_dir,
-        task_description=task_description,
         malformed_output=malformed_output,
         rejection_reasons=rejection_reasons,
     )
@@ -1602,7 +1594,7 @@ def build_source_api_contract_context_block(
     lines.extend(
         [
             "- Preserve public symbols imported by tests.",
-            "- Do not rewrite tests unless the user explicitly requested test changes.",
+            "- Keep existing tests and their assertions.",
             "- Prefer canonical source ops under existing source modules.",
             "- Preserve test-imported public function/class signatures, including main(argv=None) when present.",
         ]
@@ -2497,7 +2489,6 @@ def _resolve_repair_source_path(*, project_dir: Path, path: str) -> str:
 def _build_existing_test_contract_repair_guidance(
     *,
     project_dir: Path,
-    task_description: str,
     malformed_output: str,
     rejection_reasons: Optional[list[str]],
 ) -> list[str]:
@@ -2510,8 +2501,6 @@ def _build_existing_test_contract_repair_guidance(
     if "undefined_python_test_name_materializations" not in text and (
         "undefined python test" not in text and "obvious undefined names" not in text
     ):
-        return []
-    if _task_explicitly_requests_test_changes(task_description):
         return []
     try:
         contract = extract_python_test_contract(project_dir)
@@ -2533,32 +2522,13 @@ def _build_existing_test_contract_repair_guidance(
     lines = [
         "Existing-test contract repair:",
         "- Existing tests already import and call project code; preserve them.",
-        "- Remove tests/ ops from the repaired plan unless the user explicitly requested test changes.",
-        f"- Repair source files under src/ only; the tests import: {source_paths}.",
-        "- Do not append Python tests with undefined helper names, missing fixtures, or `src.`-prefixed imports.",
+        "- Keep new tests of the requested behavior; import or define every name they use, without `src.` prefixes.",
+        f"- Source files the tests import: {source_paths}.",
     ]
     if assertion_lines:
         lines.append("- Preserve these existing assertions first:")
         lines.extend(f"  - {assertion}" for assertion in assertion_lines)
     return lines
-
-
-def _task_explicitly_requests_test_changes(task_description: str) -> bool:
-    text = str(task_description or "").lower()
-    if not re.search(r"\b(test|tests|testing|coverage|pytest|unit test)\b", text):
-        return False
-    return bool(
-        re.search(
-            r"\b(add|write|create|extend|update|modify|change|rewrite)\b.{0,80}"
-            r"\b(test|tests|testing|coverage|pytest|unit test)\b",
-            text,
-        )
-        or re.search(
-            r"\b(test|tests|testing|coverage|pytest|unit test)\b.{0,80}"
-            r"\b(add|write|create|extend|update|modify|change|rewrite)\b",
-            text,
-        )
-    )
 
 
 def _is_python_test_file_repair_case(
@@ -2787,7 +2757,7 @@ No prose or markdown. Repair the plan.
 Validation errors:
 {reason_lines or '- malformed or non-runnable planning output'}
 
-Rules: output 2-4 JSON steps satisfying: {render_step_output_contract()} Use supplied evidence and relative paths only. Keep source materialization separate from the advisory observation. {"A whole-file write requires complete GR2-grounded source and complete replacement content. " if targeted_source_edit_repair else "Never fabricate whole-file replacements. "}{verification_contract} JSON only."""
+Rules: output 1-4 JSON steps satisfying: {render_step_output_contract()} Use supplied evidence and relative paths only. Keep source materialization separate from the advisory observation. {"A whole-file write requires complete GR2-grounded source and complete replacement content. " if targeted_source_edit_repair else "Never fabricate whole-file replacements. "}{verification_contract} JSON only."""
 
     if "## READ-ONLY OBSERVATION" in guidance_block:
         observation_guidance_candidates = [guidance_block]
@@ -2858,22 +2828,16 @@ Schema per step:
 {render_step_output_contract()}
 
 Rules:
-- commands: shell strings <=900 chars.
 - {ops_contract}
 - {operation_choice_contract}
 - shell fallback limits: {shell_fallback_limits}
 - {verification_contract}
 - {test_scaffold_contract}
 - {json_content_contract}
-{compact_required_test_rule}- ensure each step has an execution channel allowed by the resolved runtime.
-- expected_files must be relative paths only.
-- expected_files steps must write real content; no touch-only, pass, stubs, or placeholder-only implementation; write_file content must be behaviorally complete.
-- no heredocs, multiline shell file bodies, or nested python -c one-liners for file writes; use ops.write_file or ops.replace_in_file instead.
-- do not remove, comment out, or weaken existing test assertions; test-modifying ops must preserve all original assertions.
-- no nested project folder; run directly in the task workspace and do not `cd` into a new app/backend/frontend root.
-- no duplicated path roots like frontend/src/frontend/src or backend/src/backend/src.
-- no background processes, dev servers, absolute paths, prose, or markdown.
-- each step is a separate complete JSON object in the array; never merge content from multiple steps into one step.
+{compact_required_test_rule}- expected_files: relative paths. Such a step must write real, complete content; no pass, TODO, or stubs.
+- do not remove, comment out, or weaken existing test assertions; keep new tests of the requested behavior.
+- relative paths only; no nested project folder.
+- each step is a separate complete JSON object in the array.
 """
 
     for current_source_api_contract_block in (source_api_contract_block, ""):
@@ -2954,7 +2918,7 @@ def _compose_source_api_protected_compact_repair_prompt(
     return f"""Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
 
-Repair this invalid plan into 3 executable steps.
+Repair this invalid plan into one to four executable steps.
 
 {guidance_block + chr(10) if guidance_block else ""}Validation errors:
 {reason_lines or "- malformed or non-runnable planning output"}
@@ -3935,31 +3899,6 @@ def _apply_profile(prompt: str, prompt_profile: str, apply_prompt_profile: Any) 
     if callable(apply_prompt_profile):
         return apply_prompt_profile(prompt, prompt_profile)
     return prompt
-
-
-def _apply_profile_or_compact_fallback(
-    prompt: str,
-    *,
-    task_description: str,
-    project_dir: Path,
-    malformed_output: str,
-    rejection_reasons: Optional[list[str]],
-    prompt_profile: str,
-    apply_prompt_profile: Any,
-) -> str:
-    profiled_prompt = _apply_profile(
-        prompt.rstrip(), prompt_profile, apply_prompt_profile
-    )
-    if len(profiled_prompt) <= effective_repair_prompt_max_chars():
-        return profiled_prompt
-    return _build_over_budget_compact_repair_prompt(
-        task_description=task_description,
-        malformed_output=malformed_output,
-        project_dir=project_dir,
-        rejection_reasons=rejection_reasons,
-        prompt_profile=prompt_profile,
-        apply_prompt_profile=apply_prompt_profile,
-    )
 
 
 def _source_api_fallback_blocks(

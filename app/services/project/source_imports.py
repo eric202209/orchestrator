@@ -569,14 +569,13 @@ def render_python_test_contract_summary(
 
     lines = [
         "## TEST CONTRACT SUMMARY",
-        "- Existing tests are the contract. Preserve them.",
+        "- Keep existing tests and their assertions; change the source, not a test "
+        "or verifier command, to satisfy them.",
+        "- Add a focused test when they do not cover the requested behavior.",
     ]
     if contract.src_layout_detected:
         lines.append("- Prefer source edits under src/.")
-    lines += [
-        "- Do not rewrite tests or verifier commands to satisfy imports/behavior.",
-        "",
-    ]
+    lines.append("")
     imported = list(contract.source_targets) + list(contract.missing_source_targets)
     if imported:
         lines.append("Files the tests import:")

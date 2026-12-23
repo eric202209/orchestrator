@@ -301,7 +301,6 @@ def test_planning_prompt_subtracts_only_proven_positional_and_rollback_fields(tm
     assert "structured ops" in prompt
     assert "step_number/rollback optional" in prompt
     assert "Array order is authoritative" in prompt
-    assert "workspace snapshots own restoration" in prompt
     assert "expected_files" in prompt
     assert "commands" in prompt and "verification" in prompt
     assert (

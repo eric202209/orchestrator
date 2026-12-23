@@ -341,3 +341,11 @@ def test_explicit_new_test_file_requirement_rejects_existing_test_write(tmp_path
     )
 
     assert verdict.status != "accepted", verdict.reasons
+
+
+def test_hard_wrapped_requirement_reads_as_one_sentence():
+    wrapped = "Fix the parser. Add a\nregression test for this behavior."
+    assert explicit_test_writing_requirement(wrapped).required is True
+    # A list item or heading still starts its own statement.
+    listed = "Do not add tests:\n- fix the parser\nRun the suite."
+    assert explicit_test_writing_requirement(listed).required is False

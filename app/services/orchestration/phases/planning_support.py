@@ -924,11 +924,10 @@ def _build_repair_rejection_reasons(
     ]
     if undefined_python_test_files:
         targeted_reasons.append(
-            "undefined_python_test_names: Repair the source behavior instead of "
-            "adding broken tests. Preserve existing tests as the contract; do not "
-            "write tests with undefined helper names, undeclared fixtures, or "
-            "`src.`-prefixed imports. If a test file must be touched, every name "
-            "must be imported, defined, or provided by pytest fixtures. Offending "
+            "undefined_python_test_names: Keep the intended tests and existing "
+            "assertions; correct only the undefined names. Every name must be "
+            "imported, defined, or provided by pytest fixtures, without "
+            "`src.`-prefixed imports. Offending "
             f"test file(s): {undefined_python_test_files[:5]}"
         )
 
@@ -3731,20 +3730,3 @@ def _count_prior_failed_planning_executions(ctx: OrchestrationRunContext) -> int
         return sum(map(_attempt_failed_in_planning, evidence.values()))
     except Exception:
         return 0
-
-
-def build_planning_context(
-    base_context: str,
-    *,
-    extra_context: Dict[str, Any] | None = None,
-) -> Dict[str, Any]:
-    """Assemble a planning context dict from a base description and optional extras.
-
-    ``extra_context`` defaults to None rather than {} to avoid shared mutable
-    state across calls.
-    """
-    if extra_context is None:
-        extra_context = {}
-    result: Dict[str, Any] = {"base": base_context}
-    result.update(extra_context)
-    return result

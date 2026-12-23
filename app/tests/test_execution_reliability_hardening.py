@@ -984,3 +984,23 @@ def test_terminal_execution_failure_persists_category_summary_and_final_state(
     assert session.is_active is False
     assert "Verification command failed" in task.error_message
     assert "Force explicit execution failure" in summary.summary
+
+
+@pytest.mark.parametrize(
+    "verification, already_run",
+    [("python -m compileall app.py", True), ("python -m compileall .", False)],
+)
+def test_declared_verification_runs_once_when_it_is_the_step_command(
+    tmp_path, verification, already_run
+):
+    (tmp_path / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    result = _execute_simple_verification_step(
+        project_dir=tmp_path,
+        commands=["python -m compileall app.py"],
+        verification_command=verification,
+    )
+
+    assert result["status"] == "completed"
+    assert result["skip_declared_verification"] is already_run
+    assert len(result["_verification_evidence"]) == 1

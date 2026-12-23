@@ -133,13 +133,12 @@ def test_fixture_reproduces_the_r1_shape(project: Path):
     assert not requests_unnamed_implementation_change(TASK)
 
 
-def test_unseen_region_is_acquired_after_a_representation_failure(project: Path):
-    """R1 order: prose-wrapped read, valid read, then a search for the region."""
+def test_unseen_region_is_acquired_after_a_prose_wrapped_read(project: Path):
+    """The action named inside prose runs; nothing is asked for twice."""
 
     ctx, prompts, decisions = _run(
         project,
         "Locating the parser first. " + _read("pkg/convert.py"),
-        _read("pkg/convert.py"),
         json.dumps(
             {
                 "action": "search_text",
@@ -149,13 +148,13 @@ def test_unseen_region_is_acquired_after_a_representation_failure(project: Path)
         ),
     )
 
-    assert len(prompts) == 3  # two actions plus the one representation re-ask
+    assert len(prompts) == 2
     assert ctx.read_only_discovery_turns_used == 2
     assert decisions[0] == (
         DISCOVERY_ADMISSION_REQUIRED,
-        "truncated_source_observation_requires_region_recovery",
+        "partial_source_shown",
     )
-    recovery = prompts[2].split("RECOVERY ACTION 2 OF 2", 1)[1]
+    recovery = prompts[1].split("RECOVERY ACTION 2 OF 2", 1)[1]
     assert "read only the beginning of the file" in recovery
     assert "convert (function)" in recovery  # the outline names the region
 
@@ -167,24 +166,6 @@ def test_unseen_region_is_acquired_after_a_representation_failure(project: Path)
         <= MAX_SOURCE_CONTENT_TOTAL_CHARS
     )
     assert not record.expected and not record.creation_authorized
-
-
-def test_failed_representation_keeps_its_own_capture_record(
-    project: Path, monkeypatch, tmp_path: Path
-):
-    from app.services.orchestration.planning import read_only_discovery
-
-    path = tmp_path / "capture.json"
-    monkeypatch.setattr(
-        read_only_discovery, "_default_discovery_capture_path", lambda _ctx: path
-    )
-
-    _run(project, "Reading it. " + _read("pkg/convert.py"), _read("pkg/__init__.py"))
-
-    actions = json.loads(path.read_text(encoding="utf-8"))["actions"]
-    assert [item["sequence"] for item in actions] == [1, 2]
-    assert actions[0]["parser"]["reason"] == "discovery_output_not_json"
-    assert actions[1]["parser"]["action"] == "read_file"
 
 
 def test_repeated_prefix_read_reaches_planning_without_a_new_terminal(project: Path):
@@ -219,7 +200,7 @@ def test_misread_coding_task_keeps_its_second_action(project: Path):
     assert len(prompts) == 2
     assert decisions == [
         (DISCOVERY_ADMISSION_REQUIRED, "no_matches"),
-        (DISCOVERY_ADMISSION_SKIPPED, "implementation_region_grounded"),
+        (DISCOVERY_ADMISSION_SKIPPED, "partial_source_after_action_bound"),
     ]
     record = ctx.planner_source_materialization.file_map()["pkg/convert.py"]
     assert TARGET_BODY in record.content
@@ -227,19 +208,31 @@ def test_misread_coding_task_keeps_its_second_action(project: Path):
     assert not record.expected and not record.creation_authorized
 
 
-@pytest.mark.parametrize("task", [TASK, INFORMATIONAL])
-def test_search_region_needs_no_second_action(project: Path, task):
-    _, prompts, decisions = _run(project, FIND_TARGET, task=task)
+@pytest.mark.parametrize("second", [STOP, "that is enough", NO_HIT])
+def test_model_decides_whether_a_search_hit_is_enough(project: Path, second):
+    """A hit is shown as a fact; no second answer can lose the source it found."""
 
-    assert len(prompts) == 1
+    ctx, prompts, decisions = _run(project, FIND_TARGET, second)
+
+    assert len(prompts) == 2
     assert decisions == [
-        (DISCOVERY_ADMISSION_SKIPPED, "implementation_region_grounded")
+        (DISCOVERY_ADMISSION_REQUIRED, "partial_source_shown"),
+        (DISCOVERY_ADMISSION_SKIPPED, "partial_source_after_action_bound"),
     ]
+    recovery = prompts[1].split("RECOVERY ACTION 2 OF 2", 1)[1]
+    assert "pkg/convert.py:" in recovery
+    assert "does not prove" in recovery
+    record = ctx.planner_source_materialization.file_map()["pkg/convert.py"]
+    assert TARGET_BODY in record.content
+    assert not record.expected and not record.creation_authorized
 
 
-@pytest.mark.parametrize(
-    "outputs", [(NO_HIT, NO_HIT), (NO_HIT, "no json", "no json"), (STOP,)]
-)
+def test_unsafe_second_action_stays_terminal_after_a_search_hit(project: Path):
+    with pytest.raises(DiscoveryContractError, match="discovery_path_unsafe"):
+        _run(project, FIND_TARGET, _read("../secret.py"))
+
+
+@pytest.mark.parametrize("outputs", [(NO_HIT, NO_HIT), (NO_HIT, "no json"), (STOP,)])
 def test_informational_task_still_reaches_planning_without_source(
     project: Path, outputs
 ):

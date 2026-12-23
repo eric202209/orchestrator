@@ -797,10 +797,16 @@ def _execute_simple_verification_step(
         check_structured_verification=bool(str(verification_command or "").strip()),
         sandbox_context=sandbox_context,
     )
+    declared = str(verification_command or "").strip()
     return {
         "status": "completed" if result.get("success") else "failed",
         "output": result.get("output", ""),
         "verification_output": result.get("output", ""),
+        # The step's one command was its declared verification: it has run, and
+        # nothing changes the workspace before the assessment.
+        "skip_declared_verification": bool(declared)
+        and len(commands or []) == 1
+        and _same_simple_verification_command(str(commands[0]).strip(), declared),
         "error": "" if result.get("success") else result.get("output", ""),
         "files_changed": [],
         "_verification_evidence": (

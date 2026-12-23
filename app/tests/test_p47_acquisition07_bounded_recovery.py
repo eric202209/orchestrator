@@ -196,7 +196,7 @@ def test_incomplete_first_observation_gets_one_bounded_recovery_action(
     assert planner.calls == 2
 
 
-def test_useful_first_implementation_observation_does_not_recover(tmp_path: Path):
+def test_useful_first_implementation_observation_may_be_declared_enough(tmp_path: Path):
     _write(
         tmp_path,
         "src/pkg/_funcs.py",
@@ -212,14 +212,14 @@ def test_useful_first_implementation_observation_does_not_recover(tmp_path: Path
                     "query": "resolve_annotations|typing.get_type_hints",
                     "paths": ["src/pkg"],
                 }
-            )
+            ),
+            json.dumps({"action": "stop"}),
         ],
     )
 
-    assert planner.calls == 1
-    assert ctx.read_only_discovery_turns_used == 1
-    assert len(ctx.read_only_observations) == 1
-    assert ctx.read_only_observation.action == "search_text"
+    assert planner.calls == 2
+    assert ctx.read_only_discovery_turns_used == 2
+    assert len(ctx.read_only_observations) == 2
     assert "resolve_annotations" in (
         ctx.planner_source_materialization.file_map()["src/pkg/_funcs.py"].content or ""
     )

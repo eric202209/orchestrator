@@ -170,7 +170,7 @@ def test_bounded_completion_repair_prompt_excludes_broad_context(tmp_path):
     assert "src/main.py" in prompt
     assert "tests/test_format.py" in prompt
     assert '"path" (relative to workspace root)' in prompt
-    assert 'Do not use a "commands" key. Use ops only.' in prompt
+    assert 'Do not use a "commands" key.' in prompt
     assert 'Use relative paths only; no absolute paths, "..", or "~".' in prompt
     assert len(prompt) < 4000
 

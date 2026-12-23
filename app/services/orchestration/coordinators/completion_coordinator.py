@@ -710,6 +710,10 @@ class CompletionCoordinator:
             accepted_plan_identity=accepted_plan_digest(orchestration_state.plan),
         )
 
+        # One Completion's completed contained checks, keyed by exact candidate
+        # content: the post-capture validation reuses what has not changed.
+        candidate_results_cache: Dict[tuple[str, str], tuple[int, str]] = {}
+
         def _gating_completion_evidence(*, rebuild: bool = False) -> Dict[str, Any]:
             if rebuild:
                 _gating_change_set_cache.clear()
@@ -738,6 +742,7 @@ class CompletionCoordinator:
                 "candidate_delta_required": True,
                 "run_candidate_checks": True,
                 "include_static_checks": True,
+                "candidate_results_cache": candidate_results_cache,
             }
             if (
                 settings.TASK_ACCEPTANCE_VERIFICATION_ENABLED
@@ -1166,6 +1171,7 @@ class CompletionCoordinator:
                         "candidate_delta_required": True,
                         "run_candidate_checks": True,
                         "include_static_checks": True,
+                        "candidate_results_cache": candidate_results_cache,
                         **(
                             {"run_task_acceptance_checks": True}
                             if (

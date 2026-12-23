@@ -288,36 +288,24 @@ Workflow:
 {workflow_guidance or "No explicit workflow phases. Use the smallest valid sequential plan."}
 
 Rules:
-1. Assume working directory is {display_project_dir}
-2. Use relative paths only in shell commands and expected_files
-3. If a step will later need file-read or file-write tools, keep the planned path relative; the executor will expand it to an absolute path under {display_project_dir}
-4. Do not use absolute paths, .., or ~
-5. Use one to four small sequential steps; preserve every required action and check
-6. {_render_step_output_contract()}
-7. Array order is authoritative. If step_number is supplied, Orchestrator normalizes it to the positional sequence before execution.
-8. Do not invent extra keys inside step objects
-9. `commands` must be an array of strings; it may be empty when `ops` contains deterministic file operations
-10. {VERIFICATION_SHAPE_RULE}
-11. If supplied, `rollback` must be a single shell string or null; workspace snapshots own restoration
-12. expected_files must be relative file paths or []
+1. Work from {display_project_dir} with relative paths only: no absolute paths, `..`, or `~`
+2. Use one to four small sequential steps; preserve every required action and check
+3. {_render_step_output_contract()} No other keys.
+4. Array order is authoritative.
+5. `commands` must be an array of strings; it may be empty when `ops` contains deterministic file operations
+6. {VERIFICATION_SHAPE_RULE}. If supplied, `rollback` must be a single shell string or null
+7. expected_files must be relative file paths or []
 13. {ops_contract}
 13a. {operation_choice_contract}
 {existing_file_mutation_rule}{source_edit_decision_rule}14. Shell fallback limits: {shell_fallback_limits}
-15. Do not join separate shell commands with commas
-16. Commands must be runnable shell, not prose. Do not emit pseudo-commands like `write file: ...`, `create files`, `set up project`, or `implement component`
 17. {verification_contract}
 18. {test_scaffold_contract}
-{required_test_rule}19. Do not create or cd into a nested project folder; run directly from {display_project_dir}. {workspace_prefix_prohibition}
+{required_test_rule}19. Do not create or cd into a nested project folder. {workspace_prefix_prohibition}
 20. {_render_final_verification_rule(bootstrap_task_type)}
-21. Prefer package-manager/editor-friendly commands and one-file-at-a-time edits
-22. Preserve the JSON-only output mode from the first instruction.
 23. If the workspace already has files, {existing_files_rule}
-24. For implementation steps with expected_files, include at least one command or file-mutating `ops` entry with actions that materially write or edit file contents, not just mkdir/touch.
-25. Implementation-heavy steps: verify behavior or content from current workspace evidence in admitted forms; inline Python follows the capability contract's exact limits.
+24. An implementation step with expected_files must write real file content, not just mkdir/touch
 26. {sequence_rule}
-27. If a scaffold command is genuinely required, run it in the current workspace and use `ops` for any follow-up source edits.
-28. For Python projects, preserve existing tests unless coverage is missing; prefer editing the source they import to satisfy existing assertions.
-29. Do not rewrite Python tests to satisfy imports or behavior when the source module can be fixed instead.
+28. For Python projects, keep existing tests and assertions and fix the source they exercise; add a focused test when they do not cover the requested behavior
 
 Invalid outputs:
 - Markdown fences around JSON
@@ -442,26 +430,20 @@ Workflow:
 
 Requirements:
 1. Use one to four steps only
-2. Use short relative shell commands only, and keep expected_files relative
-3. If a step will later use file-read or file-write tools, keep that path relative in the plan; execution will expand it under {display_project_dir}
+2. Relative paths only, in commands, ops, and expected_files
 4. {ops_contract}
 4a. {operation_choice_contract}
 {existing_file_mutation_rule}{source_edit_decision_rule}5. Shell fallback limits: {shell_fallback_limits}
 6. {verification_contract}
 6a. {test_scaffold_contract}
 {ultra_required_test_rule}7. {_render_step_output_contract()}
-8. Array order is authoritative; any supplied step_number is normalized to 1, 2, 3... before execution
+8. Array order is authoritative
 9. commands must be a JSON array of shell strings; it may be empty when `ops` contains deterministic file operations
 10. verification must be one shell string or null; rollback is optional and, when supplied, must be one shell string or null
-11. No background processes, &, nohup, disown, or dev servers.
-12. Keep each command short and machine-runnable
 13. If the workspace already has files, {ultra_existing_files_rule}
-14. For implementation steps with expected_files, include at least one command or file-mutating `ops` entry that writes real file content, not just mkdir/touch
-15. Use only verification forms admitted by the resolved execution capability contract, and prove behavior or content using current workspace evidence. Inline Python must follow the exact limits stated by that contract.
-16. Commands must be runnable shell, not pseudo-commands like `write file: ...`, `create files`, `set up project`, or `implement component`
-17. Do not create or cd into a nested project folder; run directly from {display_project_dir}. {workspace_prefix_prohibition}
+14. An implementation step with expected_files must write real file content, not just mkdir/touch
+17. Do not create or cd into a nested project folder. {workspace_prefix_prohibition}
 18. {_render_final_verification_rule(bootstrap_task_type)}
-19. If a scaffold command is genuinely required, run it in the current workspace and use `ops` for any follow-up source edits.
 
 Invalid outputs:
 - Markdown fences around JSON

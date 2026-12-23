@@ -389,23 +389,6 @@ def build_semantic_target_inventory(
     )
 
 
-def render_semantic_target_inventory(
-    source_materialization: PlannerSourceMaterialization,
-) -> list[str]:
-    inventory = build_semantic_target_inventory(source_materialization)
-    if not inventory.handles:
-        return []
-    lines = [
-        "semantic target handles (Orchestrator-issued; choose only listed IDs):",
-    ]
-    for handle in inventory.handles:
-        disclosure = handle.provider_disclosure_lines()
-        lines.append(f"- {disclosure[0]}")
-        lines.append(f"  path: {handle.path}")
-        lines.extend(f"  {line}" for line in disclosure[1:])
-    return lines
-
-
 def _nested_keys(value: Any) -> set[str]:
     if isinstance(value, Mapping):
         keys = {str(key) for key in value}
@@ -526,5 +509,4 @@ __all__ = [
     "SemanticTargetInventoryError",
     "build_semantic_target_inventory",
     "normalize_provider_semantic_intents",
-    "render_semantic_target_inventory",
 ]

@@ -170,10 +170,10 @@ def test_minimal_planning_prompt_requires_real_content_and_strong_verification()
         workspace_has_existing_files=True,
     )
 
-    assert "materially write or edit file contents" in prompt
+    assert "must write real file content" in prompt
     assert "workspace-content assertion with a failure signal" in prompt
     assert "resolved execution capability contract" in prompt
-    assert "Commands must be runnable shell, not prose" in prompt
+    assert "pseudo-commands" in prompt
     assert "Do not create or cd into a nested project folder" in prompt
     assert "Use one to four small sequential steps" in prompt
     assert "keep under 900 chars" in prompt
@@ -187,13 +187,10 @@ def test_minimal_planning_prompt_requires_real_content_and_strong_verification()
     assert "No heredocs, background processes, absolute helpers" in prompt
     assert "admitted by the resolved execution capability contract" in prompt
     assert "workspace-content assertion with a failure signal" in prompt
-    assert "If a scaffold command is genuinely required" in prompt
-    assert "use `ops` for any follow-up source edits" in prompt
     assert "description, verification, expected_files" in prompt
     assert "structured ops" in prompt
     assert "step_number/rollback optional" in prompt
     assert "Array order is authoritative" in prompt
-    assert "workspace snapshots own restoration" in prompt
 
 
 def test_weak_verification_is_treated_as_blocking_immediate_repair_issue():

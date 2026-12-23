@@ -205,10 +205,7 @@ def test_planning_repair_prompt_includes_source_api_contract_for_python_repair(
     assert "source_excerpt:" in prompt
     assert "def build_parser()" in prompt
     assert "Prefer canonical source ops under existing source modules" in prompt
-    assert (
-        "Do not rewrite tests unless the user explicitly requested test changes"
-        in prompt
-    )
+    assert "Keep existing tests and their assertions." in prompt
     assert (
         "Inside package code, never import using physical `src.<package>` paths"
         in prompt

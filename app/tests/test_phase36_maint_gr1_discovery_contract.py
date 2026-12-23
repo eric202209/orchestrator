@@ -144,10 +144,6 @@ def test_one_complete_json_fence_preserves_stop_semantics():
     ("value", "reason"),
     [
         (
-            '```json\n{"action":"read_file","path":"scripts/README.md"}',
-            "discovery_output_not_json",
-        ),
-        (
             '```json\n{"action":"read_file","path":"scripts/README.md"}\n```\n'
             '```json\n{"action":"stop"}\n```',
             "discovery_output_not_json",
@@ -156,16 +152,6 @@ def test_one_complete_json_fence_preserves_stop_semantics():
             '```json\n{"action":"read_file",}\n```',
             "discovery_output_not_json",
         ),
-        (
-            '```json\n{"action":"read_file","path":"scripts/README.md"}\n```\n'
-            "Explanation",
-            "discovery_output_not_json",
-        ),
-        (
-            'prefix\n```json\n{"action":"read_file","path":"scripts/README.md"}\n```',
-            "discovery_output_not_json",
-        ),
-        ('```python\n{"action":"stop"}\n```', "discovery_output_not_json"),
     ],
 )
 def test_ambiguous_or_invalid_fences_remain_fail_closed(value, reason):
@@ -174,7 +160,7 @@ def test_ambiguous_or_invalid_fences_remain_fail_closed(value, reason):
 
 
 def test_valid_json_with_wrong_discovery_shape_still_fails_after_normalization():
-    with pytest.raises(DiscoveryContractError, match="discovery_output_not_object"):
+    with pytest.raises(DiscoveryContractError, match="discovery_output_not_json"):
         parse_discovery_request("```json\n[]\n```")
 
 

@@ -737,7 +737,11 @@ class ExplicitTestRequirement:
 
 def _task_sentences(task_text: str) -> list[str]:
     sentences: list[str] = []
-    for raw_line in str(task_text or "").splitlines():
+    # A line that starts in lower case continues a hard-wrapped sentence.
+    unwrapped = re.sub(
+        r"(?<=[^\s.:;!?])[ \t]*\r?\n[ \t]*(?=[a-z])", " ", str(task_text or "")
+    )
+    for raw_line in unwrapped.splitlines():
         for sentence in re.split(r"(?<=[.!?])\s+", raw_line.strip()):
             text = sentence.strip().lstrip("-* ").strip()
             if text:

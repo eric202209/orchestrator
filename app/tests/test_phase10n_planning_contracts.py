@@ -88,8 +88,8 @@ def test_phase10n_minimal_planning_prompt_prefers_source_when_tests_exist(
     assert "tests/test_cli.py" in prompt
     assert "main(['--uppercase', 'hello']) == 0" in prompt
     assert "src/small_cli/cli.py" in prompt
-    assert "prefer editing the source they import" in prompt.lower()
-    assert "Preserve them." in prompt
+    assert "fix the source they exercise" in prompt
+    assert "add a focused test" in prompt
     assert len(prompt) < 12000
 
 
@@ -112,7 +112,7 @@ def test_minimal_planning_prompt_uses_test_imports_without_assuming_src_layout(
     )
 
     assert "stock/inventory.py" in prompt
-    assert "prefer editing the source they import" in prompt.lower()
+    assert "fix the source they exercise" in prompt
     assert "prefer source edits under src/" not in prompt.lower()
 
 

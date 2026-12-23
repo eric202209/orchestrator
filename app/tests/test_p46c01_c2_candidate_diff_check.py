@@ -142,7 +142,7 @@ class _NoProcess:
         monkeypatch.setattr(subprocess.Popen, "__init__", forbidden)
 
 
-def _completion(root: Path, snapshot: Path, modified: list[str]):
+def _completion(root: Path, snapshot: Path, modified: list[str], **evidence):
     return ValidatorService.validate_task_completion(
         project_dir=root,
         plan=[
@@ -165,6 +165,7 @@ def _completion(root: Path, snapshot: Path, modified: list[str]):
         task_prompt="Fix the transfer defect and add regression tests.",
         execution_profile="full_lifecycle",
         completion_evidence={
+            **evidence,
             "candidate_delta_required": True,
             "run_candidate_checks": True,
             "include_static_checks": True,
@@ -203,6 +204,38 @@ def test_te412_clean_git_candidate_is_not_rejected_by_unsupported_command(
     # Only admitted tool forms reached the Launcher; git never did.
     assert {tool for tool, _ in seen} <= {"pytest", "compileall"}
     assert seen
+
+
+def test_contained_checks_are_reused_only_for_an_identical_candidate(
+    contained, tmp_path
+):
+    context, seen = contained
+    root, snapshot = _git_backed_candidate(tmp_path)
+    (root / "pkg" / "tally.py").write_text(FIXED_TALLY)
+    cache: dict = {}
+
+    def complete(**evidence):
+        before = len(seen)
+        with sandbox_gateway.bound_sandbox_execution_context(context):
+            verdict = _completion(root, snapshot, ["pkg/tally.py"], **evidence)
+        assert verdict.status == "accepted", verdict.reasons
+        return len(seen) - before, verdict.details
+
+    ran, first = complete(candidate_results_cache=cache)
+    assert ran == len(first["candidate_commands"]) > 0
+    assert first["candidate_commands_reused"] == []
+
+    ran, again = complete(candidate_results_cache=cache)
+    assert ran == 0
+    assert again["candidate_commands_reused"] == again["candidate_commands"]
+    assert again["candidate_commands"] == first["candidate_commands"]
+
+    # Any changed byte, and any other Completion, runs the checks again.
+    (root / "pkg" / "tally.py").write_text(FIXED_TALLY + "\nEXTRA = 1\n")
+    ran, changed = complete(candidate_results_cache=cache)
+    assert ran == len(changed["candidate_commands"])
+    assert changed["candidate_commands_reused"] == []
+    assert complete()[0] == ran
 
 
 def test_contained_new_trailing_whitespace_is_an_advisory_finding(

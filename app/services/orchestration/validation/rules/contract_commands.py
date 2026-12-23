@@ -275,13 +275,6 @@ def _plan_command_budget_diagnostics(
     }
 
 
-def _plan_contains_brittle_commands(
-    extracted_plan: Optional[List[Dict[str, Any]]], output_text: str = ""
-) -> bool:
-    diagnostics = _plan_command_budget_diagnostics(extracted_plan, output_text)
-    return bool(diagnostics.get("has_brittle_commands"))
-
-
 def _shadow_rule_warnings(
     command_budget: Dict[str, Any],
 ) -> List[Dict[str, Any]]:

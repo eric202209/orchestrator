@@ -156,40 +156,6 @@ def _target_match_bounds(record: Any) -> tuple[int, int] | None:
     return start_byte, end_byte
 
 
-def _raw_line_spans(source_bytes: bytes) -> tuple[tuple[int, int], ...]:
-    """Return line byte spans without normalizing CRLF or UTF-8 bytes."""
-
-    spans: list[tuple[int, int]] = []
-    start = 0
-    for index, value in enumerate(source_bytes):
-        if value == 0x0A:
-            spans.append((start, index + 1))
-            start = index + 1
-    if start < len(source_bytes) or not spans:
-        spans.append((start, len(source_bytes)))
-    return tuple(spans)
-
-
-def _authoritative_line_bounds(
-    record: Any, source_bytes: bytes
-) -> tuple[int, int] | None:
-    start_line = getattr(record, "start_line", None)
-    end_line = getattr(record, "end_line", None)
-    if (
-        isinstance(start_line, bool)
-        or not isinstance(start_line, int)
-        or isinstance(end_line, bool)
-        or not isinstance(end_line, int)
-        or start_line < 1
-        or end_line < start_line
-    ):
-        return None
-    lines = _raw_line_spans(source_bytes)
-    if end_line > len(lines):
-        return None
-    return lines[start_line - 1][0], lines[end_line - 1][1]
-
-
 def construct_source_region_identity(
     *,
     root: Path,

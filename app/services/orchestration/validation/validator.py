@@ -3755,7 +3755,9 @@ class ValidatorService:
             repairable.extend(placeholder_repairable[:6])
             rejected.extend(placeholder_rejected[:6])
 
-        integrity_findings = scan_test_file_changes(materialized_files, project_dir)
+        integrity_findings = scan_test_file_changes(
+            materialized_files, project_dir, change_set
+        )
         if integrity_findings:
             serialized_findings = [
                 finding.to_dict() for finding in integrity_findings[:20]
@@ -4014,11 +4016,12 @@ class ValidatorService:
         explicit_repair_intent = cls.has_explicit_repair_intent(
             "", title=title, description=description
         )
+        change_set = completion_evidence.get("change_set")
         integrity_findings = scan_test_file_changes(
             reported_changed_files,
             project_dir,
+            change_set if isinstance(change_set, dict) else None,
         )
-        change_set = completion_evidence.get("change_set")
         # A successful mutation operation is not evidence of a delivered
         # implementation. The baseline-aware Change Set is the authority for
         # effective changes; an already-satisfied requirement needs separate
@@ -4591,6 +4594,7 @@ class ValidatorService:
                 task_acceptance_enabled=bool(
                     completion_evidence.get("run_task_acceptance_checks", False)
                 ),
+                results_cache=completion_evidence.get("candidate_results_cache"),
             )
             candidate_findings.extend(candidate_checks.findings)
             details["focused_test_selection"] = {
@@ -4604,6 +4608,9 @@ class ValidatorService:
                     candidate_checks.task_acceptance
                 )
             details["candidate_commands"] = list(candidate_checks.commands_run)
+            details["candidate_commands_reused"] = list(
+                candidate_checks.commands_reused
+            )
             details["candidate_static_policy"] = (
                 candidate_checks.static_policy.to_dict()
             )

@@ -56,7 +56,13 @@ def classify_planning_repair_candidate(
         repaired_verifiers,
         issues=issues,
         details=details,
-        missing_verification_steps=repaired_missing_verification_steps,
+        # A step the previous Plan also left to a later check was not weakened.
+        missing_verification_steps=(
+            repaired_missing_verification_steps
+            if len(repaired_missing_verification_steps)
+            > len(_missing_verification_steps(previous_plan))
+            else []
+        ),
     )
     syntax_status = _syntax_status(previous_invalid_python, repaired_invalid_python)
     framework_status = _framework_status(

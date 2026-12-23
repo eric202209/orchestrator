@@ -859,16 +859,6 @@ def _python_src_layout_package_names(project_dir: Path) -> set[str]:
         return set()
 
 
-def _python_text_uses_physical_src_import_prefix(
-    text: str,
-    *,
-    package_names: set[str],
-) -> bool:
-    if _python_physical_src_import_lines(text, package_names=package_names):
-        return True
-    return False
-
-
 def _python_physical_src_import_lines(
     text: str,
     *,

@@ -371,22 +371,6 @@ def _sig_str(args: list[str]) -> str:
     return f"({', '.join(args)})"
 
 
-def _collect_strict_function_sigs(tree: ast.Module) -> dict[str, list[str]]:
-    """Return strict signatures for top-level functions and direct class methods."""
-    result: dict[str, list[str]] = {}
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            result.setdefault(node.name, []).append(_strict_signature_fingerprint(node))
-        elif isinstance(node, ast.ClassDef):
-            for child in node.body:
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    qualified_name = f"{node.name}.{child.name}"
-                    result.setdefault(qualified_name, []).append(
-                        _strict_signature_fingerprint(child)
-                    )
-    return result
-
-
 def _collect_contract_signatures(tree: ast.Module) -> dict[str, list[tuple[str, str]]]:
     result: dict[str, list[tuple[str, str]]] = {}
 

@@ -8,6 +8,7 @@ import dis
 import hashlib
 import re
 import shlex
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import CodeType
@@ -335,8 +336,12 @@ def classify_verification_command(command: Optional[str]) -> CommandQuality:
 def scan_test_file_changes(
     changed_files: Iterable[str | Path],
     project_dir: str | Path,
+    change_set: Optional[dict[str, Any]] = None,
 ) -> list[IntegrityFinding]:
+    """Scan changed test files; ``change_set`` names the pre-run snapshot, if any."""
+
     root = Path(project_dir)
+    snapshot_raw = str((change_set or {}).get("snapshot_path") or "").strip()
     findings: list[IntegrityFinding] = []
     seen: set[str] = set()
     for raw_path in changed_files:
@@ -356,8 +361,49 @@ def scan_test_file_changes(
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             text = path.read_text(encoding="utf-8", errors="ignore")
-        findings.extend(_scan_test_text(text, rel_path))
+        file_findings = _scan_test_text(text, rel_path)
+        if any(item.code == "skip_added" for item in file_findings) and snapshot_raw:
+            # A marker the project already had is not one the candidate added.
+            before = _skip_marker_lines(Path(snapshot_raw), rel_path)
+            if not _marker_lines(text) - before:
+                file_findings = [
+                    item for item in file_findings if item.code != "skip_added"
+                ]
+        findings.extend(file_findings)
     return findings
+
+
+def _marker_lines(text: str) -> Counter[tuple[str, str]]:
+    """Each skip/xfail line with the definition it precedes, so a move counts."""
+
+    lines = [line.strip() for line in text.splitlines()]
+    return Counter(
+        (
+            line,
+            next(
+                (
+                    later
+                    for later in lines[index + 1 :]
+                    if later.startswith(("def ", "async def ", "class "))
+                ),
+                "",
+            ),
+        )
+        for index, line in enumerate(lines)
+        if SKIP_PATTERN.search(line)
+    )
+
+
+def _skip_marker_lines(snapshot_root: Path, rel_path: str) -> Counter[tuple[str, str]]:
+    """Marker lines of the pre-run file; none when it is absent or unreadable."""
+
+    before = (snapshot_root / rel_path).resolve()
+    if not before.is_relative_to(snapshot_root.resolve()) or not before.is_file():
+        return Counter()
+    try:
+        return _marker_lines(before.read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        return Counter()
 
 
 def scan_python_test_text(text: str, rel_path: str) -> list[IntegrityFinding]:
@@ -472,7 +518,7 @@ def check_test_preservation(
                 )
             )
 
-    findings.extend(scan_test_file_changes([*added, *modified], project_dir))
+    findings.extend(scan_test_file_changes([*added, *modified], project_dir, payload))
     findings.extend(_scan_assertion_drops(payload, project_dir))
     return findings
 

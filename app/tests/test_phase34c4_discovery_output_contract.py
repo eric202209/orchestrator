@@ -68,7 +68,7 @@ class _FakeAsyncClient:
 async def test_discovery_replay_requires_json_object_response_format(
     monkeypatch,
 ):
-    """RED: the captured C3-like envelope fails the real strict parser."""
+    """The captured C3-like envelope names one action; JSON mode is still asked."""
 
     monkeypatch.setattr(settings, "LOW_RESOURCE_SINGLE_MODEL", True)
     monkeypatch.setattr(settings, "AGENT_BACKEND", "openai_chat_completions")
@@ -122,8 +122,7 @@ async def test_discovery_replay_requires_json_object_response_format(
             ]
         }
     )
-    with pytest.raises(DiscoveryContractError, match="discovery_output_not_json"):
-        parse_discovery_request(extracted)
+    assert parse_discovery_request(extracted).action == "stop"
 
     payload = _FakeAsyncClient.captured["json"]
     assert isinstance(payload, dict)

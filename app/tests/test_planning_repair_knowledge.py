@@ -391,7 +391,7 @@ def test_non_stale_over_budget_behavior_uses_generic_compact_prompt(
     )
     rejection_reasons = ["schema rejected " + ("z" * 1000)] * 20
     # Below the full prompt, so the generic compact prompt has to be used.
-    prompt_cap = 5000
+    prompt_cap = 4500
     monkeypatch.setattr(
         repair_prompts,
         "PLANNING_REPAIR_PROMPT_MAX_CHARS",
@@ -512,7 +512,7 @@ def test_brittle_command_rule_always_present():
         knowledge_context=None,
     )
 
-    assert "No heredocs, multiline shell file bodies" in prompt
+    assert "No heredocs" in prompt
     assert len(prompt) <= PLANNING_REPAIR_PROMPT_MAX_CHARS
 
 
@@ -528,7 +528,7 @@ def test_placeholder_stub_rule_always_present():
         knowledge_context=None,
     )
 
-    assert "write_file content must be behaviorally complete" in prompt
+    assert "No pass, TODO" in prompt or "no pass, TODO" in prompt
     assert len(prompt) <= PLANNING_REPAIR_PROMPT_MAX_CHARS
 
 
@@ -559,8 +559,8 @@ def test_e18_rules_present_in_compact_path(monkeypatch):
         rejection_reasons=["commands must be a non-empty array"],
     )
 
-    assert "no heredocs, multiline shell file bodies" in prompt
-    assert "write_file content must be behaviorally complete" in prompt
+    assert "No heredocs" in prompt
+    assert "No pass, TODO" in prompt or "no pass, TODO" in prompt
     assert "do not remove, comment out, or weaken existing test assertions" in prompt
     assert len(prompt) <= PLANNING_REPAIR_PROMPT_MAX_CHARS
 
@@ -585,8 +585,8 @@ def test_e18_group_a_shape_still_fits_budget():
         len(prompt) <= PLANNING_REPAIR_PROMPT_MAX_CHARS
     ), f"Group A-shaped prompt is {len(prompt)} chars after E18, expected <= 6000."
     assert "REPAIR KNOWLEDGE REFERENCES" in prompt
-    assert "No heredocs, multiline shell file bodies" in prompt
-    assert "write_file content must be behaviorally complete" in prompt
+    assert "No heredocs" in prompt
+    assert "No pass, TODO" in prompt or "no pass, TODO" in prompt
     assert "Do not remove, comment out, or weaken existing test assertions" in prompt
 
 

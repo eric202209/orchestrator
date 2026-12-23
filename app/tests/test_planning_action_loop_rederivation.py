@@ -44,7 +44,7 @@ def test_minimal_prompt_no_longer_forbids_implementation(tmp_path):
     prompt = _minimal_prompt(tmp_path)
     assert "Do not implement anything." not in prompt
     # The steps the same prompt still requires are implementation steps.
-    assert "file-mutating `ops` entry" in prompt
+    assert "must write real file content" in prompt
 
 
 def test_ultra_minimal_prompt_rule_numbers_are_unique(tmp_path):

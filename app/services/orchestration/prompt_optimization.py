@@ -78,25 +78,3 @@ def optimize_prompt(
         )
 
     return optimized
-
-
-def compress_context(context: Dict[str, Any]) -> Dict[str, Any]:
-    """Compress context by removing unnecessary fields"""
-    compressed = {}
-
-    # Keep only essential fields
-    essential_fields = [
-        "task_description",
-        "project_info",
-        "recent_logs",
-        "current_state",
-    ]
-    for field in essential_fields:
-        if field in context:
-            # Truncate large fields
-            if isinstance(context[field], str) and len(context[field]) > 10000:
-                compressed[field] = context[field][:5000] + "...[truncated]"
-            else:
-                compressed[field] = context[field]
-
-    return compressed

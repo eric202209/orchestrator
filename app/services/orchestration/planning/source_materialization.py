@@ -3407,12 +3407,6 @@ def _repair_projection_excerpt(
     )
 
 
-def _truncate_utf8_bytes(encoded: bytes, maximum_bytes: int) -> str:
-    end = _utf8_end(encoded, maximum_bytes)
-    suffix = "\n... [truncated]" if end < len(encoded) else ""
-    return encoded[:end].decode("utf-8") + suffix
-
-
 def _utf8_start(encoded: bytes, position: int) -> int:
     while position < len(encoded) and position > 0 and encoded[position] & 0xC0 == 0x80:
         position += 1

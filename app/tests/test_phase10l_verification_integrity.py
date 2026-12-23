@@ -1218,3 +1218,29 @@ def test_neutraltools_flat_layout_recovery_rerun_scenario3_t1_shape(tmp_path: Pa
     # but no longer release the auto-promotion hold.
     assert evidence["verification_insufficient"] is True
     assert verdict.accepted is True
+
+
+def test_only_added_or_moved_skip_markers_are_attributed_to_the_candidate(tmp_path):
+    snapshot, project = tmp_path / "before", tmp_path / "project"
+    marker = "@pytest.mark.xfail(reason='known')\n"
+    known = "def test_known():\n    assert 1 == 2\n\n\n"
+    works = "def test_works():\n    assert len('ab') == 2\n"
+    for root in (snapshot, project):
+        (root / "tests").mkdir(parents=True)
+    baseline = "import pytest\n\n\n" + marker + known + works
+    (snapshot / "tests/test_a.py").write_text(baseline, encoding="utf-8")
+
+    def codes(text, change_set):
+        (project / "tests/test_a.py").write_text(text, encoding="utf-8")
+        findings = scan_test_file_changes(["tests/test_a.py"], project, change_set)
+        return [item.code for item in findings]
+
+    known_baseline = {"snapshot_path": str(snapshot)}
+    appended = baseline + "\n\ndef test_new():\n    assert len('abc') == 3\n"
+    assert codes(appended, known_baseline) == []
+    # Without a baseline the marker cannot be attributed, so it still blocks.
+    assert "skip_added" in codes(appended, None)
+    moved = "import pytest\n\n\n" + known + marker + works
+    second = baseline + "\n\n" + marker + "def test_new():\n    assert len('') == 1\n"
+    for weakened in (moved, second):
+        assert "skip_added" in codes(weakened, known_baseline)

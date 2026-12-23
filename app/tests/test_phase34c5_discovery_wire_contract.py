@@ -221,7 +221,7 @@ def test_extracted_content_survives_parser_failure_with_deterministic_reason(
         "model": "Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf",
         "choices": [
             {
-                "message": {"content": 'Here is the action: {"action":"stop"}'},
+                "message": {"content": 'Here is the action: {"action":"stop"'},
                 "finish_reason": "stop",
             }
         ],

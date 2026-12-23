@@ -93,8 +93,8 @@ def test_phase11a_summary_guides_preserve_tests_and_prefer_source_edits(
     summary = python_test_source_context_from_tests(tmp_path, max_chars=1200)
 
     assert "## TEST CONTRACT SUMMARY" in summary
-    assert "Existing tests are the contract. Preserve them." in summary
-    assert "Do not rewrite tests or verifier commands" in summary
+    assert "Keep existing tests and their assertions" in summary
+    assert "Add a focused test when they do not cover" in summary
     assert "Prefer source edits under src/" in summary
     assert "src/pkg/feature.py" in summary
     assert "run('x') == 'X'" in summary
@@ -131,7 +131,7 @@ def test_phase11a_minimal_planning_prompt_includes_test_contract_summary(
     assert "## TEST CONTRACT SUMMARY" in prompt
     assert "src/small_cli/cli.py" in prompt
     assert "main(['--uppercase', 'hello']) == 0" in prompt
-    assert "Preserve them." in prompt
+    assert "Keep existing tests and their assertions" in prompt
     assert len(prompt) < 12000
 
 
@@ -268,8 +268,8 @@ def test_pr07_no_src_project_omits_src_preference_and_keeps_targets(
     assert "Prefer source edits under" not in summary
     assert "- dataflow/aggregate.py" in summary
     assert "- dataflow/normalize.py" in summary
-    assert "Existing tests are the contract. Preserve them." in summary
-    assert "Do not rewrite tests or verifier commands" in summary
+    assert "Keep existing tests and their assertions" in summary
+    assert "Add a focused test when they do not cover" in summary
 
 
 def test_pr07_src_layout_project_keeps_src_preference(tmp_path: Path):
@@ -292,8 +292,8 @@ def test_pr07_src_layout_project_keeps_src_preference(tmp_path: Path):
 
     assert "- Prefer source edits under src/." in summary
     assert "- src/small_cli/cli.py" in summary
-    assert "Existing tests are the contract. Preserve them." in summary
-    assert "Do not rewrite tests or verifier commands" in summary
+    assert "Keep existing tests and their assertions" in summary
+    assert "Add a focused test when they do not cover" in summary
 
 
 def test_pr07_no_src_without_targets_invents_no_directory():
@@ -311,8 +311,9 @@ def test_pr07_no_src_without_targets_invents_no_directory():
 
     assert summary.splitlines() == [
         "## TEST CONTRACT SUMMARY",
-        "- Existing tests are the contract. Preserve them.",
-        "- Do not rewrite tests or verifier commands to satisfy imports/behavior.",
+        "- Keep existing tests and their assertions; change the source, not a test "
+        "or verifier command, to satisfy them.",
+        "- Add a focused test when they do not cover the requested behavior.",
         "",
         "Existing test assertions:",
         "- f(1) == 2",

@@ -162,12 +162,6 @@ def _execute_completion_verification(*, project_dir, command, timeout_seconds=18
     return {"success": returncode == 0, "returncode": returncode, "output": output}
 
 
-def _augment_completion_verification_command(command, _test_script):
-    """Removed test-script policy seam; returns the caller command unchanged."""
-
-    return str(command or "").strip()
-
-
 def _create_completion_repair_runtime(db, session_id, task_id):
     """Create a fast runtime for completion-repair generation. Deferred import avoids circular dependency."""
     from app.services.agents.agent_runtime import BackendRole, create_agent_runtime

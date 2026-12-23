@@ -87,7 +87,7 @@ def test_truncated_read_file_keeps_the_remaining_investigation_opportunity(tmp_p
     )
 
     assert decision.status == rod.DISCOVERY_ADMISSION_REQUIRED
-    assert decision.reason == "truncated_source_observation_requires_region_recovery"
+    assert decision.reason == "partial_source_shown"
     recovery = rod._recovery_prompt_context(observation, decision)
     assert "bounded_structural_outline" in recovery
     assert "Large.member_0" in recovery

@@ -72,6 +72,8 @@ class CandidateCheckRun:
     # PR20-A1: present only when task acceptance verification is enabled.
     task_acceptance: dict[str, Any] | None = None
     focused_pytest_result: dict[str, Any] | None = None
+    # Subset of commands_run answered by an identical earlier contained run.
+    commands_reused: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -702,6 +704,23 @@ def _run_command(
     if returncode is None:
         return returncode, _with_timeout_marker(output, timeout_seconds)
     return returncode, output[:_COMMAND_OUTPUT_LIMIT]
+
+
+def _contained_snapshot_digest(project_dir: Path) -> str | None:
+    """Identity of everything a contained run would read, or None without one."""
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        SandboxSnapshotRejected,
+        build_workspace_snapshot,
+        sandbox_c2_mode_enabled,
+    )
+
+    if not sandbox_c2_mode_enabled():
+        return None
+    try:
+        return build_workspace_snapshot(project_dir)[1]
+    except (SandboxSnapshotRejected, OSError):
+        return None
 
 
 def _with_timeout_marker(output: str, timeout_seconds: int) -> str:
@@ -1597,8 +1616,31 @@ def validate_candidate_delta(
     observed_scope: Sequence[str] | None = None,
     verification_scope: Sequence[str] | None = None,
     task_acceptance_enabled: bool = False,
+    results_cache: dict[tuple[str, str], tuple[int, str]] | None = None,
 ) -> CandidateCheckRun:
-    """Run candidate-owned checks and return typed, attributed findings."""
+    """Run candidate-owned checks and return typed, attributed findings.
+
+    ``results_cache`` belongs to one Completion.  Like the Planning baseline
+    cache it is keyed by the contained snapshot digest and the command, so a
+    completed check is reused only for a byte-identical candidate.
+    """
+
+    commands_reused: list[str] = []
+    snapshot_digest = (
+        _contained_snapshot_digest(project_dir) if results_cache is not None else None
+    )
+
+    def run_check(command: str) -> tuple[int | None, str]:
+        key = (snapshot_digest or "", command)
+        if snapshot_digest and results_cache is not None and key in results_cache:
+            commands_reused.append(command)
+            return results_cache[key]
+        returncode, output = _run_command(
+            project_dir=project_dir, command=command, timeout_seconds=timeout_seconds
+        )
+        if snapshot_digest and results_cache is not None and returncode is not None:
+            results_cache[key] = (returncode, output)
+        return returncode, output
 
     findings: list[CandidateFinding] = []
     try:
@@ -1629,11 +1671,7 @@ def validate_candidate_delta(
     if selection.command:
         commands_run.append(selection.command)
         try:
-            returncode, output = _run_command(
-                project_dir=project_dir,
-                command=selection.command,
-                timeout_seconds=timeout_seconds,
-            )
+            returncode, output = run_check(selection.command)
         except OSError as exc:
             start_error, returncode, output = exc, None, ""
         focused_returncode = returncode
@@ -1806,11 +1844,7 @@ def validate_candidate_delta(
                     continue
                 commands_run.append(command)
                 try:
-                    returncode, output = _run_command(
-                        project_dir=project_dir,
-                        command=command,
-                        timeout_seconds=timeout_seconds,
-                    )
+                    returncode, output = run_check(command)
                 except OSError as exc:
                     findings.append(
                         CandidateFinding(
@@ -1962,4 +1996,5 @@ def validate_candidate_delta(
         static_policy=static_policy,
         task_acceptance=task_acceptance,
         focused_pytest_result=focused_pytest_result,
+        commands_reused=tuple(commands_reused),
     )

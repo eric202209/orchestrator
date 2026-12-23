@@ -70,8 +70,8 @@ def test_planning_repair_prompt_forbids_duplicated_workspace_roots():
     )
 
     assert "frontend/src/frontend/src" in prompt
-    assert "backend/src/backend/src" in prompt
-    assert "rooted exactly once" in prompt
+    assert "Relative paths only" in prompt
+    assert "nested project folder" in prompt
     assert "Never use parent-directory traversal like `../backend`" not in prompt
 
 
@@ -94,13 +94,11 @@ def test_planning_repair_prompt_bans_external_helpers_and_heredoc():
     assert "Repair the plan, not the task" in prompt
     assert "Preserve valid steps" in prompt
     assert "Use one to four steps" in prompt
-    assert "no touch-only scaffold step" in prompt
+    assert "Such a step must write real content" in prompt
     assert "/root/write_file.py" in prompt
-    assert "absolute helper scripts" in prompt
+    assert "absolute helpers" in prompt
     assert "no `echo` or `cd /... &&`" in prompt
     assert "{{ return <main>Ready</main>; }}" not in prompt
-    assert "If scaffolding is required" in prompt
-    assert "use ops for follow-up edits" in prompt
     assert "Use `ops` for file writes" in prompt
     assert "fallback limits" in prompt
     assert "write_file" in prompt
@@ -244,9 +242,8 @@ def test_undefined_python_test_repair_reasons_preserve_existing_tests():
 
     rendered = "\n".join(reasons)
     assert "undefined_python_test_names" in rendered
-    assert "Repair the source behavior instead of adding broken tests" in rendered
-    assert "Preserve existing tests as the contract" in rendered
-    assert "undefined helper names" in rendered
+    assert "Keep the intended tests and existing assertions" in rendered
+    assert "correct only the undefined names" in rendered
     assert "`src.`-prefixed imports" in rendered
     assert "tests/test_cli_uppercase.py" in rendered
 
@@ -268,7 +265,7 @@ def test_undefined_python_decorator_repair_reasons_preserve_framework():
     assert "src/medium_cli/cli.py" in rendered
 
 
-def test_planning_repair_prompt_existing_tests_contract_removes_test_ops(tmp_path):
+def test_planning_repair_prompt_corrects_undefined_names_and_keeps_test_ops(tmp_path):
     (tmp_path / "src" / "small_cli").mkdir(parents=True)
     (tmp_path / "tests").mkdir()
     (tmp_path / "src" / "small_cli" / "__init__.py").write_text("", encoding="utf-8")
@@ -320,10 +317,10 @@ def test_planning_repair_prompt_existing_tests_contract_removes_test_ops(tmp_pat
     )
 
     assert "Existing-test contract repair:" in prompt
-    assert "Remove tests/ ops from the repaired plan" in prompt
-    assert "Repair source files under src/ only" in prompt
+    assert "Keep new tests of the requested behavior" in prompt
+    assert "Remove tests/ ops" not in prompt
     assert "src/small_cli/cli.py" in prompt
-    assert "undefined helper names" in prompt
+    assert "import or define every name they use" in prompt
     assert "main(['--uppercase', 'hello']) == 0" in prompt
     assert "capsys.readouterr().out.strip() == 'HELLO'" in prompt
 
@@ -422,8 +419,7 @@ def test_planning_repair_prompt_allows_explicit_test_change_request(tmp_path):
         ],
     )
 
-    assert "Existing-test contract repair:" not in prompt
-    assert "Remove tests/ ops from the repaired plan" not in prompt
+    assert "Remove tests/ ops" not in prompt
     assert "## PYTHON TEST SOURCE CONTEXT" in prompt
 
 
@@ -465,7 +461,6 @@ def test_compact_planning_repair_prompt_preserves_phase7k_contract_rules():
     )
 
     assert "no nested project folder" in prompt
-    assert "no duplicated path roots" in prompt
     assert "Use `ops` for file writes" in prompt
     assert "fallback limits" in prompt
     assert "write_file.content and append_file.content must be JSON strings" in prompt
@@ -474,8 +469,7 @@ def test_compact_planning_repair_prompt_preserves_phase7k_contract_rules():
     assert "do not place bare multiline code outside JSON quotes" in prompt
     assert "output must remain a valid JSON array" in prompt
     assert "each step is a separate complete JSON object in the array" in prompt
-    assert "never merge content from multiple steps into one step" in prompt
-    assert "placeholder-only implementation" in prompt
+    assert "no pass, TODO, or stubs" in prompt
 
 
 def test_planning_repair_prompt_includes_truncated_plan_restart_hint():
@@ -558,7 +552,7 @@ def test_planning_repair_prompt_uses_reduced_context_only():
     assert "Massive task context" not in prompt
     assert "Validation error:" in prompt
     assert "Strict output schema:" in prompt
-    assert "No prose, markdown, or extra keys." in prompt
+    assert "No prose. No markdown fences." in prompt
     assert len(prompt) < PLANNING_REPAIR_PROMPT_MAX_CHARS
 
 

@@ -1376,7 +1376,7 @@ Examples:
             ],
             "execute_only": [
                 "Focus on implementation work only; keep planning minimal and avoid broad architectural exploration.",
-                "Do not add extra review or test-only work unless explicitly required for safe completion.",
+                "Do not add review-only work; add a focused test only where existing ones do not cover the change.",
             ],
             "test_only": [
                 "Focus on validation, test creation, test execution, and reporting failures.",

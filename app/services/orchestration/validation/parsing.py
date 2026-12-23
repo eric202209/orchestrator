@@ -92,20 +92,6 @@ def parse_planning_json_document(text: str) -> PlanningJSONDocumentParse:
     )
 
 
-def build_json_compliance_retry_prompt(
-    previous_response: Any,
-    *,
-    expected_shape: str = "array or object",
-) -> str:
-    previous_excerpt = str(previous_response or "")[:400]
-    return (
-        "Your previous response was not valid JSON.\n"
-        f"Return only a JSON {expected_shape} with no surrounding text.\n"
-        "Previous response:\n"
-        f"{previous_excerpt}"
-    )
-
-
 def _strip_markdown_fences(text: str) -> str:
     stripped = str(text or "").strip()
     if not stripped:
