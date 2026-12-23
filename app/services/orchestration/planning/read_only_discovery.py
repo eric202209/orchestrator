@@ -485,25 +485,6 @@ def _has_search_region(records: Any) -> bool:
     )
 
 
-def _truncated_read_awaits_region(
-    observation: DiscoveryObservation, materialization: Any
-) -> bool:
-    """A truncated implementation read with no located region and an action left."""
-
-    items = _observation_items(observation)
-    return (
-        len(items) < MAX_DISCOVERY_ACTIONS
-        and any(
-            item.action == "read_file"
-            and item.truncated
-            and bool(item.content)
-            and not any(is_test_path(path) for path in item.paths)
-            for item in items
-        )
-        and not _has_search_region(getattr(materialization, "files", ()) or ())
-    )
-
-
 def assess_discovery_recovery_admission(
     *,
     prompt: str,
@@ -532,17 +513,6 @@ def assess_discovery_recovery_admission(
         return DiscoveryAdmission(
             DISCOVERY_ADMISSION_REQUIRED, latest.reason or "discovery_action_failed"
         )
-    if not requests_unnamed_implementation_change(
-        prompt
-    ) and not _truncated_read_awaits_region(observation, materialization):
-        # P51-HARNESS-37: a prefix-only read of source the model chose is a
-        # fact about the evidence, not about the Task's wording; the remaining
-        # bounded action may still reach the unseen region.
-        return DiscoveryAdmission(
-            DISCOVERY_ADMISSION_NOT_REQUIRED,
-            "task_does_not_request_implementation_change",
-        )
-
     records = tuple(
         item
         for item in materialization.files
@@ -1031,6 +1001,20 @@ def prepare_discovery_context(
             ):
                 decision = DiscoveryAdmission(
                     DISCOVERY_ADMISSION_TERMINAL, decision.reason
+                )
+            if (
+                decision.status == DISCOVERY_ADMISSION_TERMINAL
+                and any(
+                    item.status != OBSERVATION_FAILED or item.missing_paths
+                    for item in outcomes
+                )
+                and not requests_unnamed_implementation_change(ctx.prompt)
+            ):
+                # P51-HARNESS-42: Task wording never ends acquisition.  It only
+                # keeps missing source from failing a read-only or test Task.
+                decision = DiscoveryAdmission(
+                    DISCOVERY_ADMISSION_NOT_REQUIRED,
+                    "task_does_not_request_implementation_change",
                 )
             emit_recovery_decision(decision, sequence)
             if decision.status == DISCOVERY_ADMISSION_TERMINAL:

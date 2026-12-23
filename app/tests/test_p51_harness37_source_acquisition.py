@@ -24,8 +24,11 @@ from app.services.agents.runtime_configuration import (
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.read_only_discovery import (
+    DISCOVERY_ADMISSION_NOT_REQUIRED,
     DISCOVERY_ADMISSION_REQUIRED,
+    DISCOVERY_ADMISSION_SKIPPED,
     MAX_FILE_BYTES,
+    DiscoveryContractError,
     prepare_discovery_context,
 )
 from app.services.orchestration.planning.source_materialization import (
@@ -83,7 +86,7 @@ def _read(path: str) -> str:
     return json.dumps({"action": "read_file", "path": path})
 
 
-def _run(root: Path, *outputs: str):
+def _run(root: Path, *outputs: str, task: str = TASK):
     prompts: list[str] = []
     events: list[dict] = []
 
@@ -98,7 +101,7 @@ def _run(root: Path, *outputs: str):
         read_only_discovery_turns_used=0,
         read_only_observations=(),
         runtime_service=object(),
-        prompt=TASK,
+        prompt=task,
         planner_contract=None,
         orchestration_state=SimpleNamespace(project_dir=root, project_context=""),
         emit_live=lambda *a, **k: None,
@@ -196,6 +199,66 @@ def test_repeated_prefix_read_reaches_planning_without_a_new_terminal(project: P
     assert decisions[-1][0] != DISCOVERY_ADMISSION_REQUIRED
     record = ctx.planner_source_materialization.file_map()["pkg/convert.py"]
     assert record.truncated and "def convert" not in (record.content or "")
+
+
+# --- P51-HARNESS-42: Task wording does not end acquisition -----------------
+
+INFORMATIONAL = "Explain how amounts are rounded and report the findings."
+NO_HIT = json.dumps({"action": "search_text", "query": "zzz", "paths": ["pkg"]})
+FIND_TARGET = json.dumps(
+    {"action": "search_text", "query": "def convert", "paths": ["pkg/convert.py"]}
+)
+STOP = json.dumps({"action": "stop"})
+
+
+def test_misread_coding_task_keeps_its_second_action(project: Path):
+    assert not requests_unnamed_implementation_change(TASK)
+
+    ctx, prompts, decisions = _run(project, NO_HIT, FIND_TARGET)
+
+    assert len(prompts) == 2
+    assert decisions == [
+        (DISCOVERY_ADMISSION_REQUIRED, "no_matches"),
+        (DISCOVERY_ADMISSION_SKIPPED, "implementation_region_grounded"),
+    ]
+    record = ctx.planner_source_materialization.file_map()["pkg/convert.py"]
+    assert TARGET_BODY in record.content
+    # A further read-only action grants no edit or creation authority.
+    assert not record.expected and not record.creation_authorized
+
+
+@pytest.mark.parametrize("task", [TASK, INFORMATIONAL])
+def test_search_region_needs_no_second_action(project: Path, task):
+    _, prompts, decisions = _run(project, FIND_TARGET, task=task)
+
+    assert len(prompts) == 1
+    assert decisions == [
+        (DISCOVERY_ADMISSION_SKIPPED, "implementation_region_grounded")
+    ]
+
+
+@pytest.mark.parametrize(
+    "outputs", [(NO_HIT, NO_HIT), (NO_HIT, "no json", "no json"), (STOP,)]
+)
+def test_informational_task_still_reaches_planning_without_source(
+    project: Path, outputs
+):
+    ctx, prompts, decisions = _run(project, *outputs, task=INFORMATIONAL)
+
+    assert len(prompts) == len(outputs)
+    assert decisions[-1] == (
+        DISCOVERY_ADMISSION_NOT_REQUIRED,
+        "task_does_not_request_implementation_change",
+    )
+    assert not any(
+        item.expected or item.creation_authorized
+        for item in ctx.planner_source_materialization.files
+    )
+
+
+def test_answers_that_never_ran_an_action_still_fail_closed(project: Path):
+    with pytest.raises(DiscoveryContractError):
+        _run(project, "no json", "no json", "no json", task=INFORMATIONAL)
 
 
 # --- D1: invocation-role output bound --------------------------------------
