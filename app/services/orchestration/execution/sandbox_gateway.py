@@ -316,6 +316,22 @@ def current_sandbox_execution_context() -> SandboxExecutionContext | None:
     return _BOUND_CONTEXT.get()
 
 
+def sandbox_candidate_operation(
+    command: str, project_dir: Path
+) -> tuple[str, list[str]] | None:
+    """The Sandbox tool and arguments for a candidate command, else None.
+
+    The single admission list for C2 candidate commands: admitted pytest and
+    the exact compileall shape. None means the Sandbox cannot run it.
+    """
+
+    args = sandbox_pytest_arguments(command, Path(project_dir))
+    if args is not None:
+        return "pytest", args
+    args = sandbox_compileall_paths(command, Path(project_dir))
+    return ("compileall", args) if args is not None else None
+
+
 def execute_candidate_command_in_sandbox(
     *, project_dir: Path, command: str, timeout_seconds: int
 ) -> tuple[int | None, str]:
@@ -327,11 +343,10 @@ def execute_candidate_command_in_sandbox(
     check, never a pass and never a local fallback).
     """
 
-    tool, args = "pytest", sandbox_pytest_arguments(command, Path(project_dir))
-    if args is None:
-        tool, args = "compileall", sandbox_compileall_paths(command, Path(project_dir))
-    if args is None:
+    operation = sandbox_candidate_operation(command, Path(project_dir))
+    if operation is None:
         raise OSError("sandbox_gateway_refused:unsupported_operation")
+    tool, args = operation
     context = current_sandbox_execution_context()
     if context is None:
         raise OSError("sandbox_gateway_refused:trusted_execution_context_missing")

@@ -12,12 +12,14 @@ from __future__ import annotations
 import errno
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 import pytest
 
+from app.services.orchestration.execution import sandbox_gateway
 from app.services.orchestration.validation import candidate_checks
 from app.services.orchestration.validation.validator import ValidatorService
 from app.tests.test_pr20_reset03a_acceptance_runner_failures import (
@@ -316,3 +318,178 @@ def test_tempdir_creation_failure_is_still_a_start_failure(tmp_path, monkeypatch
         source="pytest",
         errno_name="EACCES",
     )
+
+
+# P51-CORE-40: under C2, an admitted optional style gate the Sandbox cannot run
+# is recorded as not executed instead of an infrastructure failure. The real
+# admission and refusal code runs; only the Gateway transport is replaced.
+
+
+class _FakeGateway:
+    def __init__(self, outcome):
+        self.outcome = outcome
+        self.calls = []
+
+    def execute_pytest(self, context, args, project_dir, timeout, tool="pytest"):
+        from app.services.sandbox_bridge.contract import ExecutionResult
+
+        self.calls.append((tool, list(args)))
+        if isinstance(self.outcome, str):
+            return sandbox_gateway.SandboxGatewayOutcome(
+                accepted=False, reason=self.outcome
+            )
+        status = "SUCCESS" if self.outcome == 0 else "EXECUTION_FAILED"
+        return sandbox_gateway.SandboxGatewayOutcome(
+            accepted=True,
+            result=ExecutionResult("t", status, self.outcome, "", "SyntaxError"),
+        )
+
+
+@pytest.fixture
+def c2_route(monkeypatch):
+    def install(outcome=0, *, context=True):
+        gateway = _FakeGateway(outcome)
+        monkeypatch.setattr(sandbox_gateway, "sandbox_c2_mode_enabled", lambda: True)
+        monkeypatch.setattr(
+            sandbox_gateway,
+            "current_sandbox_execution_context",
+            lambda: object() if context else None,
+        )
+        monkeypatch.setattr(
+            sandbox_gateway.SandboxExecutionGateway,
+            "from_environment",
+            classmethod(lambda cls: gateway),
+        )
+        return gateway
+
+    return install
+
+
+def _gate_project(tmp_path: Path, *, black=False, flake8=False) -> Path:
+    root = _project(tmp_path, "ok")
+    if black:
+        (root / "pyproject.toml").write_text("[tool.black]\n", encoding="utf-8")
+    if flake8:
+        (root / "tox.ini").write_text("[flake8]\nmax-line-length = 99\n")
+    return root
+
+
+@pytest.mark.parametrize(
+    "gate, source",
+    [("flake8", "tox.ini:[flake8]"), ("black", "pyproject.toml:[tool.black]")],
+)
+def test_c2_unsupported_optional_gate_is_not_executed_not_failed(
+    tmp_path, c2_route, gate, source
+):
+    gateway = c2_route(0)
+    root = _gate_project(tmp_path, **{gate: True})
+
+    run = _validate(root, ["mod.py"], include_static_checks=True)
+
+    [finding] = run.findings
+    assert finding.rule_id == f"{gate}_not_executed_under_containment"
+    assert (finding.source, finding.category) == (gate, "static")
+    assert (finding.severity, finding.repairable) == ("warning", False)
+    assert finding.evidence["execution_status"] == "not_executed"
+    assert finding.evidence["policy_source"] == source
+    assert finding.evidence["capability_reason"] == (
+        "sandbox_gateway_unsupported_operation"
+    )
+    # Never dispatched, never listed as run; the supported check still runs.
+    assert [command.split()[2] for command in run.commands_run] == ["compileall"]
+    assert gateway.calls == [("compileall", ["mod.py"])]
+
+
+def test_c2_supported_check_failure_keeps_its_classification(tmp_path, c2_route):
+    c2_route(1)
+    root = _gate_project(tmp_path, flake8=True)
+
+    run = _validate(root, ["mod.py"], include_static_checks=True)
+
+    assert [(f.rule_id, f.severity, f.repairable) for f in run.findings] == [
+        ("candidate_python_compile_failed", "error", True),
+        ("flake8_not_executed_under_containment", "warning", False),
+    ]
+
+
+@pytest.mark.parametrize(
+    "outcome, context",
+    [
+        # A Gateway refusal, and a missing trusted execution context.
+        ("launcher_authentication_failed", True),
+        (0, False),
+    ],
+)
+def test_c2_unexpected_refusal_of_supported_check_stays_fail_closed(
+    tmp_path, c2_route, outcome, context
+):
+    c2_route(outcome, context=context)
+    root = _gate_project(tmp_path, flake8=True)
+
+    run = _validate(root, ["mod.py"], include_static_checks=True)
+
+    compile_finding, gate_finding = run.findings
+    assert compile_finding.rule_id == "compileall_infrastructure_failure"
+    assert (compile_finding.severity, compile_finding.category) == (
+        "error",
+        "infrastructure",
+    )
+    assert compile_finding.repairable is False
+    assert compile_finding.evidence["infrastructure_failure"] == (
+        "process_start_failure"
+    )
+    assert gate_finding.rule_id == "flake8_not_executed_under_containment"
+
+
+@pytest.mark.parametrize(
+    "severity, status", [("standard", "warning"), ("high", "rejected")]
+)
+def test_c2_not_executed_gate_requires_review_and_strict_policy_rejects(
+    tmp_path, c2_route, severity, status
+):
+    c2_route(0)
+    root = _gate_project(tmp_path, flake8=True)
+    _git_init(root)
+    snapshot = tmp_path / "pre-run"
+    shutil.copytree(
+        root, snapshot, symlinks=True, ignore=shutil.ignore_patterns(".git")
+    )
+    (root / "mod.py").write_text("X = 1\nY = 2\n", encoding="utf-8")
+    files = ["mod.py"]
+    check = "python -m pytest -q tests/test_ok.py"
+
+    verdict = ValidatorService.validate_task_completion(
+        project_dir=root,
+        plan=[
+            {"step_number": 1, "description": "Add Y", "expected_files": files},
+            {"step_number": 2, "description": "Test", "verification": check},
+        ],
+        task_prompt="Add a constant Y = 2 to mod.py.",
+        execution_profile="full_lifecycle",
+        validation_severity=severity,
+        completion_evidence={
+            "candidate_delta_required": True,
+            "run_candidate_checks": True,
+            "include_static_checks": True,
+            "summary_generated": True,
+            "execution_results_count": 2,
+            "reported_changed_files": files,
+            "step_verification_results": [{"step_number": 2, "status": "passed"}],
+            "change_set": {
+                "added_files": [],
+                "modified_files": files,
+                "deleted_files": [],
+                "snapshot_path": str(snapshot),
+            },
+        },
+    )
+
+    assert verdict.status == status, verdict.reasons
+    assert "flake8_not_executed_under_containment" in [
+        f.rule_id for f in verdict.findings
+    ]
+    evidence = verdict.details["validation_evidence"]
+    # Missing verification never releases automatic promotion.
+    assert evidence["verification_insufficient"] is True
+    assert evidence["task_behavior_verification"]["status"] != "environment_blocked"
+    assert verdict.details["candidate_static_policy"]["flake8"]["admitted"] is True

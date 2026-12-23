@@ -1718,6 +1718,12 @@ def validate_candidate_delta(
         }
 
     if include_static_checks:
+        from app.services.orchestration.execution.sandbox_gateway import (
+            sandbox_c2_mode_enabled,
+            sandbox_candidate_operation,
+        )
+
+        contained = sandbox_c2_mode_enabled()
         observed_paths = tuple(
             candidate_observed_paths(change_set)
             if observed_scope is None
@@ -1764,6 +1770,40 @@ def validate_candidate_delta(
                     )
                 )
             for source, rule_id, command in static_commands:
+                if (
+                    contained
+                    and source in {"black", "flake8"}
+                    and sandbox_candidate_operation(command, project_dir) is None
+                ):
+                    # P51-CORE-40: an optional project style gate the Sandbox
+                    # cannot run is not dispatched. It stays visible as not
+                    # executed (never passed) and keeps Review required.
+                    findings.append(
+                        CandidateFinding(
+                            rule_id=f"{source}_not_executed_under_containment",
+                            source=source,
+                            category="static",
+                            severity="warning",
+                            attribution="unknown",
+                            repairable=False,
+                            message=(
+                                f"Candidate-scoped {source} was not executed: "
+                                "unsupported by contained execution"
+                            ),
+                            evidence={
+                                "command": command,
+                                "paths": list(python_paths),
+                                "execution_status": "not_executed",
+                                "capability_reason": (
+                                    "sandbox_gateway_unsupported_operation"
+                                ),
+                                "policy_source": static_policy.to_dict()[source][
+                                    "source"
+                                ],
+                            },
+                        )
+                    )
+                    continue
                 commands_run.append(command)
                 try:
                     returncode, output = _run_command(
@@ -1828,11 +1868,7 @@ def validate_candidate_delta(
                     )
                 )
 
-        from app.services.orchestration.execution.sandbox_gateway import (
-            sandbox_c2_mode_enabled,
-        )
-
-        if (project_dir / ".git").exists() and sandbox_c2_mode_enabled():
+        if (project_dir / ".git").exists() and contained:
             if observed_paths:
                 diff_finding = _in_process_diff_check(
                     project_dir=project_dir,
