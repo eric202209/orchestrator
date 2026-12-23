@@ -251,7 +251,10 @@ def test_local_mode_admission_and_contract_are_unchanged(local_mode, pagekit):
     _, verifications = local_executor_command_examples(pagekit)
 
     assert verdict.status == "accepted", verdict.reasons
-    assert "python -m py_compile module.py" in verifications
+    # P51-HARNESS-37: placeholder paths absent from the workspace are no longer
+    # advertised; the existing tests/ directory keeps its forms.
+    assert "python -m py_compile module.py" not in verifications
+    assert verifications[:2] == ["pytest -q tests", "python -m pytest -q tests"]
 
 
 def test_c2_chained_verification_keeps_its_existing_rejection(c2_mode, pagekit):

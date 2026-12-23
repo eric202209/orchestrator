@@ -486,6 +486,23 @@ class OpenAIChatCompletionsRuntime:
             or self.backend_descriptor.default_model_family
         ).strip()
 
+    def _enforced_output_bound(
+        self, invocation_options: RuntimeInvocationOptions | None
+    ) -> int | None:
+        """Enforced output bound of the role that owns this invocation.
+
+        A runtime shared by behaviorally equivalent roles serves each under
+        its own policy (P51-HARNESS-37); the role comes from the lifecycle's
+        invocation contract, never from provider output.
+        """
+
+        if not enforcement_enabled():
+            return None
+        role = getattr(invocation_options, "output_policy_role", None)
+        if role in _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS:
+            return _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS[role]
+        return _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS.get(self.backend_role)
+
     async def _chat(
         self,
         *,
@@ -496,11 +513,8 @@ class OpenAIChatCompletionsRuntime:
         diagnostic_label: str | None = None,
         diagnostic_metadata: Any = None,
     ) -> str:
-        if (
-            enforcement_enabled()
-            and self.backend_role in _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS
-        ):
-            output_bound = _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS[self.backend_role]
+        output_bound = self._enforced_output_bound(invocation_options)
+        if output_bound is not None:
             if invocation_options is None:
                 invocation_options = RuntimeInvocationOptions(
                     max_output_tokens=output_bound,
@@ -690,11 +704,8 @@ class OpenAIChatCompletionsRuntime:
                     settings.OPENAI_CHAT_COMPLETIONS_REPEAT_PENALTY
                 )
 
-        if (
-            enforcement_enabled()
-            and self.backend_role in _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS
-        ):
-            output_bound = _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS[self.backend_role]
+        output_bound = self._enforced_output_bound(invocation_options)
+        if output_bound is not None:
             for output_key in ("max_tokens", "max_completion_tokens"):
                 configured_output = payload.get(output_key)
                 if isinstance(configured_output, (int, float)):

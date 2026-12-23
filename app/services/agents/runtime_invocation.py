@@ -53,6 +53,10 @@ class RuntimeInvocationOptions:
     # payload or the value returned to the caller.
     provider_response_evidence_path: str | None = None
     provider_response_evidence_correlation_id: str | None = None
+    # Lifecycle-owned role whose enforced output bound governs this invocation
+    # when a shared runtime serves it (P51-HARNESS-37). Set only by trusted
+    # orchestration code; unset means the runtime's own role.
+    output_policy_role: str | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("timeout_seconds", "no_output_timeout_seconds"):
@@ -75,6 +79,11 @@ class RuntimeInvocationOptions:
                 raise ValueError(
                     "provider_response_evidence_correlation_id must be non-empty when provided"
                 )
+        if self.output_policy_role is not None:
+            from app.services.agents.runtime_configuration import BackendRole
+
+            if self.output_policy_role not in {role.value for role in BackendRole}:
+                raise ValueError("output_policy_role must name a backend role")
 
         raw_options = dict(self.extra_provider_options or {})
         for key in raw_options:

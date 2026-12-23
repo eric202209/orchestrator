@@ -30,6 +30,7 @@ from ..policy import (
     ULTRA_MINIMAL_PLANNING_TIMEOUT_SECONDS,
 )
 from app.config import settings
+from app.services.agents.runtime_configuration import BackendRole
 from app.services.agents.runtime_invocation import (
     RuntimeInvocationOptions,
     planning_repair_invocation_options,
@@ -654,6 +655,7 @@ class PlannerService:
         return RuntimeInvocationOptions(
             reasoning_enabled=False,
             max_output_tokens=PLANNING_GENERATION_MAX_OUTPUT_TOKENS,
+            output_policy_role=BackendRole.PLANNING.value,
             **evidence_options,
             **schema_options,
         )

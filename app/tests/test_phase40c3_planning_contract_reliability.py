@@ -182,6 +182,9 @@ def test_invalid_top_level_missing_fields_and_malformed_operations_fail_schema()
 
 
 def test_execution_contract_is_derived_from_structured_executor(tmp_path: Path):
+    # P51-HARNESS-37: examples are advertised only for targets that exist.
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
     contract = render_planning_execution_capability_contract(
         runtime_service=_structured_runtime(), project_dir=tmp_path
     )
@@ -226,6 +229,7 @@ def test_prompt_contract_is_prepended_before_task_content(tmp_path: Path):
 def test_planning_repair_prompt_retains_actionable_capability_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    (tmp_path / "tests").mkdir()  # P51-HARNESS-37: an existing example target
     captured_prompts: list[str] = []
 
     async def _capture_repair_prompt(

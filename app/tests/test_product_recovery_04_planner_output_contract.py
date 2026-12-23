@@ -65,6 +65,7 @@ def _assert_structured_output_contract(prompt: str) -> None:
 def test_full_and_compact_planning_prompts_render_the_structured_step_contract(
     tmp_path: Path,
 ):
+    (tmp_path / "tests").mkdir()  # P51-HARNESS-37: an existing example target
     materialization = _source_materialization(tmp_path)
     full = PromptTemplates.build_planning_prompt(
         task_description=TASK,

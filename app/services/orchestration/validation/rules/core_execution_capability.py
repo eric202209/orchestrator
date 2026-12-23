@@ -387,12 +387,18 @@ def local_executor_command_examples(project_dir: Path) -> tuple[list[str], list[
         "rg TODO ./README.md",
         "grep TODO ./README.md",
     )
-    verification_candidates = (
-        "pytest -q tests",
-        "python -m pytest -q tests",
-        "python -m py_compile module.py",
-        "python -m unittest tests.test_example",
-        "npm run build",
+    # P51-HARNESS-37: an example is advertised only when the workspace holds
+    # its target, so the contract never suggests a path it has not seen.
+    verification_candidates = tuple(
+        command
+        for command, target in (
+            ("pytest -q tests", "tests"),
+            ("python -m pytest -q tests", "tests"),
+            ("python -m py_compile module.py", "module.py"),
+            ("python -m unittest tests.test_example", "tests/test_example.py"),
+            ("npm run build", "package.json"),
+        )
+        if (Path(project_dir) / target).exists()
     )
     inspections = [
         command
@@ -418,6 +424,22 @@ def local_executor_command_examples(project_dir: Path) -> tuple[list[str], list[
         )
     ]
     return inspections, verifications
+
+
+def _verification_fallback() -> str:
+    """Repository-independent wording when no example target exists."""
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        local_workspace_execution_admitted,
+        sandbox_c2_mode_enabled,
+    )
+
+    if sandbox_c2_mode_enabled() or local_workspace_execution_admitted():
+        return (
+            "pytest or python -m pytest on a test file or directory that the "
+            "workspace listing shows"
+        )
+    return "none admitted"
 
 
 def render_planning_execution_capability_contract(
@@ -461,7 +483,7 @@ def render_planning_execution_capability_contract(
     )
     source_ops = ", ".join(sorted(CONTENT_FILE_OPS | {"replace_in_file"}))
     inspect_forms = "; ".join(inspections[:2]) or "none admitted"
-    verify_forms = "; ".join(verifications[:3]) or "none admitted"
+    verify_forms = "; ".join(verifications[:3]) or _verification_fallback()
     if c2_sandbox_route_admits_step_commands(["ls"], None, Path(project_dir)):
         channel_rules = (
             "A step's full `commands` list must fit one admitted channel: admitted inspection commands may share a step, "

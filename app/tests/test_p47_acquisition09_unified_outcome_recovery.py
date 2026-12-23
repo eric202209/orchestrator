@@ -179,14 +179,6 @@ def _failure_text(run) -> str:
             "src/click/core.py",
         ),
         (
-            FASTAPI_TASK,
-            RETAINED_D,
-            _read("fastapi/routing.py"),
-            "discovery_output_not_json",
-            "not exactly one bare JSON object",
-            "fastapi/routing.py",
-        ),
-        (
             SQLPARSE_TASK,
             RETAINED_E,
             _search("get_real_name", "sqlparse"),
@@ -195,7 +187,7 @@ def _failure_text(run) -> str:
             "sqlparse/sql.py",
         ),
     ],
-    ids=["B-missing-scope", "D-prose-before-json", "E-zero-matches"],
+    ids=["B-missing-scope", "E-zero-matches"],
 )
 def test_retained_first_response_gets_one_truthful_recovery(
     root, task, first, second, reason, fact, source
@@ -216,7 +208,9 @@ def test_retained_first_response_gets_one_truthful_recovery(
     assert "## DISCOVERY ACTION 1" in rendered and f"reason: {reason}" in rendered
 
 
-@pytest.mark.parametrize("first", [RETAINED_B, RETAINED_D, RETAINED_E])
+# P51-HARNESS-37: RETAINED_D runs no action, so it no longer spends action 1;
+# see the representation-retry tests below.
+@pytest.mark.parametrize("first", [RETAINED_B, RETAINED_E])
 @pytest.mark.parametrize(
     "second, reason",
     [
@@ -231,10 +225,13 @@ def test_retained_first_response_gets_one_truthful_recovery(
 def test_unsuccessful_second_action_ends_discovery_with_both_reasons(
     root, first, second, reason
 ):
-    run = _run(root, FIX, first, second)
+    # A representation-only second answer gets the stage's one re-ask; a
+    # repeated one still ends Discovery (P51-HARNESS-37).
+    representation_only = reason == "discovery_output_not_json"
+    run = _run(root, FIX, first, second, second)
 
     assert run.failure is not None
-    assert len(run.prompts) == 2
+    assert len(run.prompts) == (3 if representation_only else 2)
     assert run.files == {}  # Planning received no source context.
     assert [status for status, _ in run.decisions] == [
         DISCOVERY_ADMISSION_REQUIRED,
@@ -242,6 +239,37 @@ def test_unsuccessful_second_action_ends_discovery_with_both_reasons(
     ]
     assert reason in run.decisions[1][1]
     assert f"first_action={run.decisions[0][1]}" in _failure_text(run)
+
+
+def test_representation_only_answer_does_not_spend_an_action(root):
+    """P51-HARNESS-37: prose around one valid action ran nothing; ask once more."""
+
+    run = _run(root, FASTAPI_TASK, RETAINED_D, _read("fastapi/routing.py"))
+
+    assert run.failure is None
+    assert len(run.prompts) == 2
+    assert run.ctx.read_only_discovery_turns_used == 1
+    retry = run.prompts[1].split("RECOVERY ACTION 1 OF 2", 1)[1]
+    assert "no action ran and this action is still available" in retry
+    assert "final bounded Discovery opportunity" not in retry
+    assert run.decisions == [
+        (DISCOVERY_ADMISSION_SKIPPED, "explicit_source_observation_visible")
+    ]
+    assert run.files["fastapi/routing.py"].content
+    assert len(run.ctx.read_only_observations) == 1
+
+
+def test_second_representation_failure_spends_the_action_and_stays_bounded(root):
+    run = _run(root, FIX, RETAINED_D, "no json here", "no json here")
+
+    assert run.failure is not None
+    assert len(run.prompts) == 3  # MAX_DISCOVERY_ACTIONS plus the one re-ask
+    assert [status for status, _ in run.decisions] == [
+        DISCOVERY_ADMISSION_REQUIRED,
+        DISCOVERY_ADMISSION_TERMINAL,
+    ]
+    assert run.decisions[0][1] == "discovery_output_not_json"
+    assert "RECOVERY ACTION 2 OF 2" in run.prompts[2]
 
 
 @pytest.mark.parametrize(
