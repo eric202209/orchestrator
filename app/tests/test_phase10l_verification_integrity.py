@@ -1,10 +1,8 @@
 from pathlib import Path
 
 from app.services.orchestration.validation.integrity import (
-    capture_baseline_result,
     check_test_preservation,
     classify_verification_command,
-    compare_baseline,
     pre_existing_python_test_files,
     scan_python_test_text,
     scan_test_file_changes,
@@ -336,24 +334,6 @@ def test_repair_completion_accepts_pre_existing_regression_test_evidence(
     assert evidence["verification_insufficient"] is False
 
 
-def test_baseline_compare_detects_fail_to_pass_transition():
-    before = capture_baseline_result(
-        command="python -m unittest discover -s tests",
-        returncode=1,
-        stderr="FAIL: test_status",
-    )
-    after = capture_baseline_result(
-        command="python -m unittest discover -s tests",
-        returncode=0,
-        stderr="OK",
-    )
-
-    result = compare_baseline(before, after)
-
-    assert result["passed"] is True
-    assert result["status"] == "passed"
-
-
 def test_untrusted_legacy_behavior_baseline_cannot_satisfy_repair_evidence(
     tmp_path: Path,
 ):
@@ -370,19 +350,6 @@ def test_untrusted_legacy_behavior_baseline_cannot_satisfy_repair_evidence(
         "    assert status() == 'ready'\n",
         encoding="utf-8",
     )
-    baseline = compare_baseline(
-        capture_baseline_result(
-            command="python -m unittest discover -s tests",
-            returncode=1,
-            stderr="FAIL",
-        ),
-        capture_baseline_result(
-            command="python -m unittest discover -s tests",
-            returncode=0,
-            stderr="OK",
-        ),
-    )
-
     verdict = ValidatorService.validate_task_completion(
         project_dir=project_dir,
         plan=[
@@ -404,7 +371,7 @@ def test_untrusted_legacy_behavior_baseline_cannot_satisfy_repair_evidence(
                 "added_files": ["tests/test_app.py"],
                 "modified_files": ["app.py"],
             },
-            "behavior_baseline": baseline,
+            "behavior_baseline": {"status": "passed", "passed": True},
         },
     )
 
@@ -1244,3 +1211,60 @@ def test_only_added_or_moved_skip_markers_are_attributed_to_the_candidate(tmp_pa
     second = baseline + "\n\n" + marker + "def test_new():\n    assert len('') == 1\n"
     for weakened in (moved, second):
         assert "skip_added" in codes(weakened, known_baseline)
+
+
+def test_only_introduced_weak_tests_are_attributed_to_the_candidate(tmp_path):
+    snapshot, project = tmp_path / "before", tmp_path / "project"
+    for root in (snapshot, project):
+        (root / "tests").mkdir(parents=True)
+    weak = "def test_weak():\n    assert True\n"
+    undefined = "\n\ndef test_undefined():\n    assert missing_name == 1\n"
+    real = "\n\ndef test_real():\n    assert len('ab') == 2\n"
+    baseline = weak + undefined + real
+    (snapshot / "tests/test_a.py").write_text(baseline, encoding="utf-8")
+
+    def codes(text, change_set={"snapshot_path": str(snapshot)}):
+        (project / "tests/test_a.py").write_text(text, encoding="utf-8")
+        return [
+            item.code
+            for item in scan_test_file_changes(["tests/test_a.py"], project, change_set)
+        ]
+
+    # Existing defects, also when they move down or their neighbours change.
+    assert codes(baseline + "\n\ndef test_new():\n    assert len('a') == 1\n") == []
+    assert codes(real.lstrip() + "\n\n" + weak + undefined) == []
+    # Introduced: a new weak test, one more weak assertion in an old test, a real
+    # assertion replaced by a weak one, and the same undefined name elsewhere.
+    tautology = ["tautological_assertion"]
+    assert codes(baseline + "\n\ndef test_new():\n    assert True\n") == tautology
+    assert codes(baseline.replace("assert True", "assert True\n    assert True")) == (
+        tautology
+    )
+    assert codes(baseline.replace("len('ab') == 2", "True")) == tautology
+    assert codes(baseline.replace("len('ab')", "missing_name")) == [
+        "undefined_test_name"
+    ]
+    # Attribution is unknown without a snapshot, or for a file it does not hold.
+    known = ["tautological_assertion", "undefined_test_name"]
+    assert codes(baseline, None) == known
+    assert codes(baseline, {"snapshot_path": str(tmp_path / "absent")}) == known
+
+
+def test_whole_file_weakness_is_attributed_when_a_test_changes(tmp_path):
+    snapshot, project = tmp_path / "before", tmp_path / "project"
+    for root in (snapshot, project):
+        (root / "tests").mkdir(parents=True)
+    baseline = "def test_runs():\n    print('x')\n"
+    (snapshot / "tests/test_a.py").write_text(baseline, encoding="utf-8")
+
+    def codes(text):
+        (project / "tests/test_a.py").write_text(text, encoding="utf-8")
+        change_set = {"snapshot_path": str(snapshot)}
+        return [
+            item.code
+            for item in scan_test_file_changes(["tests/test_a.py"], project, change_set)
+        ]
+
+    assert codes("import os  # unrelated\n\n\n" + baseline) == []
+    added = baseline + "\n\ndef test_more():\n    print('y')\n"
+    assert codes(added) == ["import_only_verification"]

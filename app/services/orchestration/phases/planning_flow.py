@@ -1968,6 +1968,18 @@ def execute_planning_phase(
             )
 
             if not plan_verdict.accepted and not retry_state.repair_prompt_used:
+                operation_repair_control = attempt_operation_level_repair(
+                    ctx=ctx,
+                    retry_state=retry_state,
+                    plan_verdict=plan_verdict,
+                    output_text=output_text,
+                    planning_timeout_seconds=planning_timeout_seconds,
+                )
+                if operation_repair_control["action"] == "return":
+                    return operation_repair_control["result"]
+                if operation_repair_control["action"] == "continue":
+                    planning_result = operation_repair_control["planning_result"]
+                    continue
                 contract_diagnostics = _plan_contract_diagnostics(plan_verdict.details)
                 semantic_violation_codes = list(
                     (plan_verdict.details or {}).get("semantic_violation_codes") or []

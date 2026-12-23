@@ -11,13 +11,14 @@ from typing import Annotated, Any, Callable, Literal, Union
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 
 from app.services.orchestration.operations.file_ops_contract import (
+    REPLACE_IN_FILE_OLD_ALIASES,
     ReplaceOperationMode,
     classify_replace_operation,
 )
 from app.services.orchestration.planning.operation_repair_anchors import (
-    MAX_ANCHORS_PER_OPERATION,
     SourceAnchor,
     derive_operation_anchors,
+    realign_blank_lines,
 )
 from app.services.orchestration.planning.source_materialization import (
     SOURCE_STATUS_EXISTING,
@@ -33,7 +34,6 @@ from app.services.orchestration.planning.source_operation_verification import (
 MAX_REJECTED_OPERATIONS = 3
 MAX_OPERATION_REPAIR_PROMPT_CHARS = 16_000
 MAX_OPERATION_REPAIR_RESPONSE_CHARS = 12_000
-MAX_OPERATION_REPAIR_TASK_CONSTRAINT_CHARS = 2_000
 
 RelativePath = Annotated[str, StringConstraints(min_length=1, max_length=500)]
 OperationText = Annotated[str, StringConstraints(max_length=8_000)]
@@ -227,6 +227,7 @@ class OperationAnchorRegistry:
 
     by_id: dict[str, SourceAnchor]
     by_identity: dict[tuple[int, int], tuple[SourceAnchor, ...]]
+    operations: dict[tuple[int, int], dict[str, Any]]
 
 
 def build_operation_anchor_registry(
@@ -235,8 +236,14 @@ def build_operation_anchor_registry(
     rejected_findings: list[Any],
     source_materialization: Any,
     project_dir: Path,
+    newly_visible_paths: frozenset[str] = frozenset(),
 ) -> OperationAnchorRegistry:
     """Derive every authorized anchor deterministically from the pinned source.
+
+    A rejected ``old`` for source its author never saw usually has no exact
+    counterpart. For ``newly_visible_paths`` -- source shown for the first time
+    by this repair -- such an operation stays eligible without anchors, and the
+    merge verifies its new ``old`` against that visible source.
 
     The same registry is rebuilt when the response is merged.  Derivation is a
     pure function of the plan, the findings and the version-fenced file, so the
@@ -250,6 +257,7 @@ def build_operation_anchor_registry(
     }
     by_id: dict[str, SourceAnchor] = {}
     by_identity: dict[tuple[int, int], tuple[SourceAnchor, ...]] = {}
+    rejected_operations: dict[tuple[int, int], dict[str, Any]] = {}
     for raw_finding in rejected_findings:
         finding = _coerce_finding(raw_finding)
         identity = _finding_identity(finding)
@@ -264,6 +272,7 @@ def build_operation_anchor_registry(
         path = finding.get("relative_path")
         if operation.get("path") != path:
             raise OperationRepairError("finding path does not match rejected operation")
+        rejected_operations[identity] = operation
         if operation.get("op") != "replace_in_file":
             by_identity[identity] = ()
             continue
@@ -292,14 +301,49 @@ def build_operation_anchor_registry(
             original_new=operation.get("new"),
             full_source=resolved.full_content,
         )
-        if not anchors:
+        if not anchors and path not in newly_visible_paths:
             raise OperationRepairError(
                 "no exact source anchor is derivable for the rejected operation"
             )
         by_identity[identity] = anchors
         for anchor in anchors:
             by_id[anchor.anchor_id] = anchor
-    return OperationAnchorRegistry(by_id=by_id, by_identity=by_identity)
+    return OperationAnchorRegistry(
+        by_id=by_id, by_identity=by_identity, operations=rejected_operations
+    )
+
+
+_ANCHOR_RULES = (
+    "Where authorized_anchors are supplied: "
+    "Do not reconstruct, paraphrase, widen or normalize source anchors. "
+    "Select exactly one supplied anchor_id. "
+    "Return replacement text only."
+)
+_VISIBLE_SOURCE_RULES = (
+    "Where a replace_in_file has no authorized_anchors: copy old exactly from "
+    "one place in that operation's source_evidence content."
+)
+
+
+def _preserved_plan(
+    plan: list[dict[str, Any]], rejected: set[tuple[int, int]]
+) -> list[dict[str, Any]]:
+    """The accepted remainder of the Plan, with rejected operations marked."""
+
+    return [
+        {
+            **step,
+            "ops": [
+                (
+                    {"rejected": True, "op": op.get("op"), "path": op.get("path")}
+                    if (step.get("step_number"), index) in rejected
+                    else op
+                )
+                for index, op in enumerate(step.get("ops") or [], start=1)
+            ],
+        }
+        for step in plan
+    ]
 
 
 def build_operation_repair_prompt(
@@ -309,10 +353,15 @@ def build_operation_repair_prompt(
     rejected_findings: list[Any],
     source_materialization: Any,
     project_dir: Path,
+    newly_visible_paths: frozenset[str] = frozenset(),
 ) -> str:
-    """Render only rejected operations, their findings and path-scoped R0 evidence."""
+    """Render the Task, the preserved Plan and evidence for rejected operations.
 
-    del task_constraints  # The rejected operation carries the bounded task intent.
+    The Task and the preserved Plan are read-only context: a correction that
+    cannot see the requested behavior or the tests it must satisfy can only
+    repeat the rejected intent.
+    """
+
     route = select_operation_repair_route(
         findings=rejected_findings,
         source_materialization=source_materialization,
@@ -325,105 +374,74 @@ def build_operation_repair_prompt(
         rejected_findings=rejected_findings,
         source_materialization=source_materialization,
         project_dir=project_dir,
+        newly_visible_paths=newly_visible_paths,
     )
-    steps = {step.get("step_number"): step for step in original_plan}
     items: list[dict[str, Any]] = []
+    schema_repairs: list[dict[str, Any]] = []
+    rules = [
+        "Return only one bare JSON object with exactly the key repairs. "
+        "Return one replacement for every rejected identity and no others. "
+        "Correct only the listed rejected operations so that the Task is met; "
+        "keep each identity, path and operation type. The preserved_plan is "
+        "kept unchanged and is context only. "
+        "Whitespace in the supplied source is authoritative."
+    ]
     for raw_finding in rejected_findings:
         finding = _coerce_finding(raw_finding)
         step_number, operation_index = _finding_identity(finding)
-        step = steps.get(step_number)
-        operations = step.get("ops") if isinstance(step, dict) else None
-        if not isinstance(operations, list) or operation_index > len(operations):
-            raise OperationRepairError("rejected operation identity does not exist")
-        operation = operations[operation_index - 1]
-        if not isinstance(operation, dict):
-            raise OperationRepairError("rejected operation is not structured")
+        operation = registry.operations[(step_number, operation_index)]
         path = finding["relative_path"]
-        if operation.get("path") != path:
-            raise OperationRepairError("finding path does not match rejected operation")
         record = materialized_source_file(source_materialization, path)
-        anchors = registry.by_identity.get((step_number, operation_index), ())
-        # The rejected anchor is withheld: it is exactly the text the model
-        # copied verbatim in Phase 32N-3C.  Only the intended change is shown.
-        intent = {key: value for key, value in operation.items() if key != "old"}
+        anchors = registry.by_identity[(step_number, operation_index)]
+        identity = {"step_number": step_number, "operation_index": operation_index}
         items.append(
             {
-                "identity": {
-                    "step_number": step_number,
-                    "operation_index": operation_index,
-                    "relative_path": path,
-                },
+                "identity": {**identity, "relative_path": path},
                 "authorized_anchors": [
                     {"anchor_id": anchor.anchor_id, "old": anchor.text}
                     for anchor in anchors
                 ],
-                "original_rejected_operation": intent,
+                # The rejected anchor is withheld: it is exactly the text the
+                # model copied verbatim in Phase 32N-3C. Only the intended
+                # change is shown.
+                "original_rejected_operation": {
+                    key: value
+                    for key, value in operation.items()
+                    if key != "old" and key not in REPLACE_IN_FILE_OLD_ALIASES
+                },
                 "validator_finding": finding,
                 "source_evidence": {
-                    "relative_path": record.relative_path,
                     "status": record.status,
                     "content": record.content,
-                    "content_hash": record.content_hash,
-                    "version_identity": record.version_identity,
-                    "visibility": finding["visibility"],
-                    "visible_text_verified": finding.get(
-                        "visible_text_verified", False
-                    ),
-                    "full_file_same_version_verified": finding.get(
-                        "full_file_same_version_verified", False
-                    ),
                     "truncated": record.truncated,
                     "visible_spans": [span.to_dict() for span in record.spans],
                     "creation_authorized": record.creation_authorized,
-                    "source_version_currently_verified": True,
                 },
-                "allowed_path": path,
-                "allowed_operation_type": operation.get("op"),
             }
         )
-    schema_repairs = []
-    for item in items:
-        original = item["original_rejected_operation"]
-        identity_fields = {
-            "step_number": item["identity"]["step_number"],
-            "operation_index": item["identity"]["operation_index"],
-        }
-        if original["op"] == "replace_in_file":
-            anchor_ids = [entry["anchor_id"] for entry in item["authorized_anchors"]]
+        if anchors:
+            rules.append(_ANCHOR_RULES)
             schema_repairs.append(
                 {
-                    **identity_fields,
-                    "anchor_id": anchor_ids[0],
+                    **identity,
+                    "anchor_id": anchors[0].anchor_id,
                     "new": "replacement text",
                 }
             )
             continue
-        replacement_example = {
-            "op": original["op"],
-            "path": original["path"],
-        }
-        if original["op"] in {"write_file", "append_file"}:
-            replacement_example["content"] = "replacement content"
-        schema_repairs.append(
-            {**identity_fields, "replacement_operation": replacement_example}
-        )
-    schema = {"repairs": schema_repairs}
+        example = {"op": operation["op"], "path": path}
+        if operation["op"] == "replace_in_file":
+            rules.append(_VISIBLE_SOURCE_RULES)
+            example.update(old="exact current text", new="replacement text")
+        elif operation["op"] in {"write_file", "append_file"}:
+            example["content"] = "replacement content"
+        schema_repairs.append({**identity, "replacement_operation": example})
     envelope = {
-        "instruction": (
-            "Return only one bare JSON object with exactly the key repairs. "
-            "Return one replacement for every rejected identity and no others. "
-            "Do not reconstruct, paraphrase, widen or normalize source anchors. "
-            "Select exactly one supplied anchor_id. "
-            "Return replacement text only. "
-            "Whitespace in the supplied source is authoritative."
-        ),
-        "task_constraints": (
-            "Correct only the listed rejected operations. Preserve the intended "
-            "change expressed by each original operation and do not change its "
-            "identity, path, or operation type."
-        )[:MAX_OPERATION_REPAIR_TASK_CONSTRAINT_CHARS],
+        "instruction": " ".join(dict.fromkeys(rules)),
+        "task": task_constraints,
+        "preserved_plan": _preserved_plan(original_plan, set(registry.operations)),
         "rejected_operations": items,
-        "response_schema": schema,
+        "response_schema": {"repairs": schema_repairs},
     }
     prompt = json.dumps(
         envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -440,6 +458,7 @@ def merge_operation_repairs(
     repairs: OperationRepairResponse,
     source_materialization: Any,
     project_dir: Path,
+    newly_visible_paths: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Replace exactly the rejected operations while preserving every other byte."""
 
@@ -452,6 +471,7 @@ def merge_operation_repairs(
         rejected_findings=rejected_operations,
         source_materialization=source_materialization,
         project_dir=project_dir,
+        newly_visible_paths=newly_visible_paths,
     )
     returned = {
         (entry.step_number, entry.operation_index): entry for entry in repairs.repairs
@@ -473,10 +493,6 @@ def merge_operation_repairs(
         step_positions[step_number] = position
 
     merged = copy.deepcopy(original_plan)
-    original_canonical = json.dumps(
-        original_plan, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    )
-    del original_canonical  # documents canonical-byte preservation authority below
     for identity, entry in returned.items():
         step_number, operation_index = identity
         if step_number not in step_positions:
@@ -490,15 +506,9 @@ def merge_operation_repairs(
             raise OperationRepairError("original operation is not structured")
         finding = required[identity]
         original_path = original_operation.get("path")
-        anchor: SourceAnchor | None = None
-        if original_operation.get("op") == "replace_in_file":
-            if (
-                classify_replace_operation(original_operation)
-                is not ReplaceOperationMode.LEGACY_REPLACE
-            ):
-                raise OperationRepairError(
-                    "semantic or mixed replace cannot enter old-anchor operation repair"
-                )
+        if original_operation.get("op") == "replace_in_file" and (
+            registry.by_identity[identity]
+        ):
             if not isinstance(entry, AnchoredRepairEntry):
                 raise OperationRepairError(
                     "replace_in_file repair must cite an authorized anchor_id"
@@ -521,7 +531,8 @@ def merge_operation_repairs(
         else:
             if isinstance(entry, AnchoredRepairEntry):
                 raise OperationRepairError(
-                    "anchored repair is only valid for replace_in_file"
+                    "anchored repair is only valid for replace_in_file with an "
+                    "authorized anchor"
                 )
             replacement = entry.replacement_operation.model_dump()
         if finding.get("relative_path") != original_path:
@@ -545,6 +556,13 @@ def merge_operation_repairs(
                     f"pinned source version no longer matches: {resolved.failure_code}"
                 )
         if replacement["op"] == "replace_in_file":
+            if not registry.by_identity[identity] and resolved is not None:
+                full = resolved.full_content or ""
+                if replacement["old"] not in full:
+                    replacement["old"] = (
+                        realign_blank_lines(full, replacement["old"])
+                        or replacement["old"]
+                    )
             verdict = verify_replace_operation(
                 resolved,
                 replacement["old"],
@@ -555,6 +573,13 @@ def merge_operation_repairs(
             if not verdict.verified:
                 raise OperationRepairError(
                     f"replacement old text is not verified: {verdict.failure_code}"
+                )
+            if (
+                not registry.by_identity[identity]
+                and not verdict.present_in_visible_span
+            ):
+                raise OperationRepairError(
+                    "replacement old text is not in the supplied source"
                 )
             # Re-check uniqueness against the freshly fenced read, not only
             # against the source the anchor was derived from.
@@ -607,6 +632,7 @@ def merge_and_validate_operation_repairs(
     source_materialization: Any,
     project_dir: Path,
     validate_complete_plan: Callable[[list[dict[str, Any]]], Any],
+    newly_visible_paths: frozenset[str] = frozenset(),
 ) -> OperationRepairMergeResult:
     parsed = parse_operation_repair_response(response_text)
     merged = merge_operation_repairs(
@@ -615,6 +641,7 @@ def merge_and_validate_operation_repairs(
         repairs=parsed,
         source_materialization=source_materialization,
         project_dir=project_dir,
+        newly_visible_paths=newly_visible_paths,
     )
     verdict = validate_complete_plan(merged)
     if not getattr(verdict, "accepted", False):

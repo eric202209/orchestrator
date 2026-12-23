@@ -114,6 +114,7 @@ from app.task_intent import (
 )
 from app.services.orchestration.planning.source_operation_verification import (
     FAILURE_STALE_OLD_TEXT,
+    SOURCE_EVIDENCE_UNVERIFIED,
     ResolvedSource,
     resolve_version_fenced_source,
     verify_replace_operation,
@@ -978,6 +979,13 @@ def _plan_incompatible_same_path_mutation_sequences(
     return conflicts
 
 
+# Reasons that name only operations listed in ``source_operation_findings``.
+OPERATION_SCOPED_REASONS = (
+    "stale_replace:",
+    "existing_file_rewrite_requires_complete_planning_source:",
+)
+
+
 def _source_operation_contract_issues(
     plan: List[Dict[str, Any]],
     *,
@@ -1047,6 +1055,16 @@ def _source_operation_contract_issues(
                             "reason": evidence_failure,
                         }
                     )
+                    # No operation identity: a command is not repairable as one.
+                    details["source_operation_verdicts"].append(
+                        {
+                            "path": relative_path,
+                            "step_index": index,
+                            "failure_code": evidence_failure,
+                            "visibility": SOURCE_EVIDENCE_UNVERIFIED,
+                            "recorded_version_identity": None,
+                        }
+                    )
         for operation_index, operation in enumerate(step.get("ops") or [], start=1):
             if not isinstance(operation, dict):
                 continue
@@ -1104,6 +1122,16 @@ def _source_operation_contract_issues(
                                 "path": relative_path,
                                 "operation": op_name,
                                 "reason": evidence_failure,
+                            }
+                        )
+                        details["source_operation_verdicts"].append(
+                            {
+                                "path": relative_path,
+                                "step_index": index,
+                                "operation_index": operation_index,
+                                "failure_code": evidence_failure,
+                                "visibility": SOURCE_EVIDENCE_UNVERIFIED,
+                                "recorded_version_identity": record.version_identity,
                             }
                         )
                         continue
@@ -1315,6 +1343,25 @@ def _observed_baseline_transition(
     return None
 
 
+def _generated_test_limitation(observation: Any) -> str | None:
+    if not isinstance(observation, dict):
+        return None
+    if observation["status"] == "fails_on_baseline":
+        return (
+            "a generated test fails on the original code and passes on the "
+            "candidate, which does not establish full Task acceptance"
+        )
+    if observation["status"] == "passes_on_baseline":
+        return (
+            "the generated tests also pass on the original code, so they do not "
+            "show that the requested behavior changed"
+        )
+    return (
+        "whether the generated tests detect the original defect could not be "
+        f"established ({observation.get('cause')})"
+    )
+
+
 def _task_behavior_verification_continuity(
     *,
     requirement_present: bool,
@@ -1329,6 +1376,9 @@ def _task_behavior_verification_continuity(
     environment_blocked: Any = None,
 ) -> Dict[str, Any]:
     """Classify task-specific evidence without making a semantic oracle.
+
+    A generated test's baseline result only explains the limitation. It never
+    changes the status, so it cannot release a review hold.
 
     The original Task description is the requirement-presence fence.  A
     passed pre-existing test suite is useful execution evidence, but it does
@@ -1354,6 +1404,9 @@ def _task_behavior_verification_continuity(
         "existing_test_paths": list(pre_existing_tests[:20]),
         "limitation": None,
     }
+    generated_test_baseline = getattr(candidate_checks, "generated_test_baseline", None)
+    if generated_test_baseline:
+        base["generated_test_baseline"] = generated_test_baseline
     # P50-CORE-13: product-source mutation, not the wording-derived profile,
     # decides applicability. The verification profile has no source mutation.
     if not requirement_present or not candidate_source_mutation:
@@ -1488,6 +1541,7 @@ def _task_behavior_verification_continuity(
             "status": "model_declared_regression_test_passed",
             "evidence_source": "candidate_changed_test_and_plan_verification",
             "model_declared": True,
+            "limitation": _generated_test_limitation(generated_test_baseline),
         }
     if applicable_command_quality == "regression_test" and pre_existing_tests:
         return {
@@ -3647,6 +3701,22 @@ class ValidatorService:
                         details["accepted_path_authority_undeclarable_paths"] = list(
                             undeclarable_paths[:20]
                         )
+        if (
+            repairable
+            and not rejected
+            and all(item.startswith(OPERATION_SCOPED_REASONS) for item in repairable)
+            and cls._select_status(
+                warnings=warnings,
+                repairable=[],
+                rejected=[],
+                severity=validation_severity,
+                stage="plan",
+            )
+            in ACCEPTED_PLAN_STATUSES
+        ):
+            # Correcting the operations in ``source_operation_findings`` is all
+            # this Plan needs; the operation-level repair route may take it.
+            details["operation_scoped_rejection"] = True
         details = cls._with_validator_rule_ids(stage="plan", details=details)
         verdict = ValidationVerdict(
             stage="plan",
@@ -4017,10 +4087,10 @@ class ValidatorService:
             "", title=title, description=description
         )
         change_set = completion_evidence.get("change_set")
-        integrity_findings = scan_test_file_changes(
-            reported_changed_files,
-            project_dir,
-            change_set if isinstance(change_set, dict) else None,
+        integrity_findings = (
+            check_test_preservation(change_set, project_dir, reported_changed_files)
+            if isinstance(change_set, dict)
+            else scan_test_file_changes(reported_changed_files, project_dir)
         )
         # A successful mutation operation is not evidence of a delivered
         # implementation. The baseline-aware Change Set is the authority for
@@ -4058,7 +4128,6 @@ class ValidatorService:
         authority_scope_violation: Optional[CandidateFinding] = None
         authority_invariant_failure: Optional[CandidateFinding] = None
         if isinstance(change_set, dict):
-            integrity_findings.extend(check_test_preservation(change_set, project_dir))
             observed_scope = candidate_observed_paths(change_set)
             details["candidate_observed_paths"] = list(observed_scope)
             details["observed_scope"] = list(observed_scope)

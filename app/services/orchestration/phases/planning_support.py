@@ -1547,12 +1547,21 @@ def _ground_post_plan_sources_or_abort_missing(
                 refine_plan_target_evidence,
             )
 
-            refine_plan_target_evidence(
+            refinement = refine_plan_target_evidence(
                 ctx=ctx,
                 retry_state=retry_state,
                 planning_timeout_seconds=planning_timeout_seconds,
                 emit_phase_event=emit_phase_event,
             )
+            operation_repair = _repair_ungrounded_replacements(
+                ctx=ctx,
+                retry_state=retry_state,
+                refinement=refinement,
+                output_text=output_text,
+                planning_timeout_seconds=planning_timeout_seconds,
+            )
+            if operation_repair is not None:
+                return operation_repair
             planning_result = repair_planning_output(
                 ctx=ctx,
                 retry_state=retry_state,
@@ -1606,6 +1615,61 @@ def _ground_post_plan_sources_or_abort_missing(
         retry_state=retry_state,
         output_text=output_text,
     )
+
+
+def _repair_ungrounded_replacements(
+    *,
+    ctx: OrchestrationRunContext,
+    retry_state: Any,
+    refinement: dict[str, Any],
+    output_text: str,
+    planning_timeout_seconds: int,
+) -> dict[str, Any] | None:
+    """Correct only the replacements whose target source was just acquired.
+
+    Returns None, with the refined evidence unchanged, whenever the existing
+    complete-Plan repair is still needed.
+    """
+
+    from app.services.orchestration.phases.planning_operation_repair_control import (
+        attempt_operation_level_repair,
+    )
+
+    regions = refinement.get("regions") or []
+    incomplete = {item["path"] for item in regions if item.get("status") != "complete"}
+    newly_visible = frozenset(
+        item["path"]
+        for item in regions
+        if item["path"] in (refinement.get("targets") or [])
+        and item["path"] not in incomplete
+    )
+    if not newly_visible:
+        return None
+    refined = ctx.planner_source_materialization
+    # Ground the other targets against the refined evidence, so that every
+    # preserved operation is validated with the source it always needed.
+    regrounded = ground_post_plan_source_materialization(
+        ctx.orchestration_state.plan,
+        project_dir=ctx.orchestration_state.project_dir,
+        source_materialization=refined,
+        workspace_identity=_planner_workspace_identity(ctx),
+    )
+    if not (
+        regrounded.ok or regrounded.failure_detail == DETAIL_REPLACE_OLD_TEXT_ABSENT
+    ):
+        return None
+    ctx.planner_source_materialization = regrounded.materialization
+    control = attempt_operation_level_repair(
+        ctx=ctx,
+        retry_state=retry_state,
+        output_text=output_text,
+        planning_timeout_seconds=planning_timeout_seconds,
+        newly_visible_paths=newly_visible,
+    )
+    if control["action"] == "fallback":
+        ctx.planner_source_materialization = refined
+        return None
+    return control["result"] if control["action"] == "return" else control
 
 
 def _abort_missing_source_materialization_repair(

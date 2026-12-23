@@ -257,7 +257,7 @@ def test_production_flow_repairs_only_rejected_operation_once(tmp_path, monkeypa
         MINIMAL_ANCHOR_ID
     ]
     assert rejected["authorized_anchors"][0]["old"] == MINIMAL_ANCHOR_OLD
-    assert "pkg/new.py" not in prompt
+    assert json.loads(prompt)["preserved_plan"][1] == initial[1]
 
 
 def test_invalid_operation_merge_stops_without_complete_plan_second_call(

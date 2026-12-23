@@ -54,6 +54,7 @@ from app.tests import test_p43_product22_c2_c2b_sandbox_slice as c2b
 from app.tests import test_p43_product22_c2_c3b_live_execution as c3b
 from app.tests.test_p46c01_c2_candidate_diff_check import (
     ADDED_TEST,
+    BASE_TALLY,
     BASE_TEST,
     FIXED_TALLY,
     _submit_git_backed,
@@ -550,7 +551,11 @@ def test_genuine_source_repair_is_unchanged(attempt):
     )
 
     assert facts.status is TaskStatus.DONE, (facts.rejections, facts.error)
-    assert facts.pytest_runs[-1].files[SOURCE] == FIXED_TALLY
+    # The repaired candidate passes; its test then runs once on the original source.
+    candidate, baseline = facts.pytest_runs[-2:]
+    assert candidate.files[SOURCE] == FIXED_TALLY
+    assert baseline.files[SOURCE] == BASE_TALLY
+    assert ADDED_TEST in candidate.files[TEST] and ADDED_TEST in baseline.files[TEST]
 
 
 def test_attempt_created_test_file_remains_repairable(attempt):

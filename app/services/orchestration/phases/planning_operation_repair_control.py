@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
 from app.services.orchestration.events.telemetry import emit_phase_event
+from app.services.orchestration.phases.plan_target_refinement import (
+    admit_repair_rendered_sources,
+)
+from app.services.orchestration.phases.planning_guidance_enforcement import (
+    collect_repair_guidance_block as _collect_repair_guidance,
+)
 from app.services.orchestration.phases.planning_support import (
     BLOCKING_IMMEDIATE_REPAIR_ISSUE_KEYS,
     _PlanningRetryState,
@@ -20,48 +27,121 @@ from app.services.orchestration.planning.operation_repair import (
     select_operation_repair_route,
 )
 from app.services.orchestration.planning.planner import PlannerService
+from app.services.orchestration.planning.source_materialization import (
+    materialized_source_file,
+)
+from app.services.orchestration.planning.source_operation_verification import (
+    FAILURE_STALE_OLD_TEXT,
+)
 from app.services.orchestration.prompt_templates import OrchestrationStatus
 from app.services.orchestration.types import OrchestrationRunContext
+
+
+def _operation_scoped_findings(
+    plan_verdict: Any, blocking_repair_issues: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Findings that explain the whole rejection, or none."""
+
+    details = plan_verdict.details or {}
+    findings = list(details.get("source_operation_findings") or [])
+    if not details.get("operation_scoped_rejection"):
+        return []
+    if blocking_repair_issues is not None and (
+        set(blocking_repair_issues) != {"stale_replace_ops_steps"}
+        or not set(blocking_repair_issues["stale_replace_ops_steps"])
+        <= {item.get("step_number") for item in findings}
+    ):
+        return []
+    return findings
+
+
+def _with_rendered_rewrite_sources(
+    materialization: Any, findings: list[dict[str, Any]]
+) -> Any | None:
+    """Show the complete source of rejected whole-file rewrites, or None.
+
+    The repair request renders these records in full, so the existing
+    repair-rendered admission decides whether they become Planning-visible.
+    """
+
+    paths = {
+        item.get("relative_path")
+        for item in findings
+        if item.get("failure_code") != FAILURE_STALE_OLD_TEXT
+    }
+    if not paths:
+        return materialization
+    records = [
+        materialized_source_file(materialization, str(path or "")) for path in paths
+    ]
+    if any(record is None or record.content is None for record in records):
+        return None
+    materialization, admitted = admit_repair_rendered_sources(
+        materialization,
+        {
+            "entering_materialization": [
+                {
+                    "relative_path": record.relative_path,
+                    "provider_rendering": "complete_record",
+                    "content_hash": record.content_hash,
+                    "version_identity": record.version_identity,
+                    "provider_rendered_sha256": hashlib.sha256(
+                        record.content.encode("utf-8")
+                    ).hexdigest(),
+                }
+                for record in records
+            ]
+        },
+    )
+    return materialization if set(admitted) == paths else None
 
 
 def attempt_operation_level_repair(
     *,
     ctx: OrchestrationRunContext,
     retry_state: _PlanningRetryState,
-    blocking_repair_issues: dict[str, Any],
     output_text: str,
     planning_timeout_seconds: int,
+    plan_verdict: Any | None = None,
+    blocking_repair_issues: dict[str, Any] | None = None,
+    newly_visible_paths: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Attempt the bounded operation lane or leave complete-plan fallback intact."""
-    operation_plan_verdict = _validate_planning_plan(
-        ctx, ctx.orchestration_state.plan, output_text
+    if plan_verdict is None:
+        plan_verdict = _validate_planning_plan(
+            ctx, ctx.orchestration_state.plan, output_text
+        )
+    operation_findings = _operation_scoped_findings(
+        plan_verdict, blocking_repair_issues
     )
-    operation_findings = list(
-        (operation_plan_verdict.details or {}).get("source_operation_findings") or []
+    if not operation_findings:
+        return {"action": "fallback"}
+    materialization = _with_rendered_rewrite_sources(
+        ctx.planner_source_materialization, operation_findings
     )
     operation_route = select_operation_repair_route(
         findings=operation_findings,
-        source_materialization=ctx.planner_source_materialization,
+        source_materialization=materialization,
         project_dir=ctx.orchestration_state.project_dir,
-        structural_failure=(
-            set(blocking_repair_issues) != {"stale_replace_ops_steps"}
-            or len(operation_findings)
-            != len(blocking_repair_issues.get("stale_replace_ops_steps", []))
-        ),
     )
     if operation_route.lane != "operation_level":
         return {"action": "fallback"}
 
+    guidance = _collect_repair_guidance(ctx)
     try:
         operation_prompt = build_operation_repair_prompt(
-            task_constraints=ctx.prompt,
+            task_constraints="\n\n".join(
+                block for block in (str(ctx.prompt or ""), guidance) if block
+            ),
             original_plan=ctx.orchestration_state.plan,
             rejected_findings=operation_findings,
-            source_materialization=ctx.planner_source_materialization,
+            source_materialization=materialization,
             project_dir=ctx.orchestration_state.project_dir,
+            newly_visible_paths=newly_visible_paths,
         )
     except OperationRepairError:
         return {"action": "fallback"}
+    ctx.planner_source_materialization = materialization
 
     emit_phase_event(
         ctx.orchestration_state,
@@ -81,12 +161,22 @@ def attempt_operation_level_repair(
             "provider_call_limit": 1,
         },
     )
+    # A provider or budget failure keeps its own classification, as in the
+    # complete-Plan repair; only a rejected answer is this lane's failure.
+    operation_provider_result = PlannerService.repair_operations(
+        runtime_service=ctx.runtime_service,
+        repair_prompt=operation_prompt,
+        timeout_seconds=planning_timeout_seconds,
+    )
+    if operation_provider_result.get("status") not in {None, "completed"}:
+        # Raised, not looped back: the loop could answer with a new full Plan.
+        retry_state.repair_prompt_used = True
+        error = str(operation_provider_result.get("error") or "no provider answer")
+        if PlannerService.should_retry_with_minimal_prompt(operation_provider_result):
+            raise TimeoutError(error)
+        raise RuntimeError(error)
+    ctx.planning_repair_response_completed = True
     try:
-        operation_provider_result = PlannerService.repair_operations(
-            runtime_service=ctx.runtime_service,
-            repair_prompt=operation_prompt,
-            timeout_seconds=planning_timeout_seconds,
-        )
         if PlannerService.response_was_length_limited(operation_provider_result):
             raise OperationRepairError("response reached the provider output limit")
         operation_merge_result = merge_and_validate_operation_repairs(
@@ -98,8 +188,9 @@ def attempt_operation_level_repair(
             validate_complete_plan=lambda plan: _validate_planning_plan(
                 ctx, plan, json.dumps(plan)
             ),
+            newly_visible_paths=newly_visible_paths,
         )
-    except Exception as exc:
+    except OperationRepairError as exc:
         ctx.orchestration_state.status = OrchestrationStatus.ABORTED
         ctx.orchestration_state.abort_reason = (
             "Operation-level Planning repair failed closed"

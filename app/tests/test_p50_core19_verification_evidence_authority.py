@@ -273,3 +273,145 @@ def test_c_d_model_supplied_checks_do_not_establish_task_acceptance():
         )
         assert result["model_declared"] is True
         assert result["task_specific"] is False
+
+
+HEADER = "import pytest\n\nimport app\n\n\n"
+
+
+@pytest.mark.parametrize(
+    ("generated", "status", "cause"),
+    [
+        ("    assert app.value() == 2\n", "fails_on_baseline", None),
+        ("    assert app.value() > 0\n", "passes_on_baseline", None),
+        # An interface only the candidate has says nothing about the defect.
+        ("    assert app.added() == 3\n", "not_established", "AttributeError"),
+        (
+            "    from app import added\n\n    assert added() == 3\n",
+            "not_established",
+            "ImportError",
+        ),
+    ],
+)
+def test_generated_test_is_observed_on_the_unfixed_baseline(
+    tmp_path, monkeypatch, generated, status, cause
+):
+    from app.services.orchestration.execution import sandbox_gateway
+
+    snapshot, project = tmp_path / "before", tmp_path / "project"
+    # A test that already failed before the change is not the generated one.
+    known = "def test_known():\n    assert app.other() == 9\n"
+    for root in (snapshot, project):
+        (root / "tests").mkdir(parents=True)
+        (root / "app.py").write_text(
+            "def value():\n    return 1\n\n\ndef other():\n    return 8\n"
+        )
+        (root / "tests/test_app.py").write_text(HEADER + known)
+    (project / "app.py").write_text(
+        "def value():\n    return 2\n\n\ndef other():\n    return 9\n\n\n"
+        "def added():\n    return 3\n"
+    )
+    (project / "tests/test_app.py").write_text(
+        HEADER + known + "\n\ndef test_new():\n" + generated
+    )
+    roots = []
+
+    def contained(*, project_dir, command, timeout_seconds):
+        roots.append(Path(project_dir))
+        assert (Path(project_dir) / "app.py").is_file()
+        completed = subprocess.run(
+            [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "tests"],
+            cwd=project_dir,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": str(project_dir),
+            },
+            check=False,
+        )
+        return completed.returncode, completed.stdout + completed.stderr
+
+    monkeypatch.setattr(sandbox_gateway, "sandbox_c2_mode_enabled", lambda: True)
+    monkeypatch.setattr(
+        sandbox_gateway, "execute_candidate_command_in_sandbox", contained
+    )
+    cache: dict = {}
+
+    def complete(modified):
+        return ValidatorService.validate_task_completion(
+            project_dir=project,
+            plan=PLAN,
+            task_prompt="Return the requested value.",
+            description="Return the requested value.",
+            execution_profile="full_lifecycle",
+            completion_evidence={
+                "summary_generated": True,
+                "execution_results_count": 1,
+                "reported_changed_files": modified,
+                "change_set": {
+                    "modified_files": modified,
+                    "added_files": [],
+                    "deleted_files": [],
+                    "snapshot_path": str(snapshot),
+                },
+                "run_candidate_checks": True,
+                "include_static_checks": False,
+                "candidate_results_cache": cache,
+            },
+        ).details["validation_evidence"]
+
+    evidence = complete(["app.py", "tests/test_app.py"])
+    behavior = evidence["task_behavior_verification"]
+    observed = behavior["generated_test_baseline"]
+    assert observed["status"] == status, observed
+    assert observed["generated_tests"] == ["tests/test_app.py::test_new"]
+    assert (cause or "") in observed.get("cause", "")
+    # Evidence only: the status and the review hold are the same either way.
+    assert behavior["status"] == "model_declared_regression_test_passed"
+    assert behavior["limitation"]
+    assert evidence["verification_insufficient"] is True
+    # One run each; the baseline copy is gone and the snapshot is untouched.
+    assert len(roots) == 2 and roots[0] == project and not roots[1].exists()
+    assert (snapshot / "tests/test_app.py").read_text() == HEADER + known
+    complete(["app.py", "tests/test_app.py"])
+    assert len(roots) == 2
+    # Without a source change there is no defect to compare against.
+    assert "generated_test_baseline" not in (
+        complete(["tests/test_app.py"])["task_behavior_verification"]
+    )
+
+
+@pytest.mark.parametrize("linked_side", ["candidate", "baseline"])
+def test_baseline_copy_never_follows_a_link(tmp_path, linked_side):
+    from app.services.orchestration.validation import candidate_checks
+
+    snapshot, project = tmp_path / "before", tmp_path / "project"
+    for root in (snapshot, project):
+        (root / "tests").mkdir(parents=True)
+    outside = tmp_path / "outside.py"
+    outside.write_text("def test_outside():\n    assert True\n")
+    (project / "tests/test_a.py").write_text("def test_a():\n    assert 1 == 2\n")
+    linked = project if linked_side == "candidate" else snapshot
+    (linked / "tests/test_b.py").symlink_to(outside)
+    if linked_side == "baseline":
+        (project / "tests/test_b.py").write_text("def test_b():\n    assert 0\n")
+    before = outside.read_text()
+
+    observed = candidate_checks._observe_generated_tests_on_baseline(
+        project_dir=project,
+        change_set={
+            "modified_files": ["app.py", "tests/test_a.py", "tests/test_b.py"],
+            "snapshot_path": str(snapshot),
+        },
+        selection=candidate_checks.CandidateVerificationSelection(
+            command=COMMAND,
+            paths=("tests/test_a.py", "tests/test_b.py"),
+            source="candidate_changed_python_tests",
+        ),
+        run=lambda command, root: pytest.fail("must not run"),
+    )
+
+    assert observed["status"] == "not_established"
+    assert "symbolic link" in observed["cause"]
+    assert outside.read_text() == before

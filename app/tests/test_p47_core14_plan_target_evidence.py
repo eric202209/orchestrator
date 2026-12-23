@@ -622,7 +622,7 @@ def test_unknown_symbol_unsupported_language_and_too_many_targets(
     tmp_path, monkeypatch
 ):
     root = _workspace(tmp_path)
-    (root / "pkg/view.js").write_text("function view() { return 1 }\n", "utf-8")
+    (root / "pkg/view.js").write_text("function view() { return 1 }\n" * 90, "utf-8")
     _, materialization = _filled_materialization(root)
 
     _Selection(
@@ -652,6 +652,24 @@ def test_unknown_symbol_unsupported_language_and_too_many_targets(
         )
     report, _ = _refine(_refine_ctx(root, materialization, many))
     assert report == report | {"outcome": "too_many_targets", "requests": 0}
+
+
+def test_small_target_is_shown_whole_without_a_request(tmp_path, monkeypatch):
+    root = _workspace(tmp_path)
+    source = "function view() { return 1 }\n"
+    (root / "pkg/view.js").write_text(source, "utf-8")
+    _, materialization = _filled_materialization(root)
+    plan = _plan(INVENTED_OLD, NEW_REF)
+    plan[0]["ops"][0]["path"] = "pkg/view.js"
+    calls = _Selection(monkeypatch, "{}")
+    ctx = _refine_ctx(root, materialization, plan)
+
+    report, _ = _refine(ctx)
+
+    assert calls.prompts == [] and report["requests"] == 0
+    assert report["outcome"] == "target_evidence_visible"
+    record = ctx.planner_source_materialization.file_map()["pkg/view.js"]
+    assert record.planning_visible and source.strip() in record.content
 
 
 def test_outline_is_bounded_with_truthful_omission():
@@ -763,11 +781,12 @@ def _run(tmp_path, monkeypatch, initial, repaired, selection="{}"):
         terminal.append(kwargs)
         return original(**kwargs)
 
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.planning_support."
-        "_finalize_planning_terminal_failure",
-        record,
-    )
+    for owner in ("planning_support", "planning_operation_repair_control"):
+        monkeypatch.setattr(
+            f"app.services.orchestration.phases.{owner}."
+            "_finalize_planning_terminal_failure",
+            record,
+        )
     state = MagicMock()
     state.project_dir = root
     state.project_context = ""
@@ -829,41 +848,175 @@ def test_flow_a_correct_plan_needs_zero_added_requests(tmp_path, monkeypatch, _f
     assert (root / TARGET).read_text(encoding="utf-8") == CORE
 
 
-def test_flow_b_invented_plan_gets_one_selection_and_one_repair_with_the_region(
-    tmp_path, monkeypatch, _flow
+SELECT_REGION = json.dumps(
+    {"regions": [{"path": TARGET, "symbol": "Option.help_record"}]}
+)
+TESTS = "tests/test_core.py"
+
+
+def _plan_with_test(old: str) -> list[dict]:
+    """The source fix plus a generated test appended to an unseen file."""
+
+    return [
+        *_plan(old, NEW_REF),
+        {
+            "step_number": 2,
+            "description": "Cover the flag help",
+            "commands": [],
+            "verification": f"python -m pytest -q {TESTS}",
+            "rollback": None,
+            "expected_files": [TESTS],
+            "ops": [
+                {
+                    "op": "append_file",
+                    "path": TESTS,
+                    "content": "\n\ndef test_last():\n"
+                    "    assert Option(['a', 'b']).help_record(None) == 'b'\n",
+                }
+            ],
+        },
+    ]
+
+
+def _repairs(old: str, **identity) -> dict:
+    operation = {"op": "replace_in_file", "path": TARGET, "old": old, "new": NEW_REF}
+    return {
+        "repairs": [
+            {
+                "step_number": 1,
+                "operation_index": 1,
+                "replacement_operation": operation,
+                **identity,
+            }
+        ]
+    }
+
+
+@pytest.fixture
+def _existing_tests(monkeypatch):
+    original = _workspace
+
+    def workspace(root):
+        root = original(root)
+        (root / "tests").mkdir()
+        (root / TESTS).write_text(
+            "from pkg.core import Option\n\n\ndef test_opts():\n"
+            "    assert Option(['a']).opts == ['a']\n",
+            encoding="utf-8",
+        )
+        return root
+
+    monkeypatch.setitem(globals(), "_workspace", workspace)
+
+
+def test_flow_b_grounding_failure_corrects_one_operation_and_keeps_the_rest(
+    tmp_path, monkeypatch, _flow, _existing_tests
 ):
-    selection = json.dumps(
-        {"regions": [{"path": TARGET, "symbol": "Option.help_record"}]}
+    initial = _plan_with_test(INVENTED_OLD)
+    full_repairs = []
+    monkeypatch.setattr(
+        PlannerService,
+        "repair_output",
+        classmethod(lambda cls, **kwargs: full_repairs.append(kwargs)),
     )
     root, ctx, calls, terminal, result = _run(
-        tmp_path,
-        monkeypatch,
-        _plan(INVENTED_OLD, NEW_REF),
-        _plan(OLD_REF, NEW_REF),
-        selection,
+        tmp_path, monkeypatch, initial, _repairs(OLD_REF), SELECT_REGION
     )
 
     assert result == {"status": "completed"}, terminal
     assert (calls.selection, len(calls.repair_prompts)) == (1, 1)
+    assert full_repairs == []
+    plan = ctx.orchestration_state.plan
+    assert plan[0]["ops"] == _plan(OLD_REF, NEW_REF)[0]["ops"]
+    assert plan[1]["ops"] == initial[1]["ops"]
+    assert plan[1]["verification"] == initial[1]["verification"]
+    # The one request shows the Task, the acquired source and the kept test.
+    envelope = json.loads(calls.repair_prompts[0])
+    (rejected,) = envelope["rejected_operations"]
+    assert envelope["task"].startswith(TASK)
+    assert OLD_REF in rejected["source_evidence"]["content"]
+    assert envelope["preserved_plan"][1]["ops"] == initial[1]["ops"]
+    assert "INVENTED" not in json.dumps(rejected) and INVENTED_OLD not in (
+        json.dumps(rejected)
+    )
+    # Newly shown source grants no authority of its own.
+    assert not ctx.planner_source_materialization.file_map()[TARGET].expected
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _repairs(INVENTED_OLD),  # still not in the source
+        _repairs("def tail_3(value):\n"),  # in the file, but never shown
+        _repairs("    return value\n"),  # ambiguous
+        _repairs(OLD_REF, step_number=2),  # a preserved operation
+        _plan(OLD_REF, NEW_REF),  # a regenerated Plan
+    ],
+)
+def test_flow_b_unverified_operation_answer_ends_after_one_request(
+    tmp_path, monkeypatch, _flow, _existing_tests, answer
+):
+    root, ctx, calls, terminal, result = _run(
+        tmp_path, monkeypatch, _plan_with_test(INVENTED_OLD), answer, SELECT_REGION
+    )
+
+    assert result == {"status": "failed", "reason": "planning_operation_repair_failed"}
+    assert (calls.selection, len(calls.repair_prompts)) == (1, 1)
+    category = classify_failure(
+        f"{result['reason']}: {terminal[0]['failure_reason']}",
+        "",
+        {"failure_phase": "execution"},
+    )
+    assert is_retry_exempt_category(category)
+    assert (root / TARGET).read_text(encoding="utf-8") == CORE
+
+
+@pytest.mark.parametrize("raised", [True, False])
+def test_flow_b_provider_failure_is_not_a_rejected_repair_answer(
+    tmp_path, monkeypatch, _flow, raised
+):
+    """The provider's own error is reported, and no other request follows."""
+
+    requests = []
+
+    def unavailable(cls, **kwargs):
+        requests.append(kwargs)
+        if raised:
+            raise RuntimeError("PROVIDER_REQUEST_BUDGET_EXHAUSTED")
+        return {"status": "failed", "error": "PROVIDER_REQUEST_BUDGET_EXHAUSTED"}
+
+    monkeypatch.setattr(PlannerService, "repair_operations", classmethod(unavailable))
+    root, ctx, calls, terminal, result = _run(
+        tmp_path, monkeypatch, _plan(INVENTED_OLD, NEW_REF), [], SELECT_REGION
+    )
+
+    assert result["status"] == "failed"
+    assert result["reason"] != "planning_operation_repair_failed"
+    assert "PROVIDER_REQUEST_BUDGET_EXHAUSTED" in ctx.orchestration_state.abort_reason
+    assert len(requests) == 1 and calls.repair_prompts == []
+
+
+def test_flow_c_a_plan_with_another_defect_still_gets_the_full_repair(
+    tmp_path, monkeypatch, _flow
+):
+    initial = _plan(INVENTED_OLD, NEW_REF)
+    initial[0]["verification"] = "echo ok"
+    root, ctx, calls, terminal, result = _run(
+        tmp_path, monkeypatch, initial, _plan(OLD_REF, NEW_REF), SELECT_REGION
+    )
+
+    assert result == {"status": "completed"}, terminal
+    assert (calls.selection, len(calls.repair_prompts)) == (1, 1)
+    assert "rejected_operations" not in calls.repair_prompts[0]
     assert OLD_REF in calls.repair_prompts[0]
-    assert "def help_record(self, ctx):" in calls.repair_prompts[0]
 
 
-@pytest.mark.parametrize("selection", ["not json", '{"regions": []}'])
 def test_flow_d_repeated_invented_text_terminates_after_one_repair(
-    tmp_path, monkeypatch, _flow, selection
+    tmp_path, monkeypatch, _flow
 ):
     invented = _plan(INVENTED_OLD, NEW_REF)
     root, ctx, calls, terminal, result = _run(
-        tmp_path,
-        monkeypatch,
-        invented,
-        invented,
-        (
-            json.dumps({"regions": [{"path": TARGET, "symbol": "Option.help_record"}]})
-            if selection == '{"regions": []}'
-            else selection
-        ),
+        tmp_path, monkeypatch, invented, invented, "not json"
     )
 
     assert result == {"status": "failed", "reason": REJECTED_AFTER_REPAIR}
@@ -877,6 +1030,88 @@ def test_flow_d_repeated_invented_text_terminates_after_one_repair(
     )
     assert is_retry_exempt_category(category)
     assert (root / TARGET).read_text(encoding="utf-8") == CORE
+
+
+def test_flow_e_unseen_whole_file_rewrite_keeps_the_correct_operation(
+    tmp_path, monkeypatch, _flow
+):
+    """The ARCH-11 loss: full Repair regenerated a correct unaffected edit."""
+
+    units, labels = "pkg/units.py", "pkg/labels.py"
+    old_units = "FACTOR = 1\n\n\ndef convert(amount):\n    return amount\n"
+    original = _workspace
+
+    def workspace(root):
+        root = original(root)
+        (root / units).write_text(old_units, encoding="utf-8")
+        (root / labels).write_text(
+            "from pkg.units import convert\n\n\ndef label(amount):\n"
+            "    return str(convert(amount))\n",
+            encoding="utf-8",
+        )
+        return root
+
+    monkeypatch.setitem(globals(), "_workspace", workspace)
+    # Discovery's one read already shows the filler; both targets are unseen.
+    monkeypatch.setitem(globals(), "FILLER", "pkg/__init__.py")
+
+    def step(number, path, operation):
+        return {
+            "step_number": number,
+            "description": f"Correct {path}",
+            "commands": [],
+            "verification": f"python -m py_compile {path}",
+            "rollback": None,
+            "expected_files": [path],
+            "ops": [{"path": path, **operation}],
+        }
+
+    rewritten = old_units.replace("return amount", "return amount * FACTOR")
+    label = (
+        "from pkg.units import convert\n\n\ndef label(amount):\n"
+        "    return f'{convert(amount)} g'\n"
+    )
+    initial = [
+        step(
+            1,
+            units,
+            {
+                "op": "replace_in_file",
+                "old": "    return amount\n",
+                "new": "    return amount * FACTOR\n",
+            },
+        ),
+        step(
+            2,
+            labels,
+            {"op": "write_file", "content": "def label(amount):\n    return 'g'\n"},
+        ),
+    ]
+    answer = {
+        "repairs": [
+            {
+                "step_number": 2,
+                "operation_index": 1,
+                "replacement_operation": {
+                    "op": "write_file",
+                    "path": labels,
+                    "content": label,
+                },
+            }
+        ]
+    }
+    root, ctx, calls, terminal, result = _run(tmp_path, monkeypatch, initial, answer)
+
+    assert result == {"status": "completed"}, terminal
+    assert len(calls.repair_prompts) == 1
+    plan = ctx.orchestration_state.plan
+    assert plan[0] == initial[0]
+    assert plan[1]["ops"][0]["content"] == label
+    (rejected,) = json.loads(calls.repair_prompts[0])["rejected_operations"]
+    assert rejected["identity"]["relative_path"] == labels
+    assert "from pkg.units import convert" in rejected["source_evidence"]["content"]
+    assert "anchor_id" not in json.loads(calls.repair_prompts[0])["instruction"]
+    assert rewritten not in calls.repair_prompts[0]
 
 
 def test_flow_omitted_record_is_replaced_not_duplicated(tmp_path):

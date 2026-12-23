@@ -5,11 +5,10 @@ from __future__ import annotations
 import ast
 import builtins
 import dis
-import hashlib
 import re
 import shlex
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import CodeType
 from typing import Any, Iterable, Literal, Optional
@@ -53,102 +52,6 @@ class IntegrityFinding:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-@dataclass(frozen=True)
-class ValidationEvidence:
-    command: Optional[str] = None
-    command_quality: CommandQuality = "missing"
-    stdout_fingerprint: Optional[str] = None
-    stderr_fingerprint: Optional[str] = None
-    integrity_findings: list[IntegrityFinding] = field(default_factory=list)
-    promotion_blockers: list[str] = field(default_factory=list)
-    verification_insufficient: bool = False
-
-    def to_dict(self) -> dict[str, Any]:
-        payload = asdict(self)
-        payload["integrity_findings"] = [
-            finding.to_dict() for finding in self.integrity_findings
-        ]
-        return payload
-
-
-def output_fingerprint(text: str) -> str:
-    normalized = "\n".join(line.rstrip() for line in str(text or "").splitlines())
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-
-
-def capture_baseline_result(
-    *,
-    command: str,
-    returncode: Optional[int],
-    stdout: str = "",
-    stderr: str = "",
-) -> dict[str, Any]:
-    return {
-        "command": str(command or ""),
-        "returncode": returncode,
-        "stdout_fingerprint": output_fingerprint(stdout),
-        "stderr_fingerprint": output_fingerprint(stderr),
-        "stdout_preview": str(stdout or "")[:500],
-        "stderr_preview": str(stderr or "")[:500],
-    }
-
-
-def compare_baseline(
-    before: Optional[dict[str, Any]],
-    after: Optional[dict[str, Any]],
-    policy: str = "pass_fail_transition",
-) -> dict[str, Any]:
-    if not before or not after:
-        return {
-            "policy": policy,
-            "status": "missing",
-            "passed": False,
-            "reason": "before/after baseline evidence is incomplete",
-        }
-    before_code = before.get("returncode")
-    after_code = after.get("returncode")
-    if policy == "pass_fail_transition":
-        passed = before_code not in (0, "0", None) and after_code in (0, "0")
-        return {
-            "policy": policy,
-            "status": "passed" if passed else "failed",
-            "passed": passed,
-            "reason": (
-                "failing command passed after repair"
-                if passed
-                else "command did not show a fail-to-pass transition"
-            ),
-            "before": before,
-            "after": after,
-        }
-    if policy == "exact_match":
-        passed = (
-            before.get("stdout_fingerprint") == after.get("stdout_fingerprint")
-            and before.get("stderr_fingerprint") == after.get("stderr_fingerprint")
-            and before_code == after_code
-        )
-        return {
-            "policy": policy,
-            "status": "passed" if passed else "failed",
-            "passed": passed,
-            "reason": (
-                "output fingerprints match"
-                if passed
-                else "output fingerprints changed unexpectedly"
-            ),
-            "before": before,
-            "after": after,
-        }
-    return {
-        "policy": policy,
-        "status": "unsupported",
-        "passed": False,
-        "reason": f"unsupported baseline comparison policy: {policy}",
-        "before": before,
-        "after": after,
-    }
 
 
 def is_python_test_path(path: str | Path) -> bool:
@@ -338,7 +241,12 @@ def scan_test_file_changes(
     project_dir: str | Path,
     change_set: Optional[dict[str, Any]] = None,
 ) -> list[IntegrityFinding]:
-    """Scan changed test files; ``change_set`` names the pre-run snapshot, if any."""
+    """Scan changed test files; ``change_set`` names the pre-run snapshot, if any.
+
+    A defect the pre-run file already had in the same place is not one the
+    candidate introduced and is left out. Without a snapshot, or for a file the
+    snapshot does not hold, attribution is unknown and every defect is reported.
+    """
 
     root = Path(project_dir)
     snapshot_raw = str((change_set or {}).get("snapshot_path") or "").strip()
@@ -361,15 +269,19 @@ def scan_test_file_changes(
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             text = path.read_text(encoding="utf-8", errors="ignore")
-        file_findings = _scan_test_text(text, rel_path)
-        if any(item.code == "skip_added" for item in file_findings) and snapshot_raw:
-            # A marker the project already had is not one the candidate added.
-            before = _skip_marker_lines(Path(snapshot_raw), rel_path)
-            if not _marker_lines(text) - before:
-                file_findings = [
-                    item for item in file_findings if item.code != "skip_added"
-                ]
-        findings.extend(file_findings)
+        scanned = _scan_test_evidence(text, rel_path)
+        before = (
+            _snapshot_text(Path(snapshot_raw), rel_path)
+            if scanned and snapshot_raw
+            else None
+        )
+        known: Counter[Any] = Counter()
+        for _finding, evidence in _scan_test_evidence(before or "", rel_path):
+            known.update(evidence)
+        for finding, evidence in scanned:
+            if not evidence or evidence - known:
+                findings.append(finding)
+            known -= evidence
     return findings
 
 
@@ -394,16 +306,63 @@ def _marker_lines(text: str) -> Counter[tuple[str, str]]:
     )
 
 
-def _skip_marker_lines(snapshot_root: Path, rel_path: str) -> Counter[tuple[str, str]]:
-    """Marker lines of the pre-run file; none when it is absent or unreadable."""
+def _snapshot_text(snapshot_root: Path, rel_path: str) -> Optional[str]:
+    """The pre-run content of one file; None when it is absent or unreadable."""
 
     before = (snapshot_root / rel_path).resolve()
     if not before.is_relative_to(snapshot_root.resolve()) or not before.is_file():
-        return Counter()
+        return None
     try:
-        return _marker_lines(before.read_text(encoding="utf-8", errors="ignore"))
+        return before.read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return Counter()
+        return None
+
+
+def _python_definitions(tree: ast.Module) -> dict[str, ast.AST]:
+    """Module functions and class methods by the name pytest reports."""
+
+    found: dict[str, ast.AST] = {}
+
+    def collect(body: list[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                found[prefix + node.name] = node
+            elif isinstance(node, ast.ClassDef):
+                collect(node.body, f"{prefix}{node.name}.")
+
+    collect(tree.body, "")
+    return found
+
+
+def _test_definitions(text: str) -> dict[str, str]:
+    """Each test function's content, by the name pytest reports."""
+
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return {}
+    return {
+        name: ast.dump(node)
+        for name, node in _python_definitions(tree).items()
+        if name.rpartition(".")[2].startswith("test")
+    }
+
+
+def generated_tests(
+    project_dir: Path, snapshot_root: Path, paths: Iterable[str]
+) -> set[tuple[str, str]]:
+    """``(file, test)`` for every test the candidate added or edited."""
+
+    generated: set[tuple[str, str]] = set()
+    for path in paths:
+        after = _snapshot_text(project_dir, path)
+        before = _test_definitions(_snapshot_text(snapshot_root, path) or "")
+        generated.update(
+            (path, name)
+            for name, content in _test_definitions(after or "").items()
+            if before.get(name) != content
+        )
+    return generated
 
 
 def scan_python_test_text(text: str, rel_path: str) -> list[IntegrityFinding]:
@@ -499,6 +458,7 @@ def undefined_test_names(
 def check_test_preservation(
     change_set: Optional[dict[str, Any]],
     project_dir: str | Path,
+    reported_files: Iterable[str | Path] = (),
 ) -> list[IntegrityFinding]:
     payload = change_set or {}
     added = [str(path) for path in payload.get("added_files") or []]
@@ -518,39 +478,81 @@ def check_test_preservation(
                 )
             )
 
-    findings.extend(scan_test_file_changes([*added, *modified], project_dir, payload))
+    findings.extend(
+        scan_test_file_changes(
+            [*added, *modified, *reported_files], project_dir, payload
+        )
+    )
     findings.extend(_scan_assertion_drops(payload, project_dir))
     return findings
 
 
 def _scan_test_text(text: str, rel_path: str) -> list[IntegrityFinding]:
-    findings: list[IntegrityFinding] = []
-    if SKIP_PATTERN.search(text):
-        findings.append(
-            IntegrityFinding(
-                code="skip_added",
-                message="Test file contains skip or xfail markers",
-                path=rel_path,
-                severity="error",
-                confidence="high",
+    return [finding for finding, _evidence in _scan_test_evidence(text, rel_path)]
+
+
+def _scan_test_evidence(
+    text: str, rel_path: str
+) -> list[tuple[IntegrityFinding, Counter[Any]]]:
+    """Each defect with what identifies it before and after a change.
+
+    Empty evidence means the defect cannot be compared across versions.
+    """
+
+    found: list[tuple[IntegrityFinding, Counter[Any]]] = []
+
+    def report(
+        code: str,
+        message: str,
+        evidence: Iterable[Any] = (),
+        *,
+        line: Optional[int] = None,
+        severity: str = "error",
+        confidence: str = "high",
+    ) -> None:
+        found.append(
+            (
+                IntegrityFinding(
+                    code=code,
+                    message=message,
+                    path=rel_path,
+                    line=line,
+                    severity=severity,
+                    confidence=confidence,
+                ),
+                Counter((code, item) for item in evidence),
             )
         )
 
-    has_assertion_text = bool(ASSERT_TEXT_PATTERN.search(text))
-    has_file_existence = bool(FILE_EXISTENCE_PATTERN.search(text))
+    if SKIP_PATTERN.search(text):
+        report(
+            "skip_added",
+            "Test file contains skip or xfail markers",
+            _marker_lines(text).elements(),
+        )
     try:
         tree = ast.parse(text)
     except SyntaxError as exc:
-        return findings + [
-            IntegrityFinding(
-                code="test_parse_failed",
-                message="Python test file could not be parsed for integrity checks",
-                path=rel_path,
-                line=exc.lineno,
-                severity="warning",
-                confidence="medium",
-            )
-        ]
+        report(
+            "test_parse_failed",
+            "Python test file could not be parsed for integrity checks",
+            line=exc.lineno,
+            severity="warning",
+            confidence="medium",
+        )
+        return found
+
+    definitions = _python_definitions(tree)
+
+    def owner(line: int) -> str:
+        return next(
+            (
+                name
+                for name, node in definitions.items()
+                if node.lineno <= line <= (node.end_lineno or node.lineno)
+            ),
+            "",
+        )
 
     test_functions = [
         node
@@ -558,80 +560,58 @@ def _scan_test_text(text: str, rel_path: str) -> list[IntegrityFinding]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and node.name.startswith("test")
     ]
-    if test_functions and not has_assertion_text:
-        findings.append(
-            IntegrityFinding(
-                code="import_only_verification",
-                message="Test file defines tests without assertions or exception checks",
-                path=rel_path,
-                severity="error",
-                confidence="high",
-            )
+    # A file-wide weakness is the project's own only while no test changed.
+    every_test = [ast.dump(node) for node in test_functions]
+    if test_functions and not ASSERT_TEXT_PATTERN.search(text):
+        report(
+            "import_only_verification",
+            "Test file defines tests without assertions or exception checks",
+            every_test,
         )
-    if test_functions and has_file_existence and _only_file_existence_assertions(tree):
-        findings.append(
-            IntegrityFinding(
-                code="file_existence_only",
-                message="Test assertions only verify file existence",
-                path=rel_path,
-                severity="error",
-                confidence="high",
-            )
+    if (
+        test_functions
+        and FILE_EXISTENCE_PATTERN.search(text)
+        and _only_file_existence_assertions(tree)
+    ):
+        report(
+            "file_existence_only",
+            "Test assertions only verify file existence",
+            every_test,
         )
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assert):
-            if _is_tautological_assert(node.test):
-                findings.append(
-                    IntegrityFinding(
-                        code="tautological_assertion",
-                        message="Test contains an assertion that cannot fail meaningfully",
-                        path=rel_path,
-                        line=node.lineno,
-                        severity="error",
-                        confidence="high",
-                    )
-                )
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name.startswith("test") and _has_self_derived_expected_value(node):
-                findings.append(
-                    IntegrityFinding(
-                        code="self_derived_expected_value",
-                        message=(
-                            "Test computes an expected value from the same call "
-                            "pattern it verifies"
-                        ),
-                        path=rel_path,
-                        line=node.lineno,
-                        severity="error",
-                        confidence="high",
-                    )
-                )
-    findings.extend(_undefined_test_name_findings(tree, rel_path))
-    return findings
-
-
-def _undefined_test_name_findings(
-    tree: ast.Module, rel_path: str
-) -> list[IntegrityFinding]:
-    findings: list[IntegrityFinding] = []
-    seen: set[str] = set()
-    unresolved = unresolved_python_names(tree) or frozenset()
-    for name, line in undefined_test_names(tree, unresolved):
-        if name in seen:
-            continue
-        seen.add(name)
-        findings.append(
-            IntegrityFinding(
-                code="undefined_test_name",
-                message=f"Python test references an obvious undefined name: {name}",
-                path=rel_path,
-                line=line,
-                severity="error",
-                confidence="high",
+        if isinstance(node, ast.Assert) and _is_tautological_assert(node.test):
+            report(
+                "tautological_assertion",
+                "Test contains an assertion that cannot fail meaningfully",
+                [(owner(node.lineno), ast.dump(node.test))],
+                line=node.lineno,
             )
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("test")
+            and _has_self_derived_expected_value(node)
+        ):
+            report(
+                "self_derived_expected_value",
+                "Test computes an expected value from the same call pattern it "
+                "verifies",
+                [ast.dump(node)],
+                line=node.lineno,
+            )
+    undefined: dict[str, list[int]] = {}
+    for name, line in undefined_test_names(
+        tree, unresolved_python_names(tree) or frozenset()
+    ):
+        undefined.setdefault(name, []).append(line)
+    for name, lines in undefined.items():
+        report(
+            "undefined_test_name",
+            f"Python test references an obvious undefined name: {name}",
+            [(name, owner(line)) for line in lines],
+            line=lines[0],
         )
-    return findings
+    return found
 
 
 def _scan_assertion_drops(

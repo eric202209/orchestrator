@@ -9,6 +9,7 @@ re-grounded and validated exactly as before.
 
 * A ``replace_in_file`` whose ``old`` text occurs exactly once is located
   deterministically (zero requests).
+* A target within the per-file source bound is shown whole (zero requests).
 * Otherwise, for at most two named Python targets, one bounded, non-renewable
   read-only selection request asks the model to pick symbols from a
   ``symbol_regions`` outline.  The response contract is ``{"regions":
@@ -470,6 +471,13 @@ def refine_plan_target_evidence(
     unresolved: dict[str, bytes] = {}
     for path, (raw, old_texts) in candidates.items():
         pick = _old_text_pick(path, raw, old_texts)
+        if pick is None and 0 < len(raw) <= materialization.maximum_bytes_per_file:
+            pick = SourceRegionPick(
+                path=path,
+                label="complete file",
+                origin=REGION_ORIGIN_PLAN_TARGET,
+                lines=tuple(range(1, len(raw.splitlines()) + 1)),
+            )
         if pick is not None:
             picks.append(pick)
         else:

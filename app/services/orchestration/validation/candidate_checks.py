@@ -11,11 +11,12 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import tomllib
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from app.services.orchestration.execution.python_resolution import (
     ProjectPythonResolutionError,
@@ -23,6 +24,7 @@ from app.services.orchestration.execution.python_resolution import (
 )
 from app.services.orchestration.types import CandidateFinding
 
+from .integrity import generated_tests, is_product_source_path
 from .path_authority import (
     EntryType,
     PathAuthorityError,
@@ -74,6 +76,8 @@ class CandidateCheckRun:
     focused_pytest_result: dict[str, Any] | None = None
     # Subset of commands_run answered by an identical earlier contained run.
     commands_reused: tuple[str, ...] = ()
+    # What the candidate's own new or edited tests did on the unfixed baseline.
+    generated_test_baseline: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -787,6 +791,99 @@ def _execute_command(
         except subprocess.TimeoutExpired as exc:
             return None, _combined_output(exc.stdout, exc.stderr)
     return completed.returncode, _combined_output(completed.stdout, completed.stderr)
+
+
+# How pytest reports a test that ran and disagreed with the code under test.
+_TEST_DISAGREEMENT_ERRORS = frozenset({"AssertionError", "assert", "Failed"})
+
+
+def _observe_generated_tests_on_baseline(
+    *,
+    project_dir: Path,
+    change_set: Mapping[str, Any],
+    selection: CandidateVerificationSelection,
+    run: Callable[[str, Path], tuple[int | None, str]],
+) -> dict[str, Any] | None:
+    """Run the candidate's generated tests on the pre-run snapshot, contained.
+
+    Only the changed test files are added to a copy of the baseline; no
+    implementation change is. The result is an observation, never a check: it
+    produces no finding and grants nothing. None means there is nothing to
+    compare (no generated test, no source change or no snapshot).
+    """
+
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        observed_pytest_failures,
+    )
+
+    snapshot_path = change_set.get("snapshot_path")
+    if (
+        selection.source != "candidate_changed_python_tests"
+        or not isinstance(snapshot_path, str)
+        or not Path(snapshot_path).is_dir()
+        or not any(
+            is_product_source_path(path)
+            for path in candidate_observed_paths(change_set)
+        )
+    ):
+        return None
+    snapshot = Path(snapshot_path)
+    generated = generated_tests(project_dir, snapshot, selection.paths)
+    if not generated:
+        return None
+    record: dict[str, Any] = {
+        "status": "not_established",
+        "generated_tests": sorted(f"{path}::{name}" for path, name in generated)[:20],
+    }
+    with tempfile.TemporaryDirectory(
+        prefix="generated-test-baseline-", ignore_cleanup_errors=True
+    ) as directory:
+        root = Path(directory).resolve() / "baseline"
+        try:
+            # Links stay links, and no test file is read or written through one.
+            shutil.copytree(snapshot, root, symlinks=True)
+            for path in selection.paths:
+                source, target = project_dir / path, root / path
+                if (
+                    source.resolve() != project_dir.resolve() / path
+                    or target.resolve() != target
+                ):
+                    raise OSError(f"test path uses a symbolic link: {path}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+            returncode, output = run(selection.command, root)
+        except OSError as exc:
+            return {**record, "cause": f"not_executed: {str(exc)[:200]}"}
+    record["exit_code"] = returncode
+    if returncode == 0:
+        return {**record, "status": "passes_on_baseline"}
+    if returncode != 1:
+        causes = {None: "timeout", 2: "collection_error", 5: "no_tests_collected"}
+        return {**record, "cause": causes.get(returncode, "pytest_did_not_run")}
+    observed = observed_pytest_failures(output)
+    failures = observed["failures"]
+    if observed["failure_count"] != len(failures):
+        return {**record, "cause": "failure_report_incomplete"}
+    failed = {
+        f"{path}::{name}": row["error"]
+        for row in failures
+        for path, name in [
+            (row["file"].removeprefix("./"), row["test"].partition("[")[0])
+        ]
+        if (path, name) in generated
+    }
+    detecting = sorted(
+        test for test, error in failed.items() if error in _TEST_DISAGREEMENT_ERRORS
+    )
+    if detecting:
+        return {**record, "status": "fails_on_baseline", "detecting_tests": detecting}
+    if any(not row["file"] for row in failures):
+        return {**record, "cause": "failure_report_incomplete"}
+    if failed:
+        # For example an interface that only the candidate introduces.
+        errors = ", ".join(sorted({error or "unknown" for error in failed.values()}))
+        return {**record, "cause": f"tests_could_not_run: {errors}"}
+    return {**record, "status": "passes_on_baseline"}
 
 
 def _process_start_failure_evidence(exc: OSError) -> dict[str, Any]:
@@ -1625,6 +1722,11 @@ def validate_candidate_delta(
     completed check is reused only for a byte-identical candidate.
     """
 
+    from app.services.orchestration.execution.sandbox_gateway import (
+        sandbox_c2_mode_enabled,
+        sandbox_candidate_operation,
+    )
+
     commands_reused: list[str] = []
     snapshot_digest = (
         _contained_snapshot_digest(project_dir) if results_cache is not None else None
@@ -1639,6 +1741,20 @@ def validate_candidate_delta(
             project_dir=project_dir, command=command, timeout_seconds=timeout_seconds
         )
         if snapshot_digest and results_cache is not None and returncode is not None:
+            results_cache[key] = (returncode, output)
+        return returncode, output
+
+    def run_on_baseline(command: str, root: Path) -> tuple[int | None, str]:
+        # Keyed by the baseline copy's own content, never the candidate's; the
+        # complete output is kept because pytest's totals come last.
+        digest = _contained_snapshot_digest(root) if results_cache is not None else None
+        key = (digest or "", command)
+        if digest and results_cache is not None and key in results_cache:
+            return results_cache[key]
+        returncode, output = _execute_command(
+            project_dir=root, command=command, timeout_seconds=timeout_seconds
+        )
+        if digest and results_cache is not None and returncode is not None:
             results_cache[key] = (returncode, output)
         return returncode, output
 
@@ -1734,6 +1850,15 @@ def validate_candidate_delta(
                 )
             )
 
+    generated_test_baseline = None
+    if focused_returncode == 0 and sandbox_c2_mode_enabled():
+        generated_test_baseline = _observe_generated_tests_on_baseline(
+            project_dir=project_dir,
+            change_set=change_set,
+            selection=selection,
+            run=run_on_baseline,
+        )
+
     task_acceptance = None
     if task_acceptance_enabled:
         task_acceptance = _run_task_acceptance(
@@ -1756,11 +1881,6 @@ def validate_candidate_delta(
         }
 
     if include_static_checks:
-        from app.services.orchestration.execution.sandbox_gateway import (
-            sandbox_c2_mode_enabled,
-            sandbox_candidate_operation,
-        )
-
         contained = sandbox_c2_mode_enabled()
         observed_paths = tuple(
             candidate_observed_paths(change_set)
@@ -1997,4 +2117,5 @@ def validate_candidate_delta(
         task_acceptance=task_acceptance,
         focused_pytest_result=focused_pytest_result,
         commands_reused=tuple(commands_reused),
+        generated_test_baseline=generated_test_baseline,
     )

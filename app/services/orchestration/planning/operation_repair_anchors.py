@@ -86,6 +86,12 @@ def _unique_realignment(full_source: str, wanted: list[str]) -> str | None:
     return matches[0]
 
 
+def realign_blank_lines(full_source: str, old_text: str) -> str | None:
+    """The one source region that differs from ``old_text`` only by blank lines."""
+
+    return _unique_realignment(full_source, _significant(old_text.splitlines()))
+
+
 def _minimal_divergent_lines(old_lines: list[str], new_lines: list[str]) -> list[str]:
     """Trim leading and trailing lines the operation does not actually change."""
 

@@ -2209,6 +2209,7 @@ class PlannerService:
         allow_registry_fallback: bool = True,
         response_evidence_path: Optional[str] = None,
         response_evidence_correlation_id: Optional[str] = None,
+        plan_response_schema: bool = True,
     ) -> Dict[str, Any]:
         from app.services.agents.agent_runtime import BackendRole, create_agent_runtime
         from app.services.execution.workflow_lifecycle import (
@@ -2255,7 +2256,8 @@ class PlannerService:
         repair_descriptor = getattr(repair_runtime, "backend_descriptor", None)
         repair_backend = str(getattr(repair_descriptor, "name", "") or "").strip()
         if (
-            settings.PLANNING_JSON_SCHEMA_MODE_ENABLED
+            plan_response_schema
+            and settings.PLANNING_JSON_SCHEMA_MODE_ENABLED
             and repair_backend == "openai_chat_completions"
         ):
             from app.services.orchestration.validation.validator import ValidatorService
@@ -2477,6 +2479,8 @@ class PlannerService:
                     repair_prompt,
                     repair_timeout,
                     allow_registry_fallback=False,
+                    # The answer is a repairs object, not a Plan array.
+                    plan_response_schema=False,
                 ),
                 timeout=repair_timeout,
             )

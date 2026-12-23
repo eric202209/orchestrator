@@ -94,10 +94,6 @@ from app.services.orchestration.validation.path_authority import (
     PathAuthorityError,
     declare,
 )
-from app.services.orchestration.validation.integrity import (
-    capture_baseline_result,
-    compare_baseline,
-)
 from app.services.workspace.permissions import ensure_shared_permissions
 from app.services.workspace.system_settings import get_effective_workspace_review_policy
 from app.services.orchestration.prompt_templates import OrchestrationStatus, StepResult

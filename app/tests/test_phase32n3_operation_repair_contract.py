@@ -513,8 +513,14 @@ def test_prompt_contains_only_rejected_operation_and_bounded_source(tmp_path):
         "operation_index": 1,
         "relative_path": TARGET,
     }
-    assert "pkg/new.py" not in prompt
-    assert _canonical(_plan()) not in prompt
+    # The Task and the preserved step are context; the stale text is withheld.
+    assert envelope["task"] == "Update only pkg/current.py."
+    preserved = envelope["preserved_plan"]
+    assert preserved[1] == _plan()[1]
+    assert preserved[0]["ops"] == [
+        {"rejected": True, "op": "replace_in_file", "path": TARGET}
+    ]
+    assert json.dumps(STALE_OLD)[1:-1] not in prompt
     assert len(prompt) < 12_000
 
 

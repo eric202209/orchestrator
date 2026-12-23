@@ -47,6 +47,7 @@ _DETERMINISTIC_PLANNING_CONTRACT_MARKERS = (
     "planning_validation_failed_after_repair",
     "repair_candidate_rejected_by_bootstrap_contract",
     "post_plan_grounding_rejected_after_repair",
+    "planning_operation_repair_failed",
     "repair_output_contract_violation",
     "op_contract_violation",
     "unknown_target_id",
