@@ -647,6 +647,16 @@ class OpenAIChatCompletionsRuntime:
                         "chat_template_kwargs": {"enable_thinking": False},
                     }
                 )
+            configured_effort = str(
+                getattr(settings, "OPENAI_CHAT_COMPLETIONS_REASONING_EFFORT", None)
+                or ""
+            ).strip()
+            if (
+                invocation_options.reasoning_enabled is False
+                and configured_effort
+                and not official_endpoint
+            ):
+                payload["reasoning_effort"] = configured_effort
             payload.update(dict(invocation_options.extra_provider_options or {}))
             if "chat_template_kwargs" in (
                 invocation_options.extra_provider_options or {}

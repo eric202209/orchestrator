@@ -18,6 +18,7 @@ from app.services.agents.runtime_configuration import (
     RoleRuntimeConfiguration,
 )
 from app.services.agents.runtime_invocation import (
+    RuntimeInvocationOptions,
     completion_repair_invocation_options,
     debug_repair_invocation_options,
 )
@@ -148,6 +149,7 @@ async def test_unknown_generic_chat_endpoint_keeps_provider_default_reasoning(
     )
     monkeypatch.setattr(settings, "PLANNING_REPAIR_BASE_URL", "")
     monkeypatch.setattr(settings, "OPENAI_CHAT_COMPLETIONS_API_KEY", "")
+    monkeypatch.setattr(settings, "OPENAI_CHAT_COMPLETIONS_REASONING_EFFORT", None)
     captured = {}
 
     class _Response:
@@ -216,6 +218,91 @@ async def test_unknown_generic_chat_endpoint_keeps_provider_default_reasoning(
     assert captured["json"]["max_tokens"] == 2048
     assert "think" not in captured["json"]
     assert "enable_thinking" not in captured["json"]
+    assert "chat_template_kwargs" not in captured["json"]
+    assert "reasoning_effort" not in captured["json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reasoning_enabled", "expected_effort"),
+    [(False, "low"), (None, None), (True, None)],
+)
+async def test_configured_reasoning_effort_expresses_disabled_reasoning(
+    monkeypatch, reasoning_enabled, expected_effort
+):
+    monkeypatch.setattr(
+        settings, "OPENAI_CHAT_COMPLETIONS_BASE_URL", "http://gateway.test/v1"
+    )
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_BASE_URL", "")
+    monkeypatch.setattr(settings, "OPENAI_CHAT_COMPLETIONS_API_KEY", "")
+    monkeypatch.setattr(settings, "OPENAI_CHAT_COMPLETIONS_REASONING_EFFORT", "low")
+    captured = {}
+
+    class _Response:
+        status_code = 200
+        headers = {}
+        content = b"{}"
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {"content": '{"commands": []}'},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            del args
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured.update({"url": url, "json": json})
+            return _Response()
+
+    class _Lease:
+        reservation_uuid = "reservation-effort"
+        timeout_seconds = 30
+
+        def finish(self, *args, **kwargs):
+            del args, kwargs
+
+    monkeypatch.setattr(openai_chat_adapter.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(
+        openai_chat_adapter, "admit_provider_request", lambda *args, **kwargs: _Lease()
+    )
+    runtime = OpenAIChatCompletionsRuntime(
+        None,
+        session_id=None,
+        runtime_configuration=RoleRuntimeConfiguration(
+            role=BackendRole.COMPLETION_REPAIR,
+            backend_name="openai_chat_completions",
+            model_family="unknown-compatible-model",
+            adaptation_profile="ollama_default",
+        ),
+    )
+
+    await runtime.execute_task(
+        "Return one repair step.",
+        timeout_seconds=30,
+        diagnostic_metadata={"stage": "completion_repair"},
+        invocation_options=RuntimeInvocationOptions(
+            reasoning_enabled=reasoning_enabled, max_output_tokens=2048
+        ),
+    )
+
+    assert captured["json"].get("reasoning_effort") == expected_effort
     assert "chat_template_kwargs" not in captured["json"]
 
 

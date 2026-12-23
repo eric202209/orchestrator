@@ -214,6 +214,10 @@ class Settings(BaseSettings):
     OPENAI_CHAT_COMPLETIONS_TEMPERATURE: float = 0.1
     OPENAI_CHAT_COMPLETIONS_TOP_P: Optional[float] = None
     OPENAI_CHAT_COMPLETIONS_REPEAT_PENALTY: Optional[float] = None
+    # Deployment-owned Chat Completions ``reasoning_effort`` sent when a role
+    # disables reasoning on a generic endpoint. Unset keeps the provider
+    # default for unknown models (CORE-09).
+    OPENAI_CHAT_COMPLETIONS_REASONING_EFFORT: Optional[str] = None
     MOBILE_GATEWAY_API_KEY: str = ""
     AGENT_BACKEND: str = (
         "local_openclaw"  # BACKEND_COUPLING: default names OpenClaw directly; future backends register here
