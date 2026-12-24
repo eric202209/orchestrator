@@ -40,7 +40,7 @@ from app.services.orchestration.lifecycle.transitions import (
     schedule_continuation,
 )
 from app.services.session.replan_service import trigger_replan
-from app.services.session.resume_service import ResumeSessionService
+from app.services.session.session_lifecycle_service import resume_session_lifecycle
 from app.services.session.session_execution_service import start_session_payload
 from app.services.session.session_runtime_service import queue_task_for_session
 from app.services.workspace.baseline_promotion_service import (
@@ -494,27 +494,11 @@ def test_br1_replan_still_available_after_stable_failure(
 
 
 # --------------------------------------------------------------------------
-# Bug D — legacy resume / retry-step compatibility endpoints
+# Bug D — Resume accepts one generation and never bypasses a continuation
 # --------------------------------------------------------------------------
 
 
-def _with_resume_state(db, session, *, current_step=1, total_steps=3):
-    db.add(
-        SessionState(
-            session_id=session.id,
-            project_id=session.project_id,
-            current_step=current_step,
-            total_steps=total_steps,
-            plan='[{"step": 1}, {"step": 2}, {"step": 3}]',
-            execution_results="[]",
-            debug_attempts="[]",
-            changed_files="[]",
-        )
-    )
-    db.commit()
-
-
-def test_br1_legacy_resume_uses_accepted_generation_and_dispatch(
+def test_br1_resume_uses_accepted_generation_and_dispatch(
     db_session, tmp_path, broker, no_replayable_checkpoint
 ):
     _project, session, task, link, _execution = _seed(
@@ -523,19 +507,16 @@ def test_br1_legacy_resume_uses_accepted_generation_and_dispatch(
         session_status="paused",
         task_status=TaskStatus.PENDING,
         # P51-VERIFY-03-R2: a FAILED latest attempt refuses Resume;
-        # legacy Resume continues after a non-failed one.
+        # Resume continues after a non-failed one.
         execution_status=TaskStatus.DONE,
     )
     link.status = TaskStatus.PENDING
     db_session.commit()
-    _with_resume_state(db_session, session)
     before_instance = session.instance_id
 
-    service = ResumeSessionService(db_session, session.id)
-    result = asyncio.run(service.resume_session())
+    result = asyncio.run(resume_session_lifecycle(db_session, session.id))
 
-    assert result["success"] is True
-    assert result["status"] == "running"
+    assert result["status"] == "resumed"
     db_session.refresh(session)
     assert session.status == "running"
     # The accepted generation was rotated and real work was dispatched.
@@ -545,7 +526,7 @@ def test_br1_legacy_resume_uses_accepted_generation_and_dispatch(
     assert broker.calls[0]["task_id"] == task.id
 
 
-def test_br1_legacy_resume_rejects_stale_prior_generation_delivery(
+def test_br1_resume_rejects_stale_prior_generation_delivery(
     db_session, tmp_path, broker, no_replayable_checkpoint
 ):
     _project, session, task, link, execution = _make_retry_pending(
@@ -560,7 +541,7 @@ def test_br1_legacy_resume_rejects_stale_prior_generation_delivery(
         retry_count=1,
     )
 
-    # Operator revokes the continuation and resumes through the legacy path.
+    # Operator revokes the continuation and resumes.
     from app.services.orchestration.lifecycle.transitions import (
         revoke_autonomous_continuation,
     )
@@ -576,10 +557,8 @@ def test_br1_legacy_resume_rejects_stale_prior_generation_delivery(
     link.status = TaskStatus.PENDING
     task.status = TaskStatus.PENDING
     db_session.commit()
-    _with_resume_state(db_session, session)
 
-    service = ResumeSessionService(db_session, session.id)
-    asyncio.run(service.resume_session())
+    asyncio.run(resume_session_lifecycle(db_session, session.id))
     db_session.refresh(session)
 
     rejected = claim_continuation(db_session, stale)
@@ -588,60 +567,21 @@ def test_br1_legacy_resume_rejects_stale_prior_generation_delivery(
 
 
 @pytest.mark.parametrize("condition", CONTINUATION_CONDITIONS)
-def test_br1_legacy_resume_cannot_bypass_continuation_ownership(
+def test_br1_resume_cannot_bypass_continuation_ownership(
     db_session, tmp_path, broker, condition
 ):
     _project, session, *_rest = _build(db_session, tmp_path, condition)
-    _with_resume_state(db_session, session)
     before_status = session.status
     before_instance = session.instance_id
 
-    service = ResumeSessionService(db_session, session.id)
     with pytest.raises(HTTPException) as excinfo:
-        asyncio.run(service.resume_session())
+        asyncio.run(resume_session_lifecycle(db_session, session.id))
 
-    assert excinfo.value.status_code == 409
+    assert excinfo.value.status_code == 400
     assert broker.calls == []
     db_session.refresh(session)
     assert session.status == before_status
     assert session.instance_id == before_instance
-
-
-@pytest.mark.parametrize("condition", CONTINUATION_CONDITIONS)
-def test_br1_legacy_retry_step_cannot_bypass_continuation_ownership(
-    db_session, tmp_path, condition
-):
-    _project, session, *_rest = _build(db_session, tmp_path, condition)
-    _with_resume_state(db_session, session)
-    before_status = session.status
-
-    service = ResumeSessionService(db_session, session.id)
-    with pytest.raises(HTTPException) as excinfo:
-        service.retry_failed_step(1)
-
-    assert excinfo.value.status_code == 409
-    db_session.refresh(session)
-    assert session.status == before_status
-
-
-def test_br1_legacy_retry_step_no_longer_manufactures_running(db_session, tmp_path):
-    _project, session, *_rest = _seed(
-        db_session,
-        tmp_path,
-        session_status="paused",
-        task_status=TaskStatus.FAILED,
-        execution_status=TaskStatus.FAILED,
-    )
-    _with_resume_state(db_session, session)
-
-    service = ResumeSessionService(db_session, session.id)
-    result = service.retry_failed_step(1)
-
-    assert result["success"] is True
-    assert result["retry_step"] == 1
-    db_session.refresh(session)
-    # No accepted dispatch happened, so no running status may be manufactured.
-    assert session.status == "paused"
 
 
 # --------------------------------------------------------------------------

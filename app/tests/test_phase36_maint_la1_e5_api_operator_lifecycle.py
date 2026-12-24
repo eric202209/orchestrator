@@ -39,16 +39,10 @@ _MATRIX_ACTIONS = {
         "submit_guidance",
         "stop_session",
     ),
-    "completed": ("view_logs", "view_timeline", "start_session"),
-    "failed": (
-        "view_logs",
-        "view_timeline",
-        "resume_session",
-        "retry_task",
-        "start_session",
-    ),
-    "stopped": ("view_logs", "view_timeline", "resume_session", "start_session"),
-    "cancelled": ("view_logs", "view_timeline", "resume_session", "start_session"),
+    "completed": ("view_logs", "view_timeline"),
+    "failed": ("view_logs", "view_timeline", "retry_task"),
+    "stopped": ("view_logs", "view_timeline", "start_session"),
+    "cancelled": ("view_logs", "view_timeline"),
 }
 
 

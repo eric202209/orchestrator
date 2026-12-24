@@ -2075,39 +2075,6 @@ class TaskService:
             ),
         }
 
-    def update_task_status(
-        self, task_id: int, new_status: TaskStatus, error_message: str = None
-    ):
-        """Update task status with validation"""
-        task = self.get_task(task_id)
-        if not task:
-            raise ValueError(f"Task {task_id} not found")
-
-        # Status transition validation
-        valid_transitions = {
-            TaskStatus.PENDING: [TaskStatus.RUNNING, TaskStatus.CANCELLED],
-            TaskStatus.RUNNING: [TaskStatus.DONE, TaskStatus.FAILED],
-            TaskStatus.FAILED: [TaskStatus.PENDING],
-        }
-
-        if new_status not in valid_transitions.get(task.status, []):
-            raise ValueError(
-                f"Invalid status transition from {task.status} to {new_status}"
-            )
-
-        task.status = new_status
-        if new_status == TaskStatus.RUNNING:
-            task.started_at = datetime.utcnow()
-        elif new_status in [TaskStatus.DONE, TaskStatus.FAILED]:
-            task.completed_at = datetime.utcnow()
-
-        if error_message:
-            task.error_message = error_message
-
-        self.db.commit()
-        self.db.refresh(task)
-        return task
-
     def get_next_pending_task(
         self, project_id: int, *, allow_failed_prior_tasks: bool = False
     ):

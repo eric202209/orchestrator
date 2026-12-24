@@ -251,7 +251,6 @@ DEFAULT_AFFECTED_MODULES = (
     "app.services.session.auth_service",
     "app.services.session.intervention_service",
     "app.services.session.replan_service",
-    "app.services.session.resume_service",
     "app.services.session.session_inspection_service",
     "app.services.session.session_lookup",
     "app.services.session.session_stream_service",

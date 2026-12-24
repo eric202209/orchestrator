@@ -40,7 +40,6 @@ from app.services.orchestration.run_state import (
 from app.services.orchestration.state.session_state import (
     mark_session_awaiting_input,
     mark_session_paused,
-    mark_session_running,
     normalize_session_status,
     SessionStatus,
 )
@@ -648,7 +647,9 @@ def _dispatch_resume(
     """
     _require_resume_provenance_or_conflict()
     try:
-        from app.tasks.worker import execute_orchestration_task
+        from app.services.session.session_runtime_service import (
+            queue_checkpoint_resume,
+        )
 
         task = db.query(Task).filter(Task.id == task_id).first() if task_id else None
         if not task:
@@ -678,25 +679,15 @@ def _dispatch_resume(
             reset_started_at=True,
             error_message=None,
         )
-        from app.services.tasks.execution import create_task_execution
-
-        task_execution = create_task_execution(
+        # Persist the attempt cleanup on its own: a refused admission rolls back.
+        db.commit()
+        queue_checkpoint_resume(
             db,
-            session_id=session.id,
-            task_id=task.id,
-        )
-        db.commit()
-        execute_orchestration_task.delay(
-            session_id=session.id,
-            task_id=task.id,
+            session=session,
+            task=task,
+            checkpoint_name=checkpoint_name,
             prompt=prompt,
-            timeout_seconds=1800,
-            resume_checkpoint_name=checkpoint_name,
-            expected_session_instance_id=session.instance_id,
-            task_execution_id=task_execution.id,
         )
-        mark_session_running(session)
-        db.commit()
         logger.info(
             "Auto-resumed session %s from checkpoint %s after operator reply",
             session.id,

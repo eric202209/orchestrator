@@ -26,7 +26,6 @@ SECRET = "owner-only-content"
 STATE = {"current_step": 1, "total_steps": 3, "plan": [{"description": "step"}]}
 
 ISOLATION = "/projects/{project}/isolation"
-RESUME = "/sessions/{session}/resume"
 
 # method, path, JSON body; "{name}" values are replaced by identifiers.
 ROUTES = {
@@ -66,11 +65,6 @@ ROUTES = {
         "/context/import",
         {"session_id": "{session}", "context_data": STATE},
     ),
-    "resume-pause": ("POST", f"{RESUME}/pause", {"reason": "stop"}),
-    "resume-resume": ("POST", f"{RESUME}/resume", {}),
-    "resume-retry-step": ("POST", f"{RESUME}/retry-step", {"step_number": 0}),
-    "resume-summary": ("GET", f"{RESUME}/summary", None),
-    "resume-checkpoints": ("GET", f"{RESUME}/checkpoints", None),
 }
 
 
@@ -79,7 +73,6 @@ class World:
 
     def __init__(self, db, client, workspace_root):
         self.db, self.client, self.root = db, client, workspace_root
-        self.resumed = []
         self.ids = {"missing": dict.fromkeys(("project", "session", "task"), 9999)}
         for name in ("owner", "other", "admin"):
             user = User(
@@ -175,16 +168,7 @@ class World:
 @pytest.fixture
 def world(api_app, db_session, isolated_workspace_root, monkeypatch):
     monkeypatch.setattr(settings, "ADMIN_EMAILS", "admin@example.com")
-    world = World(db_session, TestClient(api_app), isolated_workspace_root)
-
-    async def resume_session_lifecycle(_db, session_id):
-        world.resumed.append(session_id)
-
-    monkeypatch.setattr(
-        "app.services.session.session_lifecycle_service.resume_session_lifecycle",
-        resume_session_lifecycle,
-    )
-    return world
+    return World(db_session, TestClient(api_app), isolated_workspace_root)
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -197,7 +181,6 @@ def test_foreign_and_missing_resources_are_refused_without_effect(world, route):
     assert refused.status_code == missing.status_code == 404
     assert refused.json() == missing.json()
     assert world.rows() == before
-    assert world.resumed == []
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -211,9 +194,6 @@ def test_owner_and_administrator_keep_access(world, route, user):
     response = world.call(user, route, "owner")
 
     assert response.status_code == 200, response.text
-    assert world.resumed == (
-        [world.ids["owner"]["session"]] * (route == "resume-resume")
-    )
 
 
 def test_state_cannot_be_filed_under_another_project(world):

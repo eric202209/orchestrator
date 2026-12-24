@@ -36,14 +36,17 @@ from app.services.agents.agent_backends import (
 )
 from app.services.agents.interfaces import AgentRuntimeError
 from app.services.model_adaptation import get_adaptation_profile
-from app.services.orchestration.run_state import mark_task_attempt_pending
+from app.services.execution.workflow_lifecycle import (
+    WorkflowLifecycleError,
+    require_resume_provenance,
+)
 from app.services.orchestration.state.session_state import (
     SessionStatus,
-    mark_session_paused,
     normalize_session_status,
 )
 from app.services.orchestration.lifecycle.authority import (
     derive_lifecycle_authority,
+    resume_is_available,
 )
 from app.services.orchestration.policy import get_policy_profile
 from app.services.workspace.checkpoint_service import CheckpointService
@@ -88,7 +91,6 @@ from app.services.workspace.system_settings import (
 )
 from app.services.session.session_runtime_service import (
     get_session_task_subfolder,
-    revoke_session_celery_tasks,
 )
 from .session_lookup import get_session_or_404
 
@@ -957,54 +959,36 @@ def get_session_divergence_compare_payload(
     }
 
 
-def _prepare_session_for_replay(db: Session, session: SessionModel) -> None:
-    """Allow checkpoint replay even if the session is still marked running."""
+async def _prepare_session_for_replay(
+    db: Session, session: SessionModel, checkpoint_name: str
+) -> Dict[str, Any]:
+    """Load the checkpoint, then pause a running session so Resume accepts it.
 
-    normalized_status = normalize_session_status(session.status)
-    if normalized_status in {SessionStatus.PAUSED.value, SessionStatus.STOPPED.value}:
-        return
+    Everything that can refuse the replay is checked before running work stops.
+    """
+    from app.services.session.session_lifecycle_service import pause_session_lifecycle
 
-    if normalized_status != SessionStatus.RUNNING.value:
+    try:
+        require_resume_provenance()
+    except WorkflowLifecycleError as exc:
+        raise HTTPException(status_code=409, detail=exc.reason) from exc
+
+    status = normalize_session_status(session.status)
+    if status not in {SessionStatus.PAUSED.value, SessionStatus.RUNNING.value}:
         raise HTTPException(
             status_code=400,
             detail=f"Cannot replay checkpoint while session status is '{session.status}'",
         )
+    try:
+        payload = CheckpointService(db).load_checkpoint(session.id, checkpoint_name)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Checkpoint not found: {exc}"
+        ) from exc
 
-    revoked_ids = revoke_session_celery_tasks(db, session.id, terminate=True)
-
-    running_links = (
-        db.query(SessionTask)
-        .filter(
-            SessionTask.session_id == session.id,
-            SessionTask.status == TaskStatus.RUNNING,
-        )
-        .all()
-    )
-    seen_task_ids: set[int] = set()
-    for link in running_links:
-        mark_task_attempt_pending(task=None, session_task_link=link)
-        if link.task_id in seen_task_ids:
-            continue
-        seen_task_ids.add(link.task_id)
-        task = db.query(Task).filter(Task.id == link.task_id).first()
-        if task and task.status == TaskStatus.RUNNING:
-            mark_task_attempt_pending(task=task, error_message=None)
-
-    mark_session_paused(session, paused_at=datetime.now(UTC), is_active=True)
-    db.add(
-        LogEntry(
-            session_id=session.id,
-            level="INFO",
-            message="Prepared running session for checkpoint replay",
-            log_metadata=json.dumps(
-                {
-                    "event_type": "session_replay_prepared",
-                    "revoked_task_ids": revoked_ids,
-                }
-            ),
-        )
-    )
-    db.commit()
+    if status == SessionStatus.RUNNING.value:
+        await pause_session_lifecycle(db, session.id)
+    return payload
 
 
 def get_session_logs_payload(
@@ -1476,7 +1460,7 @@ async def replay_session_checkpoint_payload(
     from app.services.session.session_lifecycle_service import resume_session_lifecycle
 
     session = get_inspectable_session_or_404(db, session_id)
-    _prepare_session_for_replay(db, session)
+    await _prepare_session_for_replay(db, session, checkpoint_name)
 
     result = await resume_session_lifecycle(
         db,
@@ -1517,15 +1501,8 @@ async def replay_session_checkpoint_counterfactual_payload(
 
     overrides = overrides or {}
     session = get_inspectable_session_or_404(db, session_id)
-    _prepare_session_for_replay(db, session)
-
+    payload = await _prepare_session_for_replay(db, session, checkpoint_name)
     checkpoint_service = CheckpointService(db)
-    try:
-        payload = checkpoint_service.load_checkpoint(session_id, checkpoint_name)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=404, detail=f"Checkpoint not found: {exc}"
-        ) from exc
 
     modified, applied, deferred = _apply_counterfactual_overrides_to_checkpoint(
         payload, overrides=overrides
@@ -2531,11 +2508,7 @@ def get_session_recovery_context_payload(
         if action["action"] in ("retry_task",) and failed_task_id is not None:
             action["task_id"] = failed_task_id
     # P51-CORE-26: never recommend a Resume its owner would refuse.
-    from app.services.session.session_lifecycle_service import (
-        latest_execution_refuses_resume,
-    )
-
-    if latest_execution_refuses_resume(db, session_id):
+    if not resume_is_available(db, session):
         actions = [action for action in actions if action["action"] != "resume"]
 
     # --- project branch ---

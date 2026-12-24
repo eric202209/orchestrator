@@ -243,7 +243,9 @@ def test_allowed_actions_for_stopped(db_session):
     project = _make_project(db_session)
     session = _make_session(db_session, project, status="stopped")
     block = derive_orchestration_state_block(db_session, session)
-    assert "resume_session" in block["allowed_actions"]
+    # The transition policy accepts Start, not Resume, from stopped.
+    assert "start_session" in block["allowed_actions"]
+    assert "resume_session" not in block["allowed_actions"]
     assert "stop_session" not in block["allowed_actions"]
 
 
@@ -252,7 +254,8 @@ def test_allowed_actions_for_failed(db_session):
     session = _make_session(db_session, project, status="failed")
     block = derive_orchestration_state_block(db_session, session)
     assert "retry_task" in block["allowed_actions"]
-    assert "resume_session" in block["allowed_actions"]
+    assert "resume_session" not in block["allowed_actions"]
+    assert "start_session" not in block["allowed_actions"]
 
 
 def test_allowed_actions_for_done(db_session):
@@ -261,7 +264,7 @@ def test_allowed_actions_for_done(db_session):
     block = derive_orchestration_state_block(db_session, session)
     assert "view_logs" in block["allowed_actions"]
     assert "view_timeline" in block["allowed_actions"]
-    assert "start_session" in block["allowed_actions"]
+    assert "start_session" not in block["allowed_actions"]
 
 
 # ── dashboard endpoint includes orchestration_state ───────────────────────────

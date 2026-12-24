@@ -12,7 +12,6 @@ from app.api.v1.endpoints import (
     planning_reviews,
     users,
     mobile,
-    resume,
     settings,
     admin,
 )
@@ -153,14 +152,6 @@ api_router.include_router(
 # Mobile API — clawmobile integration via OpenClaw Gateway
 api_router.include_router(mobile.router, tags=["mobile"])
 api_router.include_router(mobile.admin_router, tags=["mobile-admin"])
-
-# Resume Operations (pause, resume, retry steps)
-api_router.include_router(
-    resume.router,
-    prefix="/sessions/{session_id}/resume",
-    tags=["resume-operations"],
-    dependencies=[Depends(get_current_active_user)],
-)
 
 # Admin diagnostics
 api_router.include_router(

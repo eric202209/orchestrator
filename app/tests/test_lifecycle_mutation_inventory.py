@@ -22,7 +22,6 @@ AUDITED_LIFECYCLE_FILES = [
     "app/services/session/session_execution_service.py",
     "app/services/session/session_runtime_service.py",
     "app/services/session/intervention_service.py",
-    "app/services/session/resume_service.py",
     "app/services/orchestration/run_state/transitions.py",
     "app/services/orchestration/state/session_state.py",
     "app/services/orchestration/lifecycle/completion.py",
@@ -47,24 +46,18 @@ EXPECTED_SESSION_CALLS = {
     },
     "app/services/session/session_lifecycle_service.py": {
         "mark_session_failed": 1,
-        "mark_session_paused": 2,
+        "mark_session_paused": 1,
         "mark_session_running": 5,
-        "mark_session_stopped": 6,
+        "mark_session_stopped": 5,
     },
     "app/services/session/session_runtime_service.py": {
         "mark_session_completed": 1,
-        "mark_session_paused": 5,
-        "mark_session_running": 1,
+        "mark_session_paused": 6,
+        "mark_session_running": 2,
     },
     "app/services/session/intervention_service.py": {
         "mark_session_awaiting_input": 1,
         "mark_session_paused": 3,
-        "mark_session_running": 1,
-    },
-    # BR1 routed both legacy resume call sites through the canonical lifecycle
-    # service, so the compatibility endpoints no longer mutate status directly.
-    "app/services/session/resume_service.py": {
-        "mark_session_paused": 1,
     },
     "app/services/orchestration/phases/execution_loop.py": {
         "mark_session_paused": 4,
@@ -114,6 +107,7 @@ EXPECTED_TASK_ATTEMPT_CALLS = {
         "mark_task_attempt_running": 1,
     },
     "app/services/session/session_runtime_service.py": {
+        "mark_task_attempt_cancelled": 1,
         "mark_task_attempt_failed": 2,
         "mark_task_attempt_pending": 3,
     },
@@ -209,7 +203,7 @@ GOLDEN_LIFECYCLE_TRANSITIONS = {
     },
     "resume": {
         "owner": "app/services/session/session_lifecycle_service.py",
-        "session": "paused/stopped/awaiting_input -> running",
+        "session": "paused/awaiting_input -> running",
         "task": "resume target queued or fresh task selected",
         "task_execution": "new execution claimed later by worker",
     },

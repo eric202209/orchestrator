@@ -291,8 +291,9 @@ def test_stopped_session_keeps_its_recovery_actions(db_session, tmp_path: Path):
 
     recovery = inspection.get_session_recovery_context_payload(db_session, session.id)
 
-    labels = [action["label"] for action in recovery["recommended_actions"]]
-    assert "Resume from checkpoint" in labels
+    # Resume is refused from stopped, so it is not recommended.
+    actions = [action["action"] for action in recovery["recommended_actions"]]
+    assert actions == ["diagnostics", "rollback"]
 
 
 def test_exhausted_session_recommends_diagnostics_without_uncaptured_review(

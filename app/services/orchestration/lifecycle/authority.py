@@ -21,7 +21,11 @@ from app.models import (
     TaskExecution,
     TaskStatus,
 )
-from app.services.orchestration.state.session_state import normalize_session_status
+from app.services.execution.workflow_lifecycle import enforcement_enabled
+from app.services.orchestration.state.session_state import (
+    normalize_session_status,
+    resolve_session_transition,
+)
 
 _STATUS_TO_PHASE: dict[str, str | None] = {
     "pending": None,
@@ -67,23 +71,14 @@ _STATUS_TO_ALLOWED_ACTIONS: dict[str, list[str]] = {
         "submit_guidance",
         "stop_session",
     ],
-    "stopped": ["view_logs", "view_timeline", "resume_session", "start_session"],
-    "cancelled": [
-        "view_logs",
-        "view_timeline",
-        "resume_session",
-        "start_session",
-    ],
-    "canceled": ["view_logs", "view_timeline", "resume_session", "start_session"],
-    "failed": [
-        "view_logs",
-        "view_timeline",
-        "resume_session",
-        "retry_task",
-        "start_session",
-    ],
-    "done": ["view_logs", "view_timeline", "start_session"],
-    "completed": ["view_logs", "view_timeline", "start_session"],
+    # Start and Resume are listed only where session_state's transition policy
+    # accepts them.
+    "stopped": ["view_logs", "view_timeline", "start_session"],
+    "cancelled": ["view_logs", "view_timeline"],
+    "canceled": ["view_logs", "view_timeline"],
+    "failed": ["view_logs", "view_timeline", "retry_task"],
+    "done": ["view_logs", "view_timeline"],
+    "completed": ["view_logs", "view_timeline"],
 }
 
 
@@ -329,6 +324,54 @@ def _last_transition_at(session: SessionModel) -> datetime | None:
     )
 
 
+def latest_execution_refuses_resume(db: DbSession, session_id: int) -> bool:
+    """Whether Resume refuses this Session: its latest Task Execution FAILED.
+
+    Resume is continuation, never authorization for a new root after a
+    terminal Task Execution failure. Keep this product boundary with
+    enforcement off as well: the budget subsystem is optional, terminality is
+    not. CANCELLED is not refused: operator Pause normalizes a live attempt
+    to CANCELLED, and Pause/Resume must continue it.
+    """
+
+    latest_execution = (
+        db.query(TaskExecution)
+        .filter(TaskExecution.session_id == session_id)
+        .order_by(TaskExecution.id.desc())
+        .first()
+    )
+    return latest_execution is not None and latest_execution.status == TaskStatus.FAILED
+
+
+def resume_is_available(db: DbSession, session: SessionModel) -> bool:
+    """Whether the canonical Resume would accept this Session now."""
+
+    if enforcement_enabled():
+        # An enforced workflow cannot continue in another Session generation.
+        return False
+    if not resolve_session_transition(session.status, "resume").allowed:
+        return False
+    try:
+        return not latest_execution_refuses_resume(db, session.id)
+    except (SQLAlchemyError, AttributeError, TypeError):
+        return False
+
+
+def _allowed_actions(
+    db: DbSession, session: SessionModel, status: str
+) -> tuple[str, ...]:
+    """Offer only the actions their lifecycle owner would accept."""
+
+    actions = _STATUS_TO_ALLOWED_ACTIONS.get(status, ["view_logs", "view_timeline"])
+    refused = set()
+    if "resume_session" in actions and not resume_is_available(db, session):
+        refused.add("resume_session")
+    if enforcement_enabled():
+        # A reply continues the Session through the same refused Resume.
+        refused.add("submit_guidance")
+    return tuple(action for action in actions if action not in refused)
+
+
 def derive_lifecycle_authority(
     db: DbSession,
     session: SessionModel,
@@ -396,7 +439,5 @@ def derive_lifecycle_authority(
         quiescent=quiescent,
         last_transition_at=_last_transition_at(session),
         coordinator=_PHASE_TO_COORDINATOR.get(current_phase),
-        allowed_actions=tuple(
-            _STATUS_TO_ALLOWED_ACTIONS.get(status, ["view_logs", "view_timeline"])
-        ),
+        allowed_actions=_allowed_actions(db, session, status),
     )

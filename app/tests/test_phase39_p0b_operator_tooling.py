@@ -2673,10 +2673,10 @@ class GateATests(PinOwnerTestCase):
 
 
 class ApprovedModuleSetTests(unittest.TestCase):
-    def test_approved_module_allowlist_is_exactly_161(self) -> None:
+    def test_approved_module_allowlist_is_exactly_160(self) -> None:
         names = tooling._canonical_module_names(tooling.APPROVED)
-        self.assertEqual(len(names), 161)
-        self.assertEqual(len(set(names)), 161)
+        self.assertEqual(len(names), 160)
+        self.assertEqual(len(set(names)), 160)
 
 
 if __name__ == "__main__":

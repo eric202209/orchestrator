@@ -21,7 +21,6 @@ from .auth_service import (
     create_websocket_ticket,
     verify_websocket_ticket,
 )
-from .resume_service import ResumeError, ResumeSessionService
 from .session_execution_service import (
     get_session_statistics_payload,
     get_tool_execution_history_payload,
@@ -120,8 +119,6 @@ __all__ = [
     "create_websocket_ticket",
     "verify_websocket_ticket",
     # resume
-    "ResumeError",
-    "ResumeSessionService",
     "add_operator_guidance",
     "approve_intervention",
     "create_intervention_request",

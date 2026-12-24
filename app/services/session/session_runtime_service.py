@@ -27,6 +27,7 @@ from app.services.orchestration.task_rules import (
     should_execute_in_canonical_project_root,
 )
 from app.services.orchestration.run_state import (
+    mark_task_attempt_cancelled,
     mark_task_attempt_failed,
     mark_task_attempt_pending,
 )
@@ -1031,6 +1032,89 @@ def queue_task_for_session(
             if continuation_identity is not None
             else {}
         ),
+    }
+
+
+def queue_checkpoint_resume(
+    db: Session,
+    *,
+    session: SessionModel,
+    task: Task,
+    checkpoint_name: str,
+    prompt: str,
+    timeout_seconds: int = DEFAULT_ORCHESTRATION_TIMEOUT_SECONDS,
+) -> Dict[str, Any]:
+    """Admit and publish one attempt that continues ``task`` from a checkpoint.
+
+    The attempt and the running Session commit together under the project
+    admission lock; a refusal rolls the caller's uncommitted changes back. When
+    publication fails the attempt is cancelled, not failed, because nothing ran:
+    the project is not left blocked and the paused Session can resume again.
+    """
+    from app.tasks.worker import execute_orchestration_task
+
+    try:
+        with project_execution_serialization_admission(
+            db, session_id=session.id, task_id=task.id
+        ):
+            task_execution = create_task_execution(
+                db, session_id=session.id, task_id=task.id
+            )
+            mark_session_running(session)
+            db.commit()
+    except ProjectExecutionSerializationConflict as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    try:
+        result = execute_orchestration_task.delay(
+            session_id=session.id,
+            task_id=task.id,
+            prompt=prompt,
+            timeout_seconds=timeout_seconds,
+            resume_checkpoint_name=checkpoint_name,
+            expected_session_instance_id=session.instance_id,
+            task_execution_id=task_execution.id,
+        )
+    except Exception as exc:
+        db.rollback()
+        now = datetime.now(timezone.utc)
+        failure = f"Resume dispatch failed before the worker accepted it: {exc}"[:1000]
+        task_execution.failure_category = "dispatch_failed"
+        mark_task_attempt_cancelled(
+            task=None,
+            session_task_link=None,
+            task_execution=task_execution,
+            completed_at=now,
+        )
+        mark_session_paused(
+            session, alert_level="error", alert_message=failure, paused_at=now
+        )
+        db.add(
+            LogEntry(
+                session_id=session.id,
+                session_instance_id=session.instance_id,
+                task_id=task.id,
+                task_execution_id=task_execution.id,
+                level="ERROR",
+                message=failure,
+                log_metadata=json.dumps(
+                    {
+                        "event_type": "task_dispatch_failed",
+                        "task_execution_id": task_execution.id,
+                        "checkpoint_name": checkpoint_name,
+                    }
+                ),
+            )
+        )
+        db.commit()
+        raise HTTPException(status_code=503, detail="Task dispatch failed") from exc
+
+    return {
+        "task_id": task.id,
+        "task_name": task.title,
+        "task_execution_id": task_execution.id,
+        "celery_id": result.id,
     }
 
 

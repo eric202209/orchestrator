@@ -582,7 +582,7 @@ Platform support:
 |---|---|
 | Linux arm64 (one GX10 deployment) | Live-verified with the default pytest image pin. The Host pin above has not been installed there |
 | Linux x86_64 and other architectures | Not verified. The code forces no architecture, and the Host pins its own pytest image |
-| Application as a non-root user | Implemented and tested without Docker. Not yet verified on a Host |
+| Application as a non-root user | Contained execution verified on a Host for a non-root container. The whole application was tested as non-root without Docker only |
 | WSL2 | Not supported for contained execution |
 
 The `c2-*` commands, the protected release and `WORKER_ISOLATION_MODE` belong to
