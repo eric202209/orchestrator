@@ -295,7 +295,7 @@ def test_single_model_auth_does_not_inherit_generic_openai_credential(
         db_session, session_id=None, runtime_configuration=configuration
     )
 
-    assert runtime._invocation_api_key(RuntimeInvocationOptions()) == ""
+    assert runtime._api_key() == ""
 
 
 @pytest.mark.resource_enforcement_disabled

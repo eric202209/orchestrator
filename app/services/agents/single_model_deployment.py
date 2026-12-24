@@ -1,8 +1,28 @@
-"""Shared endpoint rules for the opt-in low-resource single-model mode."""
+"""Shared endpoint rules: single-model mode and the repair roles."""
 
 from __future__ import annotations
 
 from app.config import settings
+
+
+_REPAIR_ROLES = frozenset({"repair", "debug_repair", "completion_repair"})
+
+
+def configured_repair_endpoint(role: str | None) -> tuple[str, str]:
+    """Return a repair role's configured base URL and API key.
+
+    Empty values mean the role has none of its own; each adapter keeps its
+    own fallback. Debug Repair inherits the shared repair settings.
+    """
+
+    if role not in _REPAIR_ROLES:
+        return "", ""
+    base_url = getattr(settings, "PLANNING_REPAIR_BASE_URL", "")
+    api_key = getattr(settings, "PLANNING_REPAIR_API_KEY", "")
+    if role == "debug_repair":
+        base_url = getattr(settings, "DEBUG_REPAIR_BASE_URL", "") or base_url
+        api_key = getattr(settings, "DEBUG_REPAIR_API_KEY", "") or api_key
+    return str(base_url or "").strip().rstrip("/"), str(api_key or "").strip()
 
 
 def low_resource_single_model_enabled() -> bool:

@@ -1,13 +1,8 @@
 from __future__ import annotations
 
-import json
 
 from app.config import settings
-from app.models import LogEntry, Project, Session as SessionModel, Task, TaskExecution
-from app.services.agents.backend_lane_snapshot import (
-    snapshot_for_task_execution_id,
-    snapshot_from_task_execution,
-)
+from app.models import Project, Session as SessionModel
 from app.services.orchestration.phases.planning_support import (
     _classify_planning_timeout_failure,
 )
@@ -17,91 +12,6 @@ from app.services.workspace.artifact_namespace import (
     event_journal_dir,
     task_report_dir,
 )
-
-
-def test_backend_lane_snapshot_reads_run_start_identity_and_task_execution(db_session):
-    execution = TaskExecution(
-        session_id=42,
-        task_id=7,
-        attempt_number=1,
-        backend_id="local_openclaw",
-    )
-    identity = {
-        "source": "task_started_event",
-        "captured_at": "2026-06-04T00:00:00+00:00",
-        "build": {"build_git_sha": "build-sha", "repo_git_sha": "repo-sha"},
-        "lanes": {
-            "planning": "openai_responses_api",
-            "execution": "local_openclaw",
-            "repair": "direct_ollama",
-            "debug_repair": "openai_responses_api",
-        },
-        "models": {
-            "planner": "gpt-5",
-            "execution": "local",
-            "planning_repair": "qwen-repair",
-            "debug_repair": "gpt-5-mini",
-        },
-        "config": {
-            "source": "task_started_event",
-            "effective": {"agent_backend": "local_openclaw", "agent_model": "local"},
-        },
-    }
-
-    snapshot = snapshot_from_task_execution(execution, identity)
-
-    assert snapshot["source"] == "task_started_event"
-    assert snapshot["lanes"]["planning"] == {
-        "role": "planning",
-        "backend_id": "openai_responses_api",
-        "model": "gpt-5",
-    }
-    assert snapshot["lanes"]["execution"]["backend_id"] == "local_openclaw"
-    assert snapshot["lanes"]["repair"]["backend_id"] == "direct_ollama"
-    assert snapshot["lanes"]["debug_repair"]["model"] == "gpt-5-mini"
-    assert snapshot["build"]["build_git_sha"] == "build-sha"
-    assert snapshot["legacy"]["task_execution_backend_id"] == "local_openclaw"
-
-
-def test_backend_lane_snapshot_reads_existing_log_metadata_without_writes(db_session):
-    project = Project(id=1, name="Snapshot Project")
-    session = SessionModel(id=2, project_id=project.id, name="Snapshot Session")
-    task = Task(id=3, project_id=project.id, title="Snapshot Task")
-    execution = TaskExecution(
-        id=4,
-        session_id=session.id,
-        task_id=task.id,
-        attempt_number=1,
-        backend_id="local_openclaw",
-    )
-    db_session.add_all([project, session, task, execution])
-    db_session.add(
-        LogEntry(
-            session_id=session.id,
-            task_id=task.id,
-            task_execution_id=execution.id,
-            level="INFO",
-            message="Task started",
-            log_metadata=json.dumps(
-                {
-                    "run_start_runtime_identity": {
-                        "source": "task_started_event",
-                        "lanes": {"execution": "local_openclaw"},
-                        "models": {"execution": "local"},
-                    }
-                }
-            ),
-        )
-    )
-    db_session.commit()
-
-    before_log_count = db_session.query(LogEntry).count()
-    snapshot = snapshot_for_task_execution_id(db_session, execution.id)
-
-    assert snapshot is not None
-    assert snapshot["task_execution"]["id"] == execution.id
-    assert snapshot["lanes"]["execution"]["backend_id"] == "local_openclaw"
-    assert db_session.query(LogEntry).count() == before_log_count
 
 
 def test_artifact_namespace_wraps_existing_openclaw_paths_without_renaming(tmp_path):

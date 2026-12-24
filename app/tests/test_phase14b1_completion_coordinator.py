@@ -190,10 +190,6 @@ def _patch_coordinator_delegates(
         _NOOP_FN,
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
-    )
-    monkeypatch.setattr(
         "app.services.orchestration.phases.completion_flow.get_effective_workspace_review_policy",
         lambda default_policy, db=None: "auto_publish_all",
     )
@@ -647,18 +643,6 @@ def test_complete_task_verification_success(tmp_path, monkeypatch):
     ctx = _make_ctx(tmp_path)
     accepted_verdict = _make_validation_verdict(status="accepted", accepted=True)
     _patch_coordinator_delegates(monkeypatch, validation_verdict=accepted_verdict)
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: ("pytest --tb=short", "python test suite"),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._execute_completion_verification",
-        lambda project_dir, command: {
-            "success": True,
-            "returncode": 0,
-            "output": "1 passed",
-        },
-    )
 
     with patch(
         "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",

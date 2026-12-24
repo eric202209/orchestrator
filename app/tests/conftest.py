@@ -325,6 +325,15 @@ def isolated_runtime_root(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def fresh_query_vectors():
+    """Retrieval query vectors are process-wide; no test sees another's."""
+
+    from app.services.knowledge.knowledge_service import _query_vectors
+
+    _query_vectors.clear()
+
+
+@pytest.fixture(autouse=True)
 def isolated_checkpoint_root(monkeypatch, tmp_path):
     """Give each test its own checkpoint storage.
 

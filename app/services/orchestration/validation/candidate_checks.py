@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import configparser
 import difflib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import errno
 import hashlib
 import json
@@ -795,6 +795,20 @@ def _execute_command(
 
 # How pytest reports a test that ran and disagreed with the code under test.
 _TEST_DISAGREEMENT_ERRORS = frozenset({"AssertionError", "assert", "Failed"})
+
+
+def _baseline_observation_context():
+    """The bound attempt, with its run labelled as a baseline observation."""
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        bound_sandbox_execution_context,
+        current_sandbox_execution_context,
+    )
+
+    context = current_sandbox_execution_context()
+    if context is not None:
+        context = replace(context, verification_stage="generated_test_baseline")
+    return bound_sandbox_execution_context(context)
 
 
 def _observe_generated_tests_on_baseline(
@@ -1751,9 +1765,10 @@ def validate_candidate_delta(
         key = (digest or "", command)
         if digest and results_cache is not None and key in results_cache:
             return results_cache[key]
-        returncode, output = _execute_command(
-            project_dir=root, command=command, timeout_seconds=timeout_seconds
-        )
+        with _baseline_observation_context():
+            returncode, output = _execute_command(
+                project_dir=root, command=command, timeout_seconds=timeout_seconds
+            )
         if digest and results_cache is not None and returncode is not None:
             results_cache[key] = (returncode, output)
         return returncode, output

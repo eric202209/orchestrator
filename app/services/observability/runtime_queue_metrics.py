@@ -62,9 +62,3 @@ def stats(metric: str) -> Dict[str, float | int | None]:
         "p95_seconds": round(_percentile(values, 0.95), 3),
         "p99_seconds": round(_percentile(values, 0.99), 3),
     }
-
-
-def all_stats() -> Dict[str, Dict[str, float | int | None]]:
-    with _lock:
-        metric_names = list(_samples.keys())
-    return {name: stats(name) for name in metric_names}

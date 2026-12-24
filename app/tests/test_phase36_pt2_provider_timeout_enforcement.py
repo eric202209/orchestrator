@@ -47,11 +47,13 @@ def _chat_timeout(runtime, *, timeout_seconds=1):
 
 
 def _chat_runtime():
-    runtime = OpenAIChatCompletionsRuntime.__new__(OpenAIChatCompletionsRuntime)
+    class _Runtime(OpenAIChatCompletionsRuntime):
+        _base_url = "http://pt2.invalid/v1"
+
+    runtime = _Runtime.__new__(_Runtime)
     runtime.backend_role = "planning"
     runtime.runtime_configuration = SimpleNamespace(adaptation_profile="pt2")
-    runtime._invocation_base_url = lambda _options: "http://pt2.invalid/v1"
-    runtime._invocation_api_key = lambda _options: ""
+    runtime._api_key = lambda: ""
     runtime._model_name = lambda: "pt2-model"
     return runtime
 

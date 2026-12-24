@@ -323,8 +323,6 @@ def test_planning_never_falls_back_to_generic_openai_settings(db_session, monkey
 
     assert runtime._base_url == PLANNING_GATEWAY
     assert runtime._api_key() == ""
-    assert runtime._invocation_base_url(None) == PLANNING_GATEWAY
-    assert runtime._invocation_api_key(None) == ""
 
 
 def test_planning_api_key_uses_planning_owned_value(db_session, monkeypatch):

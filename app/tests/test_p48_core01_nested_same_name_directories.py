@@ -220,10 +220,6 @@ def _run_completion(db, tmp_path, monkeypatch, *, candidate, snapshot=True):
         monkeypatch.setattr(ValidatorService, name, record)
     flow = "app.services.orchestration.phases.completion_flow."
     monkeypatch.setattr(
-        flow + "_detect_completion_verification_command",
-        lambda project_dir: (None, None),
-    )
-    monkeypatch.setattr(
         flow + "get_effective_workspace_review_policy",
         lambda *args, **kwargs: "auto_publish_all",
     )

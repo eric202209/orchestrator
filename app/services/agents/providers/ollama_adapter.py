@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import logging
 from typing import Any, Optional
 
@@ -22,10 +21,15 @@ from app.services.execution.workflow_lifecycle import (
     ReservationStatus,
     admit_provider_request,
 )
+from app.services.agents.providers.openai_chat_adapter import (
+    _normalize_chat_content_value,
+    _strip_thinking,
+)
 from app.services.agents.runtime_configuration import RuntimeConfiguration
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.agents.single_model_deployment import (
     canonical_generation_base_url,
+    configured_repair_endpoint,
     low_resource_single_model_enabled,
 )
 from app.services.model_adaptation import (
@@ -48,31 +52,8 @@ _GENERIC_SYSTEM = """You are a helpful AI assistant integrated into a developmen
 Answer concisely and accurately."""
 
 
-def _normalize_ollama_content_value(value: Any) -> str:
-    if value is None or isinstance(value, bool):
-        return ""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        for key in ("text", "output_text", "content"):
-            extracted = _normalize_ollama_content_value(value.get(key))
-            if extracted:
-                return extracted
-        return ""
-    if isinstance(value, list):
-        return "".join(_normalize_ollama_content_value(item) for item in value)
-    return ""
-
-
 def _extract_ollama_chat_content(body: dict[str, Any]) -> str:
-    content = body["choices"][0]["message"]["content"]
-    return _normalize_ollama_content_value(content)
-
-
-def _strip_thinking(text: Any) -> str:
-    """Remove <think>...</think> blocks from model output."""
-    normalized = _normalize_ollama_content_value(text)
-    return re.sub(r"<think>.*?</think>", "", normalized, flags=re.DOTALL).strip()
+    return _normalize_chat_content_value(body["choices"][0]["message"]["content"])
 
 
 def _no_think_suffix() -> str:
@@ -163,25 +144,9 @@ class OllamaRuntime:
             and self.backend_descriptor.name == "direct_ollama"
         ):
             base_url = canonical_generation_base_url(self.backend_descriptor.name)
-        elif exact_contract and self.backend_role in {
-            "repair",
-            "debug_repair",
-            "completion_repair",
-        }:
-            if self.backend_role == "debug_repair":
-                base_url = (
-                    settings.DEBUG_REPAIR_BASE_URL
-                    or settings.PLANNING_REPAIR_BASE_URL
-                    or base_url
-                ).rstrip("/")
-                api_key = (
-                    settings.DEBUG_REPAIR_API_KEY
-                    or settings.PLANNING_REPAIR_API_KEY
-                    or ""
-                ).strip()
-            else:
-                base_url = (settings.PLANNING_REPAIR_BASE_URL or base_url).rstrip("/")
-                api_key = (settings.PLANNING_REPAIR_API_KEY or "").strip()
+        elif exact_contract:
+            repair_url, api_key = configured_repair_endpoint(self.backend_role)
+            base_url = repair_url or base_url
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
         if base_url.endswith("/v1"):

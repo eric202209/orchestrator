@@ -417,6 +417,7 @@ def _run_baseline_pytest(
         session_id=ctx.session_id,
         task_id=ctx.task_id,
         session_instance_id=getattr(ctx.session, "instance_id", None),
+        verification_stage="planning_baseline",
     )
     try:
         with bound_sandbox_execution_context(context):

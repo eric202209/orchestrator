@@ -1413,14 +1413,6 @@ def test_removed_final_verification_gate_cannot_override_candidate_acceptance(
 ):
     ctx, execution = _seed_finalize_ctx(db_session, tmp_path)
     repair_calls = []
-    verification_outputs = [
-        {
-            "success": False,
-            "returncode": 1,
-            "output": "ImportError: cannot import name 'add' from 'calc_smoke'",
-        },
-        {"success": True, "returncode": 0, "output": "1 passed"},
-    ]
 
     monkeypatch.setattr(
         "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
@@ -1431,18 +1423,6 @@ def test_removed_final_verification_gate_cannot_override_candidate_acceptance(
             reasons=[],
             details={"expected_core_files": ["calc_smoke.py"]},
         ),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: ("pytest", "python test suite detected"),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._classify_completion_verification_failure",
-        lambda **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._execute_completion_verification",
-        lambda **kwargs: verification_outputs.pop(0),
     )
 
     def _fake_repair(ctx, completion_validation, save_orchestration_checkpoint_fn):
@@ -1492,10 +1472,6 @@ def test_finalize_reuses_workspace_consistency_across_completion_validations(
         "app.services.orchestration.phases.completion_flow._attempt_completion_repair",
         lambda **kwargs: {"status": "success", "step": {"description": "repair"}},
     )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
-    )
 
     result = _complete_task(
         ctx=ctx,
@@ -1525,10 +1501,6 @@ def test_finalize_uses_deterministic_summary_when_runtime_summary_times_out(
             reasons=[],
             details={"expected_core_files": ["calc_smoke.py"]},
         ),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
     )
 
     result = _complete_task(
@@ -1570,10 +1542,6 @@ def test_auto_advance_preserves_current_timeout_budget(
             reasons=[],
             details={"expected_core_files": ["calc_smoke.py"]},
         ),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
     )
 
     captured_delay = {}
@@ -1644,10 +1612,6 @@ def test_provider_free_auto_advance_replays_next_task_stored_plan(
             reasons=[],
             details={"expected_core_files": ["calc_smoke.py"]},
         ),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
     )
 
     captured_delay = {}
@@ -1769,10 +1733,6 @@ def test_auto_completion_flushes_done_state_before_next_task_lookup(
         ),
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
-    )
-    monkeypatch.setattr(
         "app.services.orchestration.phases.completion_flow.ValidatorService.validate_baseline_publish",
         lambda **kwargs: ValidationVerdict(
             stage="baseline_publish",
@@ -1819,10 +1779,6 @@ def test_auto_completion_marks_session_completed_when_no_work_remains(
             reasons=[],
             details={},
         ),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
     )
     monkeypatch.setattr(
         "app.services.orchestration.phases.completion_flow.ValidatorService.validate_baseline_publish",
@@ -1939,10 +1895,6 @@ def test_canonical_root_completion_archives_task_path_metadata(
             details={},
         ),
     )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
-    )
 
     result = _complete_task(
         ctx=ctx,
@@ -1979,10 +1931,6 @@ def test_runtime_sandboxed_completion_leaves_workspace_ready_not_promoted(
             reasons=[],
             details={},
         ),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
     )
 
     result = _complete_task(
@@ -2048,10 +1996,6 @@ def test_runtime_sandboxed_auto_promote_materializes_change_set(
             details={"expected_core_files": ["README.md"]},
             candidate_identity=validated_candidate_identity,
         ),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
     )
 
     result = _complete_task(
@@ -2231,10 +2175,6 @@ def test_successful_later_task_does_not_complete_session_with_failed_link(
             details={"expected_core_files": ["calc_smoke.py"]},
         ),
     )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
-    )
 
     result = _complete_task(
         ctx=ctx,
@@ -2322,22 +2262,6 @@ def test_removed_final_verification_route_does_not_create_second_repair_authorit
         ),
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: ("pytest", "python test suite detected"),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._classify_completion_verification_failure",
-        lambda **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._execute_completion_verification",
-        lambda **kwargs: {
-            "success": False,
-            "returncode": 1,
-            "output": "ImportError: cannot import name 'add' from 'calc_smoke'",
-        },
-    )
-    monkeypatch.setattr(
         "app.services.orchestration.phases.completion_flow._attempt_completion_repair",
         lambda *args, **kwargs: repair_calls.append(args) or {"status": "success"},
     )
@@ -2373,14 +2297,6 @@ def test_removed_completion_verification_route_has_no_separate_repair_budget(
         )
     ctx.orchestration_state.debug_repair_task_execution_ids = [execution.id]
     ctx.orchestration_state.completion_repair_attempts = 0
-    verification_outputs = [
-        {
-            "success": False,
-            "returncode": 2,
-            "output": "ImportError while importing test module tests/test_config.py",
-        },
-        {"success": True, "returncode": 0, "output": "2 passed"},
-    ]
     runtime_outputs = [
         {"output": "Task summary"},
         {
@@ -2413,28 +2329,6 @@ def test_removed_completion_verification_route_has_no_separate_repair_budget(
             reasons=[],
             details={"expected_core_files": ["tests/test_config.py"]},
         ),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: ("pytest", "python test suite detected"),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._classify_completion_verification_failure",
-        lambda **kwargs: ValidationVerdict(
-            stage="completion_verification",
-            status="repair_required",
-            profile="implementation",
-            reasons=["Completion verification found a repairable import issue"],
-            details={
-                "verification_command": "pytest",
-                "completion_repair_source": "final_completion_verification",
-                "failure_class": "import_error",
-            },
-        ),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._execute_completion_verification",
-        lambda **kwargs: verification_outputs.pop(0),
     )
     monkeypatch.setattr(
         "app.services.orchestration.phases.completion_flow.assess_step_execution",

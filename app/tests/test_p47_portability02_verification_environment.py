@@ -20,6 +20,7 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     build_debug_feedback_envelope,
 )
 from app.services.orchestration.execution import execution_flow, sandbox_gateway
+from app.services.orchestration.state.persistence import latest_contained_execution
 from app.services.orchestration.execution.runtime import workspace_snapshot_key
 from app.services.orchestration.execution.sandbox_gateway import (
     SandboxSnapshotRejected,
@@ -146,7 +147,7 @@ def test_src_layout_runs_the_same_way_for_step_baseline_and_candidate(
 ):
     """Cases B, C and H, plus the passing control of case A."""
 
-    _db, context, flat = claimed
+    db, context, flat = claimed
     executor = c23.LocalPytestExecutor(tmp_path / "staging")
     host(executor)
     command = "python -m pytest tests -q"
@@ -158,6 +159,10 @@ def test_src_layout_runs_the_same_way_for_step_baseline_and_candidate(
             project_dir=workspace, command=command, timeout_seconds=10
         )
     assert code == 0
+    # A Completion-only run reaches the same journal that health reads.
+    observed = latest_contained_execution(db)
+    assert observed["task_execution_id"] == context.task_execution_id
+    assert observed["process_exit_code"] == 0
     codes = [decode_tool_invocation(call.code) for call in executor.calls]
     assert codes == [("pytest", [OPTION, "tests", "-q"])] * 2
 

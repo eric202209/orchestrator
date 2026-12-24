@@ -114,7 +114,7 @@ In `/health`, read `details.capabilities.generated_code_execution.status`:
 
 | Field | Meaning |
 |---|---|
-| `last_observed_execution` | Newest retained sandbox run among the last five Task runs, or `null`. It is history, not proof that the Launcher is ready now |
+| `last_observed_execution` | Newest retained sandbox run (Step, Planning baseline or Completion) among the last five Task runs, or `null`. It is history, not proof that the Launcher is ready now |
 | `current_readiness` | Always `not_checked`; `/health` does not contact the Launcher |
 | `loaded_code_attestation` | Always `not_available` |
 

@@ -768,3 +768,29 @@ def test_workflow_retrieval_records_the_embedding_request_separately(
     if status != "not_requested":
         assert request["model"] == "embedder"
         assert (request["usage"] or {}).get("prompt_tokens") == usage
+
+
+def test_repeated_query_reuses_its_vector_without_a_second_request(svc, db):
+    _make_item(db)
+    with (
+        patch.object(svc, "_has_indexed_points", return_value=True),
+        patch.object(svc, "_embed", return_value=_FAKE_VECTOR) as embed,
+    ):
+        for query in ("same question", "same question", "another question"):
+            svc.retrieve(
+                query=query,
+                trigger_phase="planning",
+                knowledge_types=[KnowledgeType.format_guide],
+                db=db,
+            )
+        assert [call.args[0] for call in embed.call_args_list] == [
+            "same question",
+            "another question",
+        ]
+
+        # A failed request is not remembered.
+        embed.side_effect = ConnectionError("down")
+        with pytest.raises(ConnectionError):
+            svc._query_vector("third question")
+        embed.side_effect = None
+        assert svc._query_vector("third question") == _FAKE_VECTOR

@@ -30,6 +30,7 @@ from app.services.execution.workflow_lifecycle import (
 )
 from app.services.agents.runtime_configuration import RuntimeConfiguration
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+from app.services.agents.single_model_deployment import configured_repair_endpoint
 from app.services.model_adaptation import (
     get_adaptation_profile,
     resolve_adaptation_profile,
@@ -112,26 +113,10 @@ class OpenAIResponsesRuntime:
             )
 
         base_url = settings.OPENAI_BASE_URL.rstrip("/")
-        api_key = (settings.OPENAI_API_KEY or "").strip()
-        if invocation_options is not None and self.backend_role in {
-            "repair",
-            "debug_repair",
-            "completion_repair",
-        }:
-            if self.backend_role == "debug_repair":
-                base_url = (
-                    settings.DEBUG_REPAIR_BASE_URL
-                    or settings.PLANNING_REPAIR_BASE_URL
-                    or base_url
-                ).rstrip("/")
-                api_key = (
-                    settings.DEBUG_REPAIR_API_KEY
-                    or settings.PLANNING_REPAIR_API_KEY
-                    or api_key
-                ).strip()
-            else:
-                base_url = (settings.PLANNING_REPAIR_BASE_URL or base_url).rstrip("/")
-                api_key = (settings.PLANNING_REPAIR_API_KEY or api_key).strip()
+        if invocation_options is not None:
+            repair_url, repair_key = configured_repair_endpoint(self.backend_role)
+            base_url = repair_url or base_url
+            api_key = repair_key or api_key
         model_name = self._model_name()
 
         payload = {

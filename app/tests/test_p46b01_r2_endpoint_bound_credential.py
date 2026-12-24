@@ -137,7 +137,6 @@ def test_execution_custom_endpoint_without_key_sends_no_authorization(
 
     runtime = _runtime(db_session, BackendRole.EXECUTION)
     assert runtime._api_key() == ""
-    assert runtime._invocation_api_key(None) == ""
 
     captured = _dispatch_headers(db_session, monkeypatch, BackendRole.EXECUTION)
     assert captured["url"] == f"{endpoint}/chat/completions"
@@ -304,5 +303,5 @@ def test_d2_activation_configuration_resolves_structured_local_unauthenticated(
         runtime = OpenAIChatCompletionsRuntime(
             db_session, session_id=None, runtime_configuration=configuration
         )
-        assert runtime._invocation_base_url(None) == LOCAL_GATEWAY, role
-        assert runtime._invocation_api_key(None) == "", role
+        assert runtime._base_url == LOCAL_GATEWAY, role
+        assert runtime._api_key() == "", role

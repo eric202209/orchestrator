@@ -37,6 +37,7 @@ from app.services.agents.runtime_configuration import (
 from app.services.agents.single_model_deployment import (
     canonical_generation_api_key,
     canonical_generation_base_url,
+    configured_repair_endpoint,
     low_resource_single_model_enabled,
 )
 from app.services.model_adaptation import (
@@ -201,7 +202,7 @@ def _role_provider_configuration_errors(
         if not canonical_generation_base_url(backend_name or ""):
             return ["canonical generation endpoint is not configured"]
         return []
-    base_url = getattr(settings, "PLANNING_REPAIR_BASE_URL", "")
+    base_url, _ = configured_repair_endpoint(role.value)
     if role is BackendRole.COMPLETION_REPAIR:
         model = getattr(settings, "COMPLETION_REPAIR_MODEL", "")
         if not str(getattr(settings, "COMPLETION_REPAIR_BACKEND", "") or "").strip():
@@ -209,10 +210,9 @@ def _role_provider_configuration_errors(
     else:
         model = getattr(settings, "PLANNING_REPAIR_MODEL", "")
     if role is BackendRole.DEBUG_REPAIR:
-        base_url = getattr(settings, "DEBUG_REPAIR_BASE_URL", "") or base_url
         model = getattr(settings, "DEBUG_REPAIR_MODEL", "") or model
     errors: list[str] = []
-    if not str(base_url or "").strip():
+    if not base_url:
         errors.append("repair endpoint is not configured")
     if not str(model or "").strip():
         setting_name = (
@@ -642,68 +642,43 @@ def validate_runtime_provider_contract(
                 "PLANNING_DIRECT_BASE_URL.",
                 code="provider_endpoint_incompatible",
             )
-        parsed = urlparse(base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise RuntimeCapabilityError(
-                "Planning endpoint must be an absolute HTTP(S) base URL.",
-                code="provider_endpoint_incompatible",
-            )
-        if parsed.path.rstrip("/").endswith("/chat/completions"):
-            raise RuntimeCapabilityError(
-                "Planning endpoint must be a provider base URL, not a chat path.",
-                code="provider_endpoint_incompatible",
-            )
-        result.update(
-            {
-                "base_url": base_url,
-                "endpoint": f"{base_url}/chat/completions",
-            }
-        )
+        result.update(_direct_chat_endpoint("Planning", base_url))
 
-    if role is BackendRole.DEBUG_REPAIR:
-        if configuration.backend_name == "openai_chat_completions":
-            base_url = (
-                (
-                    canonical_generation_base_url(configuration.backend_name)
-                    if low_resource_single_model_enabled()
-                    else getattr(settings, "DEBUG_REPAIR_BASE_URL", "")
-                    or getattr(settings, "PLANNING_REPAIR_BASE_URL", "")
-                )
-                .strip()
-                .rstrip("/")
+    if (
+        role is BackendRole.DEBUG_REPAIR
+        and configuration.backend_name == "openai_chat_completions"
+    ):
+        if low_resource_single_model_enabled():
+            base_url = canonical_generation_base_url(configuration.backend_name)
+            api_key = canonical_generation_api_key(configuration.backend_name)
+        else:
+            base_url, api_key = configured_repair_endpoint(role.value)
+            api_key = api_key or str(getattr(settings, "OPENAI_API_KEY", "") or "")
+        endpoint = _direct_chat_endpoint("Debug repair", base_url)
+        if urlparse(base_url).hostname == "api.openai.com" and not api_key.strip():
+            raise RuntimeCapabilityError(
+                "Debug repair endpoint requires an API key.",
+                code="provider_authentication_missing",
             )
-            parsed = urlparse(base_url)
-            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-                raise RuntimeCapabilityError(
-                    "Debug repair endpoint must be an absolute HTTP(S) base URL.",
-                    code="provider_endpoint_incompatible",
-                )
-            if parsed.path.rstrip("/").endswith("/chat/completions"):
-                raise RuntimeCapabilityError(
-                    "Debug repair endpoint must be a provider base URL, not a chat path.",
-                    code="provider_endpoint_incompatible",
-                )
-            if (
-                parsed.hostname == "api.openai.com"
-                and not (
-                    canonical_generation_api_key(configuration.backend_name)
-                    if low_resource_single_model_enabled()
-                    else getattr(settings, "DEBUG_REPAIR_API_KEY", "")
-                    or getattr(settings, "PLANNING_REPAIR_API_KEY", "")
-                    or getattr(settings, "OPENAI_API_KEY", "")
-                ).strip()
-            ):
-                raise RuntimeCapabilityError(
-                    "Debug repair endpoint requires an API key.",
-                    code="provider_authentication_missing",
-                )
-            result.update(
-                {
-                    "base_url": base_url,
-                    "endpoint": f"{base_url}/chat/completions",
-                }
-            )
+        result.update(endpoint)
     return result
+
+
+def _direct_chat_endpoint(label: str, base_url: str) -> dict[str, str]:
+    """Validate one direct provider base URL and name its chat endpoint."""
+
+    parsed = urlparse(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise RuntimeCapabilityError(
+            f"{label} endpoint must be an absolute HTTP(S) base URL.",
+            code="provider_endpoint_incompatible",
+        )
+    if parsed.path.rstrip("/").endswith("/chat/completions"):
+        raise RuntimeCapabilityError(
+            f"{label} endpoint must be a provider base URL, not a chat path.",
+            code="provider_endpoint_incompatible",
+        )
+    return {"base_url": base_url, "endpoint": f"{base_url}/chat/completions"}
 
 
 def _require_role_invocation_support(
@@ -771,89 +746,6 @@ def runtime_provider_role_matrix(db: Session) -> dict[str, dict[str, Any]]:
                 "error": str(exc),
             }
     return matrix
-
-
-def low_resource_single_model_runtime_matrix(db: Session) -> dict[str, Any]:
-    """Return provider-free proof of the opt-in one-runtime role contract."""
-
-    if not low_resource_single_model_enabled():
-        return {
-            "enabled": False,
-            "routing_policy": InferenceRoutingPolicy.ROLE_BASED.value,
-            "one_runtime": False,
-            "one_generation_model": False,
-            "one_profile": False,
-            "one_endpoint": False,
-            "fallback_enabled": None,
-            "errors": ["LOW_RESOURCE_SINGLE_MODEL is disabled"],
-        }
-
-    roles: dict[str, dict[str, Any]] = {}
-    errors: list[str] = []
-    configurations: dict[BackendRole, RoleRuntimeConfiguration] = {}
-    for role in _LOW_RESOURCE_GENERATION_ROLES:
-        try:
-            configuration = resolve_runtime_configuration(db, role)
-            configurations[role] = configuration
-            descriptor = require_backend_descriptor(configuration.backend_name)
-            validate_runtime_capabilities(
-                descriptor,
-                role,
-                effective_context_tokens=_configured_context_tokens(role),
-                dispatch=False,
-            )
-            _validate_low_resource_runtime_configuration(db, configuration)
-            roles[role.value] = configuration.to_dict()
-        except Exception as exc:
-            errors.append(f"{role.value}: {exc}")
-
-    backends = {configuration.backend_name for configuration in configurations.values()}
-    models = {configuration.model_family for configuration in configurations.values()}
-    profiles = {
-        configuration.adaptation_profile for configuration in configurations.values()
-    }
-    endpoints = {
-        canonical_generation_base_url(configuration.backend_name)
-        for configuration in configurations.values()
-    }
-    endpoints.discard("")
-    execution_configuration = configurations.get(BackendRole.EXECUTION)
-    execution_topology = None
-    if execution_configuration is not None:
-        execution_topology = resolve_execution_topology(
-            require_backend_descriptor(
-                execution_configuration.backend_name
-            ).capabilities
-        ).value
-    if len(configurations) != len(_LOW_RESOURCE_GENERATION_ROLES):
-        errors.append("not every generation role resolved")
-    return {
-        "enabled": True,
-        "routing_policy": InferenceRoutingPolicy.SINGLE_MODEL.value,
-        "roles": roles,
-        "primary": (
-            {
-                "adapter": execution_configuration.backend_name,
-                "endpoint": execution_configuration.provider_endpoint,
-                "model": execution_configuration.model_family,
-            }
-            if execution_configuration is not None
-            else None
-        ),
-        "fallback_enabled": False,
-        "generation_backends": sorted(backends),
-        "generation_models": sorted(models),
-        "generation_profiles": sorted(profiles),
-        "generation_endpoints": sorted(endpoints),
-        "one_runtime": len(backends) == 1,
-        "one_generation_model": len(models) == 1,
-        "one_profile": len(profiles) == 1,
-        "one_endpoint": len(endpoints) == 1,
-        "execution_topology": execution_topology,
-        "openclaw_required": "local_openclaw" in backends,
-        "second_provider_required": len(backends) > 1,
-        "errors": errors,
-    }
 
 
 def _test_runtime_backends_enabled() -> bool:
@@ -986,17 +878,8 @@ def _low_resource_canonical_profile(db: Session, backend_name: str) -> str:
     global_profile = get_effective_adaptation_profile(db=db)
     if _profile_matches_backend(global_profile, descriptor):
         return require_adaptation_profile(global_profile).name
-    resolved_profile = resolve_adaptation_profile(
-        backend=descriptor.name,
-        model_family=_low_resource_canonical_model_family(db, backend_name),
-    )
-    if _profile_matches_backend(resolved_profile.name, descriptor):
-        return resolved_profile.name
-    for profile_name in descriptor.config.adaptation_profiles:
-        if _profile_matches_backend(profile_name, descriptor):
-            return require_adaptation_profile(profile_name).name
-    raise UnsupportedRuntimeProfileError(
-        f"Backend '{descriptor.name}' has no registered adaptation profile."
+    return _compatible_profile(
+        descriptor, _low_resource_canonical_model_family(db, backend_name)
     )
 
 
@@ -1049,6 +932,24 @@ def _profile_matches_backend(profile_name: str, descriptor: Any) -> bool:
     )
 
 
+def _compatible_profile(descriptor: Any, model_family: str) -> str:
+    """The registry profile for a backend and model family.
+
+    The backend's first listed profile is the deterministic fallback when no
+    profile advertises the model family.
+    """
+
+    resolved = resolve_adaptation_profile(
+        backend=descriptor.name, model_family=model_family
+    )
+    for profile_name in (resolved.name, *descriptor.config.adaptation_profiles):
+        if _profile_matches_backend(profile_name, descriptor):
+            return require_adaptation_profile(profile_name).name
+    raise UnsupportedRuntimeProfileError(
+        f"Backend '{descriptor.name}' has no registered adaptation profile."
+    )
+
+
 def _resolve_profile(
     db: Session,
     *,
@@ -1083,21 +984,7 @@ def _resolve_profile(
     # profile from backend/model, ignoring the global profile setting. Keep
     # that effective behavior while making the value explicit in the role
     # configuration.
-    resolved_profile = resolve_adaptation_profile(
-        backend=descriptor.name,
-        model_family=model_family,
-    )
-    if _profile_matches_backend(resolved_profile.name, descriptor):
-        return resolved_profile.name
-
-    # The registry's first listed profile is the deterministic compatible
-    # fallback when no profile advertises the resolved model family.
-    for profile_name in descriptor.config.adaptation_profiles:
-        if _profile_matches_backend(profile_name, descriptor):
-            return require_adaptation_profile(profile_name).name
-    raise UnsupportedRuntimeProfileError(
-        f"Backend '{descriptor.name}' has no registered adaptation profile."
-    )
+    return _compatible_profile(descriptor, model_family)
 
 
 def resolve_runtime_configuration(
@@ -1130,50 +1017,37 @@ def resolve_runtime_configuration(
         )
 
     descriptor = require_backend_descriptor(backend_name)
-    if (
-        low_resource_single_model_enabled()
-        and role in _LOW_RESOURCE_GENERATION_ROLES
-        and adaptation_profile_override is not _PROFILE_OVERRIDE_UNSET
-    ):
-        canonical_profile = _low_resource_canonical_profile(db, descriptor.name)
-        explicit_profile = str(adaptation_profile_override or "").strip()
-        if explicit_profile and explicit_profile != canonical_profile:
-            raise RuntimeCapabilityError(
-                "LOW_RESOURCE_SINGLE_MODEL adaptation profile override must "
-                "match the canonical profile.",
-                code="provider_configuration_invalid",
-            )
-        adaptation_profile = canonical_profile
-    elif (
-        role is BackendRole.PLANNING
-        and adaptation_profile_override is not _PROFILE_OVERRIDE_UNSET
-    ):
-        explicit_profile = str(adaptation_profile_override or "").strip() or None
-        if explicit_profile:
-            profile = require_adaptation_profile(explicit_profile)
-            if not _profile_matches_backend(profile.name, descriptor):
-                raise UnsupportedRuntimeProfileError(
-                    f"Adaptation profile '{profile.name}' is not supported by "
-                    f"planning backend '{descriptor.name}'."
-                )
-            adaptation_profile = profile.name
-        else:
-            adaptation_profile = _resolve_profile(
-                db,
-                role=role,
-                backend_name=descriptor.name,
-                model_family=_role_model_family(db, role, descriptor.name),
+    single_model = (
+        low_resource_single_model_enabled() and role in _LOW_RESOURCE_GENERATION_ROLES
+    )
+    explicit_profile = (
+        ""
+        if adaptation_profile_override is _PROFILE_OVERRIDE_UNSET
+        else str(adaptation_profile_override or "").strip()
+    )
+    model_family = _role_model_family(db, role, descriptor.name)
+    if explicit_profile and role is BackendRole.PLANNING and not single_model:
+        adaptation_profile = require_adaptation_profile(explicit_profile).name
+        if not _profile_matches_backend(adaptation_profile, descriptor):
+            raise UnsupportedRuntimeProfileError(
+                f"Adaptation profile '{adaptation_profile}' is not supported by "
+                f"planning backend '{descriptor.name}'."
             )
     else:
         adaptation_profile = _resolve_profile(
             db,
             role=role,
             backend_name=descriptor.name,
-            model_family=_role_model_family(db, role, descriptor.name),
+            model_family=model_family,
         )
+        if single_model and explicit_profile not in {"", adaptation_profile}:
+            raise RuntimeCapabilityError(
+                "LOW_RESOURCE_SINGLE_MODEL adaptation profile override must "
+                "match the canonical profile.",
+                code="provider_configuration_invalid",
+            )
 
-    model_family = _role_model_family(db, role, descriptor.name)
-    if low_resource_single_model_enabled() and role in _LOW_RESOURCE_GENERATION_ROLES:
+    if single_model:
         endpoint = canonical_generation_base_url(descriptor.name).strip().rstrip("/")
         if not endpoint:
             raise RuntimeCapabilityError(

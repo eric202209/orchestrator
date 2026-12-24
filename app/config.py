@@ -58,6 +58,36 @@ RETIRED_FEATURE_SWITCHES = {
 _TRUTHY_SETTING_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
 
 
+# Constrained profiles: the plan-step limit, then ceilings that only lower a
+# configured value.
+_CONSTRAINED_PROFILE_LIMITS = (
+    3,
+    {
+        "PLANNING_REPAIR_TIMEOUT_SECONDS": 45,
+        "PLANNING_SYNTHESIS_TIMEOUT_SECONDS": 90,
+        "REPLAN_SYNTHESIS_TIMEOUT_SECONDS": 30,
+        "COMPLETION_REPAIR_TIMEOUT_SECONDS": 60,
+        "KNOWLEDGE_MAX_ITEMS": 1,
+        "KNOWLEDGE_MAX_TOTAL_CHARS": 800,
+    },
+)
+_RUNTIME_PROFILE_LIMITS = {
+    "low_resource": _CONSTRAINED_PROFILE_LIMITS,
+    "compact_local": _CONSTRAINED_PROFILE_LIMITS,
+    "medium": (
+        6,
+        {
+            "PLANNING_REPAIR_TIMEOUT_SECONDS": 60,
+            "PLANNING_SYNTHESIS_TIMEOUT_SECONDS": 120,
+            "REPLAN_SYNTHESIS_TIMEOUT_SECONDS": 38,
+            "COMPLETION_REPAIR_TIMEOUT_SECONDS": 90,
+            "KNOWLEDGE_MAX_ITEMS": 2,
+            "KNOWLEDGE_MAX_TOTAL_CHARS": 1400,
+        },
+    ),
+}
+
+
 class Settings(BaseSettings):
     """Application settings"""
 
@@ -190,7 +220,6 @@ class Settings(BaseSettings):
     # Auth
     SECRET_KEY: str = ""
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15  # 15-minute access token (short-lived)
-    REFRESH_TOKEN_EXPIRE_DAYS: int = 7  # 7-day refresh token
     SESSION_COOKIE_NAME: str = "orchestrator_session"
     SESSION_COOKIE_MAX_AGE: int = 604800  # 7 days in seconds
     WEBSOCKET_TICKET_EXPIRY_SECONDS: int = 30  # 30-second WebSocket ticket
@@ -420,7 +449,6 @@ class Settings(BaseSettings):
 
     # GitHub
     GITHUB_TOKEN: str = ""
-    GITHUB_USERNAME: str = ""
     GITHUB_WEBHOOK_SECRET: str = ""
 
     # Data Retention (soft delete cleanup)
@@ -511,34 +539,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def apply_runtime_profile(self) -> "Settings":
-        if self.RUNTIME_PROFILE in {"low_resource", "compact_local"}:
-            if self.PLANNING_REPAIR_TIMEOUT_SECONDS > 45:
-                self.PLANNING_REPAIR_TIMEOUT_SECONDS = 45
-            if self.PLANNING_SYNTHESIS_TIMEOUT_SECONDS > 90:
-                self.PLANNING_SYNTHESIS_TIMEOUT_SECONDS = 90
-            if self.REPLAN_SYNTHESIS_TIMEOUT_SECONDS > 30:
-                self.REPLAN_SYNTHESIS_TIMEOUT_SECONDS = 30
-            if self.COMPLETION_REPAIR_TIMEOUT_SECONDS > 60:
-                self.COMPLETION_REPAIR_TIMEOUT_SECONDS = 60
-            if self.KNOWLEDGE_MAX_ITEMS > 1:
-                self.KNOWLEDGE_MAX_ITEMS = 1
-            if self.KNOWLEDGE_MAX_TOTAL_CHARS > 800:
-                self.KNOWLEDGE_MAX_TOTAL_CHARS = 800
-            self.MAX_PLAN_STEPS = 3
-        elif self.RUNTIME_PROFILE == "medium":
-            if self.PLANNING_REPAIR_TIMEOUT_SECONDS > 60:
-                self.PLANNING_REPAIR_TIMEOUT_SECONDS = 60
-            if self.PLANNING_SYNTHESIS_TIMEOUT_SECONDS > 120:
-                self.PLANNING_SYNTHESIS_TIMEOUT_SECONDS = 120
-            if self.REPLAN_SYNTHESIS_TIMEOUT_SECONDS > 38:
-                self.REPLAN_SYNTHESIS_TIMEOUT_SECONDS = 38
-            if self.COMPLETION_REPAIR_TIMEOUT_SECONDS > 90:
-                self.COMPLETION_REPAIR_TIMEOUT_SECONDS = 90
-            if self.KNOWLEDGE_MAX_ITEMS > 2:
-                self.KNOWLEDGE_MAX_ITEMS = 2
-            if self.KNOWLEDGE_MAX_TOTAL_CHARS > 1400:
-                self.KNOWLEDGE_MAX_TOTAL_CHARS = 1400
-            self.MAX_PLAN_STEPS = 6
+        profile = _RUNTIME_PROFILE_LIMITS.get(self.RUNTIME_PROFILE)
+        if profile is not None:
+            plan_steps, ceilings = profile
+            for name, ceiling in ceilings.items():
+                if getattr(self, name) > ceiling:
+                    setattr(self, name, ceiling)
+            self.MAX_PLAN_STEPS = plan_steps
         if not (
             self.READ_ONLY_INSPECTION_TIMEOUT_SECONDS
             < self.SIMPLE_LOCAL_COMMAND_TIMEOUT_SECONDS

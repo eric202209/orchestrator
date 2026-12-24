@@ -298,6 +298,63 @@ def test_usage_accumulates_per_attempt_and_stays_attributed_to_each_request(
     assert records[2]["reservation_status"] == "TIMED_OUT"
 
 
+def test_usage_is_recorded_once_per_request_without_enforcement(
+    budget_db, enforced, monkeypatch
+):
+    path, db = budget_db
+    monkeypatch.setattr(
+        "app.services.agents.providers.openai_chat_adapter.httpx.AsyncClient",
+        _AsyncClient,
+    )
+    runtime, identity = _managed_runtime(db)
+    execution_id = runtime.task_execution_id
+    monkeypatch.setattr(settings, "WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", False)
+
+    _AsyncClient.usage = {"prompt_tokens": 100, "completion_tokens": 5}
+    _invoke(runtime)
+    _invoke(runtime)
+    _persist_runtime_backend_result(
+        db,
+        execution_id,
+        RuntimeBackendResult(
+            backend_id="b",
+            role="execution",
+            success=True,
+            exit_reason="completed",
+            output="ok",
+            duration_seconds=0.1,
+            tokens_in=100,
+            tokens_out=5,
+            token_source="openai_usage",
+        ),
+    )
+    db.commit()
+    assert _attempt_usage(path, execution_id) == (200, 10, "provider_usage")
+
+    _AsyncClient.usage = None
+    _invoke(runtime)
+    assert _attempt_usage(path, execution_id) == (200, 10, "provider_usage_partial")
+
+    records = [
+        json.loads(row[0])
+        for row in _raw(
+            path,
+            "SELECT log_metadata FROM log_entries "
+            "WHERE message = '[TOKEN_USAGE_RECORDED]' ORDER BY id",
+            (),
+        )
+    ]
+    assert [r["tokens_in"] for r in records] == [100, 100, None]
+    assert {r["task_execution_id"] for r in records} == {execution_id}
+    assert {r["reservation_uuid"] for r in records} == {None}
+    # Observation only: nothing was reserved.
+    assert _raw(
+        path,
+        "SELECT reserved_requests FROM workflow_budgets WHERE workflow_uuid = ?",
+        (identity.workflow_uuid,),
+    ) == [(0,)]
+
+
 def test_unreported_usage_is_unavailable_not_zero_and_cannot_change_settlement(
     budget_db, enforced, monkeypatch
 ):

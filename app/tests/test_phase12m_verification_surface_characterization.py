@@ -16,9 +16,6 @@ from app.services.orchestration.execution.execution_flow import (
 from app.services.orchestration.execution.python_resolution import (
     resolve_project_python,
 )
-from app.services.orchestration.phases.completion_flow import (
-    _execute_completion_verification,
-)
 
 
 def execute_verification_command(*args, **kwargs):
@@ -29,12 +26,6 @@ def execute_verification_command(*args, **kwargs):
 
 
 class VerificationMismatchType(StrEnum):
-    COMMAND_MISMATCH = "COMMAND_MISMATCH"
-    CWD_MISMATCH = "CWD_MISMATCH"
-    ENV_MISMATCH = "ENV_MISMATCH"
-    PYTHONPATH_MISMATCH = "PYTHONPATH_MISMATCH"
-    SHELL_MODE_MISMATCH = "SHELL_MODE_MISMATCH"
-    TIMEOUT_MISMATCH = "TIMEOUT_MISMATCH"
     ARTIFACT_EXPECTATION_MISMATCH = "ARTIFACT_EXPECTATION_MISMATCH"
     TERMINAL_EVENT_MISMATCH = "TERMINAL_EVENT_MISMATCH"
     SCORER_ONLY_MISMATCH = "SCORER_ONLY_MISMATCH"
@@ -84,41 +75,6 @@ def _write_src_layout_package(project_dir: Path) -> None:
     )
 
 
-def _classify_surface_result_mismatch(
-    *,
-    step: dict,
-    completion: dict,
-    score: dict,
-) -> set[VerificationMismatchType]:
-    types: set[VerificationMismatchType] = set()
-    outcomes = {
-        bool(step.get("success")),
-        bool(completion.get("success")),
-        bool(score.get("passed")),
-    }
-    if len(outcomes) <= 1:
-        return types
-    completion_output = str(completion.get("output") or "").lower()
-    combined_output = " ".join(
-        [
-            str(step.get("output") or ""),
-            str(completion.get("output") or ""),
-            str(score.get("stdout_tail") or ""),
-            str(score.get("stderr_tail") or ""),
-        ]
-    ).lower()
-    if "unsafe shell metacharacters" in completion_output:
-        types.add(VerificationMismatchType.SHELL_MODE_MISMATCH)
-    if "modulenotfounderror" in combined_output or "no module named" in combined_output:
-        types.add(VerificationMismatchType.ENV_MISMATCH)
-        types.add(VerificationMismatchType.PYTHONPATH_MISMATCH)
-    if str(completion.get("output") or "").startswith("fake-python"):
-        types.add(VerificationMismatchType.COMMAND_MISMATCH)
-    if "timed out" in combined_output:
-        types.add(VerificationMismatchType.TIMEOUT_MISMATCH)
-    return types
-
-
 def _classify_scorer_terminal_event_mismatch(
     *, score: dict, event_summary: dict
 ) -> set[VerificationMismatchType]:
@@ -159,20 +115,10 @@ def test_phase12m_same_command_same_workspace_different_pythonpath_environment(
     )
 
     step = execute_verification_command(project_dir=tmp_path, command=command)
-    completion = _execute_completion_verification(project_dir=tmp_path, command=command)
     score = _run_scorer_verifier(tmp_path, command)
 
     assert step["success"] is True
-    assert completion["success"] is False
     assert score["passed"] is False
-    assert _classify_surface_result_mismatch(
-        step=step,
-        completion=completion,
-        score=score,
-    ) == {
-        VerificationMismatchType.ENV_MISMATCH,
-        VerificationMismatchType.PYTHONPATH_MISMATCH,
-    }
 
 
 def test_phase32q5_leading_python_command_uses_worker_authority_without_venv(
@@ -191,27 +137,17 @@ def test_phase32q5_leading_python_command_uses_worker_authority_without_venv(
     command = _python_command("print('verification passed')")
 
     step = execute_verification_command(project_dir=tmp_path, command=command)
-    completion = _execute_completion_verification(project_dir=tmp_path, command=command)
     score = _run_scorer_verifier(tmp_path, command)
 
     assert resolve_project_python(tmp_path) == sys.executable
     assert step["success"] is True
     assert step["returncode"] == 0
     assert "fake-python-from-path" not in step["output"]
-    # Legacy completion verification remains a compatibility seam; Candidate
-    # Validator and repair-step verification are the corrected authorities.
-    assert completion["success"] is False
-    assert completion["returncode"] == 42
     assert score["passed"] is True
     assert score["command"] != score["original_command"]
-    assert _classify_surface_result_mismatch(
-        step=step,
-        completion=completion,
-        score=score,
-    ) == {VerificationMismatchType.COMMAND_MISMATCH}
 
 
-def test_phase12m_same_command_completion_shell_policy_differs_from_step_and_scorer(
+def test_phase12m_shell_command_agrees_between_step_and_scorer(
     tmp_path,
 ):
     command = (
@@ -225,18 +161,10 @@ def test_phase12m_same_command_completion_shell_policy_differs_from_step_and_sco
     )
 
     step = execute_verification_command(project_dir=tmp_path, command=command)
-    completion = _execute_completion_verification(project_dir=tmp_path, command=command)
     score = _run_scorer_verifier(tmp_path, command)
 
     assert step["success"] is True
-    assert completion["success"] is False
-    assert "unsafe shell metacharacters" in completion["output"]
     assert score["passed"] is True
-    assert _classify_surface_result_mismatch(
-        step=step,
-        completion=completion,
-        score=score,
-    ) == {VerificationMismatchType.SHELL_MODE_MISMATCH}
 
 
 def test_phase12m_same_command_timeout_budget_differs_across_surfaces(tmp_path):
@@ -247,22 +175,11 @@ def test_phase12m_same_command_timeout_budget_differs_across_surfaces(tmp_path):
         command=command,
         timeout_seconds=0.05,
     )
-    completion = _execute_completion_verification(
-        project_dir=tmp_path,
-        command=command,
-        timeout_seconds=3,
-    )
     score = _run_scorer_verifier(tmp_path, command, timeout_seconds=3)
 
     assert step["success"] is False
     assert "timed out" in step["output"]
-    assert completion["success"] is True
     assert score["passed"] is True
-    assert _classify_surface_result_mismatch(
-        step=step,
-        completion=completion,
-        score=score,
-    ) == {VerificationMismatchType.TIMEOUT_MISMATCH}
 
 
 def test_phase12m_cwd_surfaces_align_on_project_dir(tmp_path):
@@ -272,20 +189,10 @@ def test_phase12m_cwd_surfaces_align_on_project_dir(tmp_path):
     )
 
     step = execute_verification_command(project_dir=tmp_path, command=command)
-    completion = _execute_completion_verification(project_dir=tmp_path, command=command)
     score = _run_scorer_verifier(tmp_path, command)
 
     assert step["success"] is True
-    assert completion["success"] is True
     assert score["passed"] is True
-    assert (
-        _classify_surface_result_mismatch(
-            step=step,
-            completion=completion,
-            score=score,
-        )
-        == set()
-    )
 
 
 def test_phase12m_scorer_verifier_can_pass_without_task_completed_event(tmp_path):

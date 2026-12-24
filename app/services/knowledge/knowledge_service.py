@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections import OrderedDict
 from typing import Any, Optional
 
 from openai import OpenAI
@@ -156,6 +157,13 @@ def _explicitly_excludes_static_site(text: str) -> bool:
     return any(re.search(pattern, text) for pattern in patterns)
 
 
+# Vectors of recent retrieval queries. One workflow asks the same question
+# several times (planning, repair, arbitration); a vector depends only on the
+# text and the embedding model, so a repeat needs no second request.
+_QUERY_VECTOR_LIMIT = 128
+_query_vectors: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
+
+
 class KnowledgeService:
     def __init__(
         self,
@@ -229,7 +237,7 @@ class KnowledgeService:
             )
 
         try:
-            vector = self._embed(query)
+            vector = self._query_vector(query)
         except Exception:
             return self._sqlite_fallback(
                 trigger_phase,
@@ -483,6 +491,17 @@ class KnowledgeService:
             if overlap > 0:
                 score = max(score, min(0.9, 0.35 + (overlap * 0.05)))
         return score
+
+    def _query_vector(self, query: str) -> list[float]:
+        endpoint = str(getattr(self._embed_client, "base_url", ""))
+        key = (endpoint, self._embedding_model, query)
+        vector = _query_vectors.pop(key, None)
+        if vector is None:
+            vector = self._embed(query)
+        _query_vectors[key] = vector
+        while len(_query_vectors) > _QUERY_VECTOR_LIMIT:
+            _query_vectors.popitem(last=False)
+        return vector
 
     def _embed(self, text: str) -> list[float]:
         started_at = time.monotonic()

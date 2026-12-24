@@ -122,11 +122,13 @@ class _ImmediateTimeoutClient:
 
 
 def _run_chat_probe(options):
-    runtime = OpenAIChatCompletionsRuntime.__new__(OpenAIChatCompletionsRuntime)
+    class _Runtime(OpenAIChatCompletionsRuntime):
+        _base_url = "http://ptr1.invalid/v1"
+
+    runtime = _Runtime.__new__(_Runtime)
     runtime.backend_role = "planning"
     runtime.runtime_configuration = SimpleNamespace(adaptation_profile="ptr1")
-    runtime._invocation_base_url = lambda _options: "http://ptr1.invalid/v1"
-    runtime._invocation_api_key = lambda _options: ""
+    runtime._api_key = lambda: ""
     runtime._model_name = lambda: "ptr1-model"
     try:
         asyncio.run(

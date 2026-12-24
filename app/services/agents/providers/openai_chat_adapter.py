@@ -40,6 +40,7 @@ from app.services.agents.runtime_configuration import (
 from app.services.agents.single_model_deployment import (
     canonical_generation_api_key,
     canonical_generation_base_url,
+    configured_repair_endpoint,
     low_resource_single_model_enabled,
 )
 from app.services.model_adaptation import (
@@ -357,21 +358,21 @@ class OpenAIChatCompletionsRuntime:
     def _base_url(self) -> str:
         if low_resource_single_model_enabled():
             return canonical_generation_base_url(self.backend_descriptor.name)
-        if self.backend_role in {
-            "repair",
-            "debug_repair",
-            "completion_repair",
-        }:
-            if self.backend_role == "debug_repair":
-                role_url = (
-                    settings.DEBUG_REPAIR_BASE_URL or settings.PLANNING_REPAIR_BASE_URL
-                )
-            else:
-                role_url = settings.PLANNING_REPAIR_BASE_URL
-            if role_url:
-                return role_url.rstrip("/")
+        repair_url, _ = configured_repair_endpoint(self.backend_role)
+        if repair_url:
+            return repair_url
         if self.backend_role == _PLANNING_ROLE:
-            return self._planning_base_url()
+            # ROUTE1-D2: Planning owns PLANNING_DIRECT_*. It never falls through
+            # to the generic settings, where a populated OPENAI_API_KEY would
+            # silently address the public OpenAI API.
+            base_url = str(settings.PLANNING_DIRECT_BASE_URL or "").strip()
+            if not base_url:
+                raise AgentRuntimeError(
+                    "Planning role backend 'openai_chat_completions' requires "
+                    "PLANNING_DIRECT_BASE_URL; refusing to fall back to the generic "
+                    "OpenAI endpoint."
+                )
+            return base_url.rstrip("/")
         return (
             settings.OPENAI_CHAT_COMPLETIONS_BASE_URL
             or settings.OPENAI_BASE_URL
@@ -381,21 +382,12 @@ class OpenAIChatCompletionsRuntime:
     def _api_key(self) -> str:
         if low_resource_single_model_enabled():
             return canonical_generation_api_key(self.backend_descriptor.name)
-        if self.backend_role in {
-            "repair",
-            "debug_repair",
-            "completion_repair",
-        }:
-            if self.backend_role == "debug_repair":
-                role_key = (
-                    settings.DEBUG_REPAIR_API_KEY or settings.PLANNING_REPAIR_API_KEY
-                )
-            else:
-                role_key = settings.PLANNING_REPAIR_API_KEY
-            if role_key:
-                return role_key.strip()
+        _, repair_key = configured_repair_endpoint(self.backend_role)
+        if repair_key:
+            return repair_key
         if self.backend_role == _PLANNING_ROLE:
-            return self._planning_api_key()
+            # Empty is valid: local gateways accept unauthenticated requests.
+            return str(settings.PLANNING_DIRECT_API_KEY or "").strip()
         explicit_key = (settings.OPENAI_CHAT_COMPLETIONS_API_KEY or "").strip()
         if explicit_key:
             return explicit_key
@@ -405,73 +397,6 @@ class OpenAIChatCompletionsRuntime:
         if urlsplit(self._base_url).hostname == _OFFICIAL_OPENAI_HOSTNAME:
             return (settings.OPENAI_API_KEY or "").strip()
         return ""
-
-    def _planning_base_url(self) -> str:
-        """Resolve the planning role's own direct endpoint (ROUTE1-D2).
-
-        The planning role must never fall through to the generic ``OPENAI_*``
-        settings: a populated ``OPENAI_API_KEY`` would otherwise silently
-        address the public OpenAI API. ``PLANNING_DIRECT_BASE_URL`` is the
-        existing planning-owned direct endpoint field -- already used by the
-        Protocol v2 direct planning provider with the same
-        ``<base>/chat/completions`` shape -- so it is reused here instead of
-        introducing a second planning endpoint setting or borrowing a repair
-        setting.
-        """
-
-        base_url = str(getattr(settings, "PLANNING_DIRECT_BASE_URL", "") or "").strip()
-        if not base_url:
-            raise AgentRuntimeError(
-                "Planning role backend 'openai_chat_completions' requires "
-                "PLANNING_DIRECT_BASE_URL; refusing to fall back to the generic "
-                "OpenAI endpoint."
-            )
-        return base_url.rstrip("/")
-
-    def _planning_api_key(self) -> str:
-        """Return the planning-owned key only; never the generic OpenAI key.
-
-        An empty value is valid -- local gateways accept unauthenticated
-        requests -- and must not re-enable the generic fallback.
-        """
-
-        return str(getattr(settings, "PLANNING_DIRECT_API_KEY", "") or "").strip()
-
-    def _invocation_base_url(self, options: RuntimeInvocationOptions | None) -> str:
-        if low_resource_single_model_enabled():
-            return canonical_generation_base_url(self.backend_descriptor.name)
-        if options is not None and self.backend_role in {
-            "repair",
-            "debug_repair",
-            "completion_repair",
-        }:
-            if self.backend_role == "debug_repair":
-                legacy_url = (
-                    settings.DEBUG_REPAIR_BASE_URL or settings.PLANNING_REPAIR_BASE_URL
-                )
-            else:
-                legacy_url = settings.PLANNING_REPAIR_BASE_URL
-            if legacy_url:
-                return legacy_url.rstrip("/")
-        return self._base_url
-
-    def _invocation_api_key(self, options: RuntimeInvocationOptions | None) -> str:
-        if low_resource_single_model_enabled():
-            return canonical_generation_api_key(self.backend_descriptor.name)
-        if options is not None and self.backend_role in {
-            "repair",
-            "debug_repair",
-            "completion_repair",
-        }:
-            if self.backend_role == "debug_repair":
-                legacy_key = (
-                    settings.DEBUG_REPAIR_API_KEY or settings.PLANNING_REPAIR_API_KEY
-                )
-            else:
-                legacy_key = settings.PLANNING_REPAIR_API_KEY
-            if legacy_key:
-                return legacy_key.strip()
-        return self._api_key()
 
     def _model_name(self) -> str:
         if self.runtime_configuration and self.runtime_configuration.model_family:
@@ -622,12 +547,12 @@ class OpenAIChatCompletionsRuntime:
                 }
                 raise error
         headers = {"Content-Type": "application/json"}
-        api_key = self._invocation_api_key(invocation_options)
+        api_key = self._api_key()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
         exact_contract = invocation_options is not None
-        request_base_url = self._invocation_base_url(invocation_options)
+        request_base_url = self._base_url
         official_endpoint = (
             urlsplit(f"{request_base_url}/chat/completions").hostname
             == _OFFICIAL_OPENAI_HOSTNAME
@@ -748,7 +673,7 @@ class OpenAIChatCompletionsRuntime:
             getattr(self.runtime_configuration, "provider_endpoint", None)
             if self.runtime_configuration is not None
             and getattr(self.runtime_configuration, "provider_endpoint", None)
-            else self._invocation_base_url(invocation_options)
+            else request_base_url
         )
         backend_descriptor = getattr(self, "backend_descriptor", None)
         provider_adapter = (

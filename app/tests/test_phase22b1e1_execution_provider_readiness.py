@@ -124,8 +124,8 @@ def test_debug_runtime_without_invocation_options_uses_role_endpoint(
         )(),
     )
 
-    assert runtime._invocation_base_url(None) == "http://debug-gateway/v1"
-    assert runtime._invocation_api_key(None) == "debug-key"
+    assert runtime._base_url == "http://debug-gateway/v1"
+    assert runtime._api_key() == "debug-key"
 
 
 def test_invalid_debug_endpoint_fails_closed_before_repair(db_session, monkeypatch):
@@ -162,5 +162,5 @@ def test_public_openai_default_is_not_used_for_configured_debug_role(
         )(),
     )
 
-    assert "api.openai.com" not in runtime._invocation_base_url(None)
-    assert runtime._invocation_base_url(None) == "http://ai-gateway:8000/v1"
+    assert "api.openai.com" not in runtime._base_url
+    assert runtime._base_url == "http://ai-gateway:8000/v1"

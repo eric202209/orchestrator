@@ -29,6 +29,7 @@ import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import hashlib
 import logging
 import os
@@ -292,6 +293,8 @@ class SandboxExecutionContext:
     session_id: int
     task_id: int
     session_instance_id: str | None
+    # What a candidate command run under this context verifies.
+    verification_stage: str = "completion"
 
 
 # Bound by the Worker lifecycle around completion so candidate validation can
@@ -332,6 +335,48 @@ def sandbox_candidate_operation(
     return ("compileall", args) if args is not None else None
 
 
+def _retain_candidate_run(
+    context: SandboxExecutionContext, evidence: dict[str, Any]
+) -> None:
+    """Add a finished run to the attempt's step verification journal.
+
+    Observation only: losing the record never changes the run's result.
+    """
+
+    from app.models import Task
+    from app.services.orchestration.state.persistence import (
+        append_verification_execution_evidence,
+    )
+    from app.services.workspace.control_state_paths import (
+        project_control_state_location,
+    )
+    from app.services.workspace.system_settings import get_effective_runtime_root
+
+    try:
+        project_id = (
+            context.db.query(Task.project_id)
+            .filter(Task.id == context.task_id)
+            .scalar()
+        )
+        if type(project_id) is not int:
+            raise LookupError("project_missing")
+        append_verification_execution_evidence(
+            project_dir=project_control_state_location(
+                get_effective_runtime_root(context.db), project_id, db=context.db
+            ),
+            project_id=project_id,
+            session_id=context.session_id,
+            task_id=context.task_id,
+            task_execution_id=context.task_execution_id,
+            evidence={**evidence, "verification_stage": context.verification_stage},
+        )
+    except Exception as exc:
+        logger.warning(
+            "[C2_SANDBOX] verification evidence was not retained: %s",
+            type(exc).__name__,
+        )
+
+
 def execute_candidate_command_in_sandbox(
     *, project_dir: Path, command: str, timeout_seconds: int
 ) -> tuple[int | None, str]:
@@ -354,9 +399,11 @@ def execute_candidate_command_in_sandbox(
         gateway = SandboxExecutionGateway.from_environment()
     except SandboxAuthorityError as exc:
         raise OSError(f"sandbox_gateway_refused:{exc.reason}") from None
+    started_at = datetime.now(UTC).isoformat()
     outcome = gateway.execute_pytest(
         context, args, Path(project_dir), max(1, int(timeout_seconds)), tool=tool
     )
+    ended_at = datetime.now(UTC).isoformat()
     if str(outcome.reason or "").startswith("late_result:"):
         # P46D-04: no candidate finding. The stale completion ends here,
         # without repair, failure or publication writes.
@@ -367,11 +414,19 @@ def execute_candidate_command_in_sandbox(
     output = "\n".join(
         part for part in (result.stdout.strip(), result.stderr.strip()) if part
     )
-    if result.execution_status == "TIMEOUT":
-        return None, output
-    if result.execution_status not in {"SUCCESS", "EXECUTION_FAILED"}:
+    if result.execution_status not in {"SUCCESS", "EXECUTION_FAILED", "TIMEOUT"}:
         raise OSError(f"sandbox_gateway_refused:{result.execution_status.lower()}")
-    return result.exit_code, output
+    from app.services.orchestration.execution.execution_flow import (
+        contained_verification_evidence,
+    )
+
+    _retain_candidate_run(
+        context,
+        contained_verification_evidence(
+            command, result, started_at=started_at, ended_at=ended_at, output=output
+        ),
+    )
+    return (None if result.execution_status == "TIMEOUT" else result.exit_code), output
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,7 @@ from app.config import settings
 from app.services.agents.agent_runtime import (
     BackendRole,
     RuntimeCapabilityError,
-    low_resource_single_model_runtime_matrix,
+    resolve_execution_topology_for_role,
     resolve_runtime_configuration,
     validate_runtime_provider_contract,
 )
@@ -16,7 +16,6 @@ from app.services.agents.agent_backends import ExecutionTopology
 from app.services.agents.providers.openai_chat_adapter import (
     OpenAIChatCompletionsRuntime,
 )
-from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.planning.providers.direct_openai_compatible import (
     _load_configuration,
@@ -90,17 +89,12 @@ def test_low_resource_ollama_roles_inherit_one_canonical_identity(
     assert {item.adaptation_profile for item in configurations.values()} == {
         "ollama_default"
     }
-    matrix = low_resource_single_model_runtime_matrix(db_session)
-    assert matrix["errors"] == []
-    assert matrix["one_runtime"] is True
-    assert matrix["one_generation_model"] is True
-    assert matrix["one_profile"] is True
-    assert matrix["one_endpoint"] is True
+    assert len({item.provider_endpoint for item in configurations.values()}) == 1
+    assert {item.fallback_enabled for item in configurations.values()} == {False}
     assert (
-        matrix["execution_topology"] == ExecutionTopology.STRUCTURED_ORCHESTRATOR.value
+        resolve_execution_topology_for_role(db_session)
+        is ExecutionTopology.STRUCTURED_ORCHESTRATOR
     )
-    assert matrix["openclaw_required"] is False
-    assert matrix["second_provider_required"] is False
 
 
 def test_low_resource_openai_compatible_roles_inherit_one_canonical_identity(
@@ -120,14 +114,11 @@ def test_low_resource_openai_compatible_roles_inherit_one_canonical_identity(
     assert {item.adaptation_profile for item in configurations.values()} == {
         "ollama_default"
     }
-    matrix = low_resource_single_model_runtime_matrix(db_session)
-    assert matrix["errors"] == []
-    assert matrix["one_runtime"] is True
-    assert matrix["one_generation_model"] is True
-    assert matrix["one_profile"] is True
-    assert matrix["one_endpoint"] is True
+    assert len({item.provider_endpoint for item in configurations.values()}) == 1
+    assert {item.fallback_enabled for item in configurations.values()} == {False}
     assert (
-        matrix["execution_topology"] == ExecutionTopology.STRUCTURED_ORCHESTRATOR.value
+        resolve_execution_topology_for_role(db_session)
+        is ExecutionTopology.STRUCTURED_ORCHESTRATOR
     )
 
 
@@ -157,11 +148,8 @@ def test_low_resource_openai_repair_adapter_uses_canonical_endpoint(
     )
 
     assert runtime._base_url == "http://single-runtime:8001/v1"
-    assert (
-        runtime._invocation_base_url(RuntimeInvocationOptions())
-        == "http://single-runtime:8001/v1"
-    )
-    assert runtime._invocation_api_key(RuntimeInvocationOptions()) == "canonical-key"
+    assert runtime._base_url == "http://single-runtime:8001/v1"
+    assert runtime._api_key() == "canonical-key"
 
 
 def test_low_resource_direct_planning_uses_canonical_model(monkeypatch):

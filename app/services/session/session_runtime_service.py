@@ -92,10 +92,6 @@ MAX_SESSION_NAME_SUFFIX = 100
 MAX_SUBFOLDER_COLLISION_ATTEMPTS = 999
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def slugify_task_name(name: str) -> str:
     """Convert task titles into stable folder names."""
     if not name:

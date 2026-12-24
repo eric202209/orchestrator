@@ -291,6 +291,10 @@ class ProviderDispatchLease:
     reservation_uuid: str | None
     timeout_seconds: float | None
     db: Session | None
+    # Who sent the request; without a reservation, the only attribution.
+    task_execution_id: int | None = None
+    stage: str | None = None
+    runtime_role: str | None = None
     # Set by the adapter from the provider response, before ``finish``.
     usage: Any = None
     _finished: bool = False
@@ -302,36 +306,46 @@ class ProviderDispatchLease:
     def finish(
         self, status: ReservationStatus, *, outcome_code: str | None = None
     ) -> None:
-        """Record the terminal result without changing disabled-mode behavior."""
+        """Settle the reservation, if any, and record the reported usage once."""
 
-        if self._finished or self.reservation_uuid is None or self.db is None:
+        if self._finished or self.db is None:
             return
         self._finished = True
-        try:
-            record_reservation_outcome(
-                self.db,
-                self.reservation_uuid,
-                status,
-                outcome_code=outcome_code,
-            )
-        except Exception:
-            # A missing terminal transition is conservatively recoverable by the
-            # existing stale-reservation sweep; never turn a provider result into
-            # a second provider request while trying to report it.
-            logger.warning(
-                "[WORKFLOW_BUDGET] provider outcome transition uncertain reservation=%s",
-                self.reservation_uuid,
-            )
+        if self.reservation_uuid is not None:
+            try:
+                record_reservation_outcome(
+                    self.db,
+                    self.reservation_uuid,
+                    status,
+                    outcome_code=outcome_code,
+                )
+            except Exception:
+                # A missing terminal transition is conservatively recoverable by
+                # the existing stale-reservation sweep; never turn a provider
+                # result into a second provider request while reporting it.
+                logger.warning(
+                    "[WORKFLOW_BUDGET] provider outcome transition uncertain reservation=%s",
+                    self.reservation_uuid,
+                )
         # After settlement and in its own transaction: a lost usage record
         # must never change the recorded outcome.
         try:
-            recorded = record_provider_usage(self.db, self.reservation_uuid, self.usage)
+            recorded = record_provider_usage(
+                self.db,
+                self.reservation_uuid,
+                self.usage,
+                task_execution_id=self.task_execution_id,
+                stage=self.stage,
+                runtime_role=self.runtime_role,
+            )
         except Exception:
             recorded = False
         if not recorded:
             logger.warning(
-                "[WORKFLOW_BUDGET] provider usage was not recorded reservation=%s",
+                "[WORKFLOW_BUDGET] provider usage was not recorded reservation=%s "
+                "task_execution_id=%s",
                 self.reservation_uuid,
+                self.task_execution_id,
             )
 
 
@@ -347,7 +361,8 @@ def admit_provider_request(
 ) -> ProviderDispatchLease:
     """Authorize one outbound request at the provider dispatch boundary.
 
-    Disabled mode returns a no-op lease without touching the database. Enabled
+    Disabled mode reserves nothing and never refuses; its lease only records
+    the reported usage of a request that belongs to a TaskExecution. Enabled
     mode consumes a fresh request allowance and commits the dispatch marker
     before the caller sends bytes. An uncertain reservation or dispatch marker
     fails closed; it is never treated as permission to send.
@@ -356,8 +371,17 @@ def admit_provider_request(
     configured_timeout = (
         float(timeout_seconds) if isinstance(timeout_seconds, (int, float)) else None
     )
+    normalized_stage = str(stage or "provider_invocation").strip()[:120]
+    normalized_role = str(runtime_role or "legacy").strip()[:120]
     if not enforcement_enabled():
-        return ProviderDispatchLease(None, configured_timeout, None)
+        return ProviderDispatchLease(
+            None,
+            configured_timeout,
+            db if type(task_execution_id) is int else None,
+            task_execution_id=task_execution_id,
+            stage=normalized_stage,
+            runtime_role=normalized_role,
+        )
     if db is None or not isinstance(identity, WorkflowRuntimeIdentity):
         raise WorkflowLifecycleError("provider_workflow_identity_missing")
     workflow = (
@@ -369,8 +393,6 @@ def admit_provider_request(
         raise WorkflowLifecycleError("workflow_not_found")
     _require_current_policy_snapshot(workflow)
 
-    normalized_stage = str(stage or "provider_invocation").strip()[:120]
-    normalized_role = str(runtime_role or "legacy").strip()[:120]
     reservation = reserve_provider_request(
         db,
         workflow_uuid=identity.workflow_uuid,

@@ -1025,10 +1025,6 @@ def _admission_seen_by_completion(db_session, tmp_path, monkeypatch, *, identity
         "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
         capture,
     )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._detect_completion_verification_command",
-        lambda project_dir: (None, None),
-    )
     try:
         _complete_task(
             ctx=ctx,

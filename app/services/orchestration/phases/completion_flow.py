@@ -89,7 +89,6 @@ from app.services.orchestration.validation.parsing import (
     extract_structured_text,
 )
 from app.services.orchestration.validation.validator import ValidatorService
-from app.services.orchestration.validation.candidate_checks import _run_command
 from app.services.orchestration.validation.path_authority import (
     PathAuthorityError,
     declare,
@@ -127,35 +126,6 @@ __all__ = [
     "_attempt_completion_repair",
     "_run_evaluator",
 ]
-
-
-def _detect_completion_verification_command(_project_dir):
-    """Removed authority retained only as a non-deciding patch seam."""
-
-    return None, None
-
-
-def _classify_completion_verification_failure(**_kwargs):
-    """Completion verification no longer creates acceptance/repair verdicts."""
-
-    return None
-
-
-def _execute_completion_verification(*, project_dir, command, timeout_seconds=180):
-    """Compatibility command runner; Candidate Validator owns the result truth."""
-
-    if any(token in command for token in (";", "&&", "||", "|", "$(", "`")):
-        return {
-            "success": False,
-            "returncode": None,
-            "output": "unsafe shell metacharacters are not allowed",
-        }
-    returncode, output = _run_command(
-        project_dir=project_dir,
-        command=command,
-        timeout_seconds=timeout_seconds,
-    )
-    return {"success": returncode == 0, "returncode": returncode, "output": output}
 
 
 def _create_completion_repair_runtime(db, session_id, task_id):

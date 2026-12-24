@@ -789,7 +789,6 @@ def test_every_role_resolves_to_the_relay_with_the_one_model(db_session, monkeyp
             db_session, None, runtime_configuration=configuration
         )
         assert runtime._base_url == RELAY_BASE
-        assert runtime._invocation_base_url(object()) == RELAY_BASE
         assert runtime._api_key() == ""
     assert matrix["planning"]["endpoint"] == f"{RELAY_BASE}/chat/completions"
     assert matrix["debug_repair"]["endpoint"] == f"{RELAY_BASE}/chat/completions"

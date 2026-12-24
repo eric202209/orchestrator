@@ -26,7 +26,7 @@ import sqlite3
 from typing import Any, Callable, Mapping
 import uuid
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import func, insert, literal, null, select, update
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -1463,24 +1463,33 @@ def normalize_provider_usage(value: Any) -> dict[str, int | None] | None:
 
 
 def record_provider_usage(
-    db: Session, reservation_uuid: str, usage: Mapping[str, Any] | None
+    db: Session,
+    reservation_uuid: str | None,
+    usage: Mapping[str, Any] | None,
+    *,
+    task_execution_id: int | None = None,
+    stage: str | None = None,
+    runtime_role: str | None = None,
 ) -> bool:
-    """Attribute one settled request's reported usage to its invocation.
+    """Attribute one finished request's reported usage to its invocation.
 
     Observation only: it neither reads nor changes any allowance. The
     ``[TOKEN_USAGE_RECORDED]`` entry keeps the single invocation; the
     TaskExecution columns keep the attempt total, whose ``token_source`` says
-    whether every request reported usage. Call once per reservation.
+    whether every request reported usage. Call once per request. Without
+    enforcement there is no reservation: the attempt, stage and role then come
+    from the caller, and nothing is reserved.
     """
 
-    _require_label(reservation_uuid, "reservation_uuid")
+    if reservation_uuid is not None:
+        _require_label(reservation_uuid, "reservation_uuid")
     usage = normalize_provider_usage(usage)
     tokens_in = usage["prompt_tokens"] if usage else None
     tokens_out = usage["completion_tokens"] if usage else None
     complete = tokens_in is not None and tokens_out is not None
 
-    def body(connection: Connection, observed_at: datetime):
-        row = connection.execute(
+    if reservation_uuid is not None:
+        attribution = (
             select(
                 _RES.c.request_ordinal,
                 _RES.c.stage,
@@ -1495,7 +1504,27 @@ def record_provider_usage(
             )
             .select_from(_RES.join(_WF, _WF.c.workflow_uuid == _RES.c.workflow_uuid))
             .where(_RES.c.reservation_uuid == reservation_uuid)
-        ).first()
+        )
+    else:
+        attribution = (
+            select(
+                null().label("request_ordinal"),
+                literal(stage).label("stage"),
+                literal(runtime_role).label("runtime_role"),
+                null().label("status"),
+                _TE.c.id.label("task_execution_id"),
+                null().label("workflow_uuid"),
+                _TE.c.session_id,
+                _SESSION.c.instance_id.label("session_instance_id"),
+                _TE.c.task_id,
+                _TE.c.planning_session_id,
+            )
+            .select_from(_TE.outerjoin(_SESSION, _SESSION.c.id == _TE.c.session_id))
+            .where(_TE.c.id == task_execution_id)
+        )
+
+    def body(connection: Connection, observed_at: datetime):
+        row = connection.execute(attribution).first()
         if row is None:
             return False, False
         source = USAGE_REPORTED if complete else USAGE_PARTIAL

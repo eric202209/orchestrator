@@ -1015,8 +1015,6 @@ def _execute_verification_in_sandbox(
         return refused(
             result.execution_status.lower(), execution_kind=outcome.execution_kind
         )
-    stdout_bytes = result.stdout.encode("utf-8")
-    stderr_bytes = result.stderr.encode("utf-8")
     output = "\n".join(
         part for part in (result.stdout.strip(), result.stderr.strip()) if part
     )
@@ -1027,21 +1025,8 @@ def _execute_verification_in_sandbox(
             f"Sandbox verification {result.execution_status.lower()} "
             f"(exit {result.exit_code}): {raw_command}"
         )
-    evidence = _verification_evidence_record(
-        declared_command=raw_command,
-        executed_command=raw_command,
-        command_execution_status=(
-            "timed_out" if result.execution_status == "TIMEOUT" else "completed"
-        ),
-        verification_status="passed" if success else "failed",
-        process_exit_code=result.exit_code,
-        started_at=started_at,
-        ended_at=ended_at,
-        duration_seconds=float(result.duration),
-        stdout_bytes=stdout_bytes,
-        stderr_bytes=stderr_bytes,
-        output_text=output,
-        execution_kind="host_sandbox",
+    evidence = contained_verification_evidence(
+        raw_command, result, started_at=started_at, ended_at=ended_at, output=output
     )
     return (
         {
@@ -1052,6 +1037,30 @@ def _execute_verification_in_sandbox(
             "sandbox_request_id": result.request_id,
         },
         evidence,
+    )
+
+
+def contained_verification_evidence(
+    command: str, result: Any, *, started_at: str, ended_at: str, output: str
+) -> Dict[str, Any]:
+    """The evidence record of one finished Sandbox run, whoever asked for it."""
+
+    success = result.execution_status == "SUCCESS" and result.exit_code == 0
+    return _verification_evidence_record(
+        declared_command=command,
+        executed_command=command,
+        command_execution_status=(
+            "timed_out" if result.execution_status == "TIMEOUT" else "completed"
+        ),
+        verification_status="passed" if success else "failed",
+        process_exit_code=result.exit_code,
+        started_at=started_at,
+        ended_at=ended_at,
+        duration_seconds=float(result.duration),
+        stdout_bytes=result.stdout.encode("utf-8"),
+        stderr_bytes=result.stderr.encode("utf-8"),
+        output_text=output,
+        execution_kind="host_sandbox",
     )
 
 
