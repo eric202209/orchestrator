@@ -131,6 +131,10 @@ Values can come from three places:
   `PLANNER_MODEL` and the review policy. If a change in `.env` has no effect,
   check Settings.
 
+`AGENT_BACKEND` must be ready at startup only while a role falls back to it. With
+`PLANNING_BACKEND`, `EXECUTION_BACKEND` and `REPAIR_BACKEND` set, the default
+`local_openclaw` does not require an OpenClaw installation.
+
 The role-routing settings above control the worker's coding runtimes. Protocol
 v2 Planning Sessions have a separate provider selector: `PLANNING_PROVIDER` is
 not derived from `AGENT_BACKEND` and defaults to `openclaw` for compatibility.
@@ -295,8 +299,6 @@ git clone https://github.com/henrycode03/orchestrator.git ~/orchestrator
 cd ~/orchestrator
 git config core.autocrlf false
 git config core.filemode false
-mkdir -p data logs checkpoints knowledge ~/projects
-touch orchestrator.db orchestrator.db-wal orchestrator.db-shm
 ```
 
 ### 2. Start the model server
@@ -368,17 +370,13 @@ SECRET_KEY=<generated-value>
 ADMIN_EMAILS=you@example.com
 MOBILE_GATEWAY_API_KEY=<another-random-value>
 WORKSPACE_ROOT=/home/yourname/projects
-RUNTIME_ROOT=/app/data/runtime
-CANDIDATE_CONTENT_DIR=/app/data/candidate-content
 OLLAMA_BASE_URL=http://host.docker.internal:11434
 EMBEDDING_PROVIDER=ollama
 ```
 
-`RUNTIME_ROOT` and `CANDIDATE_CONTENT_DIR` are important. By default, this data
-stays inside each container: the API cannot read the worker's pending Change
-Sets, and removing the containers deletes them. The `data/` directory is shared
-by both containers and kept. This setting follows from the Compose file and has
-not been live-tested.
+The Compose file keeps runtime data and pending Change Sets in `data/`, which
+both containers share. Leave `RUNTIME_ROOT` and `CANDIDATE_CONTENT_DIR` unset, or
+use paths under `/app/data`. This has not been live-tested.
 
 Add the values for **Ollama**:
 
@@ -406,9 +404,8 @@ PLANNING_REPAIR_BASE_URL=http://host.docker.internal:8001/v1
 PLANNING_REPAIR_MODEL=local
 ```
 
-Keep `AGENT_BACKEND` as shown for llama.cpp, because `./wsl-start.sh --check`
-expects it. Use the role settings to choose another backend. For a 6144 context,
-use `RUNTIME_PROFILE=medium`.
+`./wsl-start.sh --check` warns about values that differ from these. For a 6144
+context, use `RUNTIME_PROFILE=medium`.
 
 ### 4. Start
 
@@ -430,9 +427,6 @@ export LLAMA_EXE_WIN='/mnt/d/llama.cpp/<version-folder>/llama-server.exe'
 ./wsl-start.sh --check --backend-only
 ./wsl-start.sh --backend-only
 ```
-
-If Ollama is installed for embeddings, also set `EXPECTED_OLLAMA_ABSENT=false`
-for the check.
 
 The first build takes several minutes. Then verify:
 
@@ -576,10 +570,11 @@ install -m 0755 /path/to/extracted/qdrant qdrant/bin/qdrant
 ollama pull nomic-embed-text
 ```
 
-When the native Qdrant binary is present, `start.sh` runs it and needs port `6333`
-to be free. If the binary is absent, startup continues without a Qdrant process
-and Knowledge retrieval is degraded through its existing fallback behavior. Do
-not also start the Qdrant service in `docker-compose.yml`.
+`start.sh` uses the Qdrant at `QDRANT_URL` if it responds, for example a remote
+one or the service in `docker-compose.yml`. Otherwise, it runs the installed
+binary, but only when `QDRANT_URL` is the local port `6333` (or `QDRANT_PORT`).
+Without either, startup continues and Knowledge retrieval uses its SQLite
+fallback. Do not share one Qdrant with another Orchestrator installation.
 
 ```ini
 EMBEDDING_PROVIDER=ollama
@@ -589,6 +584,7 @@ QDRANT_URL=http://localhost:6333
 ```
 
 To use OpenAI embeddings, set `EMBEDDING_PROVIDER=openai` and `OPENAI_API_KEY`.
+Requests go to `OPENAI_BASE_URL`, so a compatible server works too.
 
 After startup, load the files in `knowledge/`:
 

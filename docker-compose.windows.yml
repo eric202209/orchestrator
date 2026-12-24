@@ -1,3 +1,55 @@
+# Shared by the API and the worker, which must see the same configuration and
+# state.
+x-app: &app
+  build:
+    context: .
+    args:
+      ORCHESTRATOR_GIT_SHA: ${ORCHESTRATOR_GIT_SHA:-unknown}
+      ORCHESTRATOR_BUILD_TIME: ${ORCHESTRATOR_BUILD_TIME:-unknown}
+      ORCHESTRATOR_IMAGE_TAG: ${ORCHESTRATOR_IMAGE_TAG:-orchestrator:local}
+      ORCHESTRATOR_IMAGE_ID: ${ORCHESTRATOR_IMAGE_ID:-unknown}
+  user: root
+  env_file: .env
+  environment:
+    - CELERY_BROKER_URL=redis://redis:6379/0
+    - CELERY_RESULT_BACKEND=redis://redis:6379/1
+    - QDRANT_URL=http://qdrant:6333
+    - DATABASE_URL=sqlite:////app/orchestrator.db
+    - WORKSPACE_ROOT=/app/projects
+    # Containers must share this state and keep it when they are removed.
+    - RUNTIME_ROOT=${RUNTIME_ROOT:-/app/data/runtime}
+    - CANDIDATE_CONTENT_DIR=${CANDIDATE_CONTENT_DIR:-/app/data/candidate-content}
+    - RUNTIME_PROFILE=${RUNTIME_PROFILE:-medium}
+    - AGENT_SECONDARY_BACKEND=${AGENT_SECONDARY_BACKEND:-}
+    - OLLAMA_AGENT_MODEL=${OLLAMA_AGENT_MODEL:-}
+    - OLLAMA_NUM_CTX=${OLLAMA_NUM_CTX:-4096}
+    - OLLAMA_PLANNING_TIMEOUT_SECONDS=${OLLAMA_PLANNING_TIMEOUT_SECONDS:-0}
+    - ORCHESTRATOR_GIT_SHA=${ORCHESTRATOR_GIT_SHA:-unknown}
+    - ORCHESTRATOR_REPO_GIT_SHA=${ORCHESTRATOR_REPO_GIT_SHA:-unknown}
+    - ORCHESTRATOR_BUILD_TIME=${ORCHESTRATOR_BUILD_TIME:-unknown}
+    - ORCHESTRATOR_IMAGE_TAG=${ORCHESTRATOR_IMAGE_TAG:-orchestrator:local}
+    - ORCHESTRATOR_IMAGE_ID=${ORCHESTRATOR_IMAGE_ID:-unknown}
+    - ORCHESTRATOR_CONFIG_SOURCE=${ORCHESTRATOR_CONFIG_SOURCE:-docker-compose.windows+.env}
+    - ORCHESTRATOR_CONFIG_SHA256=${ORCHESTRATOR_CONFIG_SHA256:-unknown}
+  depends_on:
+    - redis
+  volumes:
+    - ./orchestrator.db:/app/orchestrator.db
+    # SQLite WAL sidecars must be shared by API and worker containers; the
+    # main database bind alone otherwise gives each container a private WAL
+    # and causes committed rows/schema changes to diverge.
+    - ./orchestrator.db-wal:/app/orchestrator.db-wal
+    - ./orchestrator.db-shm:/app/orchestrator.db-shm
+    - ./data:/app/data
+    - ./logs:/app/logs
+    - ./checkpoints:/app/checkpoints
+    - ./knowledge:/app/knowledge
+    - type: bind
+      source: ${WORKSPACE_ROOT:?Set WORKSPACE_ROOT to a WSL2 ext4 path, for example /home/yourname/projects}
+      target: /app/projects
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
 services:
   qdrant:
     image: qdrant/qdrant:latest
@@ -12,101 +64,16 @@ services:
       - "6379:6379"
 
   orchestrator:
-    build:
-      context: .
-      args:
-        ORCHESTRATOR_GIT_SHA: ${ORCHESTRATOR_GIT_SHA:-unknown}
-        ORCHESTRATOR_BUILD_TIME: ${ORCHESTRATOR_BUILD_TIME:-unknown}
-        ORCHESTRATOR_IMAGE_TAG: ${ORCHESTRATOR_IMAGE_TAG:-orchestrator:local}
-        ORCHESTRATOR_IMAGE_ID: ${ORCHESTRATOR_IMAGE_ID:-unknown}
+    <<: *app
     command: >
       sh -c "uvicorn app.main:app --host 0.0.0.0 --port 8080 2>&1 | tee /app/logs/backend.log"
-    user: root
     ports:
       - "8080:8080"
-    env_file: .env
-    environment:
-      - CELERY_BROKER_URL=redis://redis:6379/0
-      - CELERY_RESULT_BACKEND=redis://redis:6379/1
-      - QDRANT_URL=http://qdrant:6333
-      - DATABASE_URL=sqlite:////app/orchestrator.db
-      - WORKSPACE_ROOT=/app/projects
-      - RUNTIME_PROFILE=${RUNTIME_PROFILE:-medium}
-      - AGENT_SECONDARY_BACKEND=${AGENT_SECONDARY_BACKEND:-}
-      - OLLAMA_AGENT_MODEL=${OLLAMA_AGENT_MODEL:-}
-      - OLLAMA_NUM_CTX=${OLLAMA_NUM_CTX:-4096}
-      - OLLAMA_PLANNING_TIMEOUT_SECONDS=${OLLAMA_PLANNING_TIMEOUT_SECONDS:-0}
-      - ORCHESTRATOR_GIT_SHA=${ORCHESTRATOR_GIT_SHA:-unknown}
-      - ORCHESTRATOR_REPO_GIT_SHA=${ORCHESTRATOR_REPO_GIT_SHA:-unknown}
-      - ORCHESTRATOR_BUILD_TIME=${ORCHESTRATOR_BUILD_TIME:-unknown}
-      - ORCHESTRATOR_IMAGE_TAG=${ORCHESTRATOR_IMAGE_TAG:-orchestrator:local}
-      - ORCHESTRATOR_IMAGE_ID=${ORCHESTRATOR_IMAGE_ID:-unknown}
-      - ORCHESTRATOR_CONFIG_SOURCE=${ORCHESTRATOR_CONFIG_SOURCE:-docker-compose.windows+.env}
-      - ORCHESTRATOR_CONFIG_SHA256=${ORCHESTRATOR_CONFIG_SHA256:-unknown}
-    depends_on:
-      - redis
-    volumes:
-      - ./orchestrator.db:/app/orchestrator.db
-      # SQLite WAL sidecars must be shared by API and worker containers; the
-      # main database bind alone otherwise gives each container a private WAL
-      # and causes committed rows/schema changes to diverge.
-      - ./orchestrator.db-wal:/app/orchestrator.db-wal
-      - ./orchestrator.db-shm:/app/orchestrator.db-shm
-      - ./data:/app/data
-      - ./logs:/app/logs
-      - ./checkpoints:/app/checkpoints
-      - ./knowledge:/app/knowledge
-      - type: bind
-        source: ${WORKSPACE_ROOT:?Set WORKSPACE_ROOT to a WSL2 ext4 path, for example /home/yourname/projects}
-        target: /app/projects
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
 
   celery_worker:
-    build:
-      context: .
-      args:
-        ORCHESTRATOR_GIT_SHA: ${ORCHESTRATOR_GIT_SHA:-unknown}
-        ORCHESTRATOR_BUILD_TIME: ${ORCHESTRATOR_BUILD_TIME:-unknown}
-        ORCHESTRATOR_IMAGE_TAG: ${ORCHESTRATOR_IMAGE_TAG:-orchestrator:local}
-        ORCHESTRATOR_IMAGE_ID: ${ORCHESTRATOR_IMAGE_ID:-unknown}
-    user: root
+    <<: *app
     command: >
       sh -c "chmod -R 777 /app/checkpoints /app/logs && (celery -A app.celery_app worker --loglevel=info --concurrency=1 2>&1 | tee /app/logs/worker.log)"
-    env_file: .env
-    environment:
-      - CELERY_BROKER_URL=redis://redis:6379/0
-      - CELERY_RESULT_BACKEND=redis://redis:6379/1
-      - QDRANT_URL=http://qdrant:6333
-      - DATABASE_URL=sqlite:////app/orchestrator.db
-      - WORKSPACE_ROOT=/app/projects
-      - RUNTIME_PROFILE=${RUNTIME_PROFILE:-medium}
-      - AGENT_SECONDARY_BACKEND=${AGENT_SECONDARY_BACKEND:-}
-      - OLLAMA_AGENT_MODEL=${OLLAMA_AGENT_MODEL:-}
-      - OLLAMA_NUM_CTX=${OLLAMA_NUM_CTX:-4096}
-      - OLLAMA_PLANNING_TIMEOUT_SECONDS=${OLLAMA_PLANNING_TIMEOUT_SECONDS:-0}
-      - ORCHESTRATOR_GIT_SHA=${ORCHESTRATOR_GIT_SHA:-unknown}
-      - ORCHESTRATOR_REPO_GIT_SHA=${ORCHESTRATOR_REPO_GIT_SHA:-unknown}
-      - ORCHESTRATOR_BUILD_TIME=${ORCHESTRATOR_BUILD_TIME:-unknown}
-      - ORCHESTRATOR_IMAGE_TAG=${ORCHESTRATOR_IMAGE_TAG:-orchestrator:local}
-      - ORCHESTRATOR_IMAGE_ID=${ORCHESTRATOR_IMAGE_ID:-unknown}
-      - ORCHESTRATOR_CONFIG_SOURCE=${ORCHESTRATOR_CONFIG_SOURCE:-docker-compose.windows+.env}
-      - ORCHESTRATOR_CONFIG_SHA256=${ORCHESTRATOR_CONFIG_SHA256:-unknown}
-    depends_on:
-      - redis
-    volumes:
-      - ./orchestrator.db:/app/orchestrator.db
-      - ./orchestrator.db-wal:/app/orchestrator.db-wal
-      - ./orchestrator.db-shm:/app/orchestrator.db-shm
-      - ./data:/app/data
-      - ./logs:/app/logs
-      - ./checkpoints:/app/checkpoints
-      - ./knowledge:/app/knowledge
-      - type: bind
-        source: ${WORKSPACE_ROOT:?Set WORKSPACE_ROOT to a WSL2 ext4 path, for example /home/yourname/projects}
-        target: /app/projects
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
 
 volumes:
   qdrant_data:

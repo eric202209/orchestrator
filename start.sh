@@ -25,11 +25,6 @@ QDRANT_BIN_DIR="${QDRANT_HOME}/bin"
 QDRANT_DATA_DIR="${QDRANT_HOME}/data"
 QDRANT_SNAPSHOTS_DIR="${QDRANT_HOME}/snapshots"
 QDRANT_PORT=${QDRANT_PORT:-6333}
-DEFAULT_CANONICAL_WORKSPACE_ROOT="/root/.openclaw/workspace/vault/projects"
-CANONICAL_WORKSPACE_ROOT="${ORCHESTRATOR_CANONICAL_WORKSPACE_ROOT:-${DEFAULT_CANONICAL_WORKSPACE_ROOT}}"
-CANONICAL_DATABASE_PATH="${ORCHESTRATOR_CANONICAL_DATABASE_PATH:-${PROJECT_ROOT}/orchestrator.db}"
-CANONICAL_DATABASE_URL="sqlite:///${CANONICAL_DATABASE_PATH}"
-CANONICAL_RUNTIME_ROOT="${ORCHESTRATOR_CANONICAL_RUNTIME_ROOT:-${PROJECT_ROOT}/runtime}"
 FRONTEND_PORT=${FRONTEND_PORT:-3000}
 STARTUP_PROFILE="${ORCHESTRATOR_STARTUP_PROFILE:-canonical}"
 ENV_LOADED=false
@@ -114,15 +109,18 @@ load_env() {
     if ! normalize_execution_enabled; then
         return 78
     fi
+    # Keep ordinary product traffic off the historical default queue unless an
+    # operator explicitly selects a queue.
     : "${CELERY_QUEUE_NAME:=orchestrator-product}"
     export CELERY_QUEUE_NAME
-    : "${DATABASE_URL:=${CANONICAL_DATABASE_URL}}"
-    : "${WORKSPACE_ROOT:=${HOST_WORKSPACE_ROOT:-${OPENCLAW_WORKSPACE:-${CANONICAL_WORKSPACE_ROOT}}}}"
-    : "${RUNTIME_ROOT:=${CANONICAL_RUNTIME_ROOT}}"
-    export DATABASE_URL WORKSPACE_ROOT RUNTIME_ROOT
+    : "${DATABASE_URL:=sqlite:///${PROJECT_ROOT}/orchestrator.db}"
+    : "${WORKSPACE_ROOT:=${HOST_WORKSPACE_ROOT:-${OPENCLAW_WORKSPACE:-${HOME:-/root}/.openclaw/workspace/vault/projects}}}"
+    : "${RUNTIME_ROOT:=${PROJECT_ROOT}/runtime}"
+    # The application and the health check must name the same Qdrant.
+    : "${QDRANT_URL:=http://localhost:${QDRANT_PORT}}"
+    export DATABASE_URL WORKSPACE_ROOT RUNTIME_ROOT QDRANT_URL
+    # The isolated profile replaces WORKSPACE_ROOT but must stay outside this one.
     CANONICAL_WORKSPACE_ROOT="$(realpath -m -- "${WORKSPACE_ROOT/#\~/${HOME:-/root}}")"
-    CANONICAL_RUNTIME_ROOT="$(realpath -m -- "${RUNTIME_ROOT/#\~/${HOME:-/root}}")"
-    export CANONICAL_WORKSPACE_ROOT CANONICAL_RUNTIME_ROOT
     ENV_LOADED=true
 }
 
@@ -141,12 +139,8 @@ path_is_disjoint() {
 apply_startup_profile() {
     STARTUP_PROFILE="${ORCHESTRATOR_STARTUP_PROFILE:-canonical}"
     : "${FRONTEND_PORT:=3000}"
-    # Keep ordinary product traffic off the historical default queue unless an
-    # operator explicitly selects a queue. This preserves retained legacy
-    # deliveries while allowing the normal container Worker/Beat to start.
-    : "${CELERY_QUEUE_NAME:=orchestrator-product}"
     : "${CELERY_WORKER_NODE_IDENTITY:=orchestrator-product@$(hostname)}"
-    export FRONTEND_PORT CELERY_QUEUE_NAME CELERY_WORKER_NODE_IDENTITY
+    export FRONTEND_PORT CELERY_WORKER_NODE_IDENTITY
 
     case "${STARTUP_PROFILE}" in
         canonical)
@@ -564,6 +558,29 @@ record_service_process() {
     STARTED_SERVICES+=("${service}")
 }
 
+# Wait until a started process answers the given probe command. A process that
+# exits ends the wait at once, so the limit only matters on slow machines.
+wait_until_ready() {
+    local pid="$1"
+    shift
+    for _ in {1..60}; do
+        kill -0 "${pid}" 2>/dev/null || return 1
+        if "$@" > /dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+# Report a service that did not start, and stop what is left of it.
+service_start_failed() {
+    local service="$1"
+    process_helper stop --root "${PROJECT_ROOT}" --service "${service}" --timeout 10 || true
+    echo -e "${RED}❌ ${service} failed to start!${NC}" >&2
+    echo -e "${YELLOW}Check logs: cat ${LOG_DIR}/${service}.log${NC}" >&2
+}
+
 startup_failure_cleanup() {
     local service index
     echo -e "${YELLOW}⚠️  Startup failed; stopping only processes started by this attempt.${NC}" >&2
@@ -621,148 +638,6 @@ require_no_owned_service() {
         [ "${result}" -eq 1 ] && return 0
         return "${result}"
     fi
-}
-
-ensure_venv() {
-    echo -e "${BLUE}🔧 Checking virtual environment...${NC}"
-    cd "${PROJECT_ROOT}" || return 1
-    if [ ! -x "${VENV_DIR}/bin/python3" ]; then
-        if ! python3 -m venv "${VENV_DIR}"; then
-            echo -e "${RED}❌ Virtual environment creation failed${NC}" >&2
-            return 1
-        fi
-        if ! "${VENV_DIR}/bin/python" -m pip install -r requirements.txt; then
-            echo -e "${RED}❌ Python dependency installation failed${NC}" >&2
-            return 1
-        fi
-        echo -e "${GREEN}✅ Virtual environment created${NC}"
-    else
-        if ! repair_relocated_venv; then
-            echo -e "${RED}❌ Relocated virtual environment repair failed${NC}" >&2
-            return 1
-        fi
-        echo -e "${GREEN}✅ Virtual environment exists${NC}"
-    fi
-    echo ""
-}
-
-repair_relocated_venv() {
-    [ -x "${VENV_DIR}/bin/python3" ] || return 0
-
-    # Python virtualenv console scripts embed the environment's absolute path
-    # in their shebang. Rewrite only Python entry points under this venv when
-    # that path no longer matches the relocated environment.
-    "${VENV_DIR}/bin/python3" - "${VENV_DIR}" <<'PY'
-from pathlib import Path
-import sys
-
-
-venv_dir = Path(sys.argv[1]).resolve()
-bin_dir = venv_dir / "bin"
-expected = {
-    str(bin_dir / "python"),
-    str(bin_dir / "python3"),
-}
-
-for script in bin_dir.iterdir():
-    if not script.is_file() or script.is_symlink():
-        continue
-
-    payload = script.read_bytes()
-    first_line, separator, remainder = payload.partition(b"\n")
-    if not separator or not first_line.startswith(b"#!"):
-        continue
-
-    interpreter = first_line[2:].decode("utf-8", errors="replace").strip()
-    interpreter = interpreter.split(maxsplit=1)[0]
-    interpreter_name = Path(interpreter).name
-    if interpreter in expected or interpreter_name not in {"python", "python3"}:
-        continue
-    if not interpreter.startswith("/") or not interpreter.endswith(
-        ("/bin/python", "/bin/python3")
-    ):
-        continue
-    if Path(interpreter).parent.parent.name != venv_dir.name:
-        continue
-
-    replacement = f"#!{bin_dir / interpreter_name}".encode("utf-8")
-    script.write_bytes(replacement + b"\n" + remainder)
-
-
-activation_files = {
-    "activate": bin_dir / "activate",
-    "activate.csh": bin_dir / "activate.csh",
-    "activate.fish": bin_dir / "activate.fish",
-}
-for name, script in activation_files.items():
-    if not script.is_file() or script.is_symlink():
-        continue
-
-    lines = script.read_text(encoding="utf-8").splitlines(keepends=True)
-    changed = False
-    rewritten = []
-    for raw_line in lines:
-        newline = "\n" if raw_line.endswith("\n") else ""
-        line = raw_line[:-1] if newline else raw_line
-        stripped = line.lstrip()
-        indentation = line[:len(line) - len(stripped)]
-        if name == "activate" and stripped.startswith("export VIRTUAL_ENV/"):
-            replacement = f"{indentation}export VIRTUAL_ENV={venv_dir}"
-            if replacement != line:
-                line = replacement
-                changed = True
-        elif name == "activate" and stripped.startswith("export VIRTUAL_ENV="):
-            prefix, value = line.split("=", 1)
-            if value.startswith("$(cygpath ") and value.endswith(")"):
-                replacement = f"{prefix}=$(cygpath {venv_dir})"
-                if replacement != line:
-                    line = replacement
-                    changed = True
-            elif value.startswith("/"):
-                replacement = f"{prefix}={venv_dir}"
-                if replacement != line:
-                    line = replacement
-                    changed = True
-        elif name == "activate.csh" and line.lstrip().startswith(
-            "setenv VIRTUAL_ENV "
-        ):
-            replacement = (
-                f"{line[:len(line) - len(line.lstrip())]}"
-                f"setenv VIRTUAL_ENV {venv_dir}"
-            )
-            if replacement != line:
-                line = replacement
-                changed = True
-        elif name == "activate.fish" and line.lstrip().startswith(
-            "set -gx VIRTUAL_ENV "
-        ):
-            replacement = (
-                f"{line[:len(line) - len(line.lstrip())]}"
-                f"set -gx VIRTUAL_ENV {venv_dir}"
-            )
-            if replacement != line:
-                line = replacement
-                changed = True
-        rewritten.append(line + newline)
-
-    if changed:
-        script.write_text("".join(rewritten), encoding="utf-8")
-PY
-}
-
-ensure_frontend_deps() {
-    echo -e "${BLUE}📦 Checking frontend dependencies...${NC}"
-    cd "${FRONTEND_DIR}" || return 1
-    if [ ! -d "node_modules" ]; then
-        if ! pnpm install; then
-            echo -e "${RED}❌ Frontend dependency installation failed${NC}" >&2
-            return 1
-        fi
-        echo -e "${GREEN}✅ Frontend dependencies installed${NC}"
-    else
-        echo -e "${GREEN}✅ Frontend dependencies exist${NC}"
-    fi
-    echo ""
 }
 
 require_runtime_dependencies() {
@@ -909,20 +784,13 @@ start_redis() {
         if ! record_service_process redis "${isolated_redis_pid}"; then
             return 1
         fi
-        for _ in {1..10}; do
-            if ! kill -0 "${isolated_redis_pid}" 2>/dev/null; then
-                echo -e "${RED}❌ Isolated Redis failed to start${NC}" >&2
-                return 1
-            fi
-            if configured_redis_ping >/dev/null 2>&1; then
-                echo -e "${GREEN}✅ Isolated Redis started on 127.0.0.1:${ORCHESTRATOR_ISOLATED_REDIS_PORT}${NC}"
-                echo ""
-                return 0
-            fi
-            sleep 1
-        done
-        echo -e "${RED}❌ Isolated Redis did not become ready${NC}" >&2
-        return 1
+        if ! wait_until_ready "${isolated_redis_pid}" configured_redis_ping; then
+            service_start_failed redis
+            return 1
+        fi
+        echo -e "${GREEN}✅ Isolated Redis started on 127.0.0.1:${ORCHESTRATOR_ISOLATED_REDIS_PORT}${NC}"
+        echo ""
+        return 0
     fi
 
     local redis_bind_address="${ORCHESTRATOR_REDIS_BIND_ADDRESS:-127.0.0.1}"
@@ -999,30 +867,46 @@ PY
     if ! record_service_process redis "${redis_pid}"; then
         return 1
     fi
-    for _ in {1..10}; do
-        if ! kill -0 "${redis_pid}" 2>/dev/null; then
-            echo -e "${RED}❌ Project Redis failed to start${NC}" >&2
-            return 1
-        fi
-        if configured_redis_ping >/dev/null 2>&1; then
-            echo -e "${GREEN}✅ Project Redis started on ${redis_bind_address}:6379${NC}"
+    if ! wait_until_ready "${redis_pid}" configured_redis_ping; then
+        service_start_failed redis
+        return 1
+    fi
+    echo -e "${GREEN}✅ Project Redis started on ${redis_bind_address}:6379${NC}"
+    echo ""
+}
+
+qdrant_health_url() {
+    local url="${QDRANT_URL:-http://localhost:${QDRANT_PORT}}"
+    printf '%s/healthz' "${url%/}"
+}
+
+# Function to start Qdrant. It is optional: without it, Knowledge retrieval
+# falls back to SQLite.
+start_qdrant() {
+    echo -e "${BLUE}🔍 Starting Qdrant...${NC}"
+
+    # As with Redis, a configured Qdrant that already answers is used without
+    # taking over its lifecycle. The isolated profile never shares one.
+    if [ "${STARTUP_PROFILE}" != isolated ]; then
+        if curl -fsS --max-time 5 "$(qdrant_health_url)" > /dev/null 2>&1; then
+            echo -e "${GREEN}✅ Configured Qdrant is responding${NC}"
             echo ""
             return 0
         fi
-        sleep 1
-    done
-    echo -e "${RED}❌ Project Redis did not become ready${NC}" >&2
-    return 1
-}
-
-# Function to start Qdrant
-start_qdrant() {
-    echo -e "${BLUE}🔍 Starting Qdrant...${NC}"
+        case "$(qdrant_health_url)" in
+            "http://localhost:${QDRANT_PORT}/healthz"|"http://127.0.0.1:${QDRANT_PORT}/healthz") ;;
+            *)
+                echo -e "${YELLOW}⚠️  Configured Qdrant is not responding and is not started here — knowledge layer degraded${NC}"
+                echo ""
+                return 0
+                ;;
+        esac
+    fi
 
     local QDRANT_BIN="${QDRANT_BIN_DIR}/qdrant"
     local QDRANT_STORAGE="${QDRANT_DATA_DIR}/qdrant"
     if [ ! -x "${QDRANT_BIN}" ]; then
-        echo -e "${RED}❌ Qdrant binary not found at ${QDRANT_BIN} — knowledge layer unavailable${NC}"
+        echo -e "${YELLOW}Qdrant is not installed at ${QDRANT_BIN} — knowledge layer unavailable${NC}"
         echo ""
         return 0
     fi
@@ -1048,18 +932,8 @@ start_qdrant() {
     if ! record_service_process qdrant "${qdrant_pid}"; then
         return 1
     fi
-    normalize_runtime_ownership
 
-    local qdrant_ok=false
-    for _ in {1..15}; do
-        if curl -fsS "http://127.0.0.1:${QDRANT_PORT}/healthz" > /dev/null 2>&1; then
-            qdrant_ok=true
-            break
-        fi
-        sleep 1
-    done
-
-    if [ "${qdrant_ok}" = true ]; then
+    if wait_until_ready "${qdrant_pid}" curl -fsS --max-time 5 "$(qdrant_health_url)"; then
         echo -e "${GREEN}✅ Qdrant started on port ${QDRANT_PORT}${NC}"
         echo -e "${GREEN}📝 Qdrant logs: tail -f logs/qdrant.log${NC}"
     else
@@ -1077,17 +951,6 @@ start_backend() {
         return 1
     fi
 
-    # Create log directory if it doesn't exist
-    if ! mkdir -p "${LOG_DIR}"; then
-        return 1
-    fi
-
-    # Load environment variables from .env file
-    if ! load_env; then
-        return 1
-    fi
-    echo -e "${GREEN}✅ Environment loaded from .env${NC}"
-    
     if ! require_port_available "${BACKEND_HOST}" "${BACKEND_PORT}"; then
         return 1
     fi
@@ -1106,65 +969,22 @@ start_backend() {
     if ! record_service_process backend "${backend_pid}"; then
         return 1
     fi
-    normalize_runtime_ownership
-    
-    local backend_ok=false
-    for _ in {1..15}; do
-        if ! kill -0 "${backend_pid}" 2>/dev/null; then
-            break
-        fi
-        if curl -fsS "http://127.0.0.1:${BACKEND_PORT}/health" > /dev/null 2>&1; then
-            backend_ok=true
-            break
-        fi
-        sleep 1
-    done
 
-    if [ "${backend_ok}" = true ]; then
-        echo -e "${GREEN}✅ Backend started on ${BACKEND_HOST}:${BACKEND_PORT}${NC}"
-        echo -e "${GREEN}🆔 Backend PID: ${backend_pid}${NC}"
-        echo -e "${GREEN}📝 Backend logs: tail -f logs/backend.log${NC}"
-    else
-        process_helper stop --root "${PROJECT_ROOT}" --service backend --timeout 10 || true
-        echo -e "${RED}❌ Backend failed to start!${NC}"
-        echo -e "${YELLOW}Check logs: cat logs/backend.log${NC}"
+    if ! wait_until_ready "${backend_pid}" curl -fsS --max-time 5 "http://127.0.0.1:${BACKEND_PORT}/health"; then
+        service_start_failed backend
         return 1
     fi
+    echo -e "${GREEN}✅ Backend started on ${BACKEND_HOST}:${BACKEND_PORT}${NC}"
+    echo -e "${GREEN}🆔 Backend PID: ${backend_pid}${NC}"
+    echo -e "${GREEN}📝 Backend logs: tail -f logs/backend.log${NC}"
     echo ""
 }
 
-# Function to start workers
-start_workers() {
-    echo -e "${BLUE}👷 Starting Celery Workers...${NC}"
-    local handoff=false
-    protected_worker_handoff && handoff=true
-    
-    if ! cd "${PROJECT_ROOT}"; then
+# Start the ordinary Worker. check_health owns its readiness.
+start_worker() {
+    if ! require_no_owned_service worker; then
         return 1
     fi
-    
-    # Load environment variables from .env file
-    if ! load_env; then
-        return 1
-    fi
-    echo -e "${GREEN}✅ Environment loaded for workers${NC}"
-    normalize_runtime_ownership
-    
-    if [ "${handoff}" = true ]; then
-        echo -e "${YELLOW}⏸️  Ordinary Worker intentionally withheld for protected Worker handoff${NC}"
-    elif process_helper status --root "${PROJECT_ROOT}" --service worker; then
-        echo -e "${RED}❌ A verified project Worker is already running.${NC}" >&2
-        return 1
-    else
-        local worker_status=$?
-        if [ "${worker_status}" -ne 1 ]; then
-            return "${worker_status}"
-        fi
-    fi
-    
-    if [ "${handoff}" = true ]; then
-        :
-    else
     # Start worker in background
     # LOGS DIRECTIVE: Write directly to root logs/ for history preservation.
     # Concurrency defaults to a bounded value rather than Celery's default
@@ -1189,30 +1009,21 @@ start_workers() {
     if ! record_service_process worker "${worker_pid}"; then
         return 1
     fi
-    normalize_runtime_ownership
+    echo -e "${GREEN}🆔 Worker PID: ${worker_pid}${NC}"
+    echo -e "${GREEN}📝 Worker logs: tail -f logs/worker.log${NC}"
+}
 
-    local worker_ok=false
-    for _ in {1..20}; do
-        if ! kill -0 "${worker_pid}" 2>/dev/null; then
-            break
-        fi
-        if grep -q "ready" "${LOG_DIR}/worker.log" 2>/dev/null; then
-            worker_ok=true
-            break
-        fi
-        sleep 1
-    done
-    
-    if [ "${worker_ok}" = true ] || kill -0 "${worker_pid}" 2>/dev/null; then
-        echo -e "${GREEN}✅ Celery worker started${NC}"
-        echo -e "${GREEN}🆔 Worker PID: ${worker_pid}${NC}"
-        echo -e "${GREEN}📝 Worker logs: tail -f logs/worker.log${NC}"
-    else
-        process_helper stop --root "${PROJECT_ROOT}" --service worker --timeout 10 || true
-        echo -e "${RED}❌ Worker failed to start!${NC}"
-        echo -e "${YELLOW}Check logs: cat logs/worker.log${NC}"
+# Function to start workers
+start_workers() {
+    echo -e "${BLUE}👷 Starting Celery Workers...${NC}"
+    if ! cd "${PROJECT_ROOT}"; then
         return 1
     fi
+
+    if protected_worker_handoff; then
+        echo -e "${YELLOW}⏸️  Ordinary Worker intentionally withheld for protected Worker handoff${NC}"
+    elif ! start_worker; then
+        return 1
     fi
 
     if ! require_no_owned_service beat \
@@ -1228,13 +1039,10 @@ start_workers() {
     if ! record_service_process beat "${beat_pid}"; then
         return 1
     fi
-    normalize_runtime_ownership
 
     sleep 1
     if ! kill -0 "${beat_pid}" 2>/dev/null; then
-        process_helper stop --root "${PROJECT_ROOT}" --service beat --timeout 10 || true
-        echo -e "${RED}❌ Celery Beat failed to start!${NC}"
-        echo -e "${YELLOW}Check logs: cat logs/beat.log${NC}"
+        service_start_failed beat
         return 1
     fi
     echo -e "${GREEN}✅ Celery Beat started${NC}"
@@ -1473,30 +1281,14 @@ start_frontend() {
     if ! record_service_process frontend "${frontend_pid}"; then
         return 1
     fi
-    normalize_runtime_ownership
-    
-    local frontend_ok=false
-    for _ in {1..15}; do
-        if ! kill -0 "${frontend_pid}" 2>/dev/null; then
-            break
-        fi
-        sleep 1
-        if curl -fsS "http://127.0.0.1:${FRONTEND_PORT}" > /dev/null 2>&1; then
-            frontend_ok=true
-            break
-        fi
-    done
 
-    if [ "${frontend_ok}" = true ]; then
-        echo -e "${GREEN}✅ Frontend started on port ${FRONTEND_PORT}${NC}"
-        echo -e "${GREEN}🆔 Frontend PID: ${frontend_pid}${NC}"
-        echo -e "${GREEN}📝 Frontend logs: tail -f logs/frontend.log${NC}"
-    else
-        process_helper stop --root "${PROJECT_ROOT}" --service frontend --timeout 10 || true
-        echo -e "${RED}❌ Frontend failed to start!${NC}"
-        echo -e "${YELLOW}Check logs: cat logs/frontend.log${NC}${NC}"
+    if ! wait_until_ready "${frontend_pid}" curl -fsS --max-time 5 "http://127.0.0.1:${FRONTEND_PORT}"; then
+        service_start_failed frontend
         return 1
     fi
+    echo -e "${GREEN}✅ Frontend started on port ${FRONTEND_PORT}${NC}"
+    echo -e "${GREEN}🆔 Frontend PID: ${frontend_pid}${NC}"
+    echo -e "${GREEN}📝 Frontend logs: tail -f logs/frontend.log${NC}"
     echo ""
 }
 
@@ -1551,7 +1343,7 @@ check_health() {
                 --celery "${VENV_DIR}/bin/celery" \
                 --pid "${worker_pid}" \
                 --expected-node "${expected_worker_node}" \
-                --timeout-seconds "${CELERY_CONTROL_READINESS_TIMEOUT_SECONDS:-30}" \
+                --timeout-seconds "${CELERY_CONTROL_READINESS_TIMEOUT_SECONDS:-60}" \
                 --interval-seconds "${CELERY_CONTROL_READINESS_INTERVAL_SECONDS:-1}"; then
                 echo -e "${GREEN}✅ Celery worker is responding${NC}"
             else
@@ -1573,7 +1365,7 @@ check_health() {
         fi
 
         # Check Qdrant
-        if curl -fsS "http://127.0.0.1:${QDRANT_PORT}/healthz" > /dev/null 2>&1; then
+        if curl -fsS --max-time 5 "$(qdrant_health_url)" > /dev/null 2>&1; then
             echo -e "${GREEN}✅ Qdrant is responding${NC}"
         else
             echo -e "${YELLOW}⚠️  Qdrant is not responding (knowledge layer degraded)${NC}"
@@ -1593,9 +1385,33 @@ check_health() {
     fi
 }
 
+# Execution services are intentionally absent from the normal control-plane
+# topology when execution is disabled. This preserves an existing Redis and
+# prevents Worker/Beat/recovery from touching historical pending work.
+start_topology() {
+    # Start all services in order
+    if execution_enabled; then
+        ensure_database || return 1
+        verify_isolated_database_boundary || return 1
+        start_redis || return 1
+        start_qdrant || return 1
+    else
+        echo -e "${YELLOW}Execution disabled; starting control plane without database initialization, Redis, Qdrant, Worker, or Beat.${NC}"
+    fi
+
+    start_backend || return 1
+    if execution_enabled; then
+        start_workers || return 1
+    fi
+    start_frontend || return 1
+    normalize_runtime_ownership
+
+    # Check health
+    check_health
+}
+
 # Main execution
 main() {
-    local startup_status
     echo "🚀 Starting Orchestrator Network..."
     echo ""
     echo "========================================"
@@ -1603,24 +1419,9 @@ main() {
     echo "========================================"
     echo ""
     
-    if load_env; then
-        :
-    else
-        startup_status=$?
-        return "${startup_status}"
-    fi
-    if apply_startup_profile; then
-        :
-    else
-        startup_status=$?
-        return "${startup_status}"
-    fi
-    if validate_startup_config; then
-        :
-    else
-        startup_status=$?
-        return "${startup_status}"
-    fi
+    load_env || return $?
+    apply_startup_profile || return $?
+    validate_startup_config || return $?
 
     # A start is either from a stopped topology or an explicit interactive
     # restart. Preserving any existing component risks a mixed-version stack.
@@ -1656,56 +1457,15 @@ main() {
     # The operator installs dependencies (see SETUP.md). Routine startup only
     # admits an already prepared runtime and never mutates dependency state.
     if ! require_runtime_dependencies; then
-        startup_failure_cleanup
         return 1
     fi
 
-    # Execution services are intentionally absent from the normal control-plane
-    # topology when execution is disabled. This preserves an existing Redis and
-    # prevents Worker/Beat/recovery from touching historical pending work.
-    # Start all services in order
-    if execution_enabled; then
-        if ! ensure_database; then
-            startup_failure_cleanup
-            return 1
-        fi
-        if ! verify_isolated_database_boundary; then
-            startup_failure_cleanup
-            return 1
-        fi
-        if ! start_redis; then
-            startup_failure_cleanup
-            return 1
-        fi
-        if ! start_qdrant; then
-            startup_failure_cleanup
-            return 1
-        fi
-    else
-        echo -e "${YELLOW}Execution disabled; starting control plane without database initialization, Redis, Qdrant, Worker, or Beat.${NC}"
+    if ! start_topology; then
+        startup_failure_cleanup
+        normalize_runtime_ownership
+        return 1
     fi
 
-    if ! start_backend; then
-        startup_failure_cleanup
-        return 1
-    fi
-    if execution_enabled; then
-        if ! start_workers; then
-            startup_failure_cleanup
-            return 1
-        fi
-    fi
-    if ! start_frontend; then
-        startup_failure_cleanup
-        return 1
-    fi
-    
-    # Check health
-    if ! check_health; then
-        startup_failure_cleanup
-        return 1
-    fi
-    
     # Display URLs
     echo "========================================"
     echo "  🎉 All services started successfully!"

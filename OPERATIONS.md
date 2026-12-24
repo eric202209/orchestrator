@@ -14,7 +14,7 @@ Admin endpoints need `Authorization: Bearer $ADMIN_TOKEN`.
 ```
 
 `start.sh` starts the API, one Celery worker, Celery Beat, the dashboard, and
-Qdrant if it is installed. It uses a Redis that already responds, or starts one.
+Qdrant if it is installed. It uses a Redis or Qdrant that already responds.
 Startup succeeds only when the worker answers and Beat is running. If it fails,
 only the processes from that attempt are stopped. Logs are in `logs/`.
 
@@ -28,8 +28,8 @@ tasks. Other writes return `503`.
 ### Process ownership
 
 `start.sh` records the identity of each process in `run/`. `stop_all.sh` stops
-only processes that match these records. It leaves alone a Redis that was already
-running.
+only processes that match these records. It leaves alone a Redis or Qdrant that
+was already running.
 
 - It sends SIGTERM, waits 30 seconds, and never force-kills. For long-running
   work, use `PROJECT_PROCESS_STOP_TIMEOUT=600 ./stop_all.sh`.
@@ -48,9 +48,7 @@ Services are `backend`, `worker`, `beat`, `frontend`, `qdrant` and `redis`. The
 default ports are 8080 (API), 3000 (dashboard), 6379 (Redis) and 6333 (Qdrant).
 Stop a process from another checkout with that checkout's own `stop_all.sh`.
 
-**Do not** delete identity records, kill by process name, or use
-`scripts/developer_utilities/kill-all.sh`, which force-kills by port and name
-without checking the owner.
+**Do not** delete identity records or kill by process name or port.
 
 ### WSL2 and Docker
 
@@ -65,8 +63,9 @@ docker compose -f docker-compose.windows.yml down
 - `down` keeps the database, the mounted directories and the Qdrant volume.
   `down -v` deletes the Qdrant volume.
 - **`down` also deletes data that is stored only inside the containers.** This
-  includes pending Change Sets, unless `RUNTIME_ROOT` and `CANDIDATE_CONTENT_DIR`
-  point to `/app/data` as in the [Setup Guide](SETUP.md#3-create-env).
+  includes pending Change Sets if `RUNTIME_ROOT` or `CANDIDATE_CONTENT_DIR` is set
+  to a path outside `/app/data`. Containers created before P51-OPT-47 without
+  these settings hold such data: copy it out before you recreate them.
 - Compose does not stop Ollama, llama.cpp or the dashboard. Stop each in its own
   window.
 - **There is no Celery Beat service.** Recovery of orphaned or stranded work and
@@ -87,7 +86,8 @@ curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/api/v1/o
 ```
 
 `/health` returns `200` or `503`, depending on the database and Redis.
-`/api/v1/ops/health` adds Qdrant, Celery and maintenance.
+`/api/v1/ops/health` adds Qdrant, Celery and maintenance. Qdrant is optional, so
+its absence reports `degraded`, not `unavailable`.
 
 ### Model roles
 
@@ -169,8 +169,7 @@ WSL2, Ollama profile:
 WSL2, llama.cpp profile:
 
 ```bash
-docker compose -f docker-compose.windows.yml build
-docker compose -f docker-compose.windows.yml up -d --force-recreate
+./wsl-start.sh --build --force-recreate --backend-only
 ```
 
 Recreating containers deletes the same container-only data as `down`.

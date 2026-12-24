@@ -110,7 +110,7 @@ async def lifespan(app: FastAPI):
 
     logger.info("=" * 50)
     logger.info("Orchestrator API starting up")
-    logger.info("Version: %s | Port: %s", settings.VERSION, settings.PORT)
+    logger.info("Version: %s", settings.VERSION)
     logger.info(
         "Backend: %s | Model family: %s",
         settings.AGENT_BACKEND,

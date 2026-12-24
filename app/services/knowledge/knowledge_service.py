@@ -74,6 +74,9 @@ def embedding_client(*, timeout: float | None = None) -> tuple[OpenAI, str, str]
     return (
         OpenAI(
             api_key=settings.OPENAI_API_KEY or "no-key",
+            # Explicit, so that a process started without an exported .env
+            # (the ingest script) uses the same endpoint as the services.
+            base_url=settings.OPENAI_BASE_URL or None,
             max_retries=0,
             timeout=timeout or 10.0,
         ),
@@ -159,9 +162,11 @@ def _explicitly_excludes_static_site(text: str) -> bool:
 
 # Vectors of recent retrieval queries. One workflow asks the same question
 # several times (planning, repair, arbitration); a vector depends only on the
-# text and the embedding model, so a repeat needs no second request.
+# text, the endpoint and its model, so a repeat needs no second request. The
+# credential is part of the key: a vector is reused only under the credential
+# that requested it.
 _QUERY_VECTOR_LIMIT = 128
-_query_vectors: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
+_query_vectors: OrderedDict[tuple[str, str, str, str], list[float]] = OrderedDict()
 
 
 class KnowledgeService:
@@ -494,10 +499,13 @@ class KnowledgeService:
 
     def _query_vector(self, query: str) -> list[float]:
         endpoint = str(getattr(self._embed_client, "base_url", ""))
-        key = (endpoint, self._embedding_model, query)
+        credential = str(getattr(self._embed_client, "api_key", ""))
+        key = (endpoint, credential, self._embedding_model, query)
         vector = _query_vectors.pop(key, None)
         if vector is None:
             vector = self._embed(query)
+        if not vector:
+            return vector  # An empty answer is not worth remembering.
         _query_vectors[key] = vector
         while len(_query_vectors) > _QUERY_VECTOR_LIMIT:
             _query_vectors.popitem(last=False)

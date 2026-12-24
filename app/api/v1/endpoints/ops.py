@@ -6,7 +6,6 @@ import logging
 import os
 from datetime import UTC, datetime
 from typing import Any, Dict
-from urllib.parse import urlparse
 
 import json
 from typing import Optional
@@ -63,18 +62,9 @@ def _db_health(db: Session | None = None) -> Dict[str, Any]:
 
 def _redis_health() -> Dict[str, Any]:
     try:
-        import redis
+        from app.services.agents.backend_concurrency import make_redis_client
 
-        url = urlparse(settings.CELERY_BROKER_URL)
-        client = redis.Redis(
-            host=url.hostname or "localhost",
-            port=url.port or 6379,
-            db=int((url.path or "/0").lstrip("/") or "0"),
-            password=url.password,
-            socket_connect_timeout=2,
-            socket_timeout=2,
-        )
-        client.ping()
+        make_redis_client().ping()
         return {"status": "ok"}
     except Exception as exc:
         return {"status": "unavailable", "error": str(exc)}
@@ -117,7 +107,16 @@ def _celery_health() -> Dict[str, Any]:
 
 
 def _overall_status(components: Dict[str, Dict[str, Any]]) -> str:
-    statuses = {c["status"] for c in components.values()}
+    # Qdrant is optional: without it Knowledge retrieval falls back to SQLite,
+    # so its absence degrades the deployment but does not take it down.
+    statuses = {
+        (
+            "degraded"
+            if name == "qdrant" and component["status"] == "unavailable"
+            else component["status"]
+        )
+        for name, component in components.items()
+    }
     if "unavailable" in statuses:
         return "unavailable"
     if "degraded" in statuses:

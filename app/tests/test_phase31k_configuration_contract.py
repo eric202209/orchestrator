@@ -12,14 +12,18 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 ENV_EXAMPLE = REPO_ROOT / ".env.example"
 ENV_REFERENCE = REPO_ROOT / "config" / "env.reference.example"
 
-# These declarations are consumed by Docker, build identity, frontend Vite, or
-# operator scripts rather than by the Pydantic Settings model. The contained
+# These declarations are consumed by Docker, build identity, frontend Vite,
+# start.sh or operator scripts rather than by the Pydantic Settings model. The contained
 # execution settings are read directly by the Worker boundary and its Gateway.
 NON_SETTINGS_DECLARATIONS = {
+    "BACKEND_HOST",
+    "BACKEND_PORT",
     "C2_NORMAL_PRODUCT_EXECUTION_ADMISSION",
     "CDP_BIND_HOST",
+    "FRONTEND_PORT",
     "HOST_WORKSPACE_ROOT",
     "LLAMA_CTX",
+    "LOCALHOST",
     "NOVNC_BIND_HOST",
     "OPENCLAW_WORKSPACE",
     "ORCHESTRATOR_BUILD_TIME",
@@ -28,12 +32,12 @@ NON_SETTINGS_DECLARATIONS = {
     "ORCHESTRATOR_IMAGE_ID",
     "ORCHESTRATOR_IMAGE_TAG",
     "ORCHESTRATOR_REPO_GIT_SHA",
+    "QDRANT_PORT",
     "RELAY_EXPECTED_CONVERSATION_URL",
     "SANDBOX_BRIDGE_KEY_FILE",
     "SANDBOX_BRIDGE_SOCKET",
     "VITE_API_URL",
     "VITE_API_WS_HOST",
-    "VRAM_LIMIT_MB",
     "WORKER_BRIDGE_MODE",
     "WORKSPACE_ROOT",
 }

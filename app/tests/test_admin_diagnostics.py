@@ -75,7 +75,7 @@ def test_knowledge_readiness_recommends_native_ingest_for_host_runtime(
 
     assert resp.status_code == 200
     assert resp.json()["recommended_ingest_command"].startswith(
-        "venv/bin/python scripts/ingest_knowledge.py"
+        "venv/bin/python scripts/planning_and_knowledge/ingest_knowledge.py"
     )
 
 

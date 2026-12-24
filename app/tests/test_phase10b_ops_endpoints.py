@@ -842,3 +842,31 @@ class TestOpsStorageEndpoint:
     def test_storage_requires_auth(self, api_client):
         resp = api_client.get("/api/v1/ops/storage")
         assert resp.status_code in (401, 403)
+
+
+def test_optional_qdrant_degrades_but_does_not_take_down_ops_health():
+    from app.api.v1.endpoints.ops import _overall_status
+
+    components = {"redis": {"status": "ok"}, "qdrant": {"status": "unavailable"}}
+    assert _overall_status(components) == "degraded"
+    components["redis"] = {"status": "unavailable"}
+    assert _overall_status(components) == "unavailable"
+
+
+def test_ops_redis_health_uses_the_separate_broker_password(monkeypatch):
+    from app.api.v1.endpoints import ops
+
+    seen = {}
+
+    class _Redis:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        def ping(self):
+            return True
+
+    monkeypatch.setattr("redis.Redis", _Redis)
+    monkeypatch.setenv("CELERY_BROKER_PASSWORD", "separate")
+
+    assert ops._redis_health() == {"status": "ok"}
+    assert seen["password"] == "separate"

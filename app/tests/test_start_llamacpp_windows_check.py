@@ -96,8 +96,9 @@ esac
 @pytest.mark.skipif(
     sys.platform == "win32", reason="requires bash to execute wsl-start.sh"
 )
+@pytest.mark.parametrize("mode", [[], ["--ollama"]])
 def test_start_llamacpp_windows_startup_strips_crlf_from_projects_dir(
-    tmp_path: Path,
+    tmp_path: Path, mode: list[str]
 ):
     repo_root = Path(__file__).resolve().parents[2]
     fake_bin = tmp_path / "bin"
@@ -108,7 +109,7 @@ def test_start_llamacpp_windows_startup_strips_crlf_from_projects_dir(
         """#!/usr/bin/env bash
 url="${@: -1}"
 case "$url" in
-  *:11434/api/tags) exit 22 ;;
+  *:11434/api/tags) exit 0 ;;
   *:8001/v1/models) exit 0 ;;
   *localhost:8080/health) exit 0 ;;
   *localhost:8080/docs) exit 0 ;;
@@ -146,6 +147,7 @@ exit 0
             "PLANNING_REPAIR_MODEL=local\r\n"
             "EMBEDDING_PROVIDER=ollama\r\n"
             "RUNTIME_PROFILE=low_resource\r\n"
+            "WORKSPACE_ROOT=/mnt/c/superseded\r\n"
             f"WORKSPACE_ROOT={projects_dir}\r\n"
         ).encode("utf-8")
     )
@@ -156,11 +158,10 @@ exit 0
         "ORCHESTRATOR_DIR": str(orchestrator_dir),
         "LLAMA_EXE_WIN": str(llama_exe),
         "LLAMA_CTX": "4096",
-        "EXPECTED_OLLAMA_ABSENT": "true",
         "ALLOW_ROOT_WSL_START": "true",
     }
     result = subprocess.run(
-        [str(repo_root / "wsl-start.sh"), "--backend-only"],
+        [str(repo_root / "wsl-start.sh"), *mode, "--backend-only"],
         cwd=repo_root,
         env=env,
         capture_output=True,
@@ -171,3 +172,6 @@ exit 0
     assert result.returncode == 0, result.stdout + result.stderr
     assert projects_dir.is_dir()
     assert not (tmp_path / "projects\r").exists()
+    # Docker would create a missing bind-mounted file as a directory.
+    for name in ("orchestrator.db", "orchestrator.db-wal", "orchestrator.db-shm"):
+        assert (orchestrator_dir / name).is_file()

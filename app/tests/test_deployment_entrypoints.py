@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import os
-import stat
+import socket
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -80,57 +84,153 @@ def test_api_entrypoint_defers_qdrant_sdk_until_knowledge_use():
     assert probe.returncode == 0, probe.stderr
 
 
-def test_native_start_skips_qdrant_port_admission_when_binary_is_absent(tmp_path):
+def _start_qdrant(tmp_path, *, configured_url, qdrant_port, binary):
+    """Run only start_qdrant with a stub binary that never serves."""
+
     script = """
 source ./start.sh
-QDRANT_HOME="$1"
-QDRANT_BIN_DIR="$QDRANT_HOME/bin"
-QDRANT_DATA_DIR="$QDRANT_HOME/data"
-QDRANT_SNAPSHOTS_DIR="$QDRANT_HOME/snapshots"
-QDRANT_PORT=6333
+set +e
+PROJECT_ROOT="$1"; LOG_DIR="$1"; PID_DIR="$1"
+QDRANT_HOME="$1"; QDRANT_BIN_DIR="$1/bin"; QDRANT_DATA_DIR="$1/data"
+QDRANT_URL="$2"; QDRANT_PORT="$3"
 mkdir -p "$QDRANT_BIN_DIR"
-require_port_available() { return 1; }
+if [ "$4" = yes ]; then
+    printf '#!/bin/sh\\nexit 0\\n' > "$QDRANT_BIN_DIR/qdrant"
+    chmod +x "$QDRANT_BIN_DIR/qdrant"
+fi
+require_port_available() { echo PORT_ADMISSION; return 1; }
 start_qdrant
+echo "STATUS=$?"
 """
     result = subprocess.run(
-        ["bash", "-c", script, "bash", str(tmp_path)],
+        [
+            "bash",
+            "-c",
+            script,
+            "bash",
+            str(tmp_path),
+            configured_url,
+            str(qdrant_port),
+            "yes" if binary else "no",
+        ],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,
         check=False,
     )
-
     assert result.returncode == 0, result.stderr
-    assert "knowledge layer unavailable" in result.stdout
+    return result.stdout
 
 
-def test_windows_compose_does_not_make_qdrant_a_service_prerequisite():
-    compose = (REPO_ROOT / "docker-compose.windows.yml").read_text(encoding="utf-8")
-
-    for service in ("orchestrator", "celery_worker"):
-        start = compose.index(f"  {service}:")
-        block_end = compose.index("\n    volumes:", start)
-        block = compose[start:block_end]
-        depends_on = block.split("depends_on:", 1)[1].split("\n    ", 1)[0]
-        assert "qdrant" not in depends_on
+def _closed_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
 
 
-def test_wsl_ollama_launcher_contract():
-    launcher = REPO_ROOT / "scripts" / "wsl-ollama-start.sh"
+def test_native_start_skips_qdrant_port_admission_when_binary_is_absent(tmp_path):
+    port = _closed_port()
+    output = _start_qdrant(
+        tmp_path,
+        configured_url=f"http://localhost:{port}",
+        qdrant_port=port,
+        binary=False,
+    )
 
-    assert launcher.exists()
-    assert launcher.stat().st_mode & stat.S_IXUSR
+    assert "knowledge layer unavailable" in output
+    assert "PORT_ADMISSION" not in output
+    assert "STATUS=0" in output
 
-    for script_name in ("wsl-start.sh", "scripts/wsl-ollama-start.sh"):
-        result = subprocess.run(
-            ["bash", "-n", script_name],
-            cwd=REPO_ROOT,
-            text=True,
-            capture_output=True,
-            check=False,
+
+def test_native_start_uses_a_configured_qdrant_that_already_answers(tmp_path):
+    class Healthy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200 if self.path == "/healthz" else 404)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Healthy)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        output = _start_qdrant(
+            tmp_path,
+            configured_url=f"http://127.0.0.1:{server.server_port}/",
+            qdrant_port=server.server_port,
+            binary=True,
         )
-        assert result.returncode == 0, result.stderr
+    finally:
+        server.shutdown()
+        server.server_close()
 
+    assert "Configured Qdrant is responding" in output
+    assert "PORT_ADMISSION" not in output
+    assert "STATUS=0" in output
+
+
+def test_native_start_does_not_start_a_local_qdrant_for_another_endpoint(tmp_path):
+    output = _start_qdrant(
+        tmp_path,
+        configured_url=f"http://localhost:{_closed_port()}",
+        qdrant_port=6333,
+        binary=True,
+    )
+
+    assert "is not started here" in output
+    assert "PORT_ADMISSION" not in output
+    assert "STATUS=0" in output
+
+
+def test_native_start_still_refuses_a_foreign_service_on_the_qdrant_port(tmp_path):
+    port = _closed_port()
+    output = _start_qdrant(
+        tmp_path,
+        configured_url=f"http://localhost:{port}",
+        qdrant_port=port,
+        binary=True,
+    )
+
+    assert "PORT_ADMISSION" in output
+    assert "STATUS=1" in output
+
+
+def test_readiness_wait_ends_when_the_process_exits():
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            "source ./start.sh; set +e; "
+            "true & pid=$!; wait $pid; wait_until_ready $pid true; echo DEAD=$?; "
+            "wait_until_ready $$ true; echo LIVE=$?",
+        ],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert result.stdout.split() == ["DEAD=1", "LIVE=0"], result.stderr
+
+
+def test_windows_compose_shares_state_and_does_not_require_qdrant():
+    compose = yaml.safe_load(
+        (REPO_ROOT / "docker-compose.windows.yml").read_text(encoding="utf-8")
+    )
+    api, worker = (
+        compose["services"][name] for name in ("orchestrator", "celery_worker")
+    )
+
+    assert "qdrant" not in api["depends_on"]
+    for key in ("environment", "volumes", "depends_on", "env_file"):
+        assert api[key] == worker[key]
+    # Pending Change Sets must be visible to both and outlive the containers.
+    assert "./data:/app/data" in api["volumes"]
+    assert "RUNTIME_ROOT=${RUNTIME_ROOT:-/app/data/runtime}" in api["environment"]
+
+
+def test_wsl_launcher_contract():
     result = subprocess.run(
         ["./wsl-start.sh", "--ollama", "--help"],
         cwd=REPO_ROOT,
@@ -140,9 +240,12 @@ def test_wsl_ollama_launcher_contract():
     )
 
     assert result.returncode == 0, result.stderr
-    assert "--build" in result.stdout
-    assert "--force-recreate" in result.stdout
-    assert "--backend-only" in result.stdout
-    assert "--skip-ollama" in result.stdout
-    assert "--start-ollama" in result.stdout
-    assert "--ingest-knowledge" in result.stdout
+    for option in (
+        "--build",
+        "--force-recreate",
+        "--backend-only",
+        "--skip-ollama",
+        "--start-ollama",
+        "--ingest-knowledge",
+    ):
+        assert option in result.stdout

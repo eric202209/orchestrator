@@ -794,3 +794,34 @@ def test_repeated_query_reuses_its_vector_without_a_second_request(svc, db):
             svc._query_vector("third question")
         embed.side_effect = None
         assert svc._query_vector("third question") == _FAKE_VECTOR
+
+
+def test_query_vectors_are_not_reused_across_embedding_configurations(svc):
+    vectors = iter([[1.0], [2.0], [3.0], [4.0], [], [5.0]])
+    svc._embed_client = SimpleNamespace(base_url="http://a/v1", api_key="one")
+    with patch.object(svc, "_embed", side_effect=lambda _text: next(vectors)):
+        assert svc._query_vector("q") == [1.0]
+        svc._embed_client.api_key = "two"
+        assert svc._query_vector("q") == [2.0]
+        svc._embed_client.base_url = "http://b/v1"
+        assert svc._query_vector("q") == [3.0]
+        svc._embedding_model = "another-model"
+        assert svc._query_vector("q") == [4.0]
+        assert svc._query_vector("q") == [4.0]
+        # An empty answer is asked again.
+        assert svc._query_vector("other") == []
+        assert svc._query_vector("other") == [5.0]
+
+
+def test_openai_embeddings_use_the_configured_endpoint(monkeypatch):
+    from app.config import settings
+    from app.services.knowledge.knowledge_service import embedding_client
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(settings, "EMBEDDING_PROVIDER", "openai")
+    monkeypatch.setattr(settings, "OPENAI_BASE_URL", "http://local.invalid/v1")
+
+    client, provider, _model = embedding_client()
+
+    assert provider == "openai"
+    assert str(client.base_url).rstrip("/") == "http://local.invalid/v1"

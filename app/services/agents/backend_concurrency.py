@@ -26,7 +26,7 @@ OWNER_EVIDENCE_SCHEMA_VERSION = 1
 
 
 def make_redis_client() -> Any:
-    """Build a sync Redis client from CELERY_BROKER_URL, matching ops.py health pattern."""
+    """Build a sync client for the configured broker; the one owner of its address."""
     import redis
 
     url = urlparse(settings.CELERY_BROKER_URL)
@@ -42,6 +42,7 @@ def make_redis_client() -> Any:
         password=separate_password or url.password,
         socket_connect_timeout=2,
         socket_timeout=2,
+        **({"ssl": True} if url.scheme == "rediss" else {}),
     )
 
 

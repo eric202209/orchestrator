@@ -134,11 +134,6 @@ class Settings(BaseSettings):
     # provider checks, and automatic recovery.
     EXECUTION_ENABLED: bool = True
 
-    # Server
-    HOST: str = "0.0.0.0"
-    PORT: int = 8080  # Changed from 8000 to avoid llama-proxy conflict
-    LOCALHOST: str = "127.0.0.1"  # Container localhost for health checks
-
     # CORS
     @property
     def CORS_ORIGINS(self) -> List[str]:
@@ -594,84 +589,60 @@ def validate_runtime_secrets() -> None:
         # Celery guard independently refuse execution submissions.
         return
 
-    # Validate the configured backend is registered and its required env vars are set.
-    try:
-        from app.services.agents.agent_backends import (
-            UnsupportedAgentBackendError,
-            require_backend_descriptor,
-        )
+    from app.services.agents.agent_backends import (
+        UnsupportedAgentBackendError,
+        require_backend_descriptor,
+    )
 
-        if _is_enabled_test_runtime_backend(settings.AGENT_BACKEND):
+    def _validate(env_name: str, backend_name: str, *, required: bool = True) -> None:
+        if _is_enabled_test_runtime_backend(backend_name):
             logger.warning(
-                "Using test-only runtime backend: %s", settings.AGENT_BACKEND
+                "%s uses test-only runtime backend: %s", env_name, backend_name
             )
-            descriptor = None
-        else:
-            descriptor = require_backend_descriptor(settings.AGENT_BACKEND)
-        if descriptor is None:
-            missing = []
-        else:
-            missing = [
-                var
-                for var in descriptor.config.required_env_vars
-                if not str(getattr(settings, var, "")).strip()
-            ]
+            return
+        try:
+            descriptor = require_backend_descriptor(backend_name)
+        except UnsupportedAgentBackendError as exc:
+            raise RuntimeError(
+                f"{env_name}='{backend_name}' is invalid: {exc}"
+            ) from exc
+        missing = [
+            var
+            for var in descriptor.config.required_env_vars
+            if not str(getattr(settings, var, "")).strip()
+        ]
+        problem = ""
         if missing:
-            raise RuntimeError(
-                f"Backend '{descriptor.name}' requires environment variable(s) that are not set: "
-                + ", ".join(missing)
-            )
-        if descriptor is not None and not descriptor.health.ready:
-            raise RuntimeError(
-                f"Backend '{descriptor.name}' is not ready: "
-                + ", ".join(descriptor.health.errors)
-            )
-        if descriptor is not None:
-            logger.info(
-                "Active backend: %s | model family: %s",
-                descriptor.name,
-                settings.AGENT_MODEL,
+            problem = "requires env var(s) not set: " + ", ".join(missing)
+        elif env_name == "AGENT_BACKEND" and not descriptor.health.ready:
+            problem = "is not ready: " + ", ".join(descriptor.health.errors)
+        if not problem:
+            logger.info("%s: %s", env_name, descriptor.name)
+        elif required:
+            raise RuntimeError(f"{env_name}='{backend_name}' {problem}")
+        else:
+            logger.warning(
+                "%s='%s' %s; no role falls back to it", env_name, backend_name, problem
             )
 
-        role_backends = {
-            "PLANNING_BACKEND": settings.PLANNING_BACKEND,
-            "EXECUTION_BACKEND": settings.EXECUTION_BACKEND,
-            "DEBUG_REPAIR_BACKEND": settings.DEBUG_REPAIR_BACKEND,
-            "REPAIR_BACKEND": settings.REPAIR_BACKEND,
-        }
-        for env_name, role_backend in role_backends.items():
-            if not role_backend:
-                continue
-            if _is_enabled_test_runtime_backend(role_backend):
-                logger.warning(
-                    "Role backend %s uses test-only runtime backend: %s",
-                    env_name,
-                    role_backend,
-                )
-                continue
-            try:
-                role_descriptor = require_backend_descriptor(role_backend)
-            except UnsupportedAgentBackendError as exc:
-                raise RuntimeError(
-                    f"{env_name}='{role_backend}' is invalid: {exc}"
-                ) from exc
-            role_missing = [
-                var
-                for var in role_descriptor.config.required_env_vars
-                if not str(getattr(settings, var, "")).strip()
-            ]
-            if role_missing:
-                raise RuntimeError(
-                    f"{env_name}='{role_backend}' requires env var(s) not set: "
-                    + ", ".join(role_missing)
-                )
-            logger.info("Role backend %s: %s", env_name, role_descriptor.name)
-    except RuntimeError:
-        raise
-    except Exception as exc:  # UnsupportedAgentBackendError or import error
-        raise RuntimeError(
-            f"Invalid AGENT_BACKEND '{settings.AGENT_BACKEND}': {exc}"
-        ) from exc
+    # AGENT_BACKEND is only the fallback of roles without their own backend.
+    # Debug and completion repair fall back to REPAIR_BACKEND first, so these
+    # three settings decide whether anything still needs it.
+    every_role_configured = all(
+        (settings.PLANNING_BACKEND, settings.EXECUTION_BACKEND, settings.REPAIR_BACKEND)
+    )
+    _validate(
+        "AGENT_BACKEND", settings.AGENT_BACKEND, required=not every_role_configured
+    )
+    for env_name in (
+        "PLANNING_BACKEND",
+        "EXECUTION_BACKEND",
+        "DEBUG_REPAIR_BACKEND",
+        "REPAIR_BACKEND",
+    ):
+        role_backend = getattr(settings, env_name)
+        if role_backend:
+            _validate(env_name, role_backend)
 
 
 # Minimum safe timeout for local_openclaw direct planning calls.

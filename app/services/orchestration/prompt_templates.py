@@ -1331,7 +1331,8 @@ Examples:
 
     @classmethod
     def build_orchestrator_mobile_assistant_prompt(
-        cls, script_path: str = "./scripts/orchestrator-mobile-api.sh"
+        cls,
+        script_path: str = "./scripts/developer_utilities/orchestrator-mobile-api.sh",
     ) -> str:
         """Build a copy-paste prompt for OpenClaw mobile orchestration queries."""
         return cls.render(

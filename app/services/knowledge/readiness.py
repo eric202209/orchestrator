@@ -96,11 +96,11 @@ def _recommended_ingest_command() -> str:
     if _running_in_container():
         return (
             "docker compose -f docker-compose.windows.yml exec -T orchestrator "
-            "python scripts/ingest_knowledge.py --source-dir /app "
+            "python scripts/planning_and_knowledge/ingest_knowledge.py --source-dir /app "
             "--qdrant-url http://qdrant:6333"
         )
     return (
-        "venv/bin/python scripts/ingest_knowledge.py --source-dir . "
+        "venv/bin/python scripts/planning_and_knowledge/ingest_knowledge.py --source-dir . "
         f"--qdrant-url {settings.QDRANT_URL}"
     )
 

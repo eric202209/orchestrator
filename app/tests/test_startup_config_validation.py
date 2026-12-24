@@ -6,6 +6,16 @@ import pytest
 from dataclasses import replace
 
 
+@pytest.fixture(autouse=True)
+def no_role_backends(monkeypatch):
+    """Startup admission depends on role settings; ignore the local .env."""
+
+    from app.config import settings
+
+    for name in ("PLANNING", "EXECUTION", "DEBUG_REPAIR", "REPAIR"):
+        monkeypatch.setattr(settings, f"{name}_BACKEND", None)
+
+
 def _call_validate(
     monkeypatch, *, secret_key="strong-unique-key", backend="local_openclaw"
 ):
@@ -238,6 +248,36 @@ def test_validate_raises_clear_error_for_unknown_role_backend(monkeypatch):
 
     with pytest.raises(RuntimeError, match="EXECUTION_BACKEND='missing_backend'"):
         config_module.validate_runtime_secrets()
+
+
+@pytest.mark.parametrize("execution_backend", ["openai_chat_completions", None])
+def test_unready_agent_backend_blocks_startup_only_when_a_role_needs_it(
+    monkeypatch, execution_backend
+):
+    """OpenClaw is the default fallback, not a dependency of other providers."""
+
+    from app import config as config_module
+    from app.services.agents import agent_backends
+
+    monkeypatch.setattr(
+        agent_backends, "_resolve_openclaw_command_candidates", lambda: []
+    )
+    for name, value in {
+        "PLANNING_BACKEND": "openai_chat_completions",
+        "EXECUTION_BACKEND": execution_backend,
+        "REPAIR_BACKEND": "openai_chat_completions",
+        "DEBUG_REPAIR_BACKEND": None,
+        "OPENAI_BASE_URL": "http://model.invalid/v1",
+    }.items():
+        monkeypatch.setattr(config_module.settings, name, value)
+
+    if execution_backend:
+        _call_validate(monkeypatch, backend="local_openclaw")
+    else:
+        with pytest.raises(RuntimeError, match="OpenClaw CLI was not found"):
+            _call_validate(monkeypatch, backend="local_openclaw")
+    with pytest.raises(RuntimeError, match="AGENT_BACKEND='unknown' is invalid"):
+        _call_validate(monkeypatch, backend="unknown")
 
 
 def test_retired_incremental_execution_setting_is_not_part_of_configuration():

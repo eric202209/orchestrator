@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from urllib.parse import urlparse
 
 from sqlalchemy import text
 
@@ -13,6 +12,7 @@ from app.services.agents.agent_backends import (
     UnsupportedAgentBackendError,
     get_backend_descriptor,
 )
+from app.services.agents.backend_concurrency import make_redis_client
 from app.services.orchestration.worker_boundary import (
     normal_product_contained_execution_mode,
     protected_product_execution_mode,
@@ -128,18 +128,7 @@ def health_payload() -> tuple[dict, int]:
         details["database_pool_error"] = str(exc)
 
     try:
-        import redis
-
-        broker_url = urlparse(settings.CELERY_BROKER_URL)
-        redis_client = redis.Redis(
-            host=broker_url.hostname or "localhost",
-            port=broker_url.port or 6379,
-            db=int((broker_url.path or "/0").lstrip("/") or "0"),
-            password=os.environ.get("CELERY_BROKER_PASSWORD") or broker_url.password,
-            socket_connect_timeout=2,
-            socket_timeout=2,
-        )
-        redis_client.ping()
+        make_redis_client().ping()
         checks["redis"] = "ok"
     except Exception as exc:
         checks["redis"] = "error"
