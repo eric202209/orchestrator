@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session as DbSession
 
@@ -21,7 +22,11 @@ from app.models import (
     TaskExecution,
     TaskStatus,
 )
-from app.services.execution.workflow_lifecycle import enforcement_enabled
+from app.services.execution.workflow_lifecycle import (
+    WorkflowLifecycleError,
+    enforcement_enabled,
+    resolve_resume_parent,
+)
 from app.services.orchestration.state.session_state import (
     normalize_session_status,
     resolve_session_transition,
@@ -343,16 +348,50 @@ def latest_execution_refuses_resume(db: DbSession, session_id: int) -> bool:
     return latest_execution is not None and latest_execution.status == TaskStatus.FAILED
 
 
+def session_continuation_refusal(db: DbSession, session: SessionModel) -> str | None:
+    """Why the Session's current Task could not be continued, or ``None``.
+
+    Budget enforcement is the only policy that decides this ahead of time: the
+    paused attempt must still have budget and time to inherit.
+    """
+
+    if not enforcement_enabled():
+        return None
+    link = (
+        db.query(SessionTask)
+        .filter(SessionTask.session_id == session.id)
+        .order_by(SessionTask.started_at.desc().nullslast(), SessionTask.id.desc())
+        .first()
+    )
+    task = db.get(Task, link.task_id) if link is not None else None
+    if task is None or task.status == TaskStatus.DONE:
+        # Resume would start another Task, with its own budget.
+        return None
+    try:
+        resolve_resume_parent(db, session_id=session.id, task=task, allow_active=True)
+    except WorkflowLifecycleError as exc:
+        return exc.reason
+    return None
+
+
+def require_session_continuation(db: DbSession, session: SessionModel) -> None:
+    """Refuse with 409 when a Resume of this Session could not be accepted."""
+
+    reason = session_continuation_refusal(db, session)
+    if reason is not None:
+        raise HTTPException(status_code=409, detail=reason)
+
+
 def resume_is_available(db: DbSession, session: SessionModel) -> bool:
     """Whether the canonical Resume would accept this Session now."""
 
-    if enforcement_enabled():
-        # An enforced workflow cannot continue in another Session generation.
-        return False
     if not resolve_session_transition(session.status, "resume").allowed:
         return False
     try:
-        return not latest_execution_refuses_resume(db, session.id)
+        return (
+            not latest_execution_refuses_resume(db, session.id)
+            and session_continuation_refusal(db, session) is None
+        )
     except (SQLAlchemyError, AttributeError, TypeError):
         return False
 
@@ -366,7 +405,10 @@ def _allowed_actions(
     refused = set()
     if "resume_session" in actions and not resume_is_available(db, session):
         refused.add("resume_session")
-    if enforcement_enabled():
+    if (
+        "submit_guidance" in actions
+        and session_continuation_refusal(db, session) is not None
+    ):
         # A reply continues the Session through the same refused Resume.
         refused.add("submit_guidance")
     return tuple(action for action in actions if action not in refused)

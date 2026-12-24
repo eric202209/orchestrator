@@ -36,16 +36,13 @@ from app.services.agents.agent_backends import (
 )
 from app.services.agents.interfaces import AgentRuntimeError
 from app.services.model_adaptation import get_adaptation_profile
-from app.services.execution.workflow_lifecycle import (
-    WorkflowLifecycleError,
-    require_resume_provenance,
-)
 from app.services.orchestration.state.session_state import (
     SessionStatus,
     normalize_session_status,
 )
 from app.services.orchestration.lifecycle.authority import (
     derive_lifecycle_authority,
+    require_session_continuation,
     resume_is_available,
 )
 from app.services.orchestration.policy import get_policy_profile
@@ -91,6 +88,7 @@ from app.services.workspace.system_settings import (
 )
 from app.services.session.session_runtime_service import (
     get_session_task_subfolder,
+    session_run_generations,
 )
 from .session_lookup import get_session_or_404
 
@@ -968,10 +966,7 @@ async def _prepare_session_for_replay(
     """
     from app.services.session.session_lifecycle_service import pause_session_lifecycle
 
-    try:
-        require_resume_provenance()
-    except WorkflowLifecycleError as exc:
-        raise HTTPException(status_code=409, detail=exc.reason) from exc
+    require_session_continuation(db, session)
 
     status = normalize_session_status(session.status)
     if status not in {SessionStatus.PAUSED.value, SessionStatus.RUNNING.value}:
@@ -1001,7 +996,7 @@ def get_session_logs_payload(
     if session.instance_id:
         logs_query = logs_query.filter(
             or_(
-                LogEntry.session_instance_id == session.instance_id,
+                LogEntry.session_instance_id.in_(session_run_generations(db, session)),
                 LogEntry.session_instance_id.is_(None),
             )
         )
@@ -1032,7 +1027,7 @@ def get_sorted_logs_payload(
     if session.instance_id:
         logs_query = logs_query.filter(
             or_(
-                LogEntry.session_instance_id == session.instance_id,
+                LogEntry.session_instance_id.in_(session_run_generations(db, session)),
                 LogEntry.session_instance_id.is_(None),
             )
         )

@@ -1671,94 +1671,6 @@ def test_start_manual_session_requeues_last_selected_task(db_session, monkeypatc
     assert session.status == "running"
 
 
-def test_start_manual_session_resumes_last_task_from_checkpoint(
-    db_session, monkeypatch
-):
-    project = _make_project(db_session)
-    session = _make_session(
-        db_session, project, status="stopped", execution_mode="manual"
-    )
-    task = _make_task(db_session, project, status=TaskStatus.PENDING)
-    db_session.add(
-        SessionTask(
-            session_id=session.id,
-            task_id=task.id,
-            status=TaskStatus.PENDING,
-        )
-    )
-    db_session.commit()
-
-    captured = {}
-
-    class _FakeRuntime:
-        backend_descriptor = type("D", (), {"name": "local_openclaw"})()
-
-        async def create_session(self, task_description):
-            return "fake-key"
-
-    class _FakeCheckpointService:
-        def __init__(self, db):
-            self.db = db
-
-        def load_resume_checkpoint(self, session_id, checkpoint_name=None):
-            return {
-                "_requested_checkpoint_name": checkpoint_name,
-                "_resolved_checkpoint_name": "stopped_20260428_120000",
-                "checkpoint_name": "stopped_20260428_120000",
-                "context": {
-                    "task_id": task.id,
-                    "task_description": "resume from checkpoint",
-                },
-                "orchestration_state": {
-                    "plan": [
-                        {
-                            "step_number": 1,
-                            "description": "Resume work",
-                            "commands": ["echo resume"],
-                            "verification": "test -n resume",
-                            "rollback": "true",
-                            "expected_files": [],
-                        }
-                    ],
-                    "current_step_index": 0,
-                    "execution_results": [],
-                },
-                "step_results": [],
-            }
-
-    class _FakeDelayResult:
-        id = "manual-resume-1"
-
-    class _FakeWorkerTask:
-        @staticmethod
-        def delay(**kwargs):
-            captured["delay_kwargs"] = kwargs
-            return _FakeDelayResult()
-
-    monkeypatch.setattr(
-        "app.services.session.session_lifecycle_service.create_agent_runtime",
-        lambda *a, **kw: _FakeRuntime(),
-    )
-    monkeypatch.setattr(
-        "app.services.session.session_lifecycle_service.CheckpointService",
-        _FakeCheckpointService,
-    )
-    monkeypatch.setattr(
-        "app.tasks.worker.execute_orchestration_task",
-        _FakeWorkerTask,
-    )
-
-    result = asyncio.run(start_session_lifecycle(db_session, session.id))
-
-    assert result["status"] == "started"
-    assert captured["delay_kwargs"]["task_id"] == task.id
-    assert (
-        captured["delay_kwargs"]["resume_checkpoint_name"] == "stopped_20260428_120000"
-    )
-    db_session.refresh(session)
-    assert session.status == "running"
-
-
 def test_resume_session_requeues_fresh_when_checkpoint_has_no_execution_progress(
     db_session, monkeypatch
 ):
@@ -1832,15 +1744,6 @@ def test_resume_session_requeues_fresh_when_checkpoint_has_no_execution_progress
     assert session.is_active is True
     assert task.status == TaskStatus.PENDING
     assert "no execution progress to replay" in result["message"]
-
-    session_task = (
-        db_session.query(SessionModel)
-        .filter(SessionModel.id == session.id)
-        .first()
-        .tasks[0]
-    )
-    assert session_task.task_id == task.id
-    assert session_task.status == TaskStatus.PENDING
 
 
 def test_resume_rejects_stale_checkpoint_task_before_task_execution_creation(

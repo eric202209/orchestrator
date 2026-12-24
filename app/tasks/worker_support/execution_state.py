@@ -5,7 +5,13 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from app.models import SessionTask, Task, TaskExecution, TaskStatus
+from app.models import (
+    Session as SessionModel,
+    SessionTask,
+    Task,
+    TaskExecution,
+    TaskStatus,
+)
 from app.services.orchestration.run_state import (
     mark_task_attempt_cancelled,
     mark_task_attempt_done,
@@ -167,6 +173,16 @@ def _sync_task_execution_from_task_state(
             started_at=started_at,
         )
     elif current_status == TaskStatus.PENDING:
+        session = db.get(SessionModel, task_execution.session_id)
+        if task_execution.status == TaskStatus.RUNNING and (
+            session is None
+            or session.continuation_task_execution_id != task_execution.id
+        ):
+            # The attempt ended and no continuation will deliver it again. Left
+            # PENDING it would block the project for good.
+            mark_task_attempt_cancelled(task=None, task_execution=task_execution)
+            db.commit()
+            return
         mark_task_attempt_pending(
             task=None,
             task_execution=task_execution,

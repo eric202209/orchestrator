@@ -30,6 +30,7 @@ from app.services.orchestration.run_state import (
     mark_task_attempt_cancelled,
     mark_task_attempt_failed,
     mark_task_attempt_pending,
+    reset_active_attempts_for_session_stop,
 )
 from app.services.orchestration.state.session_state import (
     clear_session_alert,
@@ -37,11 +38,13 @@ from app.services.orchestration.state.session_state import (
     mark_session_paused,
     mark_session_running,
     mark_session_stopped,
+    resolve_session_transition,
 )
 from app.services.orchestration.lifecycle.transitions import (
     LifecycleTransitionError,
     admit_fresh_logical_execution,
     autonomous_continuation_owns_generation,
+    begin_atomic_claim_transaction,
     schedule_continuation,
 )
 from app.config import settings
@@ -72,6 +75,7 @@ from app.services.execution.workflow_lifecycle import (
     publish_task_execution_dispatch,
     publisher_from_task,
     require_binding_outcome,
+    resolve_resume_parent,
 )
 from app.services.tasks.execution import (
     ProjectExecutionSerializationConflict,
@@ -395,9 +399,45 @@ def _maybe_compact_checkpoint_before_dispatch(
         return
 
 
+def session_run_generations(db: Session, session: SessionModel) -> list[str]:
+    """Generations of the Session's current run, newest first.
+
+    Resume, Replay and replies continue a run under a new generation; Start
+    begins another run. Only the current run's logs belong to the Session view.
+    """
+
+    generations = [session.instance_id]
+    attempts = db.query(TaskExecution).filter(TaskExecution.session_id == session.id)
+    attempt = (
+        attempts.filter(
+            TaskExecution.dispatch_session_instance_id == session.instance_id
+        )
+        .order_by(TaskExecution.id.asc())
+        .first()
+    )
+    if attempt is None and session.status != "running":
+        # Pause and Stop end the generation, not the run it belongs to.
+        attempt = attempts.order_by(TaskExecution.id.desc()).first()
+        if attempt is not None and attempt.dispatch_session_instance_id:
+            generations.append(attempt.dispatch_session_instance_id)
+    while attempt is not None and attempt.dispatch_parent_task_execution_id:
+        attempt = db.get(TaskExecution, attempt.dispatch_parent_task_execution_id)
+        generation = attempt.dispatch_session_instance_id if attempt else None
+        if generation and generation not in generations:
+            generations.append(generation)
+    return generations
+
+
 def get_session_celery_task_ids(db: Session, session_id: int) -> List[str]:
     """Collect queued/running Celery task ids recorded for a session."""
-    task_ids: List[str] = []
+    task_ids: List[str] = [
+        row[0]
+        for row in db.query(TaskExecution.dispatch_celery_task_id).filter(
+            TaskExecution.session_id == session_id,
+            TaskExecution.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING]),
+            TaskExecution.dispatch_celery_task_id.isnot(None),
+        )
+    ]
     log_entries = (
         db.query(LogEntry)
         .filter(
@@ -1040,46 +1080,105 @@ def queue_checkpoint_resume(
     *,
     session: SessionModel,
     task: Task,
-    checkpoint_name: str,
-    prompt: str,
+    checkpoint_name: Optional[str],
     timeout_seconds: int = DEFAULT_ORCHESTRATION_TIMEOUT_SECONDS,
 ) -> Dict[str, Any]:
-    """Admit and publish one attempt that continues ``task`` from a checkpoint.
+    """Admit and publish the one attempt that continues ``task``.
 
-    The attempt and the running Session commit together under the project
-    admission lock; a refusal rolls the caller's uncommitted changes back. When
-    publication fails the attempt is cancelled, not failed, because nothing ran:
-    the project is not left blocked and the paused Session can resume again.
+    The only dispatcher for Resume, Replay and intervention replies. The new
+    attempt inherits the paused attempt's workflow, so its budget, deadline and
+    acceptance authority are unchanged. The Session generation is rotated to
+    fence the revoked Worker. Checks and writes share one write transaction:
+    a concurrent request loses cleanly and a refusal changes nothing. Without
+    ``checkpoint_name`` the attempt starts again from the saved Plan, if any.
     """
     from app.tasks.worker import execute_orchestration_task
 
+    session_id, task_id = session.id, task.id
+    expected = (session.instance_id, session.status)
+    # Discards uncommitted caller state and re-reads under the writer lock.
+    begin_atomic_claim_transaction(db)
     try:
-        with project_execution_serialization_admission(
-            db, session_id=session.id, task_id=task.id
-        ):
-            task_execution = create_task_execution(
-                db, session_id=session.id, task_id=task.id
+        if (
+            session.instance_id,
+            session.status,
+        ) != expected or not resolve_session_transition(
+            session.status, "resume"
+        ).allowed:
+            raise HTTPException(
+                status_code=409, detail="Session changed while it was being resumed"
             )
+        # A paused Session has no live work; an attempt left active is residue.
+        reset_active_attempts_for_session_stop(db, session_id=session_id)
+        db.flush()
+        parent_id = resolve_resume_parent(db, session_id=session_id, task=task)
+        with project_execution_serialization_admission(
+            db, session_id=session_id, task_id=task_id
+        ):
+            session_task_link = (
+                db.query(SessionTask)
+                .filter(
+                    SessionTask.session_id == session_id,
+                    SessionTask.task_id == task_id,
+                )
+                .order_by(SessionTask.id.desc())
+                .first()
+            )
+            if session_task_link is None:
+                session_task_link = SessionTask(session_id=session_id, task_id=task_id)
+                db.add(session_task_link)
+            mark_task_attempt_pending(
+                task=task, session_task_link=session_task_link, reset_started_at=True
+            )
+            task_execution = create_task_execution(
+                db, session_id=session_id, task_id=task_id
+            )
+            session.instance_id = str(uuid.uuid4())
+            session.resumed_at = datetime.now(timezone.utc)
             mark_session_running(session)
+            parent = db.get(TaskExecution, parent_id) if parent_id else None
+            invocation = (parent.dispatch_invocation if parent else None) or {}
+            if not configure_task_execution_dispatch(
+                db,
+                task_execution=task_execution,
+                session=session,
+                task=task,
+                dispatch_kind="RETRY" if parent_id else "ROOT",
+                parent_task_execution_id=parent_id,
+                prompt=(task.description or task.title or "").strip(),
+                timeout_seconds=timeout_seconds,
+                context=invocation.get("context"),
+                planning_backend_override=invocation.get("planning_backend_override"),
+                planning_escalation_metadata=invocation.get(
+                    "planning_escalation_metadata"
+                ),
+                resume={"checkpoint_name": checkpoint_name},
+                acceptance_authority=invocation.get("acceptance_authority"),
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Task invocation cannot be persisted for safe dispatch replay",
+                )
             db.commit()
-    except ProjectExecutionSerializationConflict as exc:
+    except (ProjectExecutionSerializationConflict, WorkflowLifecycleError) as exc:
         db.rollback()
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409, detail=getattr(exc, "reason", None) or str(exc)
+        ) from exc
+    except Exception:
+        db.rollback()
+        raise
 
-    try:
-        result = execute_orchestration_task.delay(
-            session_id=session.id,
-            task_id=task.id,
-            prompt=prompt,
-            timeout_seconds=timeout_seconds,
-            resume_checkpoint_name=checkpoint_name,
-            expected_session_instance_id=session.instance_id,
-            task_execution_id=task_execution.id,
-        )
-    except Exception as exc:
-        db.rollback()
+    celery_task_id = task_execution.dispatch_celery_task_id
+    # A broker outage leaves the attempt READY; the reconciler publishes it.
+    result = publish_task_execution_dispatch(
+        db,
+        task_execution.id,
+        publisher=publisher_from_task(execute_orchestration_task),
+    )
+    if result.get("state") == "refused":
         now = datetime.now(timezone.utc)
-        failure = f"Resume dispatch failed before the worker accepted it: {exc}"[:1000]
+        failure = f"Resume was refused before dispatch: {result.get('reason')}"
         task_execution.failure_category = "dispatch_failed"
         mark_task_attempt_cancelled(
             task=None,
@@ -1088,16 +1187,16 @@ def queue_checkpoint_resume(
             completed_at=now,
         )
         mark_session_paused(
-            session, alert_level="error", alert_message=failure, paused_at=now
+            session, alert_level="error", alert_message=failure[:1000], paused_at=now
         )
         db.add(
             LogEntry(
-                session_id=session.id,
+                session_id=session_id,
                 session_instance_id=session.instance_id,
-                task_id=task.id,
+                task_id=task_id,
                 task_execution_id=task_execution.id,
                 level="ERROR",
-                message=failure,
+                message=failure[:1000],
                 log_metadata=json.dumps(
                     {
                         "event_type": "task_dispatch_failed",
@@ -1108,13 +1207,14 @@ def queue_checkpoint_resume(
             )
         )
         db.commit()
-        raise HTTPException(status_code=503, detail="Task dispatch failed") from exc
+        raise HTTPException(status_code=409, detail=result.get("reason"))
 
     return {
-        "task_id": task.id,
+        "task_id": task_id,
         "task_name": task.title,
         "task_execution_id": task_execution.id,
-        "celery_id": result.id,
+        "celery_id": celery_task_id,
+        "resumed_task_execution_id": parent_id,
     }
 
 

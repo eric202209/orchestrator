@@ -618,11 +618,62 @@ def require_no_retained_execution_evidence(db: Session, **scope) -> None:
         raise RetainedExecutionEvidenceConflict(RETAINED_EXECUTION_EVIDENCE_CONFLICT)
 
 
-def require_resume_provenance() -> None:
-    """Fail closed where continuation lacks an exact durable parent attempt."""
+def resolve_resume_parent(
+    db: Session, *, session_id: int, task: Task, allow_active: bool = False
+) -> int | None:
+    """Return the attempt a Resume of ``task`` continues, or refuse.
 
-    if enforcement_enabled():
-        raise WorkflowLifecycleError("cross_generation_resume_unsupported")
+    ``None`` means no unfinished attempt exists, so nothing is continued.
+    Under enforcement the parent must own an OPEN, unexpired workflow of the
+    current policy: Resume spends what is left of it and never opens another.
+    ``allow_active`` answers the same question before running work is stopped.
+    """
+
+    attempts = (
+        db.query(TaskExecution)
+        .filter(
+            TaskExecution.session_id == session_id, TaskExecution.task_id == task.id
+        )
+        .order_by(TaskExecution.id.desc())
+        .all()
+    )
+    if not attempts or attempts[0].status == TaskStatus.DONE:
+        return None
+    if attempts[0].status == TaskStatus.FAILED:
+        raise WorkflowLifecycleError("resume_attempt_terminal")
+    if attempts[0].status != TaskStatus.CANCELLED and not allow_active:
+        raise WorkflowLifecycleError("resume_attempt_active")
+    if not enforcement_enabled():
+        return attempts[0].id
+
+    for parent in attempts:
+        try:
+            workflow = resolve_task_execution_workflow(db, parent.id)
+        except Exception as exc:
+            raise WorkflowLifecycleError("schema_unavailable") from exc
+        if workflow is not None:
+            break
+        if parent.started_at is not None:
+            raise WorkflowLifecycleError("resume_attempt_unbudgeted")
+    else:
+        # Queued but never started: nothing was spent.
+        return None
+    _require_current_policy_snapshot(workflow)
+    if workflow.status != "OPEN":
+        raise WorkflowLifecycleError("workflow_closed")
+    if workflow.deadline_at <= trusted_utc_now():
+        raise WorkflowLifecycleError("workflow_deadline_expired")
+    if workflow.reserved_requests >= workflow.max_requests and not task.steps:
+        # An accepted Plan can still finish without another request.
+        raise WorkflowLifecycleError("provider_request_budget_exhausted")
+    invocation = parent.dispatch_invocation
+    if isinstance(invocation, dict):
+        prompt = _dispatch_prompt(task, invocation.get("prompt_source"))
+        if prompt is None or hashlib.sha256(
+            prompt.encode("utf-8")
+        ).hexdigest() != invocation.get("prompt_sha256"):
+            raise WorkflowLifecycleError("task_prompt_reference_changed")
+    return parent.id
 
 
 def require_binding_outcome(
@@ -752,6 +803,7 @@ def bind_continuation(
     parent_task_execution_id: int | None,
     binding_kind: BindingKind,
     expected_session_instance_id: str | None = None,
+    resumes_paused_parent: bool = False,
 ) -> BudgetOutcome | None:
     """Inherit the parent attempt's workflow; no parent means no binding."""
 
@@ -772,6 +824,7 @@ def bind_continuation(
             parent_task_execution_id=parent_task_execution_id,
             binding_kind=binding_kind,
             expected_session_instance_id=expected_session_instance_id,
+            resumes_paused_parent=resumes_paused_parent,
         )
     except Exception as exc:
         logger.warning("[WORKFLOW_BUDGET] continuation binding failed: %s", exc)
@@ -785,6 +838,16 @@ def bind_continuation(
         parent_task_execution_id=parent_task_execution_id,
     )
     return result.outcome
+
+
+def _dispatch_prompt(task: Task, source: Any) -> str | None:
+    """Return the persisted Task text a dispatch envelope refers to."""
+
+    if source == "description":
+        return (task.description or "").strip()
+    if source == "title":
+        return (task.title or "").strip()
+    return None
 
 
 def _dispatch_json(value: Any) -> str:
@@ -886,15 +949,16 @@ def configure_task_execution_dispatch(
     continuation_task_id: int | None = None,
     continuation_kind: str | None = None,
     continuation_retry_count: int | None = None,
-    resume_checkpoint_name: str | None = None,
+    resume: dict[str, Any] | None = None,
     acceptance_authority: dict[str, Any] | None = None,
 ) -> bool:
     """Attach a bounded replay contract before the caller's T1 commit.
 
     Prompt text is not copied. Only an exact reference to the persisted Task
     description/title is replayable; mutable Task changes are detected by the
-    stored digest and permanently refused. Ad-hoc prompts and checkpoint
-    context remain legacy-unmanaged while enforcement is disabled.
+    stored digest and permanently refused. Ad-hoc prompts remain
+    legacy-unmanaged while enforcement is disabled. ``resume`` marks an
+    attempt that continues a paused one and names its checkpoint, if any.
     """
 
     if (
@@ -905,7 +969,6 @@ def configure_task_execution_dispatch(
         or task_execution.task_id != task.id
         or (dispatch_kind == "ROOT" and parent_task_execution_id is not None)
         or (dispatch_kind in {"RETRY", "RECOVERY"} and parent_task_execution_id is None)
-        or resume_checkpoint_name is not None
         or not isinstance(timeout_seconds, int)
         or timeout_seconds <= 0
     ):
@@ -975,6 +1038,7 @@ def configure_task_execution_dispatch(
             if acceptance_authority is not None
             else {}
         ),
+        **({"resume": resume} if resume is not None else {}),
         "continuation": (
             {
                 "task_id": continuation_task_id,
@@ -1224,12 +1288,7 @@ def _dispatch_replay_arguments(
         task, db=db, task_execution=execution
     ):
         return None, "request_changes_review_active"
-    prompt_source = invocation.get("prompt_source")
-    prompt = (
-        (task.description or "").strip()
-        if prompt_source == "description"
-        else (task.title or "").strip() if prompt_source == "title" else None
-    )
+    prompt = _dispatch_prompt(task, invocation.get("prompt_source"))
     if prompt is None or hashlib.sha256(
         prompt.encode("utf-8")
     ).hexdigest() != invocation.get("prompt_sha256"):
@@ -1288,6 +1347,9 @@ def _dispatch_replay_arguments(
         "planning_backend_override": invocation.get("planning_backend_override"),
         "planning_escalation_metadata": invocation.get("planning_escalation_metadata"),
     }
+    checkpoint_name = (invocation.get("resume") or {}).get("checkpoint_name")
+    if checkpoint_name:
+        args["resume_checkpoint_name"] = checkpoint_name
     if settings.CONTROLLED_WORKER_IDENTITY_REQUIRED:
         from app.services.orchestration.controlled_worker_identity import (
             CONTROLLED_WORKER_IDENTITY_CONTEXT_KEY,
@@ -1436,6 +1498,9 @@ def _ensure_task_execution_dispatch_ready(
                     parent_task_execution_id=execution.dispatch_parent_task_execution_id,
                     binding_kind=kind,
                     expected_session_instance_id=execution.dispatch_session_instance_id,
+                    resumes_paused_parent=bool(
+                        execution.dispatch_invocation.get("resume")
+                    ),
                 )
                 if outcome is BudgetOutcome.COMMIT_UNCERTAIN:
                     _defer_task_execution_dispatch(

@@ -1,6 +1,6 @@
 """Compatibility import surface for orchestration worker helpers."""
 
-from .checkpoint import _apply_checkpoint_payload
+from .checkpoint import _apply_checkpoint_payload, _restart_plan_in_fresh_workspace
 from .common import _coerce_utc_datetime, _parse_event_timestamp
 from .context import (
     _build_base_project_context,
@@ -25,6 +25,7 @@ from .workspace import _restore_workspace_snapshot_if_needed
 
 __all__ = [
     "_apply_checkpoint_payload",
+    "_restart_plan_in_fresh_workspace",
     "_build_base_project_context",
     "_claim_continuation_for_worker",
     "_claim_queued_task_for_worker",

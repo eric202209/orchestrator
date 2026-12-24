@@ -617,9 +617,9 @@ def test_s5_scheduler_interruption_then_checkpoint_resume(db_session, monkeypatc
                 "warnings": [],
             }
 
-    def fake_queue_task_for_session(*, db, session, task_id, timeout_seconds=1800):
+    def fake_queue_checkpoint_resume(db, *, session, task, checkpoint_name):
         captured["calls"] += 1
-        captured["task_id"] = task_id
+        captured["task_id"] = task.id
         return {"celery_id": "celery-phase30d-resume"}
 
     monkeypatch.setattr(
@@ -627,8 +627,8 @@ def test_s5_scheduler_interruption_then_checkpoint_resume(db_session, monkeypatc
         _FakeCheckpointService,
     )
     monkeypatch.setattr(
-        "app.services.session.session_lifecycle_service.queue_task_for_session",
-        fake_queue_task_for_session,
+        "app.services.session.session_lifecycle_service.queue_checkpoint_resume",
+        fake_queue_checkpoint_resume,
     )
 
     result = asyncio.run(resume_session_lifecycle(db_session, session.id))

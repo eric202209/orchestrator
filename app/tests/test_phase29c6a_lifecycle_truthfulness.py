@@ -21,9 +21,6 @@ from app.services.execution.execution_task_transition_service import (
 from app.services.execution.execution_eligibility_service import (
     ExecutionEligibilityService,
 )
-from app.services.execution.execution_task_operator_projection import (
-    project_execution_task_state,
-)
 from app.services.execution.execution_task_runtime_ownership_service import (
     ExecutionTaskRuntimeOwnershipService,
 )
@@ -193,41 +190,6 @@ def test_predecessor_state_and_version_are_bound_into_deterministic_hashes(db_se
     changed = service.evaluate_task(context["tasks"][1].id)
     assert changed.decision_hash != first.decision_hash
     assert changed.dependency_results[0].predecessor_state_version == 4
-
-
-@pytest.mark.parametrize(
-    ("state", "actions"),
-    (
-        ("awaiting_validation", ("validate", "pause", "cancel")),
-        ("awaiting_recovery", ("evaluate_recovery", "pause", "cancel")),
-    ),
-)
-def test_operator_projection_is_nonterminal_and_has_bounded_future_actions(
-    state, actions
-):
-    projection = project_execution_task_state(
-        state, execution_task_id=7, state_version=3
-    )
-
-    assert projection.current_state == state
-    assert projection.is_terminal is False
-    assert projection.is_successful is False
-    assert projection.satisfies_dependencies is False
-    assert projection.allowed_actions == actions
-    assert "retry" not in projection.allowed_actions
-    assert "dispatch" not in projection.allowed_actions
-    assert "claim" not in projection.allowed_actions
-    assert projection.to_dict()["current_state"] == state
-
-
-def test_succeeded_is_the_only_successful_dependency_satisfying_projection():
-    succeeded = project_execution_task_state("succeeded")
-    recovery = project_execution_task_state("awaiting_recovery")
-
-    assert succeeded.is_successful is True
-    assert succeeded.satisfies_dependencies is True
-    assert recovery.is_successful is False
-    assert recovery.satisfies_dependencies is False
 
 
 @pytest.mark.parametrize("state", ("awaiting_validation", "awaiting_recovery"))

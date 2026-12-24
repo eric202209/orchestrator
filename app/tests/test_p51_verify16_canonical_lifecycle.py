@@ -127,8 +127,8 @@ def test_immutable_preflight_canonical_worker_and_resources(
         assert independent.query(WorkflowBudget).count() == 1
         with pytest.raises(HTTPException) as refused:
             asyncio.run(resume_session_lifecycle(independent, session.id))
-        assert refused.value.status_code == 409
-        assert refused.value.detail == "cross_generation_resume_unsupported"
+        assert refused.value.status_code == 400
+        assert refused.value.detail == "Session is not resumable"
         assert independent.query(TaskExecution).count() == 1
         assert independent.query(WorkflowBudget).count() == 1
         assert calls == []

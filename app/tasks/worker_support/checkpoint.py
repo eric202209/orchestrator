@@ -200,3 +200,29 @@ def _apply_checkpoint_payload(
     ):
         orchestration_state.completion_repair_attempts = 0
     return prompt, compatibility
+
+
+def _restart_plan_in_fresh_workspace(orchestration_state: Any, emit_live: Any) -> None:
+    """Repeat a resumed Plan from its first step.
+
+    The paused attempt's Runtime Workspace is discarded, so its completed steps
+    are lost. The new one is the clean baseline the accepted Plan was written
+    for: repeating the steps there needs no new Plan and no provider request.
+    Repair counters stay, so a Resume grants no extra repair.
+    """
+
+    repeated_steps = len(orchestration_state.execution_results)
+    orchestration_state.current_step_index = 0
+    orchestration_state.execution_results = []
+    orchestration_state.changed_files = []
+    orchestration_state.status = OrchestrationStatus.EXECUTING
+    emit_live(
+        "INFO",
+        "[ORCHESTRATION] Resuming the accepted Plan from its first step in a "
+        "fresh Runtime Workspace",
+        metadata={
+            "phase": "resume",
+            "reason": "runtime_workspace_not_retained",
+            "repeated_step_count": repeated_steps,
+        },
+    )

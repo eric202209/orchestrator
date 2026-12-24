@@ -5439,8 +5439,9 @@ class WorkflowTaskExecutionBinding(Base):
     """Immutable membership of one TaskExecution attempt in one workflow.
 
     ROOT is written with the workflow; RETRY/RECOVERY bind a later attempt of
-    the same Session generation and Task to its parent's workflow, so a new
-    attempt never creates a fresh budget owner by itself.
+    the same Session and Task to its parent's workflow, so a new attempt never
+    creates a fresh budget owner by itself. ``session_instance_id`` is the
+    workflow's generation; a resumed attempt's own is on its TaskExecution.
     """
 
     __tablename__ = "workflow_task_execution_bindings"

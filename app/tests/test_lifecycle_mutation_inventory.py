@@ -84,7 +84,7 @@ EXPECTED_SESSION_CALLS = {
 
 EXPECTED_TASK_ATTEMPT_CALLS = {
     "app/tasks/worker_support/execution_state.py": {
-        "mark_task_attempt_cancelled": 2,
+        "mark_task_attempt_cancelled": 3,
         "mark_task_attempt_done": 2,
         "mark_task_attempt_failed": 2,
         "mark_task_attempt_pending": 4,
@@ -97,7 +97,7 @@ EXPECTED_TASK_ATTEMPT_CALLS = {
     },
     "app/services/session/session_lifecycle_service.py": {
         "mark_task_attempt_cancelled": 1,
-        "mark_task_attempt_pending": 6,
+        "mark_task_attempt_pending": 4,
     },
     "app/services/session/session_execution_service.py": {
         "mark_task_attempt_cancelled": 1,
@@ -109,10 +109,7 @@ EXPECTED_TASK_ATTEMPT_CALLS = {
     "app/services/session/session_runtime_service.py": {
         "mark_task_attempt_cancelled": 1,
         "mark_task_attempt_failed": 2,
-        "mark_task_attempt_pending": 3,
-    },
-    "app/services/session/intervention_service.py": {
-        "mark_task_attempt_pending": 1,
+        "mark_task_attempt_pending": 4,
     },
     "app/services/orchestration/phases/execution_loop.py": {
         "mark_task_attempt_cancelled": 1,

@@ -24,6 +24,7 @@ from app.services.workspace.project_isolation_service import (
 )
 from app.services.observability.log_stream import LogStreamService
 from app.services.session.orchestration_event_bus import orchestration_event_bus
+from app.services.session.session_runtime_service import session_run_generations
 from app.services.orchestration.lifecycle.authority import (
     LifecycleAuthority,
     derive_lifecycle_authority,
@@ -481,8 +482,9 @@ async def stream_session_logs(
                     if current_session.instance_id:
                         query = query.filter(
                             or_(
-                                LogEntry.session_instance_id
-                                == current_session.instance_id,
+                                LogEntry.session_instance_id.in_(
+                                    session_run_generations(poll_db, current_session)
+                                ),
                                 LogEntry.session_instance_id.is_(None),
                             )
                         )

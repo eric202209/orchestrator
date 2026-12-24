@@ -1391,15 +1391,27 @@ def _select_hint_for_source(
 
     encoded = text.encode("utf-8")
     ranked: list[
-        tuple[tuple[int, int, int, int, int, int, int], SourceTargetHint, int, int]
+        tuple[
+            tuple[int, int, int, int, int, int, int],
+            SourceTargetHint,
+            tuple[int, int],
+            int,
+        ]
     ] = []
     for index, hint in enumerate(hints):
         needle = hint.text.encode("utf-8")
         if not needle:
             continue
         count = encoded.count(needle)
+        start = encoded.find(needle)
+        end = start + len(needle)
         if count == 0:
-            continue
+            # ``name()`` in a Task names a function; its definition has parameters.
+            definition = _named_definition(hint, relative_path, encoded)
+            if definition is None:
+                continue
+            hint, start, end = definition
+            count = 1
         if hint.target_path == relative_path:
             path_rank = 0
         elif not hint.target_path:
@@ -1418,15 +1430,41 @@ def _select_hint_for_source(
                     index,
                 ),
                 hint,
-                encoded.find(needle),
+                (start, end),
                 count,
             )
         )
     if not ranked:
         return None
     ranked.sort(key=lambda item: item[0])
-    _, hint, start, count = ranked[0]
-    return hint, start, start + len(hint.text.encode("utf-8")), count
+    _, hint, (start, end), count = ranked[0]
+    return hint, start, end, count
+
+
+def _named_definition(
+    hint: SourceTargetHint, relative_path: str, raw: bytes
+) -> tuple[SourceTargetHint, int, int] | None:
+    """Locate the one definition an empty call such as ``name()`` refers to.
+
+    The result is a symbol hint: it selects what is shown and, like every
+    symbol hint, never becomes a replaceable region.
+    """
+
+    name = re.sub(r"\(\s*\)$", "", hint.text)
+    if hint.hint_type != HINT_TYPE_EXACT_CALL or name == hint.text:
+        return None
+    try:
+        _, lines = resolve_python_symbol(relative_path, raw, name)
+    except ValueError:
+        return None
+    if len(lines) != max(lines) - min(lines) + 1:
+        return None
+    spans = _line_spans(raw)
+    return (
+        replace(hint, text=name, hint_type=HINT_TYPE_SYMBOL),
+        spans[min(lines) - 1][0],
+        spans[max(lines) - 1][1],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2521,6 +2559,19 @@ def materialize_planner_source_context(
             region = _select_source_region(
                 text, budget_bytes=cap, match_span=match_span
             )
+            if (
+                region is None
+                and selected_hint is not None
+                and selected_hint.hint_type == HINT_TYPE_SYMBOL
+            ):
+                # The whole definition does not fit: show it from its first line.
+                match_span = (
+                    match_span[0],
+                    match_span[0] + len(selected_hint.text.encode("utf-8")),
+                )
+                region = _select_source_region(
+                    text, budget_bytes=cap, match_span=match_span
+                )
             if region is None and match_span is not None:
                 # The target could not be fitted; fall back to the bounded head
                 # without claiming target grounding.

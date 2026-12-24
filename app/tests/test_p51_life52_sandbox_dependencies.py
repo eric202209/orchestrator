@@ -1,0 +1,169 @@
+"""A project's installed pure-Python packages reach the contained pytest run."""
+
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from app.models import Project, Task
+from app.services.orchestration.diagnostics.debug_feedback import (
+    unavailable_baseline_modules,
+)
+from app.services.orchestration.execution import sandbox_dependencies as deps
+from app.services.orchestration.execution.sandbox_gateway import (
+    DEPENDENCY_RULES,
+    _with_project_dependencies,
+    build_workspace_snapshot,
+)
+from app.services.sandbox_bridge.contract import (
+    MAX_SNAPSHOT_FILES,
+    decode_workspace_snapshot,
+)
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """The project folder, its site-packages, and the attempt's worktree."""
+    root = tmp_path / "project"
+    site = root / ".venv" / "lib" / "python3.12" / "site-packages"
+    _write(site, "money/__init__.py", "from rounding import half_up\n")
+    _write(site, "money/tests/test_money.py", "raise RuntimeError\n")
+    _write(site, "money/_fast.so", "binary")
+    _write(site, "money/server.key", "secret")
+    _write(site, "money-1.0.dist-info/RECORD", "money/__init__.py,,\n")
+    _write(site, "money-1.0.dist-info/METADATA", "Name: money\nVersion: 1.0\n")
+    _write(site, "rounding.py", "def half_up(value):\n    return int(value + 0.5)\n")
+    _write(site, "unused/__init__.py", "")
+    worktree = tmp_path / "worktree"
+    _write(worktree, "shop.py", "from money import half_up\n")
+    _write(
+        worktree,
+        "tests/test_shop.py",
+        "from importlib.metadata import version\nfrom shop import half_up\n\n\n"
+        "def test_total():\n    assert half_up(1.5) == 2\n"
+        "    assert version('money') == '1.0'\n",
+    )
+    return root, site, worktree
+
+
+def _write(root: Path, name: str, text: str) -> None:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _entries(root: Path, worktree: Path) -> list[dict]:
+    snapshot, _ = build_workspace_snapshot(worktree)
+    return deps.dependency_entries(
+        snapshot, root, DEPENDENCY_RULES, image_modules={"pytest"}
+    )
+
+
+def _names(entries: list[dict]) -> set[str]:
+    return {str(entry["path"]).removeprefix(".sandbox-deps/") for entry in entries}
+
+
+def test_imported_packages_and_their_imports_are_sent(project):
+    root, _, worktree = project
+    entries = _entries(root, worktree)
+    assert _names(entries) == {
+        "money/__init__.py",
+        "money-1.0.dist-info/METADATA",
+        "rounding.py",
+    }
+    snapshot, _ = build_workspace_snapshot(worktree)
+    decode_workspace_snapshot(sorted([*snapshot, *entries], key=lambda e: e["path"]))
+
+
+def test_pytest_imports_the_sent_packages(project, tmp_path):
+    root, _, worktree = project
+    snapshot, _ = build_workspace_snapshot(worktree)
+    staged = tmp_path / "staged"
+    for entry in [*snapshot, *_entries(root, worktree)]:
+        _write(staged, entry["path"], base64.b64decode(entry["content"]).decode())
+    option = deps.dependency_pytest_arguments(snapshot, src_layout=False)
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    run = subprocess.run(
+        [*command, *option, "tests"], cwd=staged, capture_output=True, text=True
+    )
+    assert run.returncode == 0, run.stdout
+
+
+def test_without_a_matching_virtualenv_nothing_changes(project, tmp_path):
+    _, _, worktree = project
+    assert _entries(tmp_path, worktree) == []
+
+
+def test_symlinked_files_are_not_followed(project, tmp_path):
+    root, site, worktree = project
+    _write(tmp_path, "secret.py", "TOKEN = 1\n")
+    (site / "money" / "secret.py").symlink_to(tmp_path / "secret.py")
+    assert "money/secret.py" not in _names(_entries(root, worktree))
+
+
+def test_a_package_over_the_bound_is_left_out(project):
+    root, site, worktree = project
+    for number in range(MAX_SNAPSHOT_FILES):
+        _write(site, f"money/part_{number}.py", "")
+    assert _entries(root, worktree) == []
+
+
+def test_project_modules_are_never_replaced(project):
+    root, _, worktree = project
+    _write(worktree, "money.py", "half_up = round\n")
+    assert _entries(root, worktree) == []
+
+
+@pytest.mark.parametrize(
+    "name, text, expected",
+    [
+        ("pytest.ini", "[pytest]\npythonpath = lib\n", "lib .sandbox-deps"),
+        (
+            "pyproject.toml",
+            '[tool.pytest.ini_options]\npythonpath = ["lib", "app"]\n',
+            "lib app .sandbox-deps",
+        ),
+        ("setup.cfg", "[metadata]\nname = x\n", ".sandbox-deps"),
+        ("pyproject.toml", "not toml", None),
+    ],
+)
+def test_the_projects_own_test_path_is_kept(project, name, text, expected):
+    _, _, worktree = project
+    _write(worktree, name, text)
+    snapshot, _ = build_workspace_snapshot(worktree)
+    arguments = deps.dependency_pytest_arguments(snapshot, src_layout=False)
+    assert arguments == (
+        None if expected is None else [f"--override-ini=pythonpath={expected}"]
+    )
+
+
+def test_a_dependency_missing_its_own_module_is_an_environment_limit(tmp_path):
+    output = (
+        ".sandbox-deps/money/__init__.py:1: in <module>\n"
+        "    import _money_native\n"
+        "E   ModuleNotFoundError: No module named '_money_native'\n"
+    )
+    assert unavailable_baseline_modules(output, tmp_path) == ["_money_native"]
+
+
+def test_the_gateway_uses_the_attempts_own_project(project, db_session):
+    root, _, worktree = project
+    owner = Project(name="shop", workspace_path=str(root))
+    db_session.add(owner)
+    db_session.flush()
+    task = Task(project_id=owner.id, title="Total")
+    db_session.add(task)
+    db_session.commit()
+    snapshot, digest = build_workspace_snapshot(worktree)
+    context = SimpleNamespace(db=db_session, task_id=task.id)
+    sent, sent_digest, option = _with_project_dependencies(
+        context, snapshot, digest, src_layout=True
+    )
+    assert "rounding.py" in _names(sent) and sent_digest != digest
+    assert decode_workspace_snapshot(sent)[1] == sent_digest
+    assert option == ["--override-ini=pythonpath=src .sandbox-deps"]

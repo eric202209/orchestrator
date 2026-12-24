@@ -837,6 +837,29 @@ class TaskService:
         ):
             _reject("current_execution_mismatch")
 
+        # A resumed attempt acts under the authority issued to the attempt it
+        # continues, so the witness is the one of the first attempt.
+        while (
+            current.dispatch_kind == "RETRY"
+            and isinstance(current.dispatch_invocation, dict)
+            and current.dispatch_invocation.get("resume")
+        ):
+            parent = self.db.get(
+                TaskExecution, current.dispatch_parent_task_execution_id
+            )
+            if (
+                parent is None
+                or parent.task_id != task_id
+                or parent.session_id != current.session_id
+                or parent.attempt_number >= current.attempt_number
+                or not isinstance(parent.dispatch_invocation, dict)
+                or parent.dispatch_invocation.get("acceptance_authority")
+                != current.dispatch_invocation.get("acceptance_authority")
+            ):
+                _reject("resumed_authority_mismatch")
+            current = parent
+        current_id = current.id
+
         witnesses = (
             self.db.query(RequestChangesIssuanceWitness)
             .filter(

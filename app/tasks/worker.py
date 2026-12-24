@@ -481,6 +481,7 @@ from celery.signals import worker_init, worker_ready
 
 from app.tasks.worker_support.worker_helpers import (
     _apply_checkpoint_payload,
+    _restart_plan_in_fresh_workspace,
     _build_base_project_context,
     _claim_continuation_for_worker,
     _claim_queued_task_for_worker,
@@ -2959,11 +2960,20 @@ def execute_orchestration_task(
                 prompt=prompt,
                 emit_live=emit_live,
             )
-            if (
+            if acceptance_authority_status != "unverified_legacy":
+                # The admitted Task text is authoritative, not the copy a
+                # checkpoint file happens to hold.
+                prompt = orchestration_state.task_description
+            source_continuity_unproven = bool(
                 orchestration_state.plan
                 and resume_workspace_compatibility.get("disposition")
                 == "checkpoint_incompatible_source_continuity_unproven"
-            ):
+            )
+            if source_continuity_unproven and _runtime_sandbox is not None:
+                source_continuity_unproven = False
+                resume_workspace_compatibility = {"compatible": True}
+                _restart_plan_in_fresh_workspace(orchestration_state, emit_live)
+            if source_continuity_unproven:
                 recovery_error = (
                     "Checkpoint continuation refused: completed source mutations "
                     "cannot be proven present in this workspace. Preserve the "

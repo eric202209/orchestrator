@@ -60,6 +60,7 @@ from app.services.orchestration.lifecycle.transitions import (
 from app.services.orchestration.lifecycle.authority import (
     derive_lifecycle_authority,
     latest_execution_refuses_resume,
+    require_session_continuation,
 )
 from app.services.orchestration.state.session_state import (
     clear_session_alert,
@@ -75,7 +76,7 @@ from app.services.execution.workflow_lifecycle import (
     WorkflowLifecycleError,
     close_session_workflows,
     enforcement_enabled,
-    require_resume_provenance,
+    resolve_resume_parent,
 )
 from app.services.tasks.service import TaskService
 from app.services.session.orphan_ownership import evaluate_execution_ownership
@@ -892,46 +893,6 @@ def reconcile_terminal_running_sessions(
     return reconciled
 
 
-def _ensure_session_task_ready_for_resume(
-    db: Session,
-    *,
-    session: SessionModel,
-    task: Task,
-    resumed_at: datetime,
-) -> SessionTask:
-    """Restore the task/session link so resumed runs look active to the UI."""
-
-    session_task_link = (
-        db.query(SessionTask)
-        .filter(SessionTask.session_id == session.id, SessionTask.task_id == task.id)
-        .order_by(SessionTask.id.desc())
-        .first()
-    )
-    if not session_task_link:
-        session_task_link = SessionTask(
-            session_id=session.id,
-            task_id=task.id,
-            status=TaskStatus.PENDING,
-            started_at=None,
-        )
-        db.add(session_task_link)
-    else:
-        mark_task_attempt_pending(
-            task=None,
-            session_task_link=session_task_link,
-            reset_started_at=True,
-        )
-
-    mark_task_attempt_pending(
-        task=task,
-        reset_started_at=True,
-        error_message=None,
-    )
-    # Sessions do not autoflush; the dispatcher must find this link.
-    db.flush()
-    return session_task_link
-
-
 def _checkpoint_has_resume_state(payload: Dict[str, Any] | None) -> bool:
     if not payload:
         return False
@@ -1198,104 +1159,6 @@ def _assert_resume_checkpoint_compatible(
     return checkpoint_task_id
 
 
-def _maybe_resume_manual_session_work(
-    db: Session,
-    *,
-    session: SessionModel,
-    session_instance_id: str,
-    allow_checkpoint_resume: bool = True,
-) -> list[dict[str, Any]]:
-    """For manual-mode restart, continue the last selected task when possible."""
-
-    latest_link = _latest_session_task_link(db, session.id)
-    if not latest_link:
-        return []
-
-    task = db.query(Task).filter(Task.id == latest_link.task_id).first()
-    if not task:
-        return []
-
-    checkpoint_service = CheckpointService(db)
-    try:
-        checkpoint_data = _load_replayable_resume_checkpoint(
-            checkpoint_service, session.id
-        )
-    except CheckpointError:
-        checkpoint_data = None
-    resolved_checkpoint_name = None
-    resume_has_progress = _checkpoint_has_execution_progress(checkpoint_data)
-    if resume_has_progress:
-        try:
-            require_resume_provenance()
-        except WorkflowLifecycleError as exc:
-            raise HTTPException(status_code=409, detail=exc.reason) from exc
-    if checkpoint_data is not None:
-        resolved_checkpoint_name = checkpoint_data.get(
-            "_resolved_checkpoint_name"
-        ) or checkpoint_data.get("checkpoint_name")
-        checkpoint_task_id = (checkpoint_data.get("context", {}) or {}).get("task_id")
-        if checkpoint_task_id:
-            checkpoint_task = (
-                db.query(Task).filter(Task.id == checkpoint_task_id).first()
-            )
-            if checkpoint_task:
-                task = checkpoint_task
-
-    _ensure_session_task_ready_for_resume(
-        db,
-        session=session,
-        task=task,
-        resumed_at=datetime.now(timezone.utc),
-    )
-
-    if allow_checkpoint_resume and resume_has_progress and resolved_checkpoint_name:
-        queued = queue_checkpoint_resume(
-            db,
-            session=session,
-            task=task,
-            checkpoint_name=resolved_checkpoint_name,
-            prompt=task.description or task.title,
-        )
-        db.add(
-            LogEntry(
-                session_id=session.id,
-                session_instance_id=session_instance_id,
-                task_id=task.id,
-                task_execution_id=queued["task_execution_id"],
-                level="INFO",
-                message=(
-                    f"Manual session restart resumed task {task.id} from checkpoint "
-                    f"{resolved_checkpoint_name}"
-                ),
-                log_metadata=json.dumps(
-                    {
-                        "celery_task_id": queued["celery_id"],
-                        "task_execution_id": queued["task_execution_id"],
-                        "dispatch_mode": "checkpoint_resume",
-                        "checkpoint_name": resolved_checkpoint_name,
-                    }
-                ),
-            )
-        )
-        db.commit()
-        return [
-            {
-                **queued,
-                "dispatch_mode": "checkpoint_resume",
-                "checkpoint_name": resolved_checkpoint_name,
-            }
-        ]
-
-    queued = queue_task_for_session(
-        db=db,
-        session=session,
-        task_id=task.id,
-        timeout_seconds=DEFAULT_ORCHESTRATION_TIMEOUT_SECONDS,
-    )
-    queued["dispatch_mode"] = "fresh_requeue"
-    return [queued]
-
-
 def _load_replayable_resume_checkpoint(
     checkpoint_service: CheckpointService,
     session_id: int,
@@ -1327,58 +1190,19 @@ def _load_replayable_resume_checkpoint(
     return None
 
 
-def _session_has_checkpoint_artifacts(checkpoint_root: Path, session_id: int) -> bool:
-    """Check both checkpoint formats without treating permission errors as absence."""
-
-    try:
-        if not checkpoint_root.exists():
-            return False
-        if any(checkpoint_root.glob(f"session_{session_id}_*.json")):
-            return True
-        session_root = checkpoint_root / f"session_{session_id}"
-        if not session_root.exists():
-            return False
-        return any(path.is_file() for path in session_root.rglob("*"))
-    except OSError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="workflow_budget_checkpoint_state_unavailable",
-        ) from exc
-
-
 async def start_session_lifecycle(db: Session, session_id: int) -> Dict[str, Any]:
     """Start a session and queue work if needed."""
     session = db.query(SessionModel).filter(SessionModel.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    if enforcement_enabled():
-        if normalize_session_status(session.status) == SessionStatus.RUNNING.value:
-            raise HTTPException(
-                status_code=409,
-                detail="workflow_budget_resume_unsupported",
-            )
-        if session.execution_mode == "manual":
-            configured_checkpoint_dir = Path(settings.CHECKPOINT_DIR).expanduser()
-            if not configured_checkpoint_dir.is_absolute():
-                configured_checkpoint_dir = Path.cwd() / configured_checkpoint_dir
-            configured_checkpoint_dir = configured_checkpoint_dir.resolve()
-            has_checkpoint = _session_has_checkpoint_artifacts(
-                configured_checkpoint_dir, session.id
-            )
-            if not has_checkpoint:
-                legacy_checkpoint_dir = Path(
-                    CheckpointService.LEGACY_CHECKPOINT_DIR
-                ).resolve()
-                if legacy_checkpoint_dir != configured_checkpoint_dir:
-                    has_checkpoint = _session_has_checkpoint_artifacts(
-                        legacy_checkpoint_dir, session.id
-                    )
-            if has_checkpoint:
-                try:
-                    require_resume_provenance()
-                except WorkflowLifecycleError as exc:
-                    raise HTTPException(status_code=409, detail=exc.reason) from exc
+    if (
+        enforcement_enabled()
+        and normalize_session_status(session.status) == SessionStatus.RUNNING.value
+    ):
+        raise HTTPException(
+            status_code=409, detail="workflow_budget_resume_unsupported"
+        )
 
     recovered_orphaned_run = _recover_orphaned_running_session_if_needed(
         db, session=session
@@ -1574,12 +1398,17 @@ async def start_session_lifecycle(db: Session, session_id: int) -> Dict[str, Any
                     )
                     db.commit()
             else:
-                queued_tasks = _maybe_resume_manual_session_work(
-                    db,
-                    session=session,
-                    session_instance_id=session_instance_id,
-                    allow_checkpoint_resume=not recovered_orphaned_run,
-                )
+                # Start is a new run of the last selected task. Continuing a
+                # checkpoint belongs to Resume.
+                if durable_target is not None:
+                    queued_tasks.append(
+                        queue_task_for_session(
+                            db=db,
+                            session=session,
+                            task_id=durable_target.id,
+                            timeout_seconds=DEFAULT_ORCHESTRATION_TIMEOUT_SECONDS,
+                        )
+                    )
                 mark_session_running(session)
                 db.add(
                     LogEntry(
@@ -2056,12 +1885,9 @@ async def request_human_intervention_lifecycle(
     session = db.query(SessionModel).filter(SessionModel.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
-    try:
-        # The reply continues the Session through Resume. Refuse before running
-        # work is revoked when that reply could never be accepted.
-        require_resume_provenance()
-    except WorkflowLifecycleError as exc:
-        raise HTTPException(status_code=409, detail=exc.reason) from exc
+    # The reply continues the Session through Resume. Refuse before running work
+    # is revoked when that reply could never be accepted.
+    require_session_continuation(db, session)
 
     req = create_intervention_request(
         db,
@@ -2098,10 +1924,6 @@ async def resume_session_lifecycle(
     session = db.query(SessionModel).filter(SessionModel.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
-    try:
-        require_resume_provenance()
-    except WorkflowLifecycleError as exc:
-        raise HTTPException(status_code=409, detail=exc.reason) from exc
     if normalize_session_status(session.status) == SessionStatus.RUNNING.value:
         _recover_orphaned_running_session_if_needed(db, session=session)
         db.refresh(session)
@@ -2224,39 +2046,37 @@ async def resume_session_lifecycle(
             raise HTTPException(
                 status_code=404, detail="No task found to resume from checkpoint"
             )
+        if task.status == TaskStatus.DONE:
+            raise HTTPException(
+                status_code=409, detail="The Task is already done; nothing to resume"
+            )
 
-        # Uncommitted until the dispatcher below admits the work, so a refused
-        # Resume leaves the Session exactly as it was.
-        resumed_at = datetime.now(timezone.utc)
-        session.instance_id = str(uuid.uuid4())
-        mark_session_running(session)
-        session.resumed_at = resumed_at
-        _ensure_session_task_ready_for_resume(
-            db,
-            session=session,
-            task=task,
-            resumed_at=resumed_at,
-        )
-        prompt = context_data.get("task_description") or task.description or task.title
         resume_has_progress = _checkpoint_has_execution_progress(checkpoint_data)
-
-        if resume_has_progress:
+        dispatch_mode = "checkpoint_resume" if resume_has_progress else "fresh_requeue"
+        if resume_has_progress or resolve_resume_parent(
+            db, session_id=session_id, task=task, allow_active=True
+        ):
             queued = queue_checkpoint_resume(
                 db,
                 session=session,
                 task=task,
-                checkpoint_name=resolved_checkpoint_name,
-                prompt=prompt,
+                checkpoint_name=(
+                    resolved_checkpoint_name if resume_has_progress else None
+                ),
             )
-            dispatch_mode = "checkpoint_resume"
         else:
+            # Nothing unfinished to continue: a first attempt of this Task.
+            # Uncommitted until the queue admits it.
+            session.instance_id = str(uuid.uuid4())
+            session.resumed_at = datetime.now(timezone.utc)
+            mark_session_running(session)
+            db.flush()
             queued = queue_task_for_session(
                 db=db,
                 session=session,
                 task_id=task.id,
                 timeout_seconds=DEFAULT_ORCHESTRATION_TIMEOUT_SECONDS,
             )
-            dispatch_mode = "fresh_requeue"
         celery_id_for_log = queued["celery_id"]
         task_execution_id = queued.get("task_execution_id")
 
@@ -2330,6 +2150,9 @@ async def resume_session_lifecycle(
     except HTTPException:
         db.rollback()
         raise
+    except WorkflowLifecycleError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=exc.reason) from exc
     except Exception as exc:
         db.rollback()
         db.add(

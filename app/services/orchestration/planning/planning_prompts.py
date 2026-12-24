@@ -258,18 +258,15 @@ def build_minimal_planning_prompt(
     )
     required_test_work = _render_required_test_work(task_description)
     required_test_rule = f"18a. {required_test_work}\n" if required_test_work else ""
-    if route_admits_command_inspection():
-        existing_files_rule = (
-            "start by inspecting or extending them before re-scaffolding"
-        )
-        sequence_rule = "Prefer an inspect -> edit -> verify sequence grounded in the current workspace"
-    else:
-        existing_files_rule = (
-            "extend them from the provided source context before re-scaffolding"
-        )
-        sequence_rule = (
-            "Prefer an edit -> verify sequence grounded in the provided source context"
-        )
+    # Rule 13 already states the only replace shape when there are no target IDs.
+    operation_choice_rule = (
+        f"13a. {operation_choice_contract}\n" if semantic_mode_available else ""
+    )
+    sequence_rule = (
+        "Prefer an inspect -> edit -> verify sequence grounded in the current workspace"
+        if route_admits_command_inspection()
+        else "Prefer an edit -> verify sequence grounded in the provided source context"
+    )
     prompt = f"""Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
 No prose. No markdown fences. No plan.json. No explanation.
 
@@ -296,22 +293,14 @@ Rules:
 6. {VERIFICATION_SHAPE_RULE}. If supplied, `rollback` must be a single shell string or null
 7. expected_files must be relative file paths or []
 13. {ops_contract}
-13a. {operation_choice_contract}
-{existing_file_mutation_rule}{source_edit_decision_rule}14. Shell fallback limits: {shell_fallback_limits}
+{operation_choice_rule}{existing_file_mutation_rule}{source_edit_decision_rule}14. Shell fallback limits: {shell_fallback_limits}
 17. {verification_contract}
 18. {test_scaffold_contract}
 {required_test_rule}19. Do not create or cd into a nested project folder. {workspace_prefix_prohibition}
 20. {_render_final_verification_rule(bootstrap_task_type)}
-23. If the workspace already has files, {existing_files_rule}
 24. An implementation step with expected_files must write real file content, not just mkdir/touch
 26. {sequence_rule}
 28. For Python projects, keep existing tests and assertions and fix the source they exercise; add a focused test when they do not cover the requested behavior
-
-Invalid outputs:
-- Markdown fences around JSON
-- Prose before or after the JSON array
-- Objects like {{"steps": [...]}} instead of a top-level array
-- Fields such as payloads, text, finalAssistantVisibleText, notes, rationale, or status
 
 Valid minimal JSON example:
 {render_valid_minimal_json_example()}

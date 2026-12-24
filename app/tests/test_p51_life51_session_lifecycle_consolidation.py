@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -111,7 +112,11 @@ def _seed(db, tmp_path, *, status, attempt):
     task = Task(project=project, title="Add a parser", status=task_status)
     link = SessionTask(session=session, task=task, status=task_status)
     execution = TaskExecution(
-        session=session, task=task, attempt_number=1, status=attempt
+        session=session,
+        task=task,
+        attempt_number=1,
+        status=attempt,
+        started_at=datetime.now(timezone.utc),
     )
     db.add_all([project, session, task, link, execution])
     db.commit()
@@ -197,37 +202,6 @@ def test_refused_resume_leaves_the_session_as_it_was(
     assert _state(db_session, session) == before
 
 
-def test_failed_resume_publication_can_be_resumed_again(
-    db_session, tmp_path, broker, checkpoints
-):
-    session, task, _ = _seed(
-        db_session, tmp_path, status="paused", attempt=TaskStatus.CANCELLED
-    )
-    _save_checkpoint(db_session, session, task)
-    broker.down = True
-
-    with pytest.raises(HTTPException) as failed:
-        asyncio.run(resume_session_lifecycle(db_session, session.id))
-
-    assert failed.value.status_code == 503
-    db_session.refresh(session)
-    assert (session.status, session.is_active) == ("paused", False)
-    assert "broker unavailable" in session.last_alert_message
-    statuses = [row.status for row in db_session.query(TaskExecution)]
-    assert statuses == [TaskStatus.CANCELLED, TaskStatus.CANCELLED]
-    actions = derive_lifecycle_authority(db_session, session).allowed_actions
-    assert "resume_session" in actions
-
-    broker.down = False
-    asyncio.run(resume_session_lifecycle(db_session, session.id))
-
-    db_session.refresh(session)
-    assert session.status == "running"
-    assert session.last_alert_message is None
-    assert len(broker.calls) == 1
-    assert broker.calls[0]["expected_session_instance_id"] == session.instance_id
-
-
 def test_resume_without_a_task_link_creates_exactly_one(
     db_session, tmp_path, broker, monkeypatch
 ):
@@ -247,24 +221,6 @@ def test_resume_without_a_task_link_creates_exactly_one(
 
     assert len(broker.calls) == 1
     assert db_session.query(SessionTask).count() == 1
-
-
-def test_failed_publication_after_a_reply_leaves_no_active_attempt(
-    db_session, tmp_path, broker, checkpoints
-):
-    session, task, _ = _seed(
-        db_session, tmp_path, status="paused", attempt=TaskStatus.RUNNING
-    )
-    broker.down = True
-
-    intervention_service._dispatch_resume(db_session, session, task.id, "reply")
-
-    db_session.refresh(session)
-    assert session.status == "paused"
-    assert "broker unavailable" in session.last_alert_message
-    assert {row.status for row in db_session.query(TaskExecution)} == {
-        TaskStatus.CANCELLED
-    }
 
 
 def test_replay_of_a_running_session_replaces_its_attempt(

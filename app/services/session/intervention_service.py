@@ -34,7 +34,6 @@ from app.models import (
 )
 from app.services.orchestration.events.event_types import EventType
 from app.services.orchestration.run_state import (
-    mark_task_attempt_pending,
     reset_active_attempts_for_session_stop,
 )
 from app.services.orchestration.state.session_state import (
@@ -49,9 +48,8 @@ from app.services.workspace.control_state_paths import (
 from app.services.workspace.project_isolation_service import (
     resolve_project_workspace_path,
 )
-from app.services.execution.workflow_lifecycle import (
-    WorkflowLifecycleError,
-    require_resume_provenance,
+from app.services.orchestration.lifecycle.authority import (
+    require_session_continuation,
 )
 from .session_lookup import get_session_or_404
 
@@ -61,13 +59,6 @@ INTERVENTION_TYPES = {"guidance", "approval", "information"}
 INTERVENTION_STATUSES = {"pending", "replied", "approved", "denied", "expired"}
 
 _DEFAULT_EXPIRY_MINUTES = 120
-
-
-def _require_resume_provenance_or_conflict() -> None:
-    try:
-        require_resume_provenance()
-    except WorkflowLifecycleError as exc:
-        raise HTTPException(status_code=409, detail=exc.reason) from exc
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -270,6 +261,15 @@ def _inject_reply_into_checkpoint(
 ) -> Optional[str]:
     """Prepend operator guidance into the latest checkpoint context."""
     entry = f"[Operator {intervention_type} #{intervention_id}]: {reply_text}"
+    # Prompt assembly reads operator guidance from the Session log, not from the
+    # checkpoint: without this entry the reply never reaches the model.
+    db.add(
+        LogEntry(
+            session_id=session_id,
+            level="INFO",
+            message=f"[OPERATOR_GUIDANCE] {entry[:500]}",
+        )
+    )
     return _append_guidance_to_checkpoint(
         db,
         session_id,
@@ -645,48 +645,29 @@ def _dispatch_resume(
     Called after operator reply/approve/deny so the session auto-continues
     without requiring a manual /resume call.
     """
-    _require_resume_provenance_or_conflict()
     try:
         from app.services.session.session_runtime_service import (
             queue_checkpoint_resume,
         )
 
+        if task_id is None:
+            latest_link = (
+                db.query(SessionTask)
+                .filter(SessionTask.session_id == session.id)
+                .order_by(
+                    SessionTask.started_at.desc().nullslast(), SessionTask.id.desc()
+                )
+                .first()
+            )
+            task_id = latest_link.task_id if latest_link else None
         task = db.query(Task).filter(Task.id == task_id).first() if task_id else None
         if not task:
             logger.warning(
-                "Auto-resume skipped: no task found for session %s task_id=%s",
-                session.id,
-                task_id,
+                "Auto-resume skipped: no task found for session %s", session.id
             )
             return
-        prompt = task.description or task.title or ""
-        session_task_link = (
-            db.query(SessionTask)
-            .filter(
-                SessionTask.session_id == session.id, SessionTask.task_id == task.id
-            )
-            .order_by(SessionTask.id.desc())
-            .first()
-        )
-        reset_active_attempts_for_session_stop(
-            db,
-            session_id=session.id,
-            next_status=TaskStatus.PENDING,
-        )
-        mark_task_attempt_pending(
-            task=task,
-            session_task_link=session_task_link,
-            reset_started_at=True,
-            error_message=None,
-        )
-        # Persist the attempt cleanup on its own: a refused admission rolls back.
-        db.commit()
         queue_checkpoint_resume(
-            db,
-            session=session,
-            task=task,
-            checkpoint_name=checkpoint_name,
-            prompt=prompt,
+            db, session=session, task=task, checkpoint_name=checkpoint_name
         )
         logger.info(
             "Auto-resumed session %s from checkpoint %s after operator reply",
@@ -708,7 +689,7 @@ def submit_intervention_reply(
 ) -> InterventionRequest:
     """Record operator guidance and transition session back to paused."""
     req = _get_intervention_or_404(db, intervention_id)
-    _require_resume_provenance_or_conflict()
+    require_session_continuation(db, get_session_or_404(db, req.session_id))
 
     if req.status != "pending":
         raise HTTPException(
@@ -778,7 +759,7 @@ def approve_intervention(
 ) -> InterventionRequest:
     """Approve an approval-type intervention and resume as paused."""
     req = _get_intervention_or_404(db, intervention_id)
-    _require_resume_provenance_or_conflict()
+    require_session_continuation(db, get_session_or_404(db, req.session_id))
 
     if req.intervention_type != "approval":
         raise HTTPException(
@@ -851,7 +832,7 @@ def deny_intervention(
 ) -> InterventionRequest:
     """Deny an approval-type intervention; session stays paused with context."""
     req = _get_intervention_or_404(db, intervention_id)
-    _require_resume_provenance_or_conflict()
+    require_session_continuation(db, get_session_or_404(db, req.session_id))
 
     if req.intervention_type != "approval":
         raise HTTPException(

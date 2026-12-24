@@ -818,6 +818,23 @@ def create_planning_session_workflow(
     return _run_write(engine, body, failed=_workflow_failed, reconcile=reconcile)
 
 
+def _attempt_generation(connection: Connection, binding) -> str | None:
+    """The Session generation an attempt runs under.
+
+    A resumed attempt runs under a later generation than its workflow's.
+    Attempts without a managed dispatch have only the workflow's.
+    """
+
+    if binding is None:
+        return None
+    dispatched = connection.execute(
+        select(_TE.c.dispatch_session_instance_id).where(
+            _TE.c.id == binding.task_execution_id
+        )
+    ).scalar()
+    return dispatched or binding.session_instance_id
+
+
 def bind_task_execution_attempt(
     db: Session,
     *,
@@ -825,12 +842,21 @@ def bind_task_execution_attempt(
     parent_task_execution_id: int,
     binding_kind: BindingKind,
     expected_session_instance_id: str | None = None,
+    resumes_paused_parent: bool = False,
 ) -> BindingResult:
     """Bind a later retry/recovery attempt to its parent attempt's workflow.
 
     The child must belong to the same Session generation and Task with a
     larger attempt number, and the workflow must still be OPEN. A CLOSED
     workflow is never inherited; a new logical run needs a new root.
+
+    ``resumes_paused_parent`` is the one exception to the generation rule:
+    Resume rotates the Session generation to fence the revoked Worker. The
+    parent must then be CANCELLED and the workflow must have no other active
+    attempt. The policy, deadline and consumed requests stay as they are.
+
+    The stored ``session_instance_id`` is always the workflow's own generation
+    (its insert guard requires that); ``_attempt_generation`` is the attempt's.
     """
 
     _require_id(task_execution_id, "task_execution_id")
@@ -848,7 +874,7 @@ def bind_task_execution_attempt(
             **extra,
         )
 
-    def _classify_existing(existing, parent) -> BindingResult:
+    def _classify_existing(existing, parent, generation) -> BindingResult:
         if (
             parent is not None
             and existing.workflow_uuid == parent.workflow_uuid
@@ -856,7 +882,7 @@ def bind_task_execution_attempt(
             and existing.binding_kind == binding_kind.value
             and (
                 expected_session_instance_id is None
-                or existing.session_instance_id == expected_session_instance_id
+                or generation == expected_session_instance_id
             )
         ):
             return _result(BudgetOutcome.ALREADY_BOUND, existing)
@@ -866,7 +892,8 @@ def bind_task_execution_attempt(
         parent = _load_binding(connection, parent_task_execution_id)
         existing = _load_binding(connection, task_execution_id)
         if existing is not None:
-            return _classify_existing(existing, parent), False
+            generation = _attempt_generation(connection, existing)
+            return _classify_existing(existing, parent, generation), False
         if parent is None:
             # The parent lineage is legacy/unbudgeted; so is this attempt.
             return _result(BudgetOutcome.WORKFLOW_NOT_FOUND), False
@@ -892,17 +919,31 @@ def bind_task_execution_attempt(
             child is None
             or child.session_id != parent.session_id
             or child.task_id != parent.task_id
-            or child.instance_id != parent.session_instance_id
+            or not child.instance_id
             or (
                 expected_session_instance_id is not None
-                and (
-                    child.instance_id != expected_session_instance_id
-                    or parent.session_instance_id != expected_session_instance_id
-                )
+                and child.instance_id != expected_session_instance_id
+            )
+            or (
+                not resumes_paused_parent
+                and child.instance_id != _attempt_generation(connection, parent)
             )
             or child.attempt_number <= parent.attempt_number
         ):
             return _result(BudgetOutcome.IDENTITY_CONFLICT), False
+        if resumes_paused_parent:
+            statuses = dict(
+                connection.execute(
+                    select(_TE.c.id, _TE.c.status)
+                    .select_from(_BIND.join(_TE, _TE.c.id == _BIND.c.task_execution_id))
+                    .where(_BIND.c.workflow_uuid == parent.workflow_uuid)
+                ).all()
+            )
+            if statuses[parent_task_execution_id] != TaskStatus.CANCELLED or any(
+                status in (TaskStatus.PENDING, TaskStatus.RUNNING)
+                for status in statuses.values()
+            ):
+                return _result(BudgetOutcome.ATTEMPT_ACTIVE, parent), False
         try:
             connection.execute(
                 insert(_BIND).values(
@@ -911,7 +952,7 @@ def bind_task_execution_attempt(
                     binding_kind=binding_kind.value,
                     parent_task_execution_id=parent_task_execution_id,
                     session_id=child.session_id,
-                    session_instance_id=child.instance_id,
+                    session_instance_id=workflow.session_instance_id,
                     task_id=child.task_id,
                     attempt_number=child.attempt_number,
                     bound_at=observed_at,
@@ -931,18 +972,19 @@ def bind_task_execution_attempt(
 
     def reconcile() -> BindingResult:
         try:
-            existing, parent = _fresh_read(
+            existing, parent, generation = _fresh_read(
                 engine,
                 lambda connection: (
-                    _load_binding(connection, task_execution_id),
+                    existing := _load_binding(connection, task_execution_id),
                     _load_binding(connection, parent_task_execution_id),
+                    _attempt_generation(connection, existing),
                 ),
             )
         except (SQLAlchemyError, sqlite3.Error):
             return _result(BudgetOutcome.COMMIT_UNCERTAIN)
         if existing is None:
             return _result(BudgetOutcome.COMMIT_UNCERTAIN, reconciled=True)
-        result = _classify_existing(existing, parent)
+        result = _classify_existing(existing, parent, generation)
         outcome = (
             BudgetOutcome.BOUND
             if result.outcome is BudgetOutcome.ALREADY_BOUND
@@ -1014,9 +1056,12 @@ def resolve_task_execution_binding(
     """Read-only binding snapshot; ``None`` means the attempt is unbound."""
 
     _require_id(task_execution_id, "task_execution_id")
-    row = _fresh_read(
+    row, generation = _fresh_read(
         _read_engine(db),
-        lambda connection: _load_binding(connection, task_execution_id),
+        lambda connection: (
+            binding := _load_binding(connection, task_execution_id),
+            _attempt_generation(connection, binding),
+        ),
     )
     if row is None:
         return None
@@ -1026,7 +1071,7 @@ def resolve_task_execution_binding(
         binding_kind=row.binding_kind,
         parent_task_execution_id=row.parent_task_execution_id,
         session_id=row.session_id,
-        session_instance_id=row.session_instance_id,
+        session_instance_id=generation,
         task_id=row.task_id,
         attempt_number=row.attempt_number,
     )
@@ -1182,6 +1227,13 @@ def reserve_provider_request(
                 else _load_binding(connection, task_execution_id)
             )
             if binding is None or binding.workflow_uuid != workflow_uuid:
+                return ReservationResult(BudgetOutcome.IDENTITY_CONFLICT), False
+            # A paused attempt keeps its workflow OPEN for the resumed one. Its
+            # revoked Worker may still be running and must not spend from it.
+            attempt_status = connection.execute(
+                select(_TE.c.status).where(_TE.c.id == task_execution_id)
+            ).scalar_one_or_none()
+            if attempt_status == TaskStatus.CANCELLED and workflow.status == "OPEN":
                 return ReservationResult(BudgetOutcome.IDENTITY_CONFLICT), False
         elif task_execution_id is not None:
             return ReservationResult(BudgetOutcome.IDENTITY_CONFLICT), False
@@ -1498,11 +1550,17 @@ def record_provider_usage(
                 _RES.c.task_execution_id,
                 _WF.c.workflow_uuid,
                 _WF.c.session_id,
-                _WF.c.session_instance_id,
+                func.coalesce(
+                    _TE.c.dispatch_session_instance_id, _WF.c.session_instance_id
+                ).label("session_instance_id"),
                 _WF.c.task_id,
                 _WF.c.planning_session_id,
             )
-            .select_from(_RES.join(_WF, _WF.c.workflow_uuid == _RES.c.workflow_uuid))
+            .select_from(
+                _RES.join(_WF, _WF.c.workflow_uuid == _RES.c.workflow_uuid).outerjoin(
+                    _TE, _TE.c.id == _RES.c.task_execution_id
+                )
+            )
             .where(_RES.c.reservation_uuid == reservation_uuid)
         )
     else:

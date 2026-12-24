@@ -66,6 +66,11 @@ from app.services.sandbox_bridge.contract import (
     validate_snapshot_path,
 )
 from app.services.sandbox_bridge.transport import RequestNotSubmitted, SandboxClient
+from app.services.orchestration.execution.sandbox_dependencies import (
+    SnapshotRules,
+    dependency_entries,
+    dependency_pytest_arguments,
+)
 from app.services.orchestration.worker_boundary import (
     normal_product_contained_execution_mode,
     protected_product_execution_mode,
@@ -733,6 +738,63 @@ def src_layout_pytest_arguments(
     return [_SRC_LAYOUT_OPTION]
 
 
+def _dependency_path_admitted(path: str) -> bool:
+    if _credential_like(path.rpartition("/")[2]):
+        return False
+    try:
+        validate_snapshot_path(path)
+    except RequestRejected:
+        return False
+    return True
+
+
+DEPENDENCY_RULES = SnapshotRules(
+    MAX_SNAPSHOT_FILES,
+    MAX_SNAPSHOT_BYTES,
+    MAX_SNAPSHOT_FILE_BYTES,
+    _dependency_path_admitted,
+)
+
+
+def _with_project_dependencies(
+    context: SandboxExecutionContext,
+    snapshot: list[dict[str, object]],
+    digest: str,
+    *,
+    src_layout: bool,
+) -> tuple[list[dict[str, object]], str, list[str]]:
+    """Add the project virtualenv's imported pure-Python packages, if any."""
+
+    from app.models import Project, Task
+    from app.services.workspace.project_isolation_service import (
+        resolve_project_workspace_path,
+    )
+
+    project = (
+        context.db.query(Project.workspace_path, Project.name)
+        .join(Task, Task.project_id == Project.id)
+        .filter(Task.id == context.task_id)
+        .first()
+    )
+    if project is None:
+        return snapshot, digest, []
+    root = resolve_project_workspace_path(
+        project.workspace_path, project.name, db=context.db
+    )
+    entries = dependency_entries(
+        snapshot, root, DEPENDENCY_RULES, image_modules=_SANDBOX_IMAGE_MODULES
+    )
+    option = dependency_pytest_arguments(snapshot, src_layout=src_layout)
+    if not entries or option is None:
+        return snapshot, digest, []
+    combined = sorted([*snapshot, *entries], key=lambda entry: str(entry["path"]))
+    try:
+        _files, combined_digest = decode_workspace_snapshot(combined)
+    except RequestRejected:
+        return snapshot, digest, []
+    return combined, combined_digest, option
+
+
 def _current_worker_identity() -> tuple[int, str, str | None]:
     from app.services.execution.process_identity import (
         current_process_start_identity,
@@ -891,7 +953,13 @@ class SandboxExecutionGateway:
             )
             arguments = list(pytest_args)
             if tool == "pytest":
-                arguments = src_layout_pytest_arguments(snapshot, arguments) + arguments
+                source_option = src_layout_pytest_arguments(snapshot, arguments)
+                snapshot, digest, dependency_option = _with_project_dependencies(
+                    context, snapshot, digest, src_layout=bool(source_option)
+                )
+                if len(arguments) + len(source_option) < MAX_PYTEST_ARGS:
+                    arguments = dependency_option + arguments
+                arguments = source_option + arguments
         except SandboxSnapshotRejected as exc:
             return SandboxGatewayOutcome(False, exc.reason)
         code = encode_tool_invocation(tool, arguments)

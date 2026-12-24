@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.models import LogEntry
 from app.services.orchestration.events.event_types import EventType
+from app.services.orchestration.execution.sandbox_dependencies import DEPENDENCY_DIR
 from app.services.orchestration.execution.structured_op_repair import (
     AttemptAppendedTest,
     normalize_replacement_ops,
@@ -665,6 +666,11 @@ def unavailable_baseline_modules(output: str, baseline_root: Path) -> list[str]:
         relative = Path(frame)
         if not frame or relative.is_absolute() or ".." in relative.parts:
             return []
+        if relative.parts[0] == DEPENDENCY_DIR:
+            # An installed dependency needs a module the Sandbox cannot provide.
+            if module not in modules:
+                modules.append(module)
+            continue
         try:
             source = (baseline_root / relative).read_text(encoding="utf-8")
         except (OSError, UnicodeError):
