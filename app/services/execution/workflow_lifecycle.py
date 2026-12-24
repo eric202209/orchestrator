@@ -52,7 +52,8 @@ from app.models import (
     WorkflowBudget,
     WorkflowTaskExecutionBinding,
 )
-from app.services.execution.workflow_budget import (
+from app.services.execution.workflow_budget import (  # noqa: F401 - also the usage entry point
+    SETTLED_USAGE_SOURCES,
     BindingKind,
     BudgetOutcome,
     EnforcementMode,
@@ -68,6 +69,8 @@ from app.services.execution.workflow_budget import (
     open_session_workflow_uuids,
     mark_dispatch_started,
     new_idempotency_key,
+    normalize_provider_usage,
+    record_provider_usage,
     record_reservation_outcome,
     resolve_planning_session_workflow,
     resolve_task_execution_binding,
@@ -288,6 +291,8 @@ class ProviderDispatchLease:
     reservation_uuid: str | None
     timeout_seconds: float | None
     db: Session | None
+    # Set by the adapter from the provider response, before ``finish``.
+    usage: Any = None
     _finished: bool = False
 
     @property
@@ -315,6 +320,17 @@ class ProviderDispatchLease:
             # a second provider request while trying to report it.
             logger.warning(
                 "[WORKFLOW_BUDGET] provider outcome transition uncertain reservation=%s",
+                self.reservation_uuid,
+            )
+        # After settlement and in its own transaction: a lost usage record
+        # must never change the recorded outcome.
+        try:
+            recorded = record_provider_usage(self.db, self.reservation_uuid, self.usage)
+        except Exception:
+            recorded = False
+        if not recorded:
+            logger.warning(
+                "[WORKFLOW_BUDGET] provider usage was not recorded reservation=%s",
                 self.reservation_uuid,
             )
 

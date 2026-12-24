@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -701,3 +702,69 @@ def test_budget_ordering_unchanged_type_rank_still_applies(svc, db):
     assert fmt_pos is not None
     assert task_pos is not None
     assert fmt_pos < task_pos, "format_guide must still rank before task_example"
+
+
+@pytest.mark.parametrize(
+    "case, status, usage",
+    [
+        ("reported", "completed", 6),
+        ("unreported", "completed", None),
+        ("failed", "failed", None),
+        ("not_requested", "not_requested", None),
+    ],
+)
+def test_workflow_retrieval_records_the_embedding_request_separately(
+    db, monkeypatch, case, status, usage
+):
+    import json
+
+    from openai.types import CreateEmbeddingResponse
+
+    from app.config import settings
+    from app.models import LogEntry
+    from app.services.orchestration.phases.planning_knowledge import (
+        retrieve_workflow_knowledge,
+    )
+
+    class _Embeddings:
+        def create(self, *, model, input):
+            if case == "failed":
+                raise ConnectionError("down")
+            response = CreateEmbeddingResponse.model_construct(
+                data=[SimpleNamespace(embedding=_FAKE_VECTOR)],
+                usage={"prompt_tokens": 6} if case == "reported" else None,
+            )
+            return response
+
+    monkeypatch.setattr(settings, "KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED", True)
+    monkeypatch.setattr(settings, "QDRANT_URL", ":memory:")
+    monkeypatch.setattr(
+        "app.services.knowledge.knowledge_service.embedding_client",
+        lambda: (SimpleNamespace(embeddings=_Embeddings()), "ollama", "embedder"),
+    )
+    monkeypatch.setattr(
+        KnowledgeService, "_has_indexed_points", lambda self: case != "not_requested"
+    )
+    _make_item(db)
+
+    context = retrieve_workflow_knowledge(
+        db=db,
+        session_id=None,
+        task_id=None,
+        task_execution_id=None,
+        query="q",
+        trigger_phase="planning",
+        knowledge_types=[KnowledgeType.format_guide],
+        failure_signature=None,
+    )
+
+    [entry] = db.query(LogEntry).all()
+    assert entry.message == "[KNOWLEDGE_RETRIEVAL_RECORDED]"
+    record = json.loads(entry.log_metadata)
+    assert record["retrieved_items"] == len(context.retrieved_items)
+    assert record["workflow_provider_allowance_consumed"] is False
+    request = record["embedding_request"]
+    assert request["status"] == status
+    if status != "not_requested":
+        assert request["model"] == "embedder"
+        assert (request["usage"] or {}).get("prompt_tokens") == usage

@@ -26,6 +26,7 @@ from app.services.agents.interfaces import (
 from app.services.execution.workflow_lifecycle import (
     ReservationStatus,
     admit_provider_request,
+    normalize_provider_usage,
 )
 from app.services.agents.runtime_configuration import RuntimeConfiguration
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
@@ -243,6 +244,8 @@ class OpenAIResponsesRuntime:
                 raise error from exc
 
             body = response.json()
+            usage = body.get("usage") if isinstance(body, dict) else None
+            lease.usage = usage
             if response.status_code >= 400:
                 lease.finish(
                     ReservationStatus.FAILED, outcome_code="provider_http_failure"
@@ -274,17 +277,15 @@ class OpenAIResponsesRuntime:
                     ReservationStatus.FAILED, outcome_code="invalid_provider_output"
                 )
                 raise
-            usage = body.get("usage") if isinstance(body, dict) else None
-            usage_details = None
-            if isinstance(usage, dict):
-                usage_details = {
-                    key: int(value)
-                    for key, value in (
-                        ("input", usage.get("input_tokens")),
-                        ("output", usage.get("output_tokens")),
-                    )
-                    if isinstance(value, int)
-                }
+            reported = normalize_provider_usage(usage) or {}
+            usage_details = {
+                key: reported[field]
+                for key, field in (
+                    ("input", "prompt_tokens"),
+                    ("output", "completion_tokens"),
+                )
+                if reported.get(field) is not None
+            } or None
             update_langfuse_observation(
                 observation,
                 output=build_text_trace_payload(output_text),

@@ -269,3 +269,67 @@ export function getRunStateDisplay(state: ProductRunState): ProductRunStateDispl
       };
   }
 }
+
+export interface VerificationEvidenceLine {
+  label: string;
+  result: string;
+  tests?: string[];
+}
+
+const CANDIDATE_TEST_RESULT: Record<string, string> = {
+  existing_tests_only: 'Existing tests passed',
+  baseline_failure_resolved: 'Passed, including a test that failed before the change',
+  model_declared_regression_test_passed: 'Passed, including tests written by the model',
+  model_declared_behavioral_check_passed: 'Passed a check written by the model',
+  explicit_acceptance_passed: 'Passed the acceptance checks of the Task',
+  verification_failed: 'Failed',
+  environment_blocked: 'Could not complete',
+};
+
+const NOT_CORRECTNESS = 'This does not show that the Task is complete';
+
+/** The recorded verification facts, one line each. Presentation only. */
+export function describeVerificationEvidence(
+  decision: ChangeSetReviewDecision | null | undefined
+): VerificationEvidenceLine[] {
+  const behavior = decision?.task_behavior_verification;
+  const lines: VerificationEvidenceLine[] = [];
+  const candidate = CANDIDATE_TEST_RESULT[behavior?.status || ''];
+  if (candidate) lines.push({ label: 'Tests on the changed code', result: candidate });
+
+  const baseline = behavior?.generated_test_baseline;
+  if (baseline) {
+    const label = 'New tests on the original code';
+    if (baseline.status === 'fails_on_baseline') {
+      lines.push({
+        label,
+        result: `Failed, so they detect a difference. ${NOT_CORRECTNESS}`,
+        tests: baseline.detecting_tests,
+      });
+    } else if (baseline.status === 'passes_on_baseline') {
+      lines.push({
+        label,
+        result: 'Also passed, so they do not show that the behavior changed',
+        tests: baseline.generated_tests,
+      });
+    } else {
+      lines.push({
+        label,
+        result: `Comparison not established${baseline.cause ? ` (${baseline.cause.replace(/_/g, ' ')})` : ''}`,
+        tests: baseline.generated_tests,
+      });
+    }
+  }
+
+  const notExecuted = behavior?.checks_not_executed || [];
+  if (notExecuted.length > 0) {
+    lines.push({ label: 'Optional checks not run', result: notExecuted.join(', ') });
+  }
+  if (decision?.verification_insufficient) {
+    lines.push({
+      label: 'Automatic promotion',
+      result: 'Not allowed, because verification is insufficient',
+    });
+  }
+  return lines;
+}

@@ -6,6 +6,7 @@ import {
   deriveRunState,
   deriveRunStateFromSession,
   deriveRunStateFromTask,
+  describeVerificationEvidence,
   getRunStateDisplay,
 } from './runState';
 
@@ -177,5 +178,49 @@ describe('deriveReviewActions after Request Changes', () => {
     });
     expect(actions.canAccept).toBe(false);
     expect(actions.canReject).toBe(true);
+  });
+});
+
+describe('describeVerificationEvidence', () => {
+  const describeBehavior = (behavior: object, insufficient = true) =>
+    describeVerificationEvidence({
+      workspace_review_policy: 'hold_nontrivial',
+      held_for_review: true,
+      reason: null,
+      changed_count: 1,
+      warning_flags: [],
+      verification_insufficient: insufficient,
+      task_behavior_verification: behavior,
+    });
+  const generated = { status: 'model_declared_regression_test_passed' };
+
+  it('keeps candidate, baseline, unexecuted and promotion evidence apart', () => {
+    const lines = describeBehavior({
+      ...generated,
+      checks_not_executed: ['flake8'],
+      generated_test_baseline: { status: 'fails_on_baseline', detecting_tests: ['tests/t.py::test_new'] },
+    });
+    expect(lines.map((line) => line.label)).toEqual([
+      'Tests on the changed code',
+      'New tests on the original code',
+      'Optional checks not run',
+      'Automatic promotion',
+    ]);
+    expect(lines[1].result).toContain('does not show that the Task is complete');
+    expect(lines[1].tests).toEqual(['tests/t.py::test_new']);
+  });
+
+  it('distinguishes a baseline pass from an unestablished comparison', () => {
+    const baseline = (value: object) =>
+      describeBehavior({ ...generated, generated_test_baseline: value })[1].result;
+    expect(baseline({ status: 'passes_on_baseline' })).toContain('Also passed');
+    expect(baseline({ status: 'not_established', cause: 'collection_error' })).toBe(
+      'Comparison not established (collection error)'
+    );
+  });
+
+  it('claims nothing when nothing was recorded', () => {
+    expect(describeVerificationEvidence(null)).toEqual([]);
+    expect(describeBehavior({ status: 'task_specific_evidence_unavailable' }, false)).toEqual([]);
   });
 });

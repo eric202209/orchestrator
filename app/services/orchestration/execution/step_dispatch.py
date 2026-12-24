@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional
 
 from app.models import TaskExecution
 from app.services.agents.interfaces import RuntimeBackendResult
+from app.services.execution.workflow_lifecycle import SETTLED_USAGE_SOURCES
 from app.services.orchestration.run_state import execution_progress_metadata
 from app.services.orchestration.validation.runtime_pollution_guard import (
     build_runtime_pollution_provenance,
@@ -67,77 +68,84 @@ def _persist_runtime_backend_result(
     task_execution.backend_id = result.backend_id
     if not result.success and result.failure_category:
         task_execution.failure_category = result.failure_category
-    try:
+    # A settled provider request already recorded its usage; the result repeats
+    # it. Only runtimes outside that path are recorded here. The scalar query
+    # bypasses this Session's possibly stale row.
+    settled = (
+        db.query(TaskExecution.token_source)
+        .filter(TaskExecution.id == task_execution_id)
+        .scalar()
+        in SETTLED_USAGE_SOURCES
+    )
+    if not settled and (result.tokens_in is not None or result.tokens_out is not None):
         if result.tokens_in is not None:
             task_execution.tokens_in = result.tokens_in
         if result.tokens_out is not None:
             task_execution.tokens_out = result.tokens_out
         if result.token_source:
             task_execution.token_source = result.token_source
+        _add_execution_log(
+            db,
+            task_execution,
+            level="INFO",
+            message="[TOKEN_USAGE_RECORDED]",
+            metadata=execution_progress_metadata(
+                {
+                    "task_execution_id": task_execution_id,
+                    "task_id": task_execution.task_id,
+                    "session_id": task_execution.session_id,
+                    "tokens_in": result.tokens_in,
+                    "tokens_out": result.tokens_out,
+                    "token_source": result.token_source,
+                }
+            ),
+        )
+    if result.runtime_pollution:
+        _add_execution_log(
+            db,
+            task_execution,
+            level=(
+                "ERROR"
+                if result.runtime_pollution.get("execution_must_stop")
+                else "INFO"
+            ),
+            message="[RUNTIME_POLLUTION_PROVENANCE]",
+            metadata=result.runtime_pollution,
+        )
+    db.flush()
+
+
+def _add_execution_log(
+    db: Any,
+    task_execution: TaskExecution,
+    *,
+    level: str,
+    message: str,
+    metadata: Dict[str, Any],
+) -> None:
+    """Add one log entry for this attempt; a failure never stops execution."""
+
+    try:
+        from app.models import LogEntry, Session as SessionModel
+
+        session = (
+            db.query(SessionModel)
+            .filter(SessionModel.id == task_execution.session_id)
+            .first()
+        )
+        db.add(
+            LogEntry(
+                session_id=task_execution.session_id,
+                task_id=task_execution.task_id,
+                task_execution_id=task_execution.id,
+                session_instance_id=(session.instance_id if session else None),
+                level=level,
+                message=message,
+                log_metadata=json.dumps(metadata, default=str, sort_keys=True),
+            )
+        )
     except Exception:
         pass
-    if result.tokens_in is not None or result.tokens_out is not None:
-        try:
-            from app.models import LogEntry, Session as SessionModel
-
-            _session = (
-                db.query(SessionModel)
-                .filter(SessionModel.id == task_execution.session_id)
-                .first()
-            )
-            db.add(
-                LogEntry(
-                    session_id=task_execution.session_id,
-                    task_id=task_execution.task_id,
-                    task_execution_id=task_execution_id,
-                    session_instance_id=(_session.instance_id if _session else None),
-                    level="INFO",
-                    message="[TOKEN_USAGE_RECORDED]",
-                    log_metadata=json.dumps(
-                        execution_progress_metadata(
-                            {
-                                "task_execution_id": task_execution_id,
-                                "task_id": task_execution.task_id,
-                                "session_id": task_execution.session_id,
-                                "tokens_in": result.tokens_in,
-                                "tokens_out": result.tokens_out,
-                                "token_source": result.token_source,
-                            }
-                        )
-                    ),
-                )
-            )
-        except Exception:
-            pass
-    if result.runtime_pollution:
-        try:
-            from app.models import LogEntry, Session as SessionModel
-
-            _session = (
-                db.query(SessionModel)
-                .filter(SessionModel.id == task_execution.session_id)
-                .first()
-            )
-            db.add(
-                LogEntry(
-                    session_id=task_execution.session_id,
-                    task_id=task_execution.task_id,
-                    task_execution_id=task_execution_id,
-                    session_instance_id=(_session.instance_id if _session else None),
-                    level=(
-                        "ERROR"
-                        if result.runtime_pollution.get("execution_must_stop")
-                        else "INFO"
-                    ),
-                    message="[RUNTIME_POLLUTION_PROVENANCE]",
-                    log_metadata=json.dumps(
-                        result.runtime_pollution, default=str, sort_keys=True
-                    ),
-                )
-            )
-        except Exception:
-            pass
-    db.flush()
 
 
 @dataclass

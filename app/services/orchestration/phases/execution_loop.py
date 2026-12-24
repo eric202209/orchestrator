@@ -118,6 +118,7 @@ from app.services.orchestration.run_state import (
     mark_task_attempt_cancelled,
     mark_task_attempt_failed,
     refresh_task_execution_lease,
+    task_execution_id_from_context,
 )
 from app.services.orchestration.state.execution_states import TerminalReason
 from app.services.orchestration.state.persistence import (
@@ -685,6 +686,7 @@ def _retrieve_debug_repair_knowledge(
 ) -> Optional[KnowledgeContext]:
     from app.services.orchestration.phases.planning_knowledge import (
         automatic_knowledge_retrieval_enabled,
+        retrieve_workflow_knowledge,
     )
 
     if not automatic_knowledge_retrieval_enabled():
@@ -694,9 +696,7 @@ def _retrieve_debug_repair_knowledge(
         return None
 
     try:
-        from app.config import settings
         from app.services.knowledge import failure_signature_service
-        from app.services.knowledge.knowledge_service import KnowledgeService
 
         failure_text = "\n".join(
             str(item or "")
@@ -715,15 +715,15 @@ def _retrieve_debug_repair_knowledge(
             tool_name=None,
             retry_count=debug_inputs.attempt_number,
         )
-        knowledge_ctx = KnowledgeService(
-            qdrant_url=settings.QDRANT_URL,
-            collection_name=settings.QDRANT_COLLECTION_NAME,
-        ).retrieve(
+        knowledge_ctx = retrieve_workflow_knowledge(
+            db=db,
+            session_id=getattr(ctx, "session_id", None),
+            task_id=getattr(ctx, "task_id", None),
+            task_execution_id=task_execution_id_from_context(ctx),
             query=sig.normalized_message or failure_text,
             trigger_phase="failure",
             knowledge_types=["failure_memory", "debug_case"],
             failure_signature=sig.signature_hash(),
-            db=db,
         )
         return _filter_debug_knowledge_context_for_prompt(knowledge_ctx)
     except Exception as exc:

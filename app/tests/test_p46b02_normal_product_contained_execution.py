@@ -220,7 +220,9 @@ def test_unsupported_command_is_refused_without_a_process(
 # --- D. health reports configuration, never live verification ----------------------------
 
 
-def test_health_reports_configured_not_live_verified(admitted_env):
+def test_health_separates_configuration_from_observed_execution(
+    admitted_env, db_session, monkeypatch, tmp_path
+):
     from app.config import settings
     from app.services.observability.health import _execution_capability_payload
 
@@ -230,7 +232,57 @@ def test_health_reports_configured_not_live_verified(admitted_env):
 
     assert payload["status"] == "configured"
     assert payload["reason"] == "normal_product_contained_execution_configured"
-    assert payload["live_verified"] is False
+    assert "live_verified" not in payload
+    assert payload["evidence"]["current_readiness"] == "not_checked"
+    assert payload["evidence"]["loaded_code_attestation"] == "not_available"
+
+    # A retained Sandbox run is reported as history; other runs are not.
+    from app.models import Project, Session, Task, TaskExecution, TaskStatus
+    from app.services.orchestration.state import persistence
+    from app.services.workspace.control_state_paths import (
+        project_control_state_location,
+    )
+
+    monkeypatch.setattr(
+        "app.services.workspace.system_settings.get_effective_runtime_root",
+        lambda db=None: tmp_path,
+    )
+    project = Project(name="health evidence")
+    db_session.add(project)
+    db_session.flush()
+    session = Session(project_id=project.id, name="s", status="running")
+    task = Task(project_id=project.id, title="t", status=TaskStatus.DONE)
+    db_session.add_all([session, task])
+    db_session.flush()
+    execution = TaskExecution(
+        session_id=session.id, task_id=task.id, attempt_number=1, status=task.status
+    )
+    db_session.add(execution)
+    db_session.commit()
+    assert persistence.latest_contained_execution(db_session) is None
+    for kind, ended_at in (("host_sandbox", "T1"), ("not_started", "T2")):
+        persistence.append_verification_execution_evidence(
+            project_dir=project_control_state_location(
+                tmp_path, project.id, db=db_session
+            ),
+            project_id=project.id,
+            session_id=session.id,
+            task_id=task.id,
+            task_execution_id=execution.id,
+            evidence={
+                "command": "pytest",
+                "execution_kind": kind,
+                "ended_at": ended_at,
+                "command_execution_status": "completed",
+                "process_exit_code": 0,
+            },
+        )
+    assert persistence.latest_contained_execution(db_session) == {
+        "task_execution_id": execution.id,
+        "observed_at": "T1",
+        "command_execution_status": "completed",
+        "process_exit_code": 0,
+    }
 
 
 def test_health_without_admission_is_unchanged(clean_env):

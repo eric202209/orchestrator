@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+import logging
+from typing import Any
+
 from app.schemas.knowledge import KnowledgeContext
+from app.services.orchestration.run_state.context import task_execution_id_from_context
 from app.services.orchestration.types import OrchestrationRunContext
+
+logger = logging.getLogger(__name__)
 
 
 def automatic_knowledge_retrieval_enabled() -> bool:
@@ -11,6 +18,60 @@ def automatic_knowledge_retrieval_enabled() -> bool:
     from app.config import settings
 
     return bool(settings.KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED)
+
+
+def retrieve_workflow_knowledge(
+    *,
+    db: Any,
+    session_id: int | None,
+    task_id: int | None,
+    task_execution_id: int | None,
+    query: str,
+    trigger_phase: str,
+    knowledge_types: list[str],
+    failure_signature: str | None,
+) -> KnowledgeContext | None:
+    """The one automatic retrieval path of a coding workflow.
+
+    Returns None when automatic retrieval is disabled. Retrieval errors reach
+    the caller; a lost resource record does not.
+    """
+
+    if not automatic_knowledge_retrieval_enabled():
+        return None
+    from app.config import settings
+    from app.services.knowledge import usage_log_service
+    from app.services.knowledge.knowledge_service import KnowledgeService
+
+    service = KnowledgeService(
+        qdrant_url=settings.QDRANT_URL,
+        collection_name=settings.QDRANT_COLLECTION_NAME,
+    )
+    knowledge_ctx = None
+    try:
+        knowledge_ctx = service.retrieve(
+            query=query,
+            trigger_phase=trigger_phase,
+            knowledge_types=knowledge_types,
+            failure_signature=failure_signature,
+            db=db,
+        )
+        return knowledge_ctx
+    finally:
+        try:
+            usage_log_service.log_retrieval(
+                db=db,
+                session_id=session_id,
+                task_id=task_id,
+                task_execution_id=task_execution_id,
+                trigger_phase=trigger_phase,
+                context=knowledge_ctx,
+                embedding_request=service.embedding_request,
+            )
+        except Exception as exc:
+            logger.warning("[KNOWLEDGE] Retrieval was not recorded: %s", exc)
+            with suppress(Exception):
+                db.rollback()
 
 
 def _retrieve_knowledge(
@@ -21,23 +82,19 @@ def _retrieve_knowledge(
     failure_signature: str | None = None,
 ) -> KnowledgeContext | None:
     """Retrieve knowledge context; returns None on any error so failures don't break the flow."""
-    if not automatic_knowledge_retrieval_enabled():
-        return None
     try:
-        from app.config import settings
-        from app.services.knowledge.knowledge_service import KnowledgeService
-
-        svc = KnowledgeService(
-            qdrant_url=settings.QDRANT_URL,
-            collection_name=settings.QDRANT_COLLECTION_NAME,
-        )
-        knowledge_ctx = svc.retrieve(
+        knowledge_ctx = retrieve_workflow_knowledge(
+            db=ctx.db,
+            session_id=ctx.session_id,
+            task_id=ctx.task_id,
+            task_execution_id=task_execution_id_from_context(ctx),
             query=query or ctx.prompt or "",
             trigger_phase=trigger_phase,
             knowledge_types=knowledge_types,
             failure_signature=failure_signature,
-            db=ctx.db,
         )
+        if knowledge_ctx is None:
+            return None
         ctx.logger.info(
             "[KNOWLEDGE] Retrieval phase=%s types=%s items=%d reason=%s "
             "matched_failure_memory=%s recommended_action=%s",

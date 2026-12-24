@@ -7,13 +7,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict
 
-from openai import OpenAI
 from qdrant_client import QdrantClient
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import BASE_DIR, settings
 from app.models import KnowledgeItem
+from app.services.knowledge.knowledge_service import embedding_client
 
 
 def _count_candidate_knowledge_files(root: Path) -> int:
@@ -56,28 +56,11 @@ def _qdrant_status() -> Dict[str, Any]:
 
 
 def _embedding_status() -> Dict[str, Any]:
-    provider = settings.EMBEDDING_PROVIDER.strip().lower()
-    if provider == "auto":
-        provider = "openai" if settings.OPENAI_API_KEY.strip() else "ollama"
-    model = (
-        settings.OLLAMA_EMBEDDING_MODEL
-        if provider == "ollama"
-        else settings.OPENAI_EMBEDDING_MODEL
-    )
-    base_url = (
-        settings.OLLAMA_BASE_URL.rstrip("/") + "/v1" if provider == "ollama" else None
-    )
-
+    provider = model = base_url = None
     try:
-        client = (
-            OpenAI(api_key="ollama", base_url=base_url, max_retries=0, timeout=3.0)
-            if provider == "ollama"
-            else OpenAI(
-                api_key=settings.OPENAI_API_KEY or "no-key",
-                max_retries=0,
-                timeout=3.0,
-            )
-        )
+        client, provider, model = embedding_client(timeout=3.0)
+        if provider == "ollama":
+            base_url = settings.OLLAMA_BASE_URL.rstrip("/") + "/v1"
         response = client.embeddings.create(
             model=model,
             input="knowledge readiness probe",

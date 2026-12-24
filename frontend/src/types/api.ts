@@ -72,6 +72,13 @@ export interface ChangeSetReviewDecision {
     limitation?: string | null;
     verification_command_quality?: string | null;
     executed_commands?: string[];
+    checks_not_executed?: string[];
+    generated_test_baseline?: {
+      status: 'fails_on_baseline' | 'passes_on_baseline' | 'not_established';
+      generated_tests?: string[];
+      detecting_tests?: string[];
+      cause?: string;
+    } | null;
     step_verification_results?: {
       step_number: number;
       status: string;

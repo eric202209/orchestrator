@@ -20,9 +20,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+import json
 import re
 import sqlite3
-from typing import Callable
+from typing import Any, Callable, Mapping
 import uuid
 
 from sqlalchemy import func, insert, select, update
@@ -32,6 +33,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from app.models import (
+    LogEntry,
     PlanningSession,
     ProviderRequestReservation,
     Session as SessionModel,
@@ -49,6 +51,7 @@ _WF = WorkflowBudget.__table__
 _BIND = WorkflowTaskExecutionBinding.__table__
 _RES = ProviderRequestReservation.__table__
 _TE = TaskExecution.__table__
+_LOG = LogEntry.__table__
 _SESSION = SessionModel.__table__
 _PLANNING = PlanningSession.__table__
 _SQLITE_BUSY = 5
@@ -1422,6 +1425,138 @@ def record_reservation_outcome(
         body,
         failed=lambda outcome: TransitionResult(outcome),
         reconcile=reconcile,
+    )
+
+
+_USAGE_FIELDS = {
+    "prompt_tokens": ("prompt_tokens", "input_tokens", "prompt_eval_count"),
+    "completion_tokens": ("completion_tokens", "output_tokens", "eval_count"),
+    "total_tokens": ("total_tokens",),
+}
+USAGE_REPORTED = "provider_usage"
+USAGE_PARTIAL = "provider_usage_partial"
+USAGE_UNAVAILABLE = "provider_usage_unavailable"
+SETTLED_USAGE_SOURCES = frozenset({USAGE_REPORTED, USAGE_PARTIAL, USAGE_UNAVAILABLE})
+
+
+def normalize_provider_usage(value: Any) -> dict[str, int | None] | None:
+    """Usage a provider reported, under one set of names.
+
+    ``None`` means nothing usable was reported. A missing count stays ``None``;
+    it is never turned into zero.
+    """
+
+    if not isinstance(value, Mapping):
+        return None
+    usage = {
+        field: next(
+            (
+                value[name]
+                for name in names
+                if type(value.get(name)) is int and value[name] >= 0
+            ),
+            None,
+        )
+        for field, names in _USAGE_FIELDS.items()
+    }
+    return usage if any(count is not None for count in usage.values()) else None
+
+
+def record_provider_usage(
+    db: Session, reservation_uuid: str, usage: Mapping[str, Any] | None
+) -> bool:
+    """Attribute one settled request's reported usage to its invocation.
+
+    Observation only: it neither reads nor changes any allowance. The
+    ``[TOKEN_USAGE_RECORDED]`` entry keeps the single invocation; the
+    TaskExecution columns keep the attempt total, whose ``token_source`` says
+    whether every request reported usage. Call once per reservation.
+    """
+
+    _require_label(reservation_uuid, "reservation_uuid")
+    usage = normalize_provider_usage(usage)
+    tokens_in = usage["prompt_tokens"] if usage else None
+    tokens_out = usage["completion_tokens"] if usage else None
+    complete = tokens_in is not None and tokens_out is not None
+
+    def body(connection: Connection, observed_at: datetime):
+        row = connection.execute(
+            select(
+                _RES.c.request_ordinal,
+                _RES.c.stage,
+                _RES.c.runtime_role,
+                _RES.c.status,
+                _RES.c.task_execution_id,
+                _WF.c.workflow_uuid,
+                _WF.c.session_id,
+                _WF.c.session_instance_id,
+                _WF.c.task_id,
+                _WF.c.planning_session_id,
+            )
+            .select_from(_RES.join(_WF, _WF.c.workflow_uuid == _RES.c.workflow_uuid))
+            .where(_RES.c.reservation_uuid == reservation_uuid)
+        ).first()
+        if row is None:
+            return False, False
+        source = USAGE_REPORTED if complete else USAGE_PARTIAL
+        if tokens_in is None and tokens_out is None:
+            source = USAGE_UNAVAILABLE
+        connection.execute(
+            insert(_LOG).values(
+                session_id=row.session_id,
+                session_instance_id=row.session_instance_id,
+                task_id=row.task_id,
+                task_execution_id=row.task_execution_id,
+                level="INFO",
+                message="[TOKEN_USAGE_RECORDED]",
+                log_metadata=json.dumps(
+                    {
+                        "request_kind": "coding_model",
+                        "reservation_uuid": reservation_uuid,
+                        "workflow_uuid": row.workflow_uuid,
+                        "planning_session_id": row.planning_session_id,
+                        "session_id": row.session_id,
+                        "task_id": row.task_id,
+                        "task_execution_id": row.task_execution_id,
+                        "request_ordinal": row.request_ordinal,
+                        "stage": row.stage,
+                        "runtime_role": row.runtime_role,
+                        "reservation_status": row.status,
+                        "tokens_in": tokens_in,
+                        "tokens_out": tokens_out,
+                        "token_source": source,
+                    }
+                ),
+            )
+        )
+        if row.task_execution_id is None:
+            return True, True
+        total = connection.execute(
+            select(_TE.c.tokens_in, _TE.c.tokens_out, _TE.c.token_source).where(
+                _TE.c.id == row.task_execution_id
+            )
+        ).one()
+        if total.token_source is not None and total.token_source != source:
+            source = USAGE_PARTIAL
+
+        def add(current: int | None, reported: int | None) -> int | None:
+            return current if reported is None else (current or 0) + reported
+
+        connection.execute(
+            update(_TE)
+            .where(_TE.c.id == row.task_execution_id)
+            .values(
+                tokens_in=add(total.tokens_in, tokens_in),
+                tokens_out=add(total.tokens_out, tokens_out),
+                token_source=source,
+                # An observation is not attempt activity.
+                updated_at=_TE.c.updated_at,
+            )
+        )
+        return True, True
+
+    return _run_write(
+        _engine(db), body, failed=lambda outcome: False, reconcile=lambda: False
     )
 
 

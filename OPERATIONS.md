@@ -110,7 +110,15 @@ In `/health`, read `details.capabilities.generated_code_execution.status`:
 | `unavailable` | No sandbox route; Tasks that need generated code are refused before Planning |
 | `configured` | Settings are complete, but the Launcher was not tested |
 
-`live_verified` is always `false` here. To confirm a `configured` route, run
+`status` describes configuration only. When it is `configured`, `evidence` adds:
+
+| Field | Meaning |
+|---|---|
+| `last_observed_execution` | Newest retained sandbox run among the last five Task runs, or `null`. It is history, not proof that the Launcher is ready now |
+| `current_readiness` | Always `not_checked`; `/health` does not contact the Launcher |
+| `loaded_code_attestation` | Always `not_available` |
+
+To confirm a `configured` route, run
 `scripts/maintenance/p43_sandbox_bridge_host.sh verify` on the
 [supported Host layout](SETUP.md#host-requirements). Then run one small Task that
 uses `pytest`.

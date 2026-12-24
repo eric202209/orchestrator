@@ -63,6 +63,7 @@ def test_halt_when_matched_failure_memory_and_retry_count_ge_2():
     with (
         patch("app.services.knowledge.knowledge_service.KnowledgeService") as MockKS,
         patch("app.services.knowledge.usage_log_service.log_usage"),
+        patch("app.services.knowledge.usage_log_service.log_retrieval"),
     ):
         MockKS.return_value.retrieve.return_value = _make_knowledge_ctx(matched=True)
         result = _apply_knowledge_halt(
@@ -86,6 +87,7 @@ def test_no_halt_when_matched_failure_memory_but_retry_count_lt_2():
     with (
         patch("app.services.knowledge.knowledge_service.KnowledgeService") as MockKS,
         patch("app.services.knowledge.usage_log_service.log_usage"),
+        patch("app.services.knowledge.usage_log_service.log_retrieval"),
     ):
         MockKS.return_value.retrieve.return_value = _make_knowledge_ctx(matched=True)
         result = _apply_knowledge_halt(
@@ -108,6 +110,7 @@ def test_no_halt_when_not_matched_regardless_of_retry_count():
     with (
         patch("app.services.knowledge.knowledge_service.KnowledgeService") as MockKS,
         patch("app.services.knowledge.usage_log_service.log_usage"),
+        patch("app.services.knowledge.usage_log_service.log_retrieval"),
     ):
         MockKS.return_value.retrieve.return_value = _make_knowledge_ctx(matched=False)
         result = _apply_knowledge_halt(

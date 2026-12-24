@@ -32,6 +32,7 @@ from app.services.planning.providers.base import (
 )
 from app.services.planning.providers.direct_openai_compatible import (
     DirectOpenAICompatiblePlanningProvider,
+    _reported_usage,
 )
 from app.services.planning.providers.openclaw import OpenClawPlanningProvider
 from app.services.agents.providers.ollama_adapter import OllamaRuntime
@@ -39,11 +40,15 @@ from app.services.agents.providers.openai_adapter import OpenAIResponsesRuntime
 from app.services.agents.providers.openai_chat_adapter import (
     OpenAIChatCompletionsRuntime,
 )
+from app.services.agents.interfaces import RuntimeBackendResult
 from app.services.agents.openclaw_service import OpenClawSessionService
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.execution import workflow_lifecycle as wl
 from app.services.execution import workflow_budget as wb
 from app.services.execution.workflow_lifecycle import planning_identity_scope
+from app.services.orchestration.execution.step_dispatch import (
+    _persist_runtime_backend_result,
+)
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.execution.workflow_budget import ReservationStatus
 from app.tests.test_phase40e4r3a_workflow_budget import _engine, _raw, _session
@@ -70,6 +75,7 @@ class _Response:
 class _AsyncClient:
     calls: list[dict] = []
     failure: BaseException | None = None
+    usage: dict | None = None
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -89,6 +95,8 @@ class _AsyncClient:
             if url.endswith("/responses")
             else {"choices": [{"message": {"content": "ok"}}]}
         )
+        if self.usage is not None:
+            body["usage"] = self.usage
         return _Response(body)
 
 
@@ -137,6 +145,7 @@ def enforced(monkeypatch):
     monkeypatch.setattr(settings, "WORKFLOW_BUDGET_MAX_DURATION_SECONDS", 600)
     _AsyncClient.calls = []
     _AsyncClient.failure = None
+    _AsyncClient.usage = None
 
 
 @pytest.fixture
@@ -215,6 +224,133 @@ def test_allowed_request_reaches_transport_and_closes_reservation(
         (identity.workflow_uuid,),
     )
     assert rows == [(ReservationStatus.COMPLETED.value,)]
+
+
+def _attempt_usage(db_path, execution_id):
+    return _raw(
+        db_path,
+        "SELECT tokens_in, tokens_out, token_source FROM task_executions WHERE id = ?",
+        (execution_id,),
+    )[0]
+
+
+def test_usage_accumulates_per_attempt_and_stays_attributed_to_each_request(
+    budget_db, enforced, monkeypatch
+):
+    path, db = budget_db
+    monkeypatch.setattr(
+        "app.services.agents.providers.openai_chat_adapter.httpx.AsyncClient",
+        _AsyncClient,
+    )
+    runtime, _ = _managed_runtime(db)
+    execution_id = runtime.task_execution_id
+
+    _AsyncClient.usage = {"prompt_tokens": 100, "completion_tokens": 0}
+    _invoke(runtime)
+    _AsyncClient.usage = {"prompt_tokens": 40, "completion_tokens": 7}
+    runtime.backend_role = "repair"
+    _invoke(runtime)
+    assert _attempt_usage(path, execution_id) == (140, 7, "provider_usage")
+
+    # The step result repeats settled usage; it must not replace the total.
+    _persist_runtime_backend_result(
+        db,
+        execution_id,
+        RuntimeBackendResult(
+            backend_id="b",
+            role="execution",
+            success=True,
+            exit_reason="completed",
+            output="ok",
+            duration_seconds=0.1,
+            tokens_in=40,
+            tokens_out=7,
+            token_source="openai_usage",
+        ),
+    )
+    db.commit()
+    assert _attempt_usage(path, execution_id) == (140, 7, "provider_usage")
+
+    # A request without a report makes the total partial, never smaller.
+    _AsyncClient.failure = httpx.ReadTimeout("late")
+    with pytest.raises(Exception, match="timed out"):
+        _invoke(runtime)
+    assert _attempt_usage(path, execution_id) == (140, 7, "provider_usage_partial")
+
+    records = [
+        json.loads(row[0])
+        for row in _raw(
+            path,
+            "SELECT log_metadata FROM log_entries "
+            "WHERE message = '[TOKEN_USAGE_RECORDED]' ORDER BY id",
+            (),
+        )
+    ]
+    assert [
+        (r["request_ordinal"], r["runtime_role"], r["tokens_in"], r["token_source"])
+        for r in records
+    ] == [
+        (1, records[0]["runtime_role"], 100, "provider_usage"),
+        (2, "repair", 40, "provider_usage"),
+        (3, "repair", None, "provider_usage_unavailable"),
+    ]
+    assert {r["task_execution_id"] for r in records} == {execution_id}
+    assert records[2]["reservation_status"] == "TIMED_OUT"
+
+
+def test_unreported_usage_is_unavailable_not_zero_and_cannot_change_settlement(
+    budget_db, enforced, monkeypatch
+):
+    path, db = budget_db
+    monkeypatch.setattr(
+        "app.services.agents.providers.openai_chat_adapter.httpx.AsyncClient",
+        _AsyncClient,
+    )
+    runtime, _ = _managed_runtime(db)
+    _invoke(runtime)
+    assert _attempt_usage(path, runtime.task_execution_id) == (
+        None,
+        None,
+        "provider_usage_unavailable",
+    )
+
+    def lost(*_args, **_kwargs):
+        raise RuntimeError("usage store unavailable")
+
+    monkeypatch.setattr(wl, "record_provider_usage", lost)
+    assert _invoke(runtime)["output"] == "ok"
+    assert _raw(path, "SELECT status FROM provider_request_reservations", ()) == [
+        ("COMPLETED",),
+        ("COMPLETED",),
+    ]
+
+
+@pytest.mark.parametrize(
+    "reported, expected",
+    [
+        ({"input_tokens": 3, "output_tokens": 2}, (3, 2, None)),
+        ({"prompt_eval_count": 5, "eval_count": 1}, (5, 1, None)),
+        ({"prompt_tokens": 0, "total_tokens": 4}, (0, None, 4)),
+        ({"prompt_tokens": True, "completion_tokens": "7"}, None),
+        ({}, None),
+        ("bad", None),
+    ],
+)
+def test_usage_normalization_keeps_missing_counts_missing(reported, expected):
+    usage = wb.normalize_provider_usage(reported)
+    assert (tuple(usage.values()) if usage else None) == expected
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"choices": [], "usage": {"prompt_tokens": 9}}',
+        b'data: {"choices": []}\n\ndata: {"usage": {"prompt_tokens": 9}}\n\n'
+        b"data: [DONE]\n\n",
+    ],
+)
+def test_direct_planning_usage_is_read_from_either_response_mode(body):
+    assert _reported_usage(body) == {"prompt_tokens": 9}
 
 
 def test_exhausted_request_is_refused_before_transport(

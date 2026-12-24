@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
-from typing import Optional
+import time
+from typing import Any, Optional
 
 from openai import OpenAI
+from pydantic import BaseModel
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
@@ -26,6 +28,7 @@ from app.schemas.knowledge import (
     KnowledgeType,
     RecommendedAction,
 )
+from app.services.execution.workflow_lifecycle import normalize_provider_usage
 
 # knowledge_type rank for budget sorting (lower = higher priority)
 _TYPE_RANK: dict[str, int] = {
@@ -50,6 +53,32 @@ def _resolve_dim(provider: str) -> int:
     if settings.EMBEDDING_DIM > 0:
         return settings.EMBEDDING_DIM
     return 768 if provider == "ollama" else 1536
+
+
+def embedding_client(*, timeout: float | None = None) -> tuple[OpenAI, str, str]:
+    """The configured embedding client, its provider and its model."""
+
+    provider = _resolve_provider()
+    if provider == "ollama":
+        return (
+            OpenAI(
+                api_key="ollama",
+                base_url=settings.OLLAMA_BASE_URL.rstrip("/") + "/v1",
+                max_retries=0,
+                timeout=timeout or 30.0,
+            ),
+            provider,
+            settings.OLLAMA_EMBEDDING_MODEL,
+        )
+    return (
+        OpenAI(
+            api_key=settings.OPENAI_API_KEY or "no-key",
+            max_retries=0,
+            timeout=timeout or 10.0,
+        ),
+        provider,
+        settings.OPENAI_EMBEDDING_MODEL,
+    )
 
 
 def _knowledge_type_values(knowledge_types: list[str]) -> list[str]:
@@ -143,23 +172,11 @@ class KnowledgeService:
         self._collection = collection_name
         self._qdrant_available = True
 
-        provider = _resolve_provider()
-        if provider == "ollama":
-            base_url = settings.OLLAMA_BASE_URL.rstrip("/") + "/v1"
-            self._embedding_model = embedding_model or settings.OLLAMA_EMBEDDING_MODEL
-            self._embed_client = OpenAI(
-                api_key="ollama",
-                base_url=base_url,
-                max_retries=0,
-                timeout=30.0,
-            )
-        else:
-            self._embedding_model = embedding_model or settings.OPENAI_EMBEDDING_MODEL
-            self._embed_client = OpenAI(
-                api_key=settings.OPENAI_API_KEY or "no-key",
-                max_retries=0,
-                timeout=10.0,
-            )
+        self._embed_client, provider, model = embedding_client()
+        self._embedding_provider = provider
+        self._embedding_model = embedding_model or model
+        # The last embedding request; None while none was sent.
+        self.embedding_request: dict[str, Any] | None = None
 
         self._embedding_dim = (
             embedding_dim if embedding_dim > 0 else _resolve_dim(provider)
@@ -468,10 +485,27 @@ class KnowledgeService:
         return score
 
     def _embed(self, text: str) -> list[float]:
-        response = self._embed_client.embeddings.create(
-            model=self._embedding_model, input=text
-        )
-        return response.data[0].embedding
+        started_at = time.monotonic()
+        observation: dict[str, Any] = {
+            "status": "failed",
+            "provider": self._embedding_provider,
+            "model": self._embedding_model,
+            "usage": None,
+        }
+        self.embedding_request = observation
+        try:
+            response = self._embed_client.embeddings.create(
+                model=self._embedding_model, input=text
+            )
+            reported = getattr(response, "usage", None)
+            observation["usage"] = normalize_provider_usage(
+                reported.model_dump() if isinstance(reported, BaseModel) else reported
+            )
+            vector = response.data[0].embedding
+            observation["status"] = "completed"
+            return vector
+        finally:
+            observation["duration_seconds"] = round(time.monotonic() - started_at, 3)
 
     def _build_context(
         self,

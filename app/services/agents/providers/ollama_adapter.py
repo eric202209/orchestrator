@@ -267,7 +267,11 @@ class OllamaRuntime:
             async with httpx.AsyncClient(timeout=effective_timeout) as client:
                 resp = await client.post(url, json=payload, headers=headers)
                 resp.raise_for_status()
-                content = _extract_ollama_chat_content(resp.json())
+                body = resp.json()
+                if isinstance(body, dict):
+                    # Chat-completions "usage", or native top-level counters.
+                    lease.usage = body.get("usage") or body
+                content = _extract_ollama_chat_content(body)
                 lease.finish(
                     ReservationStatus.COMPLETED, outcome_code="provider_completed"
                 )

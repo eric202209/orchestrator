@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from app.services.agents.interfaces import RuntimeBackendResult
+from app.services.execution.workflow_lifecycle import normalize_provider_usage
 
 
 def _coerce_output(result: Mapping[str, Any]) -> str | None:
@@ -46,23 +47,12 @@ def runtime_result_from_mapping(
         if success
         else (result.get("failure_category") or default_failure_category)
     )
-    tokens_in: int | None = None
-    tokens_out: int | None = None
-    token_source: str | None = None
-    usage = result.get("usage")
-    if isinstance(usage, dict):
-        raw_in = usage.get("input_tokens") or usage.get("prompt_tokens")
-        raw_out = usage.get("output_tokens") or usage.get("completion_tokens")
-        try:
-            tokens_in = int(raw_in) if raw_in is not None else None
-        except (TypeError, ValueError):
-            tokens_in = None
-        try:
-            tokens_out = int(raw_out) if raw_out is not None else None
-        except (TypeError, ValueError):
-            tokens_out = None
-        if tokens_in is not None or tokens_out is not None:
-            token_source = "openai_usage"
+    usage = normalize_provider_usage(result.get("usage")) or {}
+    tokens_in = usage.get("prompt_tokens")
+    tokens_out = usage.get("completion_tokens")
+    token_source = (
+        "openai_usage" if tokens_in is not None or tokens_out is not None else None
+    )
     return RuntimeBackendResult(
         backend_id=backend_id,
         role=role,

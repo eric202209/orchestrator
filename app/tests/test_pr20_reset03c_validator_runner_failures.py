@@ -492,4 +492,5 @@ def test_c2_not_executed_gate_requires_review_and_strict_policy_rejects(
     # Missing verification never releases automatic promotion.
     assert evidence["verification_insufficient"] is True
     assert evidence["task_behavior_verification"]["status"] != "environment_blocked"
+    assert evidence["task_behavior_verification"]["checks_not_executed"] == ["flake8"]
     assert verdict.details["candidate_static_policy"]["flake8"]["admitted"] is True

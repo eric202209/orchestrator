@@ -76,6 +76,7 @@ describe('TaskDetail with recorded canonical-root candidates', () => {
       expect(text).not.toContain('Accepted');
       expect(text).toContain('Existing checks passed, but the requested behavior has not been fully verified.');
       expect(text).toContain('not published until accepted');
+      expect(text).toContain('Tests on the changed code: Existing tests passed');
       expect(text).toContain('Checks run');
       expect(text).toContain('-m pytest tests/test_frontmatter.py');
       expect(text).toContain('Accept publishes these changes into the project files.');

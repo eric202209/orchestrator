@@ -1407,6 +1407,13 @@ def _task_behavior_verification_continuity(
     generated_test_baseline = getattr(candidate_checks, "generated_test_baseline", None)
     if generated_test_baseline:
         base["generated_test_baseline"] = generated_test_baseline
+    checks_not_executed = [
+        finding.source
+        for finding in getattr(candidate_checks, "findings", ()) or ()
+        if finding.evidence.get("execution_status") == "not_executed"
+    ]
+    if checks_not_executed:
+        base["checks_not_executed"] = checks_not_executed
     # P50-CORE-13: product-source mutation, not the wording-derived profile,
     # decides applicability. The verification profile has no source mutation.
     if not requirement_present or not candidate_source_mutation:
@@ -4778,10 +4785,7 @@ class ValidatorService:
             )
         # P51-CORE-40: an admitted style gate that was not executed is missing
         # verification, so it must not release automatic promotion.
-        if any(
-            finding.evidence.get("execution_status") == "not_executed"
-            for finding in (candidate_checks.findings if candidate_checks else ())
-        ):
+        if task_behavior_verification.get("checks_not_executed"):
             verification_insufficient = True
         details["validation_evidence"][
             "verification_insufficient"

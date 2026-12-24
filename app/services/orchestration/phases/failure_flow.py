@@ -404,13 +404,12 @@ def _apply_knowledge_halt(
     try:
         from app.services.orchestration.phases.planning_knowledge import (
             automatic_knowledge_retrieval_enabled,
+            retrieve_workflow_knowledge,
         )
 
         if not automatic_knowledge_retrieval_enabled():
             return False
-        from app.config import settings
         from app.services.knowledge import failure_signature_service, usage_log_service
-        from app.services.knowledge.knowledge_service import KnowledgeService
 
         phase = getattr(orchestration_state, "current_phase", None) or "execution"
         sig = failure_signature_service.extract(
@@ -420,16 +419,15 @@ def _apply_knowledge_halt(
             retry_count=retry_count,
         )
 
-        svc = KnowledgeService(
-            qdrant_url=settings.QDRANT_URL,
-            collection_name=settings.QDRANT_COLLECTION_NAME,
-        )
-        knowledge_ctx = svc.retrieve(
+        knowledge_ctx = retrieve_workflow_knowledge(
+            db=db,
+            session_id=session_id,
+            task_id=task_id,
+            task_execution_id=task_execution_id_from_context(ctx),
             query=sig.normalized_message,
             trigger_phase="failure",
             knowledge_types=["failure_memory", "debug_case"],
             failure_signature=sig.signature_hash(),
-            db=db,
         )
         usage_log_service.log_usage(
             context=knowledge_ctx,
@@ -510,13 +508,12 @@ def record_failure_knowledge_for_stopped_session(
     try:
         from app.services.orchestration.phases.planning_knowledge import (
             automatic_knowledge_retrieval_enabled,
+            retrieve_workflow_knowledge,
         )
 
         if not automatic_knowledge_retrieval_enabled():
             return False
-        from app.config import settings
         from app.services.knowledge import failure_signature_service, usage_log_service
-        from app.services.knowledge.knowledge_service import KnowledgeService
 
         sig = failure_signature_service.extract(
             exc=RuntimeError(failure_reason),
@@ -524,16 +521,15 @@ def record_failure_knowledge_for_stopped_session(
             tool_name=None,
             retry_count=0,
         )
-        svc = KnowledgeService(
-            qdrant_url=settings.QDRANT_URL,
-            collection_name=settings.QDRANT_COLLECTION_NAME,
-        )
-        knowledge_ctx = svc.retrieve(
+        knowledge_ctx = retrieve_workflow_knowledge(
+            db=db,
+            session_id=session_id,
+            task_id=task_id,
+            task_execution_id=None,
             query=sig.normalized_message,
             trigger_phase="failure",
             knowledge_types=["failure_memory", "debug_case"],
             failure_signature=sig.signature_hash(),
-            db=db,
         )
         usage_log_service.log_usage(
             context=knowledge_ctx,

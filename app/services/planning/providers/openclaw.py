@@ -170,7 +170,7 @@ class OpenClawPlanningProvider:
             if isinstance(duration, (int, float))
             else round(time.monotonic() - started_at, 3)
         )
-        token_usage = _token_usage(result.get("token_usage"))
+        token_usage = ProviderTokenUsage.from_reported(result.get("token_usage"))
         runtime_metadata = ExecutionMetadata(
             runtime_name=_optional_text(diagnostics.get("backend")),
             model=_optional_text(diagnostics.get("model_family")),
@@ -241,24 +241,6 @@ def _normalized_diagnostics(value: Any) -> dict[str, Any]:
         "timeout_classification",
     )
     return {key: value[key] for key in supported_fields if key in value}
-
-
-def _token_usage(value: Any) -> ProviderTokenUsage | None:
-    if not isinstance(value, Mapping):
-        return None
-
-    def optional_int(*keys: str) -> int | None:
-        for key in keys:
-            candidate = value.get(key)
-            if isinstance(candidate, int) and not isinstance(candidate, bool):
-                return candidate
-        return None
-
-    return ProviderTokenUsage(
-        input_tokens=optional_int("input_tokens", "prompt_tokens"),
-        output_tokens=optional_int("output_tokens", "completion_tokens"),
-        total_tokens=optional_int("total_tokens"),
-    )
 
 
 __all__ = ["OpenClawPlanningProvider"]

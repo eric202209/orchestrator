@@ -536,6 +536,7 @@ class DirectOpenAICompatiblePlanningProvider:
                 status_code = int(response.status_code)
                 content_type = str(response.headers.get("content-type", "")).strip()
                 body = _read_bounded_response(response, deadline, request, timings)
+                lease.usage = _reported_usage(body)
                 if not 200 <= status_code < 300:
                     lease.finish(
                         ReservationStatus.FAILED, outcome_code="provider_http_failure"
@@ -804,6 +805,20 @@ def _read_bounded_response(
     return b"".join(chunks)
 
 
+def _reported_usage(body: bytes) -> Any:
+    """The usage object of a JSON body, or of the last stream event with one."""
+
+    text = body.decode("utf-8", errors="replace")
+    for candidate in (text, *reversed(text.splitlines())):
+        try:
+            event = json.loads(candidate.removeprefix("data:"))
+        except ValueError:
+            continue
+        if isinstance(event, Mapping) and event.get("usage") is not None:
+            return event["usage"]
+    return None
+
+
 def _parse_response(
     response: _RawProviderResponse,
     timings: dict[str, float],
@@ -892,7 +907,7 @@ def _parse_json_envelope(
             ),
             "reasoning_content_observed": bool(reasoning),
         },
-        _token_usage(body.get("usage")),
+        ProviderTokenUsage.from_reported(body.get("usage")),
     )
 
 
@@ -977,7 +992,7 @@ def _parse_sse(
                     "provider stream ended at the output limit",
                     stage="response_validation",
                 )
-        usage = _token_usage(event.get("usage")) or usage
+        usage = ProviderTokenUsage.from_reported(event.get("usage")) or usage
 
     for line in text.splitlines():
         if line == "":
@@ -1031,24 +1046,6 @@ def _parse_sse(
             "reasoning_content_observed": reasoning_observed,
         },
         usage,
-    )
-
-
-def _token_usage(value: Any) -> ProviderTokenUsage | None:
-    if not isinstance(value, Mapping):
-        return None
-
-    def optional_int(*keys: str) -> int | None:
-        for key in keys:
-            candidate = value.get(key)
-            if isinstance(candidate, int) and not isinstance(candidate, bool):
-                return candidate
-        return None
-
-    return ProviderTokenUsage(
-        input_tokens=optional_int("prompt_tokens", "input_tokens"),
-        output_tokens=optional_int("completion_tokens", "output_tokens"),
-        total_tokens=optional_int("total_tokens"),
     )
 
 

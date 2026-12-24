@@ -8,6 +8,7 @@ import {
   deriveReviewActions,
   deriveRunStateFromTask,
   getRunStateDisplay,
+  describeVerificationEvidence,
 } from '@/lib/runState';
 import { 
   ArrowLeft, 
@@ -355,6 +356,7 @@ function TaskDetail() {
   const publicationUnresolved = changeSet?.publication_unresolved ?? null;
   const executedChecks = taskBehaviorVerification?.executed_commands || [];
   const stepResults = taskBehaviorVerification?.step_verification_results || [];
+  const verificationEvidence = describeVerificationEvidence(reviewDecision);
   const renderChangeSetFiles = (label: string, files: string[]) => {
     if (!files.length) return null;
     return (
@@ -666,6 +668,22 @@ function TaskDetail() {
                         <p className="mt-1 text-red-100/80">{taskBehaviorVerification.limitation}</p>
                       )}
                       <p className="mt-1 text-red-100/80">The candidate remains available for operator review and approval.</p>
+                    </div>
+                  )}
+                  {verificationEvidence.length > 0 && (
+                    <div className="mt-3 text-xs text-amber-100/80">
+                      <p className="font-medium text-amber-200">Verification evidence</p>
+                      <dl className="mt-1 space-y-1">
+                        {verificationEvidence.map(({ label, result, tests }) => (
+                          <div key={label}>
+                            <dt className="inline font-medium">{label}: </dt>
+                            <dd className="inline">{result}</dd>
+                            {tests && tests.length > 0 && (
+                              <dd className="break-all font-mono text-amber-100/60">{tests.join(', ')}</dd>
+                            )}
+                          </div>
+                        ))}
+                      </dl>
                     </div>
                   )}
                   {(executedChecks.length > 0 || stepResults.length > 0) && (

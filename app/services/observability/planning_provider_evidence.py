@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from app.services.execution.workflow_lifecycle import normalize_provider_usage
 from app.services.orchestration.events.event_types import EventType
 from app.services.workspace.control_state_paths import (
     control_state_root,
@@ -82,21 +83,6 @@ def _text_value(value: Any) -> str | None:
     return None
 
 
-def _normalized_usage(value: Any) -> dict[str, int | None] | None:
-    if not isinstance(value, Mapping):
-        return None
-    prompt = value.get("prompt_tokens", value.get("input_tokens"))
-    completion = value.get("completion_tokens", value.get("output_tokens"))
-    total = value.get("total_tokens")
-    if prompt is None and completion is None and total is None:
-        return None
-    return {
-        "prompt_tokens": prompt if isinstance(prompt, int) else None,
-        "completion_tokens": completion if isinstance(completion, int) else None,
-        "total_tokens": total if isinstance(total, int) else None,
-    }
-
-
 def inspect_chat_completion_response(body: Any) -> dict[str, Any]:
     """Extract only normal OpenAI-compatible response fields for evidence."""
 
@@ -105,7 +91,9 @@ def inspect_chat_completion_response(body: Any) -> dict[str, Any]:
         "visible_content": None,
         "reasoning_content": None,
         "usage": (
-            _normalized_usage(body.get("usage")) if isinstance(body, Mapping) else None
+            normalize_provider_usage(body.get("usage"))
+            if isinstance(body, Mapping)
+            else None
         ),
         "finish_reason": None,
         "provider_request_correlation_id": (
@@ -514,7 +502,7 @@ class PlanningProviderEvidence:
                 "visible_content_truncated": visible_truncated,
                 "reasoning_content_truncated": reasoning_truncated,
                 "partial_content_truncated": partial_truncated,
-                "usage": _normalized_usage(usage),
+                "usage": normalize_provider_usage(usage),
                 "finish_reason": (
                     str(finish_reason)[:255] if finish_reason is not None else None
                 ),
@@ -532,7 +520,7 @@ class PlanningProviderEvidence:
             "response_received": bool(response_received),
             "visible_content": visible,
             "reasoning_content": reasoning,
-            "usage": _normalized_usage(usage),
+            "usage": normalize_provider_usage(usage),
             "finish_reason": self._metadata["finish_reason"],
             "provider_request_correlation_id": self._metadata[
                 "provider_request_correlation_id"

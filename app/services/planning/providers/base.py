@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Mapping, Protocol, runtime_checkable
 
+from app.services.execution.workflow_lifecycle import normalize_provider_usage
+
 
 PROVIDER_RUNTIME_FAILURES = frozenset(
     {
@@ -98,6 +100,17 @@ class ProviderTokenUsage:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+
+    @classmethod
+    def from_reported(cls, value: Any) -> "ProviderTokenUsage | None":
+        usage = normalize_provider_usage(value)
+        if usage is None:
+            return None
+        return cls(
+            input_tokens=usage["prompt_tokens"],
+            output_tokens=usage["completion_tokens"],
+            total_tokens=usage["total_tokens"],
+        )
 
 
 @dataclass(frozen=True)

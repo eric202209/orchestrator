@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from app.models import (
     LogEntry,
     Session as SessionModel,
+    Task,
     TaskCheckpoint,
     TaskExecution,
 )
@@ -31,6 +32,7 @@ from app.services.workspace.control_state_paths import (
     control_state_location_for,
     control_state_read_path,
     legacy_control_state_family_dir,
+    project_control_state_location,
 )
 from app.services.workspace.permissions import ensure_shared_permissions
 from app.services.workspace.checkpoint_service import CheckpointService
@@ -1090,6 +1092,61 @@ def append_orchestration_event(
     return payload
 
 
+def _verification_evidence_name(
+    session_id: int, task_id: int, task_execution_id: Optional[int]
+) -> str:
+    execution = "unknown" if task_execution_id is None else int(task_execution_id)
+    return (
+        f"verification_session_{int(session_id)}_task_{int(task_id)}_"
+        f"execution_{execution}.jsonl"
+    )
+
+
+def latest_contained_execution(
+    db: Session, *, executions: int = 5
+) -> Optional[Dict[str, Any]]:
+    """The newest retained Sandbox run among the latest TaskExecutions, if any."""
+
+    from app.services.workspace.system_settings import get_effective_runtime_root
+
+    runtime_root = get_effective_runtime_root(db)
+    rows = (
+        db.query(
+            TaskExecution.id,
+            TaskExecution.session_id,
+            TaskExecution.task_id,
+            Task.project_id,
+        )
+        .join(Task, Task.id == TaskExecution.task_id)
+        .order_by(TaskExecution.id.desc())
+        .limit(executions)
+    )
+    for execution_id, session_id, task_id, project_id in rows:
+        events_dir = control_state_family_dir(
+            project_control_state_location(runtime_root, project_id, db=db),
+            FAMILY_EVENTS,
+            project_id=project_id,
+        )
+        path = events_dir / _verification_evidence_name(
+            session_id, task_id, execution_id
+        )
+        if not path.is_file():
+            continue
+        for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if record.get("execution_kind") == "host_sandbox":
+                return {
+                    "task_execution_id": execution_id,
+                    "observed_at": record.get("ended_at"),
+                    "command_execution_status": record.get("command_execution_status"),
+                    "process_exit_code": record.get("process_exit_code"),
+                }
+    return None
+
+
 def append_verification_execution_evidence(
     *,
     project_dir: Any,
@@ -1106,12 +1163,8 @@ def append_verification_execution_evidence(
         location, FAMILY_EVENTS, project_id=project_id
     )
     events_dir.mkdir(parents=True, exist_ok=True)
-    execution_component = (
-        str(int(task_execution_id)) if task_execution_id is not None else "unknown"
-    )
-    path = events_dir / (
-        f"verification_session_{int(session_id)}_task_{int(task_id)}_"
-        f"execution_{execution_component}.jsonl"
+    path = events_dir / _verification_evidence_name(
+        session_id, task_id, task_execution_id
     )
     payload = dict(evidence)
     payload.setdefault("project_id", project_id)

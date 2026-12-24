@@ -936,6 +936,34 @@ class OpenAIChatCompletionsRuntime:
         if lease.timeout_seconds is not None:
             effective_timeout = lease.timeout_seconds
 
+        def settle_failure(
+            exc: BaseException,
+            status: ReservationStatus,
+            outcome_code: str,
+            completion_status: str,
+            **details: Any,
+        ) -> None:
+            """Settle the request and retain the same evidence for any failure."""
+
+            lease.finish(status, outcome_code=outcome_code)
+            provider_diagnostics.update(
+                details,
+                request_duration_seconds=round(
+                    time.monotonic() - request_started_at, 3
+                ),
+                completion_status=completion_status,
+            )
+            if repair_response_evidence is not None:
+                repair_response_evidence.fail(
+                    exc,
+                    response_received=bool(
+                        provider_diagnostics.get("provider_response_received")
+                    ),
+                )
+                provider_diagnostics["provider_response_evidence"] = (
+                    repair_response_evidence.diagnostics()
+                )
+
         try:
             transport_timeout = (
                 effective_timeout if exact_contract else effective_timeout + 30
@@ -990,6 +1018,7 @@ class OpenAIChatCompletionsRuntime:
                         capture.record_response_decode_failure(str(exc))
                     raise
                 observed_response = inspect_chat_completion_response(body)
+                lease.usage = observed_response["usage"]
                 if capture is not None:
                     choices = body.get("choices") if isinstance(body, dict) else None
                     first_choice = (
@@ -1026,36 +1055,20 @@ class OpenAIChatCompletionsRuntime:
                     provider_classification = _classify_provider_http_error(
                         response.status_code, provider_error_details
                     )
-                    lease.finish(
+                    settle_failure(
+                        exc,
                         ReservationStatus.FAILED,
-                        outcome_code=(
-                            provider_classification or "provider_http_failure"
+                        provider_classification or "provider_http_failure",
+                        (
+                            "provider_request_rejected"
+                            if provider_classification
+                            == "provider_request_contract_rejected"
+                            else "provider_http_failed"
                         ),
+                        **provider_error_details,
+                        provider_http_status=response.status_code,
+                        provider_failure_classification=provider_classification,
                     )
-                    provider_diagnostics.update(
-                        {
-                            **provider_error_details,
-                            "provider_http_status": response.status_code,
-                            "provider_failure_classification": provider_classification,
-                            "completion_status": (
-                                "provider_request_rejected"
-                                if provider_classification
-                                == "provider_request_contract_rejected"
-                                else "provider_http_failed"
-                            ),
-                            "request_duration_seconds": round(
-                                time.monotonic() - request_started_at, 3
-                            ),
-                        }
-                    )
-                    if repair_response_evidence is not None:
-                        repair_response_evidence.fail(
-                            exc,
-                            response_received=True,
-                        )
-                        provider_diagnostics["provider_response_evidence"] = (
-                            repair_response_evidence.diagnostics()
-                        )
                     error = AgentRuntimeError(
                         "OpenAI-compatible provider HTTP "
                         f"{response.status_code}: "
@@ -1163,25 +1176,9 @@ class OpenAIChatCompletionsRuntime:
                         ),
                     )
         except (httpx.TimeoutException, TimeoutError) as exc:
-            lease.finish(ReservationStatus.TIMED_OUT, outcome_code="provider_timeout")
-            provider_diagnostics.update(
-                {
-                    "request_duration_seconds": round(
-                        time.monotonic() - request_started_at, 3
-                    ),
-                    "completion_status": "timed_out",
-                }
+            settle_failure(
+                exc, ReservationStatus.TIMED_OUT, "provider_timeout", "timed_out"
             )
-            if repair_response_evidence is not None:
-                repair_response_evidence.fail(
-                    exc,
-                    response_received=bool(
-                        provider_diagnostics.get("provider_response_received")
-                    ),
-                )
-                provider_diagnostics["provider_response_evidence"] = (
-                    repair_response_evidence.diagnostics()
-                )
             total_deadline = isinstance(exc, TimeoutError) and not isinstance(
                 exc, httpx.TimeoutException
             )
@@ -1205,48 +1202,19 @@ class OpenAIChatCompletionsRuntime:
             }
             raise error from exc
         except asyncio.CancelledError as exc:
-            lease.finish(ReservationStatus.CANCELLED, outcome_code="cancelled_locally")
-            provider_diagnostics.update(
-                {
-                    "request_duration_seconds": round(
-                        time.monotonic() - request_started_at, 3
-                    ),
-                    "completion_status": "cancelled_locally",
-                    "remote_cancellation_verified": False,
-                }
+            settle_failure(
+                exc,
+                ReservationStatus.CANCELLED,
+                "cancelled_locally",
+                "cancelled_locally",
+                remote_cancellation_verified=False,
             )
-            if repair_response_evidence is not None:
-                repair_response_evidence.fail(
-                    exc,
-                    response_received=bool(
-                        provider_diagnostics.get("provider_response_received")
-                    ),
-                )
-                provider_diagnostics["provider_response_evidence"] = (
-                    repair_response_evidence.diagnostics()
-                )
             provider_diagnostics["caller_cancellation_observed"] = True
             raise
         except httpx.HTTPError as exc:
-            lease.finish(ReservationStatus.FAILED, outcome_code="transport_failed")
-            provider_diagnostics.update(
-                {
-                    "request_duration_seconds": round(
-                        time.monotonic() - request_started_at, 3
-                    ),
-                    "completion_status": "transport_failed",
-                }
+            settle_failure(
+                exc, ReservationStatus.FAILED, "transport_failed", "transport_failed"
             )
-            if repair_response_evidence is not None:
-                repair_response_evidence.fail(
-                    exc,
-                    response_received=bool(
-                        provider_diagnostics.get("provider_response_received")
-                    ),
-                )
-                provider_diagnostics["provider_response_evidence"] = (
-                    repair_response_evidence.diagnostics()
-                )
             error = AgentRuntimeError(f"OpenAI-compatible chat request failed: {exc}")
             error.runtime_diagnostics = {
                 **provider_diagnostics,
@@ -1260,25 +1228,7 @@ class OpenAIChatCompletionsRuntime:
                 raise
             if getattr(exc, "_provider_lease_finished", False):
                 raise
-            lease.finish(ReservationStatus.FAILED, outcome_code=type(exc).__name__)
-            provider_diagnostics.update(
-                {
-                    "request_duration_seconds": round(
-                        time.monotonic() - request_started_at, 3
-                    ),
-                    "completion_status": "failed",
-                }
-            )
-            if repair_response_evidence is not None:
-                repair_response_evidence.fail(
-                    exc,
-                    response_received=bool(
-                        provider_diagnostics.get("provider_response_received")
-                    ),
-                )
-                provider_diagnostics["provider_response_evidence"] = (
-                    repair_response_evidence.diagnostics()
-                )
+            settle_failure(exc, ReservationStatus.FAILED, type(exc).__name__, "failed")
             setattr(
                 exc,
                 "runtime_diagnostics",

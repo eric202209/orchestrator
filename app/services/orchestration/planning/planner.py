@@ -960,6 +960,7 @@ class PlannerService:
             resp.raise_for_status()
             body = resp.json()
             response_state["observed"] = inspect_chat_completion_response(body)
+            lease.usage = response_state["observed"]["usage"]
             return PlannerService._extract_chat_completion_content(body)
 
         try:

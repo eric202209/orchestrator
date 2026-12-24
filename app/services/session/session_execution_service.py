@@ -241,26 +241,6 @@ def mark_execution_cancelled(
     )
 
 
-def mark_execution_cancelled_for_session_stop(
-    db: Session,
-    *,
-    session_id: int,
-    task: object | None = None,
-    session_task_link: object | None = None,
-    task_execution: object | None = None,
-) -> None:
-    """Cancel an in-flight attempt when a session is stopped or paused.
-
-    Delegates to the shared transition helper; exists so worker/endpoint code
-    does not call transitions directly for this lifecycle scenario.
-    """
-    mark_execution_cancelled(
-        task=task,
-        session_task_link=session_task_link,
-        task_execution=task_execution,
-    )
-
-
 def get_tool_execution_history_payload(
     db: Session,
     session_id: int,
