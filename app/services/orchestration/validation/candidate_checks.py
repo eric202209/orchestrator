@@ -828,6 +828,7 @@ def _observe_generated_tests_on_baseline(
 
     from app.services.orchestration.diagnostics.debug_feedback import (
         observed_pytest_failures,
+        observed_pytest_outcomes,
     )
 
     snapshot_path = change_set.get("snapshot_path")
@@ -865,11 +866,15 @@ def _observe_generated_tests_on_baseline(
                     raise OSError(f"test path uses a symbolic link: {path}")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
-            returncode, output = run(selection.command, root)
+            # -v names every test that ran, so a skipped one is not taken for a pass.
+            returncode, output = run(f"{selection.command} -v", root)
         except OSError as exc:
             return {**record, "cause": f"not_executed: {str(exc)[:200]}"}
     record["exit_code"] = returncode
     if returncode == 0:
+        outcomes = observed_pytest_outcomes(output)
+        if any(outcomes.get(test) != {"PASSED"} for test in generated):
+            return {**record, "cause": "not_every_generated_test_ran_and_passed"}
         return {**record, "status": "passes_on_baseline"}
     if returncode != 1:
         causes = {None: "timeout", 2: "collection_error", 5: "no_tests_collected"}

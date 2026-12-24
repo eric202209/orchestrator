@@ -79,6 +79,9 @@ _PYTEST_EXCERPT_MAX_CHARS = 1200
 _PYTEST_SECTION_RE = re.compile(r"=+ (?:(FAILURES|ERRORS)|.+) =+$")
 _PYTEST_RECORD_RE = re.compile(r"_+ (.*[A-Za-z0-9].*) _+$")
 _PYTEST_TOTALS_RE = re.compile(r"=* ?((?:\d+ [a-z]+(?:, )?)+) in [\d.]+s\b")
+_PYTEST_VERBOSE_RESULT_RE = re.compile(
+    r"(\S+\.py)::(.+?) (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b"
+)
 _FAILURE_LOCATION_RE = re.compile(
     r"((?:[A-Za-z]:)?[^\s:'\"]+\.py)(?::|\", line )(\d+)\b"
 )
@@ -448,6 +451,23 @@ def observed_pytest_failures(output: str) -> dict[str, Any]:
             found = re.findall(r"(\d+) (?:failed|errors?)\b", totals.group(1))
             count = sum(map(int, found))
     return {"failures": failures[:_OBSERVED_FAILURE_LIMIT], "failure_count": count}
+
+
+def observed_pytest_outcomes(output: str) -> dict[tuple[str, str], set[str]]:
+    """Each test's outcomes in ``pytest -v`` output, by file and test name.
+
+    The cases of a parametrized test share one entry. A test without a result
+    line has no entry.
+    """
+
+    outcomes: dict[tuple[str, str], set[str]] = {}
+    for line in str(output or "").splitlines():
+        result = _PYTEST_VERBOSE_RESULT_RE.match(line)
+        if result:
+            path, test, outcome = result.groups()
+            name = test.partition("[")[0].replace("::", ".")
+            outcomes.setdefault((path, name), set()).add(outcome)
+    return outcomes
 
 
 def observed_pytest_case_count(output: str) -> Optional[int]:

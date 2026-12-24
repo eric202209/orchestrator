@@ -102,6 +102,11 @@ def _git_backed_candidate(tmp_path: Path) -> tuple[Path, Path]:
     return root.resolve(), snapshot.resolve()
 
 
+PASSED_OUTPUT = (
+    "tests/test_tally.py::test_skips_eliminated PASSED [100%]\n1 passed in 0.01s\n"
+)
+
+
 @pytest.fixture
 def contained(lifecycle, host, monkeypatch):
     """Exact normal-product admission, real strict Launcher, executor double."""
@@ -114,7 +119,7 @@ def contained(lifecycle, host, monkeypatch):
     def executor(request, _cancel):
         seen.append(decode_tool_invocation(request.code))
         return ExecutionResult(
-            request.request_id, "SUCCESS", 0, "1 passed", "", duration=0.1
+            request.request_id, "SUCCESS", 0, PASSED_OUTPUT, "", duration=0.1
         )
 
     host(executor)
@@ -205,14 +210,14 @@ def test_te412_clean_git_candidate_is_not_rejected_by_unsupported_command(
     assert {tool for tool, _ in seen} <= {"pytest", "compileall"}
     assert seen
     # The generated test also ran on the unfixed baseline, through the same
-    # admission: the same command, one more time.
+    # admission: the same command, one more time and verbose.
     observed = verdict.details["validation_evidence"]["task_behavior_verification"][
         "generated_test_baseline"
     ]
     assert observed["status"] == "passes_on_baseline"  # the double always passes
     assert observed["generated_tests"] == ["tests/test_tally.py::test_skips_eliminated"]
     focused = [args for tool, args in seen if tool == "pytest"]
-    assert len(focused) == 2 and focused[0] == focused[1]
+    assert len(focused) == 2 and focused[1] == [*focused[0], "-v"]
 
 
 def test_contained_checks_are_reused_only_for_an_identical_candidate(

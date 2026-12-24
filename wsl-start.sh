@@ -400,21 +400,12 @@ ensure_runtime_files() {
 }
 
 ingest_knowledge() {
-    local readiness
-    if [ "$INGEST_KNOWLEDGE" = true ]; then
-        step "Ingesting knowledge"
-        docker compose -f "$COMPOSE_FILE" exec -T orchestrator \
-            python scripts/planning_and_knowledge/ingest_knowledge.py \
-            --source-dir /app \
-            --qdrant-url http://qdrant:6333
-        ok "Knowledge ingest completed"
-        return 0
-    fi
-    readiness="$(curl -sf --connect-timeout 5 "$BACKEND_URL/api/v1/admin/knowledge-readiness?probe_embedding=false" 2>/dev/null || true)"
-    if [[ "$readiness" == *"knowledge_files_exist_but_sqlite_empty"* || "$readiness" == *"knowledge_files_exist_but_qdrant_empty"* ]]; then
-        warn "Knowledge files exist, but the active Docker runtime is not fully ingested."
-        warn "Rerun this command with --ingest-knowledge."
-    fi
+    step "Ingesting knowledge"
+    docker compose -f "$COMPOSE_FILE" exec -T orchestrator \
+        python scripts/planning_and_knowledge/ingest_knowledge.py \
+        --source-dir /app \
+        --qdrant-url http://qdrant:6333
+    ok "Knowledge ingest completed"
 }
 
 start_frontend() {
@@ -468,7 +459,9 @@ wait_http "$BACKEND_URL/health" "orchestrator backend" 90 \
     || fail "Backend did not respond within 90s. Run: docker compose -f $COMPOSE_FILE logs"
 ok "Backend ready on port $BACKEND_PORT"
 
-ingest_knowledge
+if [ "$INGEST_KNOWLEDGE" = true ]; then
+    ingest_knowledge
+fi
 if [ "$NO_FRONTEND" = false ]; then
     start_frontend
 fi

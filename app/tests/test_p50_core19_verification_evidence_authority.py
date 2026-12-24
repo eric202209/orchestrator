@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import sys
 import os
@@ -381,6 +382,83 @@ def test_generated_test_is_observed_on_the_unfixed_baseline(
     assert "generated_test_baseline" not in (
         complete(["tests/test_app.py"])["task_behavior_verification"]
     )
+
+
+RAN_AND_PASSED = "    assert app.value() > 0\n"
+
+
+@pytest.mark.parametrize(
+    ("generated", "status"),
+    [
+        ("def test_new():\n" + RAN_AND_PASSED, "passes_on_baseline"),
+        (
+            "class TestNew:\n    def test_new(self):\n        assert 1\n",
+            "passes_on_baseline",
+        ),
+        (
+            '@pytest.mark.parametrize("n", [1, 2])\ndef test_new(n):\n    assert n\n',
+            "passes_on_baseline",
+        ),
+        ("@pytest.mark.skip\ndef test_new():\n" + RAN_AND_PASSED, "not_established"),
+        ("@pytest.mark.xfail\ndef test_new():\n    assert 0\n", "not_established"),
+        # One of two generated tests, or one of two cases, does not run.
+        (
+            "def test_new():\n    assert 1\n\n\n@pytest.mark.skip\ndef test_b():\n    assert 1\n",
+            "not_established",
+        ),
+        (
+            '@pytest.mark.parametrize("n", [1, 2])\ndef test_new(n):\n'
+            '    if n == 2:\n        pytest.skip("not here")\n',
+            "not_established",
+        ),
+        # pytest does not collect this class, and reports nothing about it.
+        (
+            "class Helper:\n    def test_new(self):\n        assert 1\n",
+            "not_established",
+        ),
+    ],
+)
+def test_only_generated_tests_that_ran_count_as_passed_on_the_baseline(
+    tmp_path, generated, status
+):
+    from app.services.orchestration.validation import candidate_checks
+
+    snapshot, project = tmp_path / "before", tmp_path / "project"
+    known = "def test_known():\n    assert app.value()\n"
+    for root in (snapshot, project):
+        (root / "tests").mkdir(parents=True)
+        (root / "app.py").write_text("def value():\n    return 1\n")
+        (root / "tests/test_app.py").write_text(HEADER + known)
+    (project / "tests/test_app.py").write_text(HEADER + known + "\n\n" + generated)
+
+    def run(command, root):
+        completed = subprocess.run(
+            shlex.split(command),
+            cwd=root,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(root)},
+            check=False,
+        )
+        return completed.returncode, completed.stdout
+
+    observed = candidate_checks._observe_generated_tests_on_baseline(
+        project_dir=project,
+        change_set={
+            "modified_files": ["app.py", "tests/test_app.py"],
+            "snapshot_path": str(snapshot),
+        },
+        selection=candidate_checks.CandidateVerificationSelection(
+            command=f"{sys.executable} -m pytest tests/test_app.py",
+            paths=("tests/test_app.py",),
+            source="candidate_changed_python_tests",
+        ),
+        run=run,
+    )
+
+    assert observed["exit_code"] == 0
+    assert observed["status"] == status, observed
+    assert ("cause" in observed) == (status == "not_established")
 
 
 @pytest.mark.parametrize("linked_side", ["candidate", "baseline"])
