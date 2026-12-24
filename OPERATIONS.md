@@ -242,6 +242,7 @@ If something fails:
 | `quiesce` | Let the work finish and repeat it, or start the application again |
 | `root` or `nonroot` | Run `restore`. To try again, begin with `root`. If `restore` fails, use `rollback` |
 | Anywhere after `root` started | `rollback` returns to the original. It can be repeated |
+| The fix needs another commit | After a passed `rollback`, rename `/root/p50` to keep its record, then begin again with the new commit |
 
 `rollback` uses only the backup, so it also works without the new source:
 

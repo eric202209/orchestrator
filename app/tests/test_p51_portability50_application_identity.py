@@ -49,9 +49,13 @@ docker() {
     "exec "*)
       # Like the bind mounts: only the directory's and the file's own modes count.
       cp -p "$APP_KEY" @ROOT@/mounted.key
-      local who=$CLIENT_UID:$CLIENT_GID; [[ "$2" != -u ]] || who=$3 # without -u: the configured user
+      local who=$CLIENT_UID:$CLIENT_GID run=()
+      if [[ "$2" == -u ]]; then # another user cannot read the application's own source
+        who=$3 run=("${@:8}")
+        [[ "${run[0]-}" == sh ]] || { echo "No module named 'sandbox_bridge'" >&2; return 1; }
+      else run=(/usr/bin/python3 -B -E -s -c "$INSTALLED" "${*: -1}"); fi
       setpriv --reuid "${who%:*}" --regid "${who#*:}" --clear-groups env SANDBOX_BRIDGE_SOCKET=/proc/self/fd/9/launcher.sock \
-        SANDBOX_BRIDGE_KEY_FILE=@ROOT@/mounted.key /usr/bin/python3 -B -E -s -c "$INSTALLED" "${*: -1}" 9<"$STATE/socket" ;;
+        SANDBOX_BRIDGE_KEY_FILE=@ROOT@/mounted.key "${run[@]}" 9<"$STATE/socket" ;;
     *State.Running*)
       local id=${FAKE_IDS-$CLIENT_UID $CLIENT_GID ${CLIENT_GID}}
       set -- $id

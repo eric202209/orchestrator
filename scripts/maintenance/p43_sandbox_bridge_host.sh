@@ -482,14 +482,16 @@ INSTALLED="import sys; sys.path.insert(0, '$OPT/lib'); from sandbox_bridge.host_
 # Runs a client command over the application's own route to the socket: as the container's configured
 # user, or as another identity to show that it is refused.
 as_client() { # "own" or uid:gid, command
-  local user=()
   if [[ -n "$CLIENT_ACCOUNT" ]]; then
     [[ "$1" != own ]] || set -- "$CLIENT_UID:$CLIENT_GID" "$2"
     setpriv --reuid "${1%:*}" --regid "${1#*:}" --clear-groups env SANDBOX_BRIDGE_SOCKET="$SOCK" SANDBOX_BRIDGE_KEY_FILE="$APP_KEY" \
       /usr/bin/python3 -B -E -s -c "$INSTALLED" "$2"
-  else
-    [[ "$1" == own ]] || user=(-u "$1")
-    docker exec "${user[@]}" -w "$AI_AGENT_REPO/app/services" "$AI_AGENT" python3 -B -E -s -m sandbox_bridge.host_service "$2"
+  elif [[ "$1" == own ]]; then
+    docker exec -w "$AI_AGENT_REPO/app/services" "$AI_AGENT" python3 -B -E -s -m sandbox_bridge.host_service "$2"
+  else # may not be able to read the application's source, so it brings the installed copy
+    # shellcheck disable=SC2016
+    tar -C "$OPT/lib" --exclude=__pycache__ -c sandbox_bridge | docker exec -u "$1" -i -w / "$AI_AGENT" sh -c \
+      'd=$(mktemp -d) && trap "rm -rf $d" EXIT && tar -x --no-same-owner -C "$d" && cd "$d" && python3 -B -E -s -m sandbox_bridge.host_service "$1"' sh "$2"
   fi
 }
 
