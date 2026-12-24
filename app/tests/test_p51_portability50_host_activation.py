@@ -51,12 +51,14 @@ python3() {
 }
 runuser() { shift 3; setpriv --reuid daemon --regid daemon --clear-groups "$@"; }
 curl() { echo "{\"workflow_runs\": [{\"path\": \".github/workflows/ci.yml\", \"head_sha\": \"$(cat @ROOT@/commit)\", \"conclusion\": \"${FAKE_CI-success}\"}]}"; }
+ran() { echo "$(date +%s) $1" >> @ROOT@/events; } # one finished sandbox container of this image
 answer() { # UID:GID command: what the application would report
   echo "$2" >> @ROOT@/asked
   case "$2" in
     idle) [[ ! -e @ROOT@/busy ]] ;;
     stopped) [[ ! -e @ROOT@/running && ! -e @ROOT@/busy ]] ;;
     pytest)
+      ran "${FAKE_IMAGE-$(cut -d'|' -f3 "$OLD/effective")}"
       echo "request=r1 status=SUCCESS exit=0" > @ROOT@/journal
       echo "{\"uid\": ${1%:*}, \"gid\": ${1#*:}, \"request_id\": \"r1\"}" ;;
   esac
@@ -67,7 +69,7 @@ in_app() {
   case "$*" in
     *project_process.py*) echo "${3} ${7}" >> @ROOT@/services; if [[ "$3$7" == stopworker ]]; then rm -f @ROOT@/running; fi ;;
     "git rev-parse"*) cat @ROOT@/commit ;;
-    sh*) env SANDBOX_BRIDGE_SOCKET="$SOCK" SANDBOX_BRIDGE_KEY_FILE="$KEY" "$@" ;;
+    sh*) env SANDBOX_BRIDGE_SOCKET="$SOCK" SANDBOX_BRIDGE_KEY_FILE="$KEY" "$@"; ran base ;;
   esac
 }
 docker() {
@@ -77,8 +79,11 @@ docker() {
     "run -d") [[ ! -e "$4" ]] && echo c0ffee > "$4" ;;
     "rm -f") echo "$3" >> @ROOT@/removed ;;
     "events "*)
-      local image=${FAKE_IMAGE-$(cut -d'|' -f3 "$OLD/effective")} action
-      for action in create start die destroy; do echo "$action p43-sbx-1 $image"; done ;;
+      local at image action
+      while read -r at image; do # like Docker, by whole seconds and including the first
+        (( at >= $3 )) || continue
+        for action in create start die destroy; do echo "$action p43-sbx-1 $image"; done
+      done < @ROOT@/events ;;
   esac
 }
 """

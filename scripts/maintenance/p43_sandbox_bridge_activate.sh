@@ -165,6 +165,7 @@ unchanged() { # client UID: credential, replay ledger and images continue from t
 genuine_pytest() {
   local who=$1 since report request events image left
   shift
+  sleep 1 # Docker and journalctl count whole seconds: leave out the container of the check before
   since=$(date +%s)
   report=$("$@" pytest) || die "the pytest check failed: ${report:-no report}"
   report=${report##*$'\n'} # the last line; the application may log before it
