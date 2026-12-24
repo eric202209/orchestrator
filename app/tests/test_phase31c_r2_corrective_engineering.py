@@ -63,6 +63,7 @@ def test_unconfigured_repair_is_refused_unless_ollama_provides_the_server(monkey
             effective_context_tokens=16384,
         )
     monkeypatch.setattr(settings, "OLLAMA_BASE_URL", "http://ollama.test:11434")
+    monkeypatch.setattr(settings, "OLLAMA_AGENT_MODEL", "repair-model")
     result = validate_runtime_capabilities(
         get_backend_descriptor("direct_ollama"),
         BackendRole.REPAIR,
