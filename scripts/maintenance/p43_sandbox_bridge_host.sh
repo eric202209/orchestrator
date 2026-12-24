@@ -85,14 +85,16 @@ select_client() {
 # The Launcher compares the UID that the Host kernel reports for the peer. This refuses every
 # identity for which that UID is not certainly the application's own; verify then observes it.
 client_identity_check() {
-  local secopts agent mounts pid map
+  local secopts agent pid map ids want account
   if [[ -z "$CLIENT_UID" ]]; then
     bad "P43_SANDBOX_CLIENT is neither UID:GID nor a Host account: $CLIENT"; return 0
   fi
   if (( CLIENT_UID == 65534 || CLIENT_GID == 65534 || CLIENT_UID >= 4294967295 || CLIENT_GID >= 4294967295 )); then
     bad "$CLIENT is reserved for unmapped identities and the sandbox"
   fi
-  if [[ "$CLIENT_UID" == "$(id -u "$SVC_USER" 2>/dev/null)" ]]; then bad "$CLIENT is the Launcher's own identity"; fi
+  for account in "$SVC_USER" "$C2_USER"; do
+    if [[ "$CLIENT_UID" == "$(id -u "$account" 2>/dev/null)" ]]; then bad "$CLIENT is the Launcher's own identity"; fi
+  done
   if [[ -n "$CLIENT_ACCOUNT" ]]; then
     if [[ "$CLIENT_UID" == 0 ]]; then bad "the application must not run as Host root"
     elif id -nG "$CLIENT_ACCOUNT" | tr ' ' '\n' | grep -qx docker || runuser -u "$CLIENT_ACCOUNT" -- test -w /var/run/docker.sock; then
@@ -106,17 +108,79 @@ client_identity_check() {
   elif grep -Eq 'userns|rootless' <<<"$secopts"; then bad "Docker maps container UIDs (userns-remap or rootless): $CLIENT would not be the Host UID"
   else ok "no daemon userns-remap (container UIDs are Host UIDs)"; fi
   agent=$(docker inspect "$AI_AGENT" --format '{{.State.Running}}|{{.HostConfig.Privileged}}|{{.State.Pid}}|{{.Config.User}}' 2>/dev/null || true)
-  if [[ "$agent" == "true|false|"[1-9]*"|"* && ( "$CLIENT_UID" != 0 || "$agent" == *"|" ) ]]; then
-    ok "$AI_AGENT running unprivileged, for application identity $CLIENT ($agent)"
+  # Configured identity: commands run in the container without naming a user get this one.
+  want=$CLIENT; [[ "$CLIENT_UID" != 0 ]] || want=
+  if [[ "$agent" == "true|false|"[1-9]*"|$want" ]]; then
+    ok "$AI_AGENT running unprivileged, configured for application identity $CLIENT ($agent)"
   else bad "unexpected $AI_AGENT identity for $CLIENT: '$agent'"; fi
   pid=${agent#true|false|} pid=${pid%%|*}
+  # Effective identity: real, effective, saved and filesystem IDs of its main process, as the Host sees them.
+  ids=$(awk '/^[UG]id:/ {printf "%s %s %s %s ", $2, $3, $4, $5}' "$PROC/$pid/status" 2>/dev/null) || ids=
+  want="$CLIENT_UID $CLIENT_UID $CLIENT_UID $CLIENT_UID $CLIENT_GID $CLIENT_GID $CLIENT_GID $CLIENT_GID "
+  if [[ "$ids" == "$want" ]]; then ok "$AI_AGENT main process runs as $CLIENT"
+  else bad "$AI_AGENT main process does not run as $CLIENT: '$ids'"; fi
+  if [[ "$CLIENT_UID" != 0 ]]; then
+    account=$(getent group docker | cut -d: -f3) || account=
+    if [[ -n "$account" ]] && awk '/^(Gid|Groups):/ {$1 = ""; print}' "$PROC/$pid/status" | grep -qw -- "$account"; then
+      bad "$AI_AGENT runs with the Host's docker group"
+    fi
+    if account=$(getent passwd "$CLIENT_UID" | cut -d: -f1) && [[ -n "$account" ]]; then
+      if id -nG "$account" | tr ' ' '\n' | grep -qx docker; then bad "Host account $account shares UID $CLIENT_UID and has Docker access"
+      else info "Host account $account shares UID $CLIENT_UID; the Launcher cannot tell them apart, but only root can reach the socket path"; fi
+    fi
+  fi
   for map in uid_map gid_map; do
     if [[ "$pid" =~ ^[1-9][0-9]*$ && "$(xargs < "$PROC/$pid/$map")" == "0 0 4294967295" ]]; then ok "$AI_AGENT $map is the Host's"
     else bad "$AI_AGENT $map is not the Host's: unsupported identity mapping"; fi
   done
-  if ! mounts=$(docker inspect "$AI_AGENT" --format '{{range .Mounts}}{{.Source}} {{end}}' 2>/dev/null); then bad "$AI_AGENT mounts unavailable"
-  elif grep -Eq '(^| )/(var/)?run/docker\.sock( |$)' <<<"$mounts"; then bad "$AI_AGENT already mounts the Docker socket"
-  else ok "$AI_AGENT has no Docker socket mount"; fi
+  container_mounts_check "$pid"
+}
+
+# Compares the container's real mount table with the Host's, so that a mount of a parent directory,
+# a symlinked path or a mount added later counts too. The only Launcher files the application may
+# see are the socket directory and its own key, both read-only.
+container_mounts_check() { # pid of the container's main process
+  local found
+  if found=$(/usr/bin/python3 -I - "$PROC/1/mountinfo" "$PROC/$1/mountinfo" "$STATE/socket" "$APP_KEY" \
+    /run/docker.sock /run/containerd /var/lib/docker -- \
+    "$REPO" "$OPT" "$KEY_DIR" "$STATE" "$C2_OPT" "$C2_KEY_DIR" "$C2_STATE" "$C2_RUN" "$(dirname "$UNIT_DST")" <<'PY'
+import os, re, sys
+from pathlib import PurePosixPath as Path
+
+def table(name):
+    decode = lambda text: re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), text)
+    rows = (line.split() for line in open(name, encoding="utf-8", errors="surrogateescape"))
+    return [(row[2], Path(decode(row[3])), Path(decode(row[4])), row[5].split(",")) for row in rows]
+
+def inside(path, parent):
+    return path == parent or parent in path.parents
+
+host, container = table(sys.argv[1]), table(sys.argv[2])
+if not host or not container:
+    raise SystemExit("empty mount table")
+
+def locate(name):  # device and path within its filesystem, as mountinfo names mounts
+    path = Path(os.path.realpath(name))
+    over = [row for row in reversed(host) if inside(path, row[2])]  # the last mount wins
+    device, root, point, _ = max(over, key=lambda row: len(row[2].parts))
+    return device, root / path.relative_to(point)
+
+split = sys.argv.index("--")
+allowed = [locate(name) for name in sys.argv[3:5]]
+# Docker keeps every container's own files below /var/lib/docker: only that directory itself counts.
+whole, trees = sys.argv[5:split], sys.argv[split + 1:]
+for device, root, point, options in container:
+    if (device, root) in allowed:
+        if "ro" not in options:
+            print(f"{point} is writable")
+        continue
+    for name in whole + trees:
+        place, path = locate(name)
+        if device == place and (inside(path, root) or name in trees and inside(root, path)):
+            print(f"{point} exposes {name}")
+PY
+  ) && [[ -z "$found" ]]; then ok "$AI_AGENT cannot reach Docker, the source, or Launcher code, settings, ledger or staging"
+  else bad "$AI_AGENT mounts are unsupported: ${found:-mount table unavailable}"; fi
 }
 
 # C1A: everything run as Host root must come from a copy ai-agent cannot modify. ai-agent is UID 0
@@ -415,13 +479,17 @@ Environment=P43_SANDBOX_BRIDGE_ALLOWED_UID=$CLIENT_UID"
 # Runs one command of the installed, root-owned copy.
 INSTALLED="import sys; sys.path.insert(0, '$OPT/lib'); from sandbox_bridge.host_service import main; sys.exit(main())"
 
-# Runs a client command as one identity, over the application's own route to the socket.
-as_client() { # uid gid command
+# Runs a client command over the application's own route to the socket: as the container's configured
+# user, or as another identity to show that it is refused.
+as_client() { # "own" or uid:gid, command
+  local user=()
   if [[ -n "$CLIENT_ACCOUNT" ]]; then
-    setpriv --reuid "$1" --regid "$2" --clear-groups env SANDBOX_BRIDGE_SOCKET="$SOCK" SANDBOX_BRIDGE_KEY_FILE="$APP_KEY" \
-      /usr/bin/python3 -B -E -s -c "$INSTALLED" "$3"
+    [[ "$1" != own ]] || set -- "$CLIENT_UID:$CLIENT_GID" "$2"
+    setpriv --reuid "${1%:*}" --regid "${1#*:}" --clear-groups env SANDBOX_BRIDGE_SOCKET="$SOCK" SANDBOX_BRIDGE_KEY_FILE="$APP_KEY" \
+      /usr/bin/python3 -B -E -s -c "$INSTALLED" "$2"
   else
-    docker exec -u "$1:$2" -w "$AI_AGENT_REPO/app/services" "$AI_AGENT" python3 -B -E -s -m sandbox_bridge.host_service "$3"
+    [[ "$1" == own ]] || user=(-u "$1")
+    docker exec "${user[@]}" -w "$AI_AGENT_REPO/app/services" "$AI_AGENT" python3 -B -E -s -m sandbox_bridge.host_service "$2"
   fi
 }
 
@@ -445,18 +513,16 @@ verify_host() {
       mounts=$(docker inspect "$AI_AGENT" --format '{{range .Mounts}}{{.Source}}|{{.Destination}}|{{.RW}}{{"\n"}}{{end}}') || bad "$AI_AGENT inspect unavailable"
       grep -qx "$STATE/socket|/run/p43-sandbox-bridge|false" <<<"$mounts" && ok "$AI_AGENT socket-dir mount read-only" || bad "$AI_AGENT socket-dir mount missing/rw"
       grep -qx "$APP_KEY|/run/secrets/p43-sandbox-bridge.key|false" <<<"$mounts" && ok "$AI_AGENT key mount read-only" || bad "$AI_AGENT key mount missing/rw"
-      awk -F'|' -v s="$STATE" -v k="$APP_KEY" '(index($1, s) == 1 && $1 != s "/socket") || (index($1, "/etc/p43-sandbox-bridge") == 1 && $1 != k) || index($1, "/opt/p43-sandbox-bridge") == 1' <<<"$mounts" \
-        | grep -q . && bad "unintended bridge Host mount" || ok "no ledger/staging/state-root/code mounts"
     fi
-    as_client "$CLIENT_UID" "$CLIENT_GID" client-check > "$out/client-check.json" \
+    as_client own client-check > "$out/client-check.json" && grep -q "\"uid\": $CLIENT_UID[,}]" "$out/client-check.json" \
       && ok "client-check $(cat "$out/client-check.json")" || bad "client-check $(cat "$out/client-check.json")"
     # Other identities: stopped by the directory, or by the peer UID once past it.
-    answer=$(as_client 65534 65534 peer-check) || true
+    answer=$(as_client 65534:65534 peer-check) || true
     [[ "$answer" == EACCES ]] && ok "unrelated UID cannot reach the socket" || bad "unrelated UID: $answer"
     if [[ "$CLIENT_UID" != 0 ]]; then
-      answer=$(as_client 65533 "$CLIENT_GID" peer-check) || true
+      answer=$(as_client "65533:$CLIENT_GID" peer-check) || true
       [[ "$answer" == unauthorized_peer ]] && ok "other UID in the client's group refused" || bad "other UID in the client's group: $answer"
-      answer=$(as_client 0 0 peer-check) || true
+      answer=$(as_client 0:0 peer-check) || true
       [[ "$answer" == unauthorized_peer || "$answer" == EACCES ]] && ok "UID 0 refused" || bad "UID 0: $answer"
     fi
     sleep 1

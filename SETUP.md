@@ -550,13 +550,27 @@ Launcher. One account for all services is enough for a single trusted operator.
 
 The installer refuses an identity that it cannot match to a Host user ID with
 certainty (user namespace remapping, rootless Docker, ID 65534), and an account
-with Docker access. A non-root identity gets its own copy of the key.
+with Docker access. For a container, the configured user and the user of its main
+process must both be this identity. A non-root identity gets its own copy of the
+key.
+
+The installer also reads the container's real mounts. It refuses a container that
+can reach Docker, the installer's source, or any Launcher file other than its
+socket directory and its own key, both read-only. When you change the identity,
+remove the mount of the old key first.
+
+A user ID says who connects, not which container or program it is. Do not give the
+same ID to another container or account that can reach the socket. ID 0 is also
+root on the Host.
 
 For a container, install first, then add the two read-only mounts from
 `scripts/maintenance/p43-sandbox-bridge.compose-ai-agent.yml` and recreate it.
 A non-root container mounts `client.key` instead of `bridge.key`. Then run
 `verify` with the same `AI_AGENT`, and with `AI_AGENT_REPO` set to the source
 path inside the container.
+
+To replace an installed Launcher with a way back, see
+[Replacing the Host Launcher](OPERATIONS.md#replacing-the-host-launcher).
 
 To go back to a root container, run `install` with `P43_SANDBOX_CLIENT=0:0`.
 The installer does not change the ownership of the application's own database,

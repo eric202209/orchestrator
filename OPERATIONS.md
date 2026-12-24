@@ -185,6 +185,78 @@ Repeat the checks in [Health and Readiness](#health-and-readiness). Then read
 - **Docker:** `stale_container_check` should be `ok`. `unknown` means that the
   identity values are missing, and `stale` means that you must rebuild.
 
+## Replacing the Host Launcher
+
+`scripts/maintenance/p43_sandbox_bridge_activate.sh` replaces an installed Host
+Launcher with the one in an approved commit, or puts the original back. It is for
+the root container `ai-agent`. It also shows that a non-root container would be
+served, with a throwaway container. It sends no model request.
+
+**The application is stopped from `quiesce` until you start it again.** It must
+already be checked out at the approved commit, and CI must have passed for it.
+
+Get the source yourself, as root on the Host. Never run a copy from the
+application's own folder, which the application can write:
+
+```bash
+umask 022
+COMMIT=<full approved commit ID>
+install -d -m 0700 /root/p50
+git init -q /root/p50/src
+git -C /root/p50/src fetch -q --depth 1 https://github.com/henrycode03/orchestrator.git "$COMMIT"
+git -C /root/p50/src checkout -q --detach FETCH_HEAD
+git -C /root/p50/src rev-parse HEAD      # must print the approved commit ID
+git -C /root/p50/src status --porcelain  # must print nothing
+less /root/p50/src/scripts/maintenance/p43_sandbox_bridge_activate.sh
+```
+
+Then run the stages one at a time, in this order:
+
+```bash
+A=/root/p50/src/scripts/maintenance/p43_sandbox_bridge_activate.sh
+bash $A prepare "$COMMIT"
+bash $A quiesce
+bash $A root
+bash $A nonroot
+bash $A restore
+bash $A results
+```
+
+| Stage | What it does |
+|---|---|
+| `prepare` | Checks the commit, CI, the application's checkout and the present Launcher, and saves the original. Installs nothing |
+| `quiesce` | Refuses if any work is running, reserved, scheduled or queued. Then stops the API, the scheduler and the worker, in that order. It never purges a queue or ends a Task |
+| `root` | Starts a new attempt: installs the new Launcher for the root container and verifies it |
+| `nonroot` | Serves a throwaway container as user 10050 and verifies it. The application is refused until `restore` |
+| `restore` | Returns to the root container and verifies it |
+| `results` | Succeeds only if `root`, `nonroot` and `restore` each passed once, in this order, in the current attempt |
+
+Each verification includes one known-answer pytest run through the real Gateway.
+It must be authorized, run in one container of the pinned pytest image, and pass.
+
+If something fails:
+
+| Where | Do this |
+|---|---|
+| `prepare` | Nothing was installed. Correct the cause and repeat it |
+| `quiesce` | Let the work finish and repeat it, or start the application again |
+| `root` or `nonroot` | Run `restore`. To try again, begin with `root`. If `restore` fails, use `rollback` |
+| Anywhere after `root` started | `rollback` returns to the original. It can be repeated |
+
+`rollback` uses only the backup, so it also works without the new source:
+
+```bash
+bash /root/p50/original/tools/p43_sandbox_bridge_activate.sh rollback
+```
+
+It refuses a damaged backup before it changes anything. It keeps the key and the
+replay ledger in place, because an older ledger would allow replays.
+
+After a passed `restore` or `rollback`, start the application in `ai-agent` with
+`./stop_all.sh && ./start.sh`. Then `/health` must show
+`generated_code_execution` as `configured`. Delete `/root/p50` only when the
+result is accepted: it holds the backup and the record of every attempt.
+
 ## Review and Promotion
 
 A completed Task can be held for review as a Change Set. Project files change only

@@ -40,6 +40,7 @@ systemctl() {
       echo $! >@ROOT@/pid ;;
   esac
 }
+getent() { if [[ "$*" == "group docker" ]]; then echo docker:x:998:; else command getent "$@"; fi; }
 journalctl() { cat @ROOT@/service.log; }
 docker() {
   case "$1 ${*: -1}" in
@@ -48,11 +49,22 @@ docker() {
     "exec "*)
       # Like the bind mounts: only the directory's and the file's own modes count.
       cp -p "$APP_KEY" @ROOT@/mounted.key
-      setpriv --reuid "${3%:*}" --regid "${3#*:}" --clear-groups env SANDBOX_BRIDGE_SOCKET=/proc/self/fd/9/launcher.sock \
+      local who=$CLIENT_UID:$CLIENT_GID; [[ "$2" != -u ]] || who=$3 # without -u: the configured user
+      setpriv --reuid "${who%:*}" --regid "${who#*:}" --clear-groups env SANDBOX_BRIDGE_SOCKET=/proc/self/fd/9/launcher.sock \
         SANDBOX_BRIDGE_KEY_FILE=@ROOT@/mounted.key /usr/bin/python3 -B -E -s -c "$INSTALLED" "${*: -1}" 9<"$STATE/socket" ;;
-    *State.Running*) echo "${FAKE_AGENT-true|false|77|}" ;;
+    *State.Running*)
+      local id=${FAKE_IDS-$CLIENT_UID $CLIENT_GID ${CLIENT_GID}}
+      set -- $id
+      printf 'Uid:\t%s\t%s\t%s\t%s\nGid:\t%s\t%s\t%s\t%s\nGroups:\t%s\n' $1 $1 $1 $1 $2 $2 $2 $2 $3 >$PROC/77/status
+      { echo "6 1 8:1 /home/u/work /work rw - ext4 x rw"
+        echo "7 1 8:1 /var/lib/docker/containers/c/hosts /etc/hosts rw - ext4 x rw"
+        echo "8 1 8:1 $STATE/socket /run/p43-sandbox-bridge ${FAKE_SOCKET_MODE-ro} - ext4 x rw"
+        echo "9 1 8:1 $APP_KEY /run/secrets/p43-sandbox-bridge.key ro - ext4 x rw"
+        eval "echo \"9 1 ${FAKE_MOUNT-9:9 / /tmp} rw - ext4 x rw\""
+      } >$PROC/77/mountinfo
+      echo "${FAKE_AGENT-true|false|77|$([[ $CLIENT == 0:0 ]] || echo "$CLIENT")}" ;;
     *Destination*) printf '%s|/run/p43-sandbox-bridge|false\n%s|/run/secrets/p43-sandbox-bridge.key|false\n' "$STATE/socket" "$APP_KEY" ;;
-    *Mounts*) echo "${FAKE_MOUNTS-/home/u/work}" ;;
+    *Mounts*) echo /home/u/work ;;
   esac
 }
 preflight() { source_check; client_identity_check; PYTEST_IMAGE=$SOURCE_PYTEST_IMAGE; [[ $FAILURES -eq 0 ]]; }
@@ -97,6 +109,10 @@ class Host:
         docker.write_text('#!/bin/sh\n[ "$1" != run ] || echo 2\n')
         for path in (docker, root / "service.py"):
             path.chmod(0o755)
+        (root / "proc/1").mkdir(parents=True)
+        (root / "proc/1/mountinfo").write_text(
+            "1 0 8:1 / / rw - ext4 x rw\n2 1 0:5 / /run rw - tmpfs x rw\n"
+        )
         for name in ("uid_map", "gid_map"):
             path = root / "proc/77" / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -237,7 +253,20 @@ REMAPPED = "         0     100000      65536\n"
         ("12345:12345", {"FAKE_AGENT": "true|true|77|"}, "unexpected ai-agent"),
         ("0:0", {"FAKE_AGENT": "true|false|77|1000"}, "unexpected ai-agent identity"),
         ("0:12345", {}, "container root must be 0:0"),
-        ("12345:12345", {"FAKE_MOUNTS": "/var/run/docker.sock"}, "mounts the Docker"),
+        # Only a docker exec override would make these look right.
+        ("12345:12345", {"FAKE_AGENT": "true|false|77|"}, "unexpected ai-agent"),
+        ("12345:12345", {"FAKE_IDS": "0 0 0"}, "does not run as 12345:12345"),
+        ("0:0", {"FAKE_IDS": "12345 12345 0"}, "does not run as 0:0"),
+        ("12345:12345", {"FAKE_IDS": "12345 12345 998"}, "docker group"),
+        # Another name for the socket, a parent directory, and single files.
+        ("12345:12345", {"FAKE_MOUNT": "0:5 /docker.sock /x"}, "exposes /run/docker"),
+        ("0:0", {"FAKE_MOUNT": "0:5 / /host-run"}, "exposes /run/docker.sock"),
+        ("0:0", {"FAKE_MOUNT": "8:1 /var/lib /lib2"}, "exposes /var/lib/docker"),
+        ("0:0", {"FAKE_MOUNT": "8:1 $STATE/ledger /l"}, "/l exposes"),
+        ("0:0", {"FAKE_MOUNT": "8:1 $OPT/lib /l"}, "/l exposes"),
+        ("12345:12345", {"FAKE_MOUNT": "8:1 $KEY /l"}, "/l exposes"),
+        ("0:0", {"FAKE_MOUNT": "8:1 $REPO/app /l"}, "/l exposes"),
+        ("0:0", {"FAKE_SOCKET_MODE": "rw"}, "/run/p43-sandbox-bridge is writable"),
         ("65534:65534", {}, "reserved for unmapped"),
         ("4294967295:1", {}, "reserved for unmapped"),
         ("1:1", {}, "the Launcher's own identity"),
