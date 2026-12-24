@@ -1148,6 +1148,18 @@ def test_pytest_profile_argv_is_fixed_isolated_and_request_independent(
         executor._argv("n", tmp_path, PYTEST_PROFILE)
 
 
+def test_host_pin_replaces_the_default_and_never_falls_back(monkeypatch):
+    default, host = "sha256:" + "c" * 64, "sha256:" + "d" * 64
+    monkeypatch.setattr(docker_executor, "PYTEST_IMAGE", default)
+    monkeypatch.delenv(docker_executor.PYTEST_IMAGE_ENV, raising=False)
+    assert docker_executor.pinned_pytest_image() == default
+    monkeypatch.setenv(docker_executor.PYTEST_IMAGE_ENV, host)
+    assert docker_executor.pinned_pytest_image() == host
+    for refused in ("", "python:3.12-slim", host + "\n", host.upper()):
+        monkeypatch.setenv(docker_executor.PYTEST_IMAGE_ENV, refused)
+        assert docker_executor.pinned_pytest_image() is None, repr(refused)
+
+
 def test_snapshot_staging_is_read_only_and_cleaned(tmp_path):
     files, _ = decode_workspace_snapshot(
         [_entry("pkg/__init__.py"), _entry("tests/test_a.py")]

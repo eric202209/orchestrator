@@ -146,9 +146,10 @@ class Settings(BaseSettings):
             "http://127.0.0.1:5173",
             "http://127.0.0.1:8080",
             "http://127.0.0.1:8000",
-            "http://172.17.0.2:3000",  # Container IP for frontend
-            "http://172.17.0.2:8080",  # ✅ Allow mobile app to access API
         ]
+
+    # Built dashboard (vite build output) served by the API; empty means none.
+    DASHBOARD_DIST_DIR: str = ""
 
     # Database
     # Absolute path derived from config.py location — CWD-independent.
@@ -286,8 +287,9 @@ class Settings(BaseSettings):
     REPAIR_ADAPTATION_PROFILE: Optional[str] = None
     DEBUG_REPAIR_ADAPTATION_PROFILE: Optional[str] = None
     PLANNING_REPAIR_ENABLED: bool = True
-    PLANNING_REPAIR_BASE_URL: str = "http://ai-gateway:8000/v1"
-    PLANNING_REPAIR_MODEL: str = "qwen-local"
+    # Empty means repair is not configured; it is never sent to a guessed server.
+    PLANNING_REPAIR_BASE_URL: str = ""
+    PLANNING_REPAIR_MODEL: str = ""
     # Effective context declared by the selected repair deployment.  This is
     # provider-neutral because OpenAI-compatible and native providers may
     # expose different native limits for the same model.
@@ -643,6 +645,15 @@ def validate_runtime_secrets() -> None:
         role_backend = getattr(settings, env_name)
         if role_backend:
             _validate(env_name, role_backend)
+    if (
+        settings.REPAIR_BACKEND == "openai_chat_completions"
+        and not settings.LOW_RESOURCE_SINGLE_MODEL
+        and not (settings.PLANNING_REPAIR_BASE_URL and settings.PLANNING_REPAIR_MODEL)
+    ):
+        logger.warning(
+            "Repair is not configured: set PLANNING_REPAIR_BASE_URL and "
+            "PLANNING_REPAIR_MODEL"
+        )
 
 
 # Minimum safe timeout for local_openclaw direct planning calls.

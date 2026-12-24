@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # P43-PRODUCT-22-C1 one-time Host Launcher bootstrap. Run on the Docker Host as root.
 # AI_AGENT names the container that runs the Orchestrator (default ai-agent).
+# P43_SANDBOX_PYTEST_IMAGE is the local ID (sha256:...) of a pytest image built on this Host from
+# scripts/sandbox/pytest-image; install keeps it for the service until another one is given.
 #   source-check                   read-only: this checkout must be a root-only copy ai-agent cannot write
 #   preflight                      read-only checks; changes nothing
 #   install --operator-approved    create service user, root-owned code copy, key (if absent),
@@ -52,6 +54,7 @@ for node in ast.parse(open(sys.argv[1], encoding="utf-8").read()).body:
         print(value if isinstance(value, str) else "")
 PY
 )
+SOURCE_PYTEST_IMAGE=$PYTEST_IMAGE
 FAILURES=0
 
 ok() { printf 'PASS %s\n' "$*"; }
@@ -207,15 +210,43 @@ PY
   return 0
 }
 
+# The pytest image of one unit: the operator's choice, else the pin already installed for
+# this Host, else the source default. pytest_image_check verifies it. Argument: unit path.
+select_pytest_image() {
+  local pin=$1.d/pytest-image.conf installed=
+  if [[ -f "$pin" && ! -L "$pin" ]]; then
+    installed=$(sed -n 's/^Environment=P43_SANDBOX_BRIDGE_PYTEST_IMAGE=//p' "$pin")
+  fi
+  PYTEST_IMAGE=${P43_SANDBOX_PYTEST_IMAGE:-${installed:-$SOURCE_PYTEST_IMAGE}}
+}
+
+install_pytest_image() {
+  local pin=$1.d/pytest-image.conf
+  if [[ "$PYTEST_IMAGE" == "$SOURCE_PYTEST_IMAGE" ]]; then remove_pytest_image "$1"; return; fi
+  [[ ! -L "$1.d" && ! -L "$pin" ]] || { echo "refusing symlink: $pin" >&2; exit 1; }
+  install -d -o root -g root -m 0755 "$1.d"
+  printf '[Service]\nEnvironment=P43_SANDBOX_BRIDGE_PYTEST_IMAGE=%s\n' "$PYTEST_IMAGE" > "$pin"
+  chmod 0644 "$pin"
+}
+
+remove_pytest_image() {
+  local pin=$1.d/pytest-image.conf
+  [[ -f "$pin" && ! -L "$pin" ]] || return 0
+  rm -f -- "$pin"
+  rmdir --ignore-fail-on-non-empty "$1.d"
+}
+
 preflight() {
   source_check
+  select_pytest_image "${1:-$UNIT_DST}"
   [[ $EUID -eq 0 ]] && ok "running as root" || bad "must run as root on the Host"
   [[ "$(ps -p 1 -o comm= | xargs)" == systemd ]] && ok "systemd is PID 1" || bad "systemd is not PID 1"
   local sdv; sdv=$(systemctl --version | awk 'NR==1{print $2}')
-  [[ "$sdv" =~ ^[0-9]+$ && $sdv -ge 250 ]] && ok "systemd $sdv (LoadCredential)" || bad "systemd >= 250 required (got $sdv)"
+  [[ "$sdv" =~ ^[0-9]+$ && $sdv -ge 247 ]] && ok "systemd $sdv (LoadCredential)" || bad "systemd >= 247 required (got $sdv)"
   systemctl is-active --quiet docker.service && ok "docker.service active" || bad "docker.service not active"
   getent group docker >/dev/null && ok "docker group exists (gid $(getent group docker | cut -d: -f3))" || bad "docker group missing"
   [[ -n "$IMAGE" ]] && docker image inspect "$IMAGE" >/dev/null 2>&1 && ok "pinned image present locally" || bad "pinned image missing: $IMAGE"
+  pytest_image_check
   /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' && ok "/usr/bin/python3 $(/usr/bin/python3 -c 'import platform;print(platform.python_version())')" || bad "/usr/bin/python3 >= 3.10 required"
   # Each Docker-derived check must fail closed when Docker itself cannot answer.
   local secopts agent mounts
@@ -278,6 +309,7 @@ install_host() {
   for d in socket ledger staging; do private_dir "$STATE/$d" "$SVC_USER"; done
 
   install -o root -g root -m 0644 "$REPO/scripts/maintenance/$SERVICE" "$UNIT_DST"
+  install_pytest_image "$UNIT_DST"
   systemctl daemon-reload
   systemctl enable "$SERVICE"
   systemctl restart "$SERVICE"
@@ -330,6 +362,7 @@ rollback() {
   systemctl disable --now "$SERVICE" 2>/dev/null || true
   [[ -S "$SOCK" && ! -L "$SOCK" ]] && rm -f -- "$SOCK"
   [[ -f "$UNIT_DST" ]] && rm -f -- "$UNIT_DST"
+  remove_pytest_image "$UNIT_DST"
   systemctl daemon-reload
   systemctl reset-failed "$SERVICE" 2>/dev/null || true
   ok "service stopped/disabled; unit and socket removed"
@@ -343,10 +376,11 @@ rollback() {
 # architecture, FROM the pinned base.
 pytest_image_check() {
   local identity base_layers layers arch
-  case "$(docker info --format '{{.Architecture}}' 2>/dev/null)" in
-    aarch64|arm64) arch=arm64 ;;
-    x86_64|amd64) arch=amd64 ;;
-    *) arch=unknown ;;
+  arch=$(docker info --format '{{.Architecture}}' 2>/dev/null) || arch=
+  case "$arch" in # Docker reports the kernel name here and the image name below
+    aarch64) arch=arm64 ;;
+    x86_64) arch=amd64 ;;
+    '') arch=unknown ;;
   esac
   if [[ -z "$PYTEST_IMAGE" ]]; then
     info "pytest image unpinned: image-build preparation stage; the pytest profile fails closed"
@@ -356,7 +390,7 @@ pytest_image_check() {
   if [[ ! "$PYTEST_IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]]; then
     bad "pytest image pin is not an immutable local image ID: $PYTEST_IMAGE"
   elif ! identity=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$PYTEST_IMAGE" 2>/dev/null); then
-    bad "pinned pytest image absent locally (never pulled): $PYTEST_IMAGE"
+    bad "pinned pytest image absent locally (never pulled): $PYTEST_IMAGE; build scripts/sandbox/pytest-image on this Host and set P43_SANDBOX_PYTEST_IMAGE to its ID"
   elif [[ "$identity" != "$PYTEST_IMAGE linux/$arch" ]]; then
     bad "pinned pytest image identity mismatch: $identity"
   elif ! base_layers=$(docker image inspect --format '{{range .RootFS.Layers}}{{.}} {{end}}' "$IMAGE" 2>/dev/null) ||
@@ -370,8 +404,7 @@ pytest_image_check() {
 }
 
 c2_preflight() {
-  preflight || true
-  pytest_image_check
+  preflight "$C2_UNIT_DST" || true
   local mounts
   if ! mounts=$(docker inspect "$AI_AGENT" --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' 2>/dev/null); then
     bad "ai-agent mounts unavailable: cannot prove the C2 key/socket stay outside the model environment"
@@ -411,6 +444,7 @@ c2_install() {
   cmp -s "$C2_KEY" "$KEY" && { echo "refusing: C2 key equals the C1B key" >&2; exit 1; }
   install -o "$C2_WORKER_UID" -g "$C2_WORKER_UID" -m 0400 "$C2_KEY" "$C2_WORKER_KEY"
   install -o root -g root -m 0644 "$REPO/scripts/maintenance/$C2_SERVICE" "$C2_UNIT_DST"
+  install_pytest_image "$C2_UNIT_DST"
   systemctl daemon-reload
   ok "C2 unit installed (not enabled, not started); Worker key $(stat -c '%u:%g %a' "$C2_WORKER_KEY")"
   info "C2 socket group gid: $(getent group "$C2_USER" | cut -d: -f3) (pass to the Worker as --group-add)"
@@ -420,6 +454,7 @@ c2_rollback() {
   need_approval "${1:-}"
   systemctl stop "$C2_SERVICE" 2>/dev/null || true
   [[ -f "$C2_UNIT_DST" ]] && rm -f -- "$C2_UNIT_DST"
+  remove_pytest_image "$C2_UNIT_DST"
   [[ -f "$C2_WORKER_KEY" && ! -L "$C2_WORKER_KEY" ]] && rm -f -- "$C2_WORKER_KEY"
   systemctl daemon-reload
   systemctl reset-failed "$C2_SERVICE" 2>/dev/null || true

@@ -288,6 +288,7 @@ def test_d2_activation_configuration_resolves_structured_local_unauthenticated(
     monkeypatch.setattr(settings, "OPENAI_CHAT_COMPLETIONS_BASE_URL", LOCAL_GATEWAY)
     monkeypatch.setattr(settings, "PLANNING_BACKEND", "openai_chat_completions")
     monkeypatch.setattr(settings, "DEBUG_REPAIR_BACKEND", "openai_chat_completions")
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "qwen-local")
     # Production default: Completion Repair resolves through REPAIR_BACKEND
     # before it could inherit EXECUTION_BACKEND.
     monkeypatch.setattr(settings, "REPAIR_BACKEND", "openai_chat_completions")

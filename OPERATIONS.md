@@ -399,7 +399,8 @@ before you depend on it, and keep a copy of the current state.
 | `Python dependencies are not installed` or `Frontend dependencies are not installed` | [Install the dependencies](SETUP.md#1-clone-and-install-dependencies) |
 | `no verified effective context capacity` | Set the role's `*_CONTEXT_TOKENS` to the server's real size, at least 16000 |
 | Tasks do not start | Check Redis and `logs/worker.log` |
-| Dashboard cannot reach the API | Check `VITE_API_URL` and `logs/backend.log` |
+| Dashboard cannot reach the API | Check `VITE_API_URL` and `logs/backend.log`. A built dashboard keeps the value it was built with |
+| Repair fails with `repair endpoint is not configured` | Set `PLANNING_REPAIR_BASE_URL` and `PLANNING_REPAIR_MODEL`. Before P51-OPT-48 they defaulted to `http://ai-gateway:8000/v1` and `qwen-local` |
 | OpenClaw requests fail | Check `OPENCLAW_GATEWAY_URL`; the default port is 8000 |
 | Mobile status is empty | Set `MOBILE_GATEWAY_API_KEY` |
 | Files appear inside the Orchestrator checkout | Use `resolved_workspace_path` in scripts, not `workspace_path` |

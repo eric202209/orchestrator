@@ -297,12 +297,13 @@ def serve(config: ServiceConfig, stop: threading.Event, *, executor=None) -> int
     recovered = recover_orphans(config) if executor is None else {}
     log.info(
         "startup stale_socket_removed=%s recovery=%s allowed_uid=%d max_active=%d"
-        " require_authorization=%s",
+        " require_authorization=%s pytest_image=%s",
         stale,
         json.dumps(recovered, sort_keys=True),
         config.allowed_uid,
         config.max_active,
         config.require_authorization,
+        pinned_pytest_image() or "unpinned",
     )
     bounded = BoundedExecutor(
         executor

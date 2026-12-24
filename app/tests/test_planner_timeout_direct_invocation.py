@@ -811,9 +811,10 @@ def test_planning_repair_registry_failure_preserves_fallback_behavior(
 ):
     from app.services.orchestration.planning import planner as planner_module
 
-    monkeypatch.setattr(
-        planner_module.settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 16_000
-    )
+    settings = planner_module.settings
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 16_000)
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_BASE_URL", "http://repair.test/v1")
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "repair-model")
 
     captured = {}
 

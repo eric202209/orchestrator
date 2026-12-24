@@ -20,14 +20,16 @@ from .contract import (
 from .staging import StagedWorkspace
 
 IMAGE = "python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b"
-# P43-PRODUCT-23A: local image ID (``sha256:<64 hex>``) of the image built from
-# scripts/sandbox/pytest-image/ on the Host. PRODUCT-23B Stage Y pins the GX10
-# (linux/arm64) build of Stage X (0d2d297); a missing or different local image
-# fails closed. P48-ARCH-02: no ``--platform`` is forced; the immutable image
-# identity fixes the architecture, so another Host pins its own build here.
+# Local image ID (``sha256:<64 hex>``) of the image built from
+# scripts/sandbox/pytest-image/ on the Host. This default is one linux/arm64
+# build. IMAGE above is a multi-architecture index, but a local build has its
+# own ID, so another Host names its reviewed build in PYTEST_IMAGE_ENV, which
+# only the root-owned service unit sets. A missing or different local image
+# fails closed; no ``--platform`` is forced.
 PYTEST_IMAGE: str | None = (
     "sha256:4fe5ac69330c35161326f6737210c24163ed525a230a24d894b1cb3b1b2fd42b"
 )
+PYTEST_IMAGE_ENV = "P43_SANDBOX_BRIDGE_PYTEST_IMAGE"
 _PINNED_IMAGE = re.compile(r"^sha256:[0-9a-f]{64}$")
 # Fixed in-container bootstrap, run with cwd /ws/src. The request supplies only
 # /ws/args.json, read before any workspace code runs. ``compileall`` mirrors
@@ -58,7 +60,8 @@ PYTEST_BOOTSTRAP = (
 
 
 def pinned_pytest_image() -> str | None:
-    image = PYTEST_IMAGE
+    # A set but invalid Host pin is refused; it never falls back to the default.
+    image = os.environ.get(PYTEST_IMAGE_ENV, PYTEST_IMAGE)
     return image if isinstance(image, str) and _PINNED_IMAGE.fullmatch(image) else None
 
 

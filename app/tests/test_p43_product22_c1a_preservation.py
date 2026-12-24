@@ -463,7 +463,7 @@ def test_source_check_passes_only_for_root_only_copy_outside_ai_agent_mounts(tmp
     covering = _source_check(tmp_path, copy, f"printf '{tmp_path}\\n'")
     assert (
         covering.returncode == 1
-        and f"inside ai-agent mount {tmp_path}" in covering.stdout
+        and f"overlaps ai-agent mount {tmp_path}" in covering.stdout
     )
 
     unavailable = _source_check(tmp_path, copy, "exit 1")

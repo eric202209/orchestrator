@@ -119,6 +119,12 @@ load_env() {
     # The application and the health check must name the same Qdrant.
     : "${QDRANT_URL:=http://localhost:${QDRANT_PORT}}"
     export DATABASE_URL WORKSPACE_ROOT RUNTIME_ROOT QDRANT_URL
+    # Without Vite, the API serves an already built dashboard.
+    if [ -z "${DASHBOARD_DIST_DIR:-}" ] && [ ! -x "${FRONTEND_DIR}/node_modules/.bin/vite" ] \
+        && [ -f "${FRONTEND_DIR}/dist/index.html" ]; then
+        DASHBOARD_DIST_DIR="${FRONTEND_DIR}/dist"
+    fi
+    export DASHBOARD_DIST_DIR="${DASHBOARD_DIST_DIR:-}"
     # The isolated profile replaces WORKSPACE_ROOT but must stay outside this one.
     CANONICAL_WORKSPACE_ROOT="$(realpath -m -- "${WORKSPACE_ROOT/#\~/${HOME:-/root}}")"
     ENV_LOADED=true
@@ -645,8 +651,16 @@ require_runtime_dependencies() {
         echo -e "${RED}❌ Python dependencies are not installed. Run: python3 -m venv venv && venv/bin/pip install -r requirements.txt${NC}" >&2
         return 1
     fi
-    if [ ! -x "${FRONTEND_DIR}/node_modules/.bin/vite" ]; then
-        echo -e "${RED}❌ Frontend dependencies are not installed. Run: (cd frontend && pnpm install)${NC}" >&2
+    if [ -n "${DASHBOARD_DIST_DIR:-}" ]; then
+        if [ ! -f "${DASHBOARD_DIST_DIR}/index.html" ]; then
+            echo -e "${RED}❌ DASHBOARD_DIST_DIR has no index.html: ${DASHBOARD_DIST_DIR}${NC}" >&2
+            return 1
+        fi
+        if [ -n "$(find "${FRONTEND_DIR}/src" -newer "${DASHBOARD_DIST_DIR}/index.html" -print -quit 2>/dev/null)" ]; then
+            echo -e "${YELLOW}⚠️  The built dashboard is older than frontend/src. Rebuild it after an upgrade.${NC}"
+        fi
+    elif [ ! -x "${FRONTEND_DIR}/node_modules/.bin/vite" ]; then
+        echo -e "${RED}❌ The dashboard is neither built nor installed. Run: (cd frontend && pnpm install)${NC}" >&2
         return 1
     fi
 }
@@ -1254,6 +1268,11 @@ start_worker_only() {
 
 # Function to start frontend
 start_frontend() {
+    if [ -n "${DASHBOARD_DIST_DIR:-}" ]; then
+        echo -e "${GREEN}✅ The API serves the built dashboard: ${DASHBOARD_DIST_DIR}${NC}"
+        echo ""
+        return 0
+    fi
     echo -e "${BLUE}🎨 Starting Frontend (Vite)...${NC}"
     
     if ! cd "${FRONTEND_DIR}"; then
@@ -1292,6 +1311,10 @@ start_frontend() {
     echo ""
 }
 
+dashboard_port() {
+    [ -n "${DASHBOARD_DIST_DIR:-}" ] && echo "${BACKEND_PORT}" || echo "${FRONTEND_PORT}"
+}
+
 # Function to check health
 check_health() {
     echo -e "${BLUE}🏥 Checking service health...${NC}"
@@ -1309,7 +1332,8 @@ check_health() {
     fi
     
     # Check frontend
-    if curl -fsS "http://127.0.0.1:${FRONTEND_PORT}" > /dev/null 2>&1; then
+    # Without a dashboard the API root still answers, but with JSON.
+    if curl -fsS "http://127.0.0.1:$(dashboard_port)/" 2>/dev/null | grep -q '<div id="root"'; then
         echo -e "${GREEN}✅ Frontend is healthy${NC}"
     else
         echo -e "${RED}❌ Frontend is not responding${NC}"
@@ -1471,7 +1495,7 @@ main() {
     echo "  🎉 All services started successfully!"
     echo "========================================"
     echo ""
-    echo "📱 Frontend Dashboard: http://localhost:${FRONTEND_PORT}"
+    echo "📱 Frontend Dashboard: http://localhost:$(dashboard_port)"
     echo "🔧 Backend API: http://${LOCALHOST}:${BACKEND_PORT}"
     echo "📚 API Docs: http://${LOCALHOST}:${BACKEND_PORT}/docs"
     if execution_enabled; then

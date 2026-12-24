@@ -36,7 +36,11 @@ def test_repair_dispatch_rejects_effective_context_below_planning_requirement():
         )
 
 
-def test_repair_dispatch_accepts_declared_context_for_single_model_profile():
+def test_repair_dispatch_accepts_declared_context_for_single_model_profile(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_BASE_URL", "http://repair.test/v1")
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "repair-model")
     descriptor = get_backend_descriptor("openai_chat_completions")
 
     result = validate_runtime_capabilities(
@@ -46,6 +50,24 @@ def test_repair_dispatch_accepts_declared_context_for_single_model_profile():
     )
 
     assert result["effective_context_tokens"] == 16384
+    assert result["role"] == "repair"
+
+
+def test_unconfigured_repair_is_refused_unless_ollama_provides_the_server(monkeypatch):
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_BASE_URL", "")
+    monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "repair-model")
+    with pytest.raises(RuntimeCapabilityError, match="endpoint is not configured"):
+        validate_runtime_capabilities(
+            get_backend_descriptor("openai_chat_completions"),
+            BackendRole.REPAIR,
+            effective_context_tokens=16384,
+        )
+    monkeypatch.setattr(settings, "OLLAMA_BASE_URL", "http://ollama.test:11434")
+    result = validate_runtime_capabilities(
+        get_backend_descriptor("direct_ollama"),
+        BackendRole.REPAIR,
+        effective_context_tokens=16384,
+    )
     assert result["role"] == "repair"
 
 

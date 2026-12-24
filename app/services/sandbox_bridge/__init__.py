@@ -1,4 +1,4 @@
-"""Repository-verified Stage A Host sandbox bridge; not production wired."""
+"""Sandbox bridge: request contract, Worker client and Host Launcher."""
 
 from .contract import ExecutionRequest, ExecutionResult, RequestRejected
 from .docker_executor import DockerExecutor

@@ -17,7 +17,8 @@ also needs a sandbox, which is a separate, optional
 ### Prerequisites
 
 - Python 3.12
-- Node.js 20.19+ (20.x), 22.12+ (22.x) or 24+, and `pnpm`
+- Node.js 20.19+ (20.x), 22.12+ (22.x) or 24+, and `pnpm`, unless you use a
+  [built dashboard](#run-the-dashboard-without-nodejs)
 - Redis (`sudo apt install redis-server`)
 - A model server: an OpenAI-compatible server (recommended), Ollama, or OpenClaw for planning only
 - Optional: Qdrant, for [knowledge retrieval](#knowledge-layer-optional)
@@ -33,6 +34,20 @@ venv/bin/pip install -r requirements.txt
 ```
 
 `start.sh` does not install dependencies and refuses to start without them.
+
+#### Run the dashboard without Node.js
+
+Node.js is needed to build the dashboard, not to run it. Build it once, on this
+machine or another one with the same source version:
+
+```bash
+(cd frontend && pnpm install && VITE_API_URL= pnpm build)
+```
+
+Copy the result to `frontend/dist`. If the frontend packages are not installed,
+`start.sh` lets the API serve it, and the dashboard opens on the API port,
+`http://localhost:8080`. To use a built dashboard although the packages are
+installed, set `DASHBOARD_DIST_DIR` to its full path. Build it again after each upgrade.
 
 ### 2. Create `.env`
 
@@ -262,8 +277,8 @@ PLANNER_MODEL=<model-name>
 
 **Direct planning request.** When planning uses `local_openclaw` or
 `direct_ollama`, `PLANNING_REPAIR_ENABLED=true` (the default) first sends
-suitable prompts straight to `PLANNING_REPAIR_BASE_URL`. Set a reachable URL or
-use `false`. Despite its name, this setting does not turn off planning repair.
+suitable prompts straight to `PLANNING_REPAIR_BASE_URL`. It is skipped while that
+URL or `PLANNING_REPAIR_MODEL` is not set. Despite its name, this setting does not turn off planning repair.
 
 ## Windows WSL2
 
@@ -496,21 +511,34 @@ The included script, `scripts/maintenance/p43_sandbox_bridge_host.sh`, installs
 the Launcher for the normal product with `preflight`, `install --operator-approved`
 and `verify`. It requires:
 
-- Linux with systemd 250 or later and Docker, with root access on the Host
+- Linux with systemd 247 or later and Docker, with root access on the Host
 - the Orchestrator running as root in one container, without access to the
   Docker socket. Set `AI_AGENT` to its name if it is not `ai-agent`
 - a root-owned copy of the source that this container cannot write
-- two sandbox images with the exact identities pinned in
-  `app/services/sandbox_bridge/docker_executor.py`; the pytest image is built
-  locally from `scripts/sandbox/pytest-image/`, so a new build has a different
-  identity and is refused until the pin is reviewed and changed
+- the base image pinned as `IMAGE` in `app/services/sandbox_bridge/docker_executor.py`.
+  The pin covers several architectures; pull it by its full name and digest
+- a pytest image built from it on this Host
+
+A local build has its own identity, so each Host pins its own pytest image. As
+root, in the root-owned copy, build it and give its ID to the installer:
+
+```bash
+export P43_SANDBOX_PYTEST_IMAGE="$(docker build -q scripts/sandbox/pytest-image)"
+scripts/maintenance/p43_sandbox_bridge_host.sh preflight
+scripts/maintenance/p43_sandbox_bridge_host.sh install --operator-approved
+```
+
+`preflight` refuses an image that is missing, has another architecture than the
+Host, or is not built on the pinned base. The installer stores the ID in a
+root-owned systemd setting and keeps it on later installs, until you give another
+one. The Launcher never pulls an image and refuses an ID that is not exact.
 
 Platform support:
 
 | Platform | Status |
 |---|---|
-| Linux arm64 (one GX10 deployment) | Live-verified; the pinned pytest image is this build |
-| Linux x86_64 | Compatible in code (no architecture is forced), not verified. Needs its own reviewed pytest image pin |
+| Linux arm64 (one GX10 deployment) | Live-verified with the default pytest image pin. The Host pin above has not been installed there |
+| Linux x86_64 and other architectures | Not verified. The code forces no architecture, and the Host pins its own pytest image |
 | WSL2 | Not supported for contained execution |
 
 The `c2-*` commands, the protected release and `WORKER_ISOLATION_MODE` belong to
@@ -648,7 +676,7 @@ together.
 | `PLANNING_BACKEND`, `EXECUTION_BACKEND`, `DEBUG_REPAIR_BACKEND`, `COMPLETION_REPAIR_BACKEND` | — | Backend for one role. |
 | `REPAIR_BACKEND` | `openai_chat_completions` | Planning repair, and a fallback for the other repair roles. |
 | `PLANNER_MODEL`, `EXECUTION_MODEL`, `DEBUG_REPAIR_MODEL`, `COMPLETION_REPAIR_MODEL` | — | Model for one role. |
-| `PLANNING_REPAIR_MODEL` | `qwen-local` | Model for planning repair, and a fallback for the other repair roles. |
+| `PLANNING_REPAIR_MODEL` | — | Model for planning repair, and a fallback for the other repair roles. Required for repair. |
 | `EXECUTION_CONTEXT_TOKENS`, `PLANNING_REPAIR_CONTEXT_TOKENS`, `DEBUG_REPAIR_CONTEXT_TOKENS` | — | Real context size. Must be a number or absent, never blank. Debug repair falls back to the planning-repair value. |
 | `LOW_RESOURCE_SINGLE_MODEL` | `false` | One backend and model for every role. Not for `local_openclaw`. |
 | `AGENT_SECONDARY_BACKEND` | — | Stronger planning backend that an operator can select. |
@@ -659,7 +687,7 @@ together.
 |---|---|---|
 | `PLANNING_DIRECT_BASE_URL` | — | Planning. Required with `openai_chat_completions`. |
 | `OPENAI_CHAT_COMPLETIONS_BASE_URL` | — | Execution. Falls back to `OPENAI_BASE_URL`. |
-| `PLANNING_REPAIR_BASE_URL` | `http://ai-gateway:8000/v1` | Repair. The default is a Docker hostname, so set your own. |
+| `PLANNING_REPAIR_BASE_URL` | — | Repair. Required, except with `direct_ollama`, which falls back to `OLLAMA_BASE_URL`. |
 | `DEBUG_REPAIR_BASE_URL` | — | Debug repair. Falls back to `PLANNING_REPAIR_BASE_URL`. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Responses API. |
 | `OPENCLAW_GATEWAY_URL` | `http://127.0.0.1:8000` | OpenClaw. |

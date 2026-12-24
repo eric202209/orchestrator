@@ -71,10 +71,9 @@ const normalizeApiBaseUrl = (value: string): string => {
   return raw.endsWith("/api/v1") ? raw : `${raw}/api/v1`;
 };
 
-const API_BASE_URL = normalizeApiBaseUrl(
-  import.meta.env.VITE_API_URL ||
-    (import.meta.env.DEV ? "" : "http://localhost:8080"),
-);
+// Without VITE_API_URL, the server that delivers the page also answers the API:
+// the Vite proxy in development, the API itself for a built dashboard.
+const API_BASE_URL = normalizeApiBaseUrl(import.meta.env.VITE_API_URL || "");
 
 const getBrowserSafeHost = (host: string): string => {
   if (!host) {
@@ -105,26 +104,12 @@ const getWebSocketHost = (): string => {
     return getBrowserSafeHost(wsHostFromEnv);
   }
 
-  if (import.meta.env.DEV) {
-    try {
-      const apiUrl = new URL(API_BASE_URL, window.location.origin);
-      if (apiUrl.origin !== window.location.origin) {
-        return getBrowserSafeHost(apiUrl.host);
-      }
-    } catch {
-      // Fall through to the local backend default below.
-    }
-
-    // Relative API URLs use the same Vite proxy for HTTP and WebSockets.
-    return getBrowserSafeHost(window.location.host);
-  }
-
-  // Keep WS host aligned with the API base URL when possible.
+  // Keep the WebSocket host aligned with the API base URL.
   try {
     const apiUrl = new URL(API_BASE_URL, window.location.origin);
     return getBrowserSafeHost(apiUrl.host);
   } catch {
-    return `${getBrowserSafeHost(window.location.hostname || "127.0.0.1")}:8080`;
+    return getBrowserSafeHost(window.location.host);
   }
 };
 

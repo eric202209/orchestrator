@@ -607,6 +607,40 @@ def test_pytest_image_pin_is_read_from_black_wrapped_source(tmp_path):
     assert real.stdout == (docker_executor.PYTEST_IMAGE or "")
 
 
+def test_installer_keeps_the_host_pytest_pin_until_another_is_given(tmp_path):
+    from app.services.sandbox_bridge import docker_executor
+
+    # `install` is stubbed because -o root needs root; paths are temporary.
+    unit = tmp_path / "bridge.service"
+    pin = tmp_path / "bridge.service.d" / "pytest-image.conf"
+    source, first, second = ("sha256:" + c * 64 for c in "abd")
+    functions = "".join(
+        _shell_function(HOST_SCRIPT, name)
+        for name in (
+            "select_pytest_image",
+            "install_pytest_image",
+            "remove_pytest_image",
+        )
+    )
+
+    def install(choice=""):
+        return _run_bash(
+            f"set -euo pipefail\nSOURCE_PYTEST_IMAGE={source}\n{functions}"
+            'install() { mkdir -p "${@: -1}"; }\n'
+            f"P43_SANDBOX_PYTEST_IMAGE={choice}\nselect_pytest_image {unit}\n"
+            f'install_pytest_image {unit}\necho "$PYTEST_IMAGE"\n'
+        ).splitlines()[0]
+
+    assert install() == source and not pin.exists()
+    assert install(first) == first
+    assert pin.read_text() == (
+        f"[Service]\nEnvironment={docker_executor.PYTEST_IMAGE_ENV}={first}\n"
+    )
+    assert install() == first
+    assert install(second) == second and second in pin.read_text()
+    assert install(source) == source and not pin.parent.exists()
+
+
 def test_live_run_refuses_unknown_controls_before_host_actions():
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **c3b._VALID_LIVE_INPUTS}
     for argv, reason in (

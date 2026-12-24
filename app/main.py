@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 import logging
+from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import time
@@ -17,6 +18,7 @@ from app.config import (
 )
 from app.api.v1.router import api_router
 from app.api.v1.endpoints.auth import router as auth_router
+from app.dashboard import BuiltDashboardMiddleware
 from app.database import init_db, get_db_session
 from app.dev_api_only import (
     DevelopmentAPIOnlyMiddleware,
@@ -148,6 +150,15 @@ app.add_middleware(
     expose_headers=["*"],
 )
 app.add_middleware(DevelopmentAPIOnlyMiddleware)
+if settings.DASHBOARD_DIST_DIR and not settings.DEV_API_ONLY:
+    if (Path(settings.DASHBOARD_DIST_DIR) / "index.html").is_file():
+        app.add_middleware(
+            BuiltDashboardMiddleware, dist_dir=settings.DASHBOARD_DIST_DIR
+        )
+    else:
+        logger.warning(
+            "DASHBOARD_DIST_DIR has no index.html; the dashboard is not served"
+        )
 
 
 # Phase 19E: read-only total-request-wall-time sample for a small set of

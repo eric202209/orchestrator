@@ -212,7 +212,8 @@ def _role_provider_configuration_errors(
     if role is BackendRole.DEBUG_REPAIR:
         model = getattr(settings, "DEBUG_REPAIR_MODEL", "") or model
     errors: list[str] = []
-    if not base_url:
+    # Ollama has one server for every role: its adapter uses OLLAMA_BASE_URL.
+    if not base_url and backend_name != "direct_ollama":
         errors.append("repair endpoint is not configured")
     if not str(model or "").strip():
         setting_name = (

@@ -39,8 +39,8 @@ Deployment and runtime control:
 
 C2 contained execution (see `SETUP.md` and `OPERATIONS.md`):
 
-- `p43_sandbox_bridge_host.sh`, `verify_host_sandbox_bridge.sh`,
-  `p43-sandbox-bridge*.service`, `p43-sandbox-bridge.compose-ai-agent.yml` -
+- `p43_sandbox_bridge_host.sh`, `p43-sandbox-bridge*.service`,
+  `p43-sandbox-bridge.compose-ai-agent.yml` -
   Host sandbox bridge installation and verification.
 - `p43_c2_live_run.sh`, `p43_c2_worker_release.sh`,
   `p43_c2_trusted_submitter.py`, `p43_c2_provider_relay.py` - bounded C2
