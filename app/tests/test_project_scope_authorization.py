@@ -314,7 +314,14 @@ def test_single_user_diagnostics_omit_projects_of_other_accounts(world, monkeypa
     assert f"owner {SECRET}" not in response.text
 
 
-@pytest.mark.parametrize("path", ["/admin/diagnostics", "/admin/outcome-rates"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/admin/diagnostics",
+        "/admin/outcome-rates",
+        "/admin/knowledge-readiness?probe_embedding=false",
+    ],
+)
 def test_deployment_wide_reports_are_for_administrators(world, path):
     assert world.send(None, "GET", path).status_code == 401
     refused = world.send("owner", "GET", path)

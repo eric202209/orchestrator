@@ -17,10 +17,14 @@ SupplementaryGroups=docker
 UMask=0077
 WorkingDirectory=/opt/p43-sandbox-bridge/lib
 ExecStart=/usr/bin/python3 -B -E -s -m sandbox_bridge.host_service serve
+# The root application container. For another application identity, the installer
+# adds a drop-in (client.conf) that replaces this value.
 Environment=P43_SANDBOX_BRIDGE_ALLOWED_UID=0
 LoadCredential=bridge.key:/etc/p43-sandbox-bridge/bridge.key
-StateDirectory=p43-sandbox-bridge p43-sandbox-bridge/socket p43-sandbox-bridge/ledger p43-sandbox-bridge/staging
+StateDirectory=p43-sandbox-bridge/ledger p43-sandbox-bridge/staging
 StateDirectoryMode=0700
+# Owned by the installer: its group and mode depend on the application identity.
+ReadWritePaths=/var/lib/p43-sandbox-bridge/socket
 Restart=on-failure
 RestartSec=5
 KillMode=mixed

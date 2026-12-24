@@ -14,7 +14,6 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.dependencies import (
-    get_current_active_user,
     get_current_admin_user,
     get_db,
 )
@@ -283,7 +282,7 @@ def get_diagnostics(
 @router.get("/knowledge-readiness", tags=["admin"])
 def get_knowledge_readiness(
     probe_embedding: bool = True,
-    current_user=Depends(get_current_active_user),
+    current_user=Depends(get_current_admin_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Return active runtime knowledge DB/Qdrant/embedding readiness."""

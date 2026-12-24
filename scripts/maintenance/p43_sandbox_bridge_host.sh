@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # P43-PRODUCT-22-C1 one-time Host Launcher bootstrap. Run on the Docker Host as root.
-# AI_AGENT names the container that runs the Orchestrator (default ai-agent).
+# P43_SANDBOX_CLIENT is the one identity that may use the Launcher; install keeps it:
+#   UID:GID   the application (or only its Worker) in the container AI_AGENT (default ai-agent).
+#             The default, 0:0, is a container that runs as root
+#   NAME      an unprivileged Host account that runs the application without a container
 # P43_SANDBOX_PYTEST_IMAGE is the local ID (sha256:...) of a pytest image built on this Host from
 # scripts/sandbox/pytest-image; install keeps it for the service until another one is given.
 #   source-check                   read-only: this checkout must be a root-only copy ai-agent cannot write
@@ -23,6 +26,7 @@ SVC_USER=p43-sandbox
 OPT=/opt/p43-sandbox-bridge
 KEY_DIR=/etc/p43-sandbox-bridge
 KEY=$KEY_DIR/bridge.key
+CLIENT_KEY=$KEY_DIR/client.key
 STATE=/var/lib/p43-sandbox-bridge
 SOCK=$STATE/socket/launcher.sock
 UNIT_DST=/etc/systemd/system/$SERVICE
@@ -56,11 +60,64 @@ PY
 )
 SOURCE_PYTEST_IMAGE=$PYTEST_IMAGE
 FAILURES=0
+PROC=/proc
 
 ok() { printf 'PASS %s\n' "$*"; }
 bad() { printf 'FAIL %s\n' "$*"; FAILURES=$((FAILURES + 1)); }
 info() { printf 'INFO %s\n' "$*"; }
 need_approval() { [[ "${1:-}" == --operator-approved ]] || { echo "refusing: requires --operator-approved" >&2; exit 64; }; }
+
+# The application identity: the operator's choice, else the one already installed, else container root.
+# Sets CLIENT_UID (empty if unusable), CLIENT_GID, CLIENT_ACCOUNT (Host account, else empty) and APP_KEY.
+select_client() {
+  local conf=$UNIT_DST.d/client.conf installed= id='(0|[1-9][0-9]{0,9})'
+  if [[ -f "$conf" && ! -L "$conf" ]]; then installed=$(sed -n 's/^# P43_SANDBOX_CLIENT=//p' "$conf"); fi
+  CLIENT=${P43_SANDBOX_CLIENT:-${installed:-0:0}}
+  CLIENT_UID= CLIENT_GID= CLIENT_ACCOUNT= APP_KEY=$KEY
+  if [[ "$CLIENT" =~ ^$id:$id$ ]]; then
+    CLIENT_UID=${CLIENT%:*} CLIENT_GID=${CLIENT#*:}
+  elif [[ "$CLIENT" =~ ^[a-z_][a-z0-9_.-]*$ ]] && getent passwd "$CLIENT" >/dev/null; then
+    CLIENT_UID=$(id -u "$CLIENT") CLIENT_GID=$(id -g "$CLIENT") CLIENT_ACCOUNT=$CLIENT
+  fi
+  if [[ "$CLIENT_UID" != 0 ]]; then APP_KEY=$CLIENT_KEY; fi
+}
+
+# The Launcher compares the UID that the Host kernel reports for the peer. This refuses every
+# identity for which that UID is not certainly the application's own; verify then observes it.
+client_identity_check() {
+  local secopts agent mounts pid map
+  if [[ -z "$CLIENT_UID" ]]; then
+    bad "P43_SANDBOX_CLIENT is neither UID:GID nor a Host account: $CLIENT"; return 0
+  fi
+  if (( CLIENT_UID == 65534 || CLIENT_GID == 65534 || CLIENT_UID >= 4294967295 || CLIENT_GID >= 4294967295 )); then
+    bad "$CLIENT is reserved for unmapped identities and the sandbox"
+  fi
+  if [[ "$CLIENT_UID" == "$(id -u "$SVC_USER" 2>/dev/null)" ]]; then bad "$CLIENT is the Launcher's own identity"; fi
+  if [[ -n "$CLIENT_ACCOUNT" ]]; then
+    if [[ "$CLIENT_UID" == 0 ]]; then bad "the application must not run as Host root"
+    elif id -nG "$CLIENT_ACCOUNT" | tr ' ' '\n' | grep -qx docker || runuser -u "$CLIENT_ACCOUNT" -- test -w /var/run/docker.sock; then
+      bad "$CLIENT_ACCOUNT has Docker access, which is equivalent to Host root"
+    else ok "application is Host account $CLIENT_ACCOUNT ($CLIENT_UID:$CLIENT_GID) without Docker access"; fi
+    return 0
+  fi
+  [[ "$CLIENT_UID" != 0 || "$CLIENT_GID" == 0 ]] || bad "container root must be 0:0"
+  # Each Docker-derived check must fail closed when Docker itself cannot answer.
+  if ! secopts=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null); then bad "docker info unavailable"
+  elif grep -Eq 'userns|rootless' <<<"$secopts"; then bad "Docker maps container UIDs (userns-remap or rootless): $CLIENT would not be the Host UID"
+  else ok "no daemon userns-remap (container UIDs are Host UIDs)"; fi
+  agent=$(docker inspect "$AI_AGENT" --format '{{.State.Running}}|{{.HostConfig.Privileged}}|{{.State.Pid}}|{{.Config.User}}' 2>/dev/null || true)
+  if [[ "$agent" == "true|false|"[1-9]*"|"* && ( "$CLIENT_UID" != 0 || "$agent" == *"|" ) ]]; then
+    ok "$AI_AGENT running unprivileged, for application identity $CLIENT ($agent)"
+  else bad "unexpected $AI_AGENT identity for $CLIENT: '$agent'"; fi
+  pid=${agent#true|false|} pid=${pid%%|*}
+  for map in uid_map gid_map; do
+    if [[ "$pid" =~ ^[1-9][0-9]*$ && "$(xargs < "$PROC/$pid/$map")" == "0 0 4294967295" ]]; then ok "$AI_AGENT $map is the Host's"
+    else bad "$AI_AGENT $map is not the Host's: unsupported identity mapping"; fi
+  done
+  if ! mounts=$(docker inspect "$AI_AGENT" --format '{{range .Mounts}}{{.Source}} {{end}}' 2>/dev/null); then bad "$AI_AGENT mounts unavailable"
+  elif grep -Eq '(^| )/(var/)?run/docker\.sock( |$)' <<<"$mounts"; then bad "$AI_AGENT already mounts the Docker socket"
+  else ok "$AI_AGENT has no Docker socket mount"; fi
+}
 
 # C1A: everything run as Host root must come from a copy ai-agent cannot modify. ai-agent is UID 0
 # with no userns remap, so any Host path bind-mounted into it is ai-agent-writable. Printed hashes
@@ -196,7 +253,9 @@ PY
     [[ "$p" == / ]] && break
     p=$(dirname "$p")
   done
-  if ! sources=$(docker inspect "$AI_AGENT" --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' 2>/dev/null); then
+  if [[ -n "$CLIENT_ACCOUNT" ]]; then
+    : # no container: a Host account cannot write the root-owned path checked above
+  elif ! sources=$(docker inspect "$AI_AGENT" --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' 2>/dev/null); then
     bad "ai-agent mounts unavailable: cannot prove the source is outside them"
   else
     while IFS= read -r s; do
@@ -206,7 +265,7 @@ PY
         bad "source $REPO overlaps ai-agent mount $s"
     done <<<"$sources"
   fi
-  [[ $FAILURES -eq 0 ]] && ok "source $REPO is root-only and outside ai-agent mounts"
+  [[ $FAILURES -eq 0 ]] && ok "source $REPO is root-only and outside the application's reach"
   return 0
 }
 
@@ -221,18 +280,23 @@ select_pytest_image() {
 }
 
 install_pytest_image() {
-  local pin=$1.d/pytest-image.conf
-  if [[ "$PYTEST_IMAGE" == "$SOURCE_PYTEST_IMAGE" ]]; then remove_pytest_image "$1"; return; fi
-  [[ ! -L "$1.d" && ! -L "$pin" ]] || { echo "refusing symlink: $pin" >&2; exit 1; }
-  install -d -o root -g root -m 0755 "$1.d"
-  printf '[Service]\nEnvironment=P43_SANDBOX_BRIDGE_PYTEST_IMAGE=%s\n' "$PYTEST_IMAGE" > "$pin"
-  chmod 0644 "$pin"
+  if [[ "$PYTEST_IMAGE" == "$SOURCE_PYTEST_IMAGE" ]]; then remove_drop_in "$1" pytest-image; return; fi
+  write_drop_in "$1" pytest-image "[Service]
+Environment=P43_SANDBOX_BRIDGE_PYTEST_IMAGE=$PYTEST_IMAGE"
 }
 
-remove_pytest_image() {
-  local pin=$1.d/pytest-image.conf
-  [[ -f "$pin" && ! -L "$pin" ]] || return 0
-  rm -f -- "$pin"
+write_drop_in() { # unit path, name, content
+  local conf=$1.d/$2.conf
+  [[ ! -L "$1.d" && ! -L "$conf" ]] || { echo "refusing symlink: $conf" >&2; exit 1; }
+  install -d -o root -g root -m 0755 "$1.d"
+  printf '%s\n' "$3" > "$conf"
+  chmod 0644 "$conf"
+}
+
+remove_drop_in() { # unit path, name
+  local conf=$1.d/$2.conf
+  [[ -f "$conf" && ! -L "$conf" ]] || return 0
+  rm -f -- "$conf"
   rmdir --ignore-fail-on-non-empty "$1.d"
 }
 
@@ -248,16 +312,7 @@ preflight() {
   [[ -n "$IMAGE" ]] && docker image inspect "$IMAGE" >/dev/null 2>&1 && ok "pinned image present locally" || bad "pinned image missing: $IMAGE"
   pytest_image_check
   /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' && ok "/usr/bin/python3 $(/usr/bin/python3 -c 'import platform;print(platform.python_version())')" || bad "/usr/bin/python3 >= 3.10 required"
-  # Each Docker-derived check must fail closed when Docker itself cannot answer.
-  local secopts agent mounts
-  if ! secopts=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null); then bad "docker info unavailable"
-  elif grep -q userns <<<"$secopts"; then bad "daemon userns-remap enabled: allowed UID 0 assumption invalid"
-  else ok "no daemon userns-remap (container UID 0 == Host UID 0)"; fi
-  agent=$(docker inspect "$AI_AGENT" --format '{{.State.Running}}|{{.Config.User}}|{{.HostConfig.UsernsMode}}|{{.HostConfig.Privileged}}' 2>/dev/null || true)
-  [[ "$agent" == "true||"*"|false" ]] && ok "ai-agent running as root, unprivileged, no per-container userns ($agent)" || bad "unexpected ai-agent identity: '$agent'"
-  if ! mounts=$(docker inspect "$AI_AGENT" --format '{{range .Mounts}}{{.Source}} {{end}}' 2>/dev/null); then bad "ai-agent mounts unavailable"
-  elif grep -Eq '(^| )/(var/)?run/docker\.sock( |$)' <<<"$mounts"; then bad "ai-agent already mounts the Docker socket"
-  else ok "ai-agent has no Docker socket mount"; fi
+  client_identity_check
   for m in "${MODULES[@]}"; do [[ -f "$SRC/$m" && ! -L "$SRC/$m" ]] || bad "missing source module $m"; done
   (cd "$SRC" && sha256sum "${MODULES[@]}") | sed 's/^/INFO source /'
   if command -v systemd-analyze >/dev/null; then
@@ -272,41 +327,75 @@ preflight() {
   [[ $FAILURES -eq 0 ]]
 }
 
-private_dir() { # path owner
+private_dir() { # path owner [group mode]; five digits, or install keeps an existing setgid bit
   [[ -L "$1" ]] && { echo "refusing symlink: $1" >&2; exit 1; }
-  install -d -o "$2" -g "$2" -m 0700 "$1"
+  install -d -o "$2" -g "${3:-$2}" -m "${4:-00700}" "$1"
+}
+
+create_service_user() { # name
+  if ! id "$1" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$1"
+  fi
+  # Docker access is granted only to the unit via SupplementaryGroups, never permanently to the account.
+  id -nG "$1" | tr ' ' '\n' | grep -qx docker && { echo "refusing: $1 is a permanent docker group member" >&2; exit 1; }
+  return 0
+}
+
+# Root-owned code copy: the application can write the repo, so the service must never run code from it.
+install_code() { # destination
+  install -d -o root -g root -m 0755 "$1" "$1/lib" "$1/lib/sandbox_bridge"
+  for m in "${MODULES[@]}"; do install -o root -g root -m 0644 "$SRC/$m" "$1/lib/sandbox_bridge/$m"; done
+  (cd "$1/lib/sandbox_bridge" && sha256sum "${MODULES[@]}") > "$1/MANIFEST.sha256"
+  chmod 0644 "$1/MANIFEST.sha256"
+  (cd "$SRC" && sha256sum -c --quiet "$1/MANIFEST.sha256") || { echo "installed code does not match source" >&2; exit 1; }
+}
+
+# Generated once; an existing key is validated and never rotated or printed.
+install_key() { # key path
+  local dir tmp; dir=$(dirname "$1")
+  install -d -o root -g root -m 0700 "$dir"
+  if [[ ! -e "$1" ]]; then
+    tmp=$(mktemp "$dir/.bridge.key.XXXXXX")
+    /usr/bin/python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32) + "\n")' > "$tmp"
+    chmod 0600 "$tmp"
+    mv -n "$tmp" "$1"; rm -f "$tmp"
+  fi
+  [[ -f "$1" && ! -L "$1" && "$(stat -c '%u:%g %a' "$1")" == "0:0 600" ]] || { echo "unsafe key file $1" >&2; exit 1; }
+  [[ "$(tr -d '\n' < "$1" | wc -c)" -ge 64 ]] || { echo "key too short" >&2; exit 1; }
+}
+
+# load_key requires that the reader owns the file, so a non-root client gets its own copy.
+copy_client_key() { # key copy uid gid
+  install -o "$3" -g "$4" -m 0400 "$1" "$2"
 }
 
 install_host() {
   need_approval "${1:-}"
   preflight
-  if ! id "$SVC_USER" >/dev/null 2>&1; then
-    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SVC_USER"
-  fi
-  # Docker access is granted only to the unit via SupplementaryGroups, never permanently to the account.
-  id -nG "$SVC_USER" | tr ' ' '\n' | grep -qx docker && { echo "refusing: $SVC_USER is a permanent docker group member" >&2; exit 1; }
+  create_service_user "$SVC_USER"
+  install_code "$OPT"
+  install_key "$KEY"
 
-  # Root-owned code copy: ai-agent can write the repo, so the service must never run code from it.
-  install -d -o root -g root -m 0755 "$OPT" "$OPT/lib" "$OPT/lib/sandbox_bridge"
-  for m in "${MODULES[@]}"; do install -o root -g root -m 0644 "$SRC/$m" "$OPT/lib/sandbox_bridge/$m"; done
-  (cd "$OPT/lib/sandbox_bridge" && sha256sum "${MODULES[@]}") > "$OPT/MANIFEST.sha256"
-  chmod 0644 "$OPT/MANIFEST.sha256"
-  (cd "$SRC" && sha256sum -c --quiet "$OPT/MANIFEST.sha256") || { echo "installed code does not match source" >&2; exit 1; }
-
-  # Key: generated once; an existing key is validated and never rotated or printed.
-  install -d -o root -g root -m 0700 "$KEY_DIR"
-  if [[ ! -e "$KEY" ]]; then
-    local tmp; tmp=$(mktemp "$KEY_DIR/.bridge.key.XXXXXX")
-    /usr/bin/python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32) + "\n")' > "$tmp"
-    chmod 0600 "$tmp"
-    mv -n "$tmp" "$KEY"; rm -f "$tmp"
-  fi
-  [[ -f "$KEY" && ! -L "$KEY" && "$(stat -c '%u:%g %a' "$KEY")" == "0:0 600" ]] || { echo "unsafe key file $KEY" >&2; exit 1; }
-  [[ "$(tr -d '\n' < "$KEY" | wc -c)" -ge 64 ]] || { echo "key too short" >&2; exit 1; }
-
-  # Persistent (not /run) so the ai-agent bind mount survives Launcher restarts and reboots.
+  # Persistent (not /run) so an application container's bind mount survives Launcher restarts and reboots.
   private_dir "$STATE" "$SVC_USER"
-  for d in socket ledger staging; do private_dir "$STATE/$d" "$SVC_USER"; done
+  for d in ledger staging; do private_dir "$STATE/$d" "$SVC_USER"; done
+  if [[ "$CLIENT_UID" == 0 ]]; then
+    private_dir "$STATE/socket" "$SVC_USER"
+    rm -f -- "$CLIENT_KEY"
+    remove_drop_in "$UNIT_DST" client
+  else
+    # setgid: the socket takes the client's group, so nobody joins a group. The Launcher still
+    # admits only the client's UID.
+    private_dir "$STATE/socket" "$SVC_USER" "$CLIENT_GID" 02710
+    copy_client_key "$KEY" "$CLIENT_KEY" "$CLIENT_UID" "$CLIENT_GID"
+    write_drop_in "$UNIT_DST" client "# P43_SANDBOX_CLIENT=$CLIENT
+[Service]
+Environment=P43_SANDBOX_BRIDGE_ALLOWED_UID=$CLIENT_UID"
+    if [[ -n "$CLIENT_ACCOUNT" ]]; then # reaches both by path; a container gets bind mounts
+      private_dir "$STATE" "$SVC_USER" "$CLIENT_GID" 00710
+      private_dir "$KEY_DIR" root "$CLIENT_GID" 00710
+    fi
+  fi
 
   install -o root -g root -m 0644 "$REPO/scripts/maintenance/$SERVICE" "$UNIT_DST"
   install_pytest_image "$UNIT_DST"
@@ -316,29 +405,60 @@ install_host() {
   for _ in $(seq 1 50); do [[ -S "$SOCK" ]] && break; sleep 0.2; done
   systemctl is-active --quiet "$SERVICE" && [[ -S "$SOCK" ]] || { journalctl -u "$SERVICE" -n 30 --no-pager; exit 1; }
   ok "service active; socket $(stat -c '%u:%g %a' "$SOCK")"
-  echo "NEXT: apply scripts/maintenance/p43-sandbox-bridge.compose-ai-agent.yml to ai-agent, recreate ai-agent, then run: $0 verify"
+  if [[ -n "$CLIENT_ACCOUNT" ]]; then
+    echo "NEXT: set SANDBOX_BRIDGE_SOCKET=$SOCK and SANDBOX_BRIDGE_KEY_FILE=$CLIENT_KEY for the application, then run: $0 verify"
+  else
+    echo "NEXT: give $AI_AGENT the mounts in scripts/maintenance/p43-sandbox-bridge.compose-ai-agent.yml ($STATE/socket and $APP_KEY), then run: $0 verify"
+  fi
+}
+
+# Runs one command of the installed, root-owned copy.
+INSTALLED="import sys; sys.path.insert(0, '$OPT/lib'); from sandbox_bridge.host_service import main; sys.exit(main())"
+
+# Runs a client command as one identity, over the application's own route to the socket.
+as_client() { # uid gid command
+  if [[ -n "$CLIENT_ACCOUNT" ]]; then
+    setpriv --reuid "$1" --regid "$2" --clear-groups env SANDBOX_BRIDGE_SOCKET="$SOCK" SANDBOX_BRIDGE_KEY_FILE="$APP_KEY" \
+      /usr/bin/python3 -B -E -s -c "$INSTALLED" "$3"
+  else
+    docker exec -u "$1:$2" -w "$AI_AGENT_REPO/app/services" "$AI_AGENT" python3 -B -E -s -m sandbox_bridge.host_service "$3"
+  fi
 }
 
 verify_host() {
-  local run t0 out
+  local run t0 out dir_id sock_id answer
   run=$(date -u +%Y%m%dT%H%M%SZ)-$$
   out=$REPO/docs/roadmap/reports/evidence/p43-product-22-c1/$run
   install -d -m 2775 "$out"
   t0=$(date +%s)
   {
     systemctl is-active --quiet "$SERVICE" && ok "service active" || bad "service inactive"
-    [[ "$(stat -c '%U:%G %a' "$STATE/socket")" == "$SVC_USER:$SVC_USER 700" ]] && ok "socket dir $(stat -c '%u:%g %a' "$STATE/socket")" || bad "socket dir identity"
-    [[ -S "$SOCK" && "$(stat -c '%U %a' "$SOCK")" == "$SVC_USER 660" ]] && ok "socket $(stat -c '%u:%g %a' "$SOCK")" || bad "socket identity"
+    dir_id="$SVC_USER:$(id -g "$SVC_USER") 700" sock_id="$SVC_USER:$(id -g "$SVC_USER") 660"
+    if [[ "$CLIENT_UID" != 0 ]]; then dir_id="$SVC_USER:$CLIENT_GID 2710" sock_id="$SVC_USER:$CLIENT_GID 660"; fi
+    [[ "$(stat -c '%U:%g %a' "$STATE/socket")" == "$dir_id" ]] && ok "socket dir $dir_id" || bad "socket dir identity"
+    [[ -S "$SOCK" && "$(stat -c '%U:%g %a' "$SOCK")" == "$sock_id" ]] && ok "socket $sock_id" || bad "socket identity"
+    [[ "$(stat -c '%u %a' "$APP_KEY")" =~ ^"$CLIENT_UID "[46]00$ ]] && ok "application key belongs to UID $CLIENT_UID" || bad "application key identity"
     [[ "$(ls -A "$STATE/socket")" == launcher.sock ]] && ok "socket dir holds only launcher.sock" || bad "unexpected entries in socket dir"
+    client_identity_check
     local mounts residual
-    mounts=$(docker inspect "$AI_AGENT" --format '{{range .Mounts}}{{.Source}}|{{.Destination}}|{{.RW}}{{"\n"}}{{end}}') || bad "ai-agent inspect unavailable"
-    grep -qx "$STATE/socket|/run/p43-sandbox-bridge|false" <<<"$mounts" && ok "ai-agent socket-dir mount read-only" || bad "ai-agent socket-dir mount missing/rw"
-    grep -qx "$KEY|/run/secrets/p43-sandbox-bridge.key|false" <<<"$mounts" && ok "ai-agent key mount read-only" || bad "ai-agent key mount missing/rw"
-    grep -Eq '^(/var)?/run/docker\.sock\|' <<<"$mounts" && bad "Docker socket mounted into ai-agent" || ok "no Docker socket in ai-agent"
-    awk -F'|' -v s="$STATE" -v k="$KEY" '(index($1, s) == 1 && $1 != s "/socket") || (index($1, "/etc/p43-sandbox-bridge") == 1 && $1 != k) || index($1, "/opt/p43-sandbox-bridge") == 1' <<<"$mounts" \
-      | grep -q . && bad "unintended bridge Host mount" || ok "no ledger/staging/state-root/code mounts"
-    docker exec -w "$AI_AGENT_REPO/app/services" "$AI_AGENT" /usr/bin/python3 -B -E -s -m sandbox_bridge.host_service client-check > "$out/client-check.json" \
+    if [[ -z "$CLIENT_ACCOUNT" ]]; then
+      mounts=$(docker inspect "$AI_AGENT" --format '{{range .Mounts}}{{.Source}}|{{.Destination}}|{{.RW}}{{"\n"}}{{end}}') || bad "$AI_AGENT inspect unavailable"
+      grep -qx "$STATE/socket|/run/p43-sandbox-bridge|false" <<<"$mounts" && ok "$AI_AGENT socket-dir mount read-only" || bad "$AI_AGENT socket-dir mount missing/rw"
+      grep -qx "$APP_KEY|/run/secrets/p43-sandbox-bridge.key|false" <<<"$mounts" && ok "$AI_AGENT key mount read-only" || bad "$AI_AGENT key mount missing/rw"
+      awk -F'|' -v s="$STATE" -v k="$APP_KEY" '(index($1, s) == 1 && $1 != s "/socket") || (index($1, "/etc/p43-sandbox-bridge") == 1 && $1 != k) || index($1, "/opt/p43-sandbox-bridge") == 1' <<<"$mounts" \
+        | grep -q . && bad "unintended bridge Host mount" || ok "no ledger/staging/state-root/code mounts"
+    fi
+    as_client "$CLIENT_UID" "$CLIENT_GID" client-check > "$out/client-check.json" \
       && ok "client-check $(cat "$out/client-check.json")" || bad "client-check $(cat "$out/client-check.json")"
+    # Other identities: stopped by the directory, or by the peer UID once past it.
+    answer=$(as_client 65534 65534 peer-check) || true
+    [[ "$answer" == EACCES ]] && ok "unrelated UID cannot reach the socket" || bad "unrelated UID: $answer"
+    if [[ "$CLIENT_UID" != 0 ]]; then
+      answer=$(as_client 65533 "$CLIENT_GID" peer-check) || true
+      [[ "$answer" == unauthorized_peer ]] && ok "other UID in the client's group refused" || bad "other UID in the client's group: $answer"
+      answer=$(as_client 0 0 peer-check) || true
+      [[ "$answer" == unauthorized_peer || "$answer" == EACCES ]] && ok "UID 0 refused" || bad "UID 0: $answer"
+    fi
     sleep 1
     docker events --since "$t0" --until "$(date +%s)" --filter type=container --format '{{.Action}} {{.Actor.Attributes.name}} {{.Actor.Attributes.image}}' \
       | grep ' p43-sbx-' > "$out/docker-events.txt" || true
@@ -347,7 +467,7 @@ verify_host() {
     grep -v " $IMAGE\$" "$out/docker-events.txt" | grep -q . && bad "sandbox used unexpected image" || ok "pinned image only"
     residual=$(docker ps -aq --filter name=^/p43-sbx-) && [[ -z "$residual" ]] && ok "no residual sandbox containers" || bad "residual sandbox containers or docker unavailable"
     [[ -z "$(ls -A "$STATE/staging")" ]] && ok "staging empty" || bad "staging not empty"
-    runuser -u "$SVC_USER" -- /usr/bin/python3 -B -E -s -c 'import sys; sys.path.insert(0, "/opt/p43-sandbox-bridge/lib"); from sandbox_bridge.host_service import main; sys.exit(main(["status"]))' \
+    runuser -u "$SVC_USER" -- /usr/bin/python3 -B -E -s -c "$INSTALLED" status \
       | sed 's/^/INFO status /'
     journalctl -u "$SERVICE" --since "@$t0" --no-pager -o cat > "$out/journal.txt" || true
     (cd "$OPT/lib/sandbox_bridge" && sha256sum -c --quiet "$OPT/MANIFEST.sha256") && ok "installed code matches manifest" || bad "installed code drift"
@@ -362,12 +482,13 @@ rollback() {
   systemctl disable --now "$SERVICE" 2>/dev/null || true
   [[ -S "$SOCK" && ! -L "$SOCK" ]] && rm -f -- "$SOCK"
   [[ -f "$UNIT_DST" ]] && rm -f -- "$UNIT_DST"
-  remove_pytest_image "$UNIT_DST"
+  remove_drop_in "$UNIT_DST" pytest-image
+  remove_drop_in "$UNIT_DST" client
   systemctl daemon-reload
   systemctl reset-failed "$SERVICE" 2>/dev/null || true
   ok "service stopped/disabled; unit and socket removed"
-  info "preserved: $STATE (ledger, staging, socket dir), $KEY, $OPT, user $SVC_USER"
-  info "keep $STATE/socket and $KEY while ai-agent Compose still references them (create_host_path=false)"
+  info "preserved: $STATE (ledger, staging, socket dir), $KEY_DIR, $OPT, user $SVC_USER"
+  info "keep $STATE/socket and $APP_KEY while ai-agent Compose still references them (create_host_path=false)"
   info "to restore the previous ai-agent mounts: remove the two p43-sandbox-bridge entries from Compose and recreate ai-agent"
 }
 
@@ -422,27 +543,12 @@ c2_preflight() {
 c2_install() {
   need_approval "${1:-}"
   c2_preflight
-  if ! id "$C2_USER" >/dev/null 2>&1; then
-    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$C2_USER"
-  fi
-  id -nG "$C2_USER" | tr ' ' '\n' | grep -qx docker && { echo "refusing: $C2_USER is a permanent docker group member" >&2; exit 1; }
-  install -d -o root -g root -m 0755 "$C2_OPT" "$C2_OPT/lib" "$C2_OPT/lib/sandbox_bridge"
-  for m in "${MODULES[@]}"; do install -o root -g root -m 0644 "$SRC/$m" "$C2_OPT/lib/sandbox_bridge/$m"; done
-  (cd "$C2_OPT/lib/sandbox_bridge" && sha256sum "${MODULES[@]}") > "$C2_OPT/MANIFEST.sha256"
-  chmod 0644 "$C2_OPT/MANIFEST.sha256"
-  (cd "$SRC" && sha256sum -c --quiet "$C2_OPT/MANIFEST.sha256") || { echo "installed C2 code does not match source" >&2; exit 1; }
-  # Dedicated key: never the C1B key. The Launcher reads it via LoadCredential; the
-  # Worker gets an owner-only copy for its UID (load_key requires owner == reader).
-  install -d -o root -g root -m 0700 "$C2_KEY_DIR"
-  if [[ ! -e "$C2_KEY" ]]; then
-    local tmp; tmp=$(mktemp "$C2_KEY_DIR/.bridge.key.XXXXXX")
-    /usr/bin/python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32) + "\n")' > "$tmp"
-    chmod 0600 "$tmp"
-    mv -n "$tmp" "$C2_KEY"; rm -f "$tmp"
-  fi
-  [[ -f "$C2_KEY" && ! -L "$C2_KEY" && "$(stat -c '%u:%g %a' "$C2_KEY")" == "0:0 600" ]] || { echo "unsafe key file $C2_KEY" >&2; exit 1; }
+  create_service_user "$C2_USER"
+  install_code "$C2_OPT"
+  # Dedicated key: never the C1B key.
+  install_key "$C2_KEY"
   cmp -s "$C2_KEY" "$KEY" && { echo "refusing: C2 key equals the C1B key" >&2; exit 1; }
-  install -o "$C2_WORKER_UID" -g "$C2_WORKER_UID" -m 0400 "$C2_KEY" "$C2_WORKER_KEY"
+  copy_client_key "$C2_KEY" "$C2_WORKER_KEY" "$C2_WORKER_UID" "$C2_WORKER_UID"
   install -o root -g root -m 0644 "$REPO/scripts/maintenance/$C2_SERVICE" "$C2_UNIT_DST"
   install_pytest_image "$C2_UNIT_DST"
   systemctl daemon-reload
@@ -454,7 +560,7 @@ c2_rollback() {
   need_approval "${1:-}"
   systemctl stop "$C2_SERVICE" 2>/dev/null || true
   [[ -f "$C2_UNIT_DST" ]] && rm -f -- "$C2_UNIT_DST"
-  remove_pytest_image "$C2_UNIT_DST"
+  remove_drop_in "$C2_UNIT_DST" pytest-image
   [[ -f "$C2_WORKER_KEY" && ! -L "$C2_WORKER_KEY" ]] && rm -f -- "$C2_WORKER_KEY"
   systemctl daemon-reload
   systemctl reset-failed "$C2_SERVICE" 2>/dev/null || true
@@ -463,6 +569,7 @@ c2_rollback() {
   info "C1B service $SERVICE was not touched"
 }
 
+select_client
 case "${1:-}" in
   source-check) source_check; printf 'SOURCE_CHECK=%s failures=%d\n' "$([[ $FAILURES -eq 0 ]] && echo PASS || echo FAIL)" "$FAILURES"; [[ $FAILURES -eq 0 ]] ;;
   preflight) preflight ;;

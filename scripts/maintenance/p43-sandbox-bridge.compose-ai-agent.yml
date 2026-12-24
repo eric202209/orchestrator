@@ -2,6 +2,8 @@
 # list of the service that runs the Orchestrator (here `ai-agent`) in its Compose file.
 # Applying it requires recreating ai-agent (operator approval required).
 # Exposes only the Launcher socket directory and the client HMAC key, both read-only.
+# For a non-root application, mount /etc/p43-sandbox-bridge/client.key instead of bridge.key:
+# the key file must belong to the identity that reads it. The target stays the same.
 # Never add /var/run/docker.sock, the ledger, or the staging root.
 services:
   ai-agent:

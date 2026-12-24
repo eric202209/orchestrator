@@ -282,7 +282,8 @@ HEADER = "import pytest\n\nimport app\n\n\n"
     ("generated", "status", "cause"),
     [
         ("    assert app.value() == 2\n", "fails_on_baseline", None),
-        ("    assert app.value() > 0\n", "passes_on_baseline", None),
+        # It passes there, but only test_known is reported, which proves nothing.
+        ("    assert app.value() > 0\n", "not_established", "only_other_tests_failed"),
         # An interface only the candidate has says nothing about the defect.
         ("    assert app.added() == 3\n", "not_established", "AttributeError"),
         (

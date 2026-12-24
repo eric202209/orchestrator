@@ -12,7 +12,10 @@ from sqlalchemy.pool import StaticPool
 
 from app.models import Base, KnowledgeItem
 from app.schemas.knowledge import KnowledgeType
-from app.services.knowledge.knowledge_service import KnowledgeService
+from app.services.knowledge.knowledge_service import (
+    KnowledgeService,
+    _query_vectors,
+)
 
 # Fixed fake embedding vector (1536 dims, all zeros)
 _FAKE_VECTOR = [0.0] * 1536
@@ -803,6 +806,7 @@ def test_query_vectors_are_not_reused_across_embedding_configurations(svc):
         assert svc._query_vector("q") == [1.0]
         svc._embed_client.api_key = "two"
         assert svc._query_vector("q") == [2.0]
+        assert not {"one", "two"} & {part for key in _query_vectors for part in key}
         svc._embed_client.base_url = "http://b/v1"
         assert svc._query_vector("q") == [3.0]
         svc._embedding_model = "another-model"

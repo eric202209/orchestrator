@@ -93,24 +93,28 @@ def test_target_registration_fails_for_missing_or_non_git_target(
     assert non_git.value.code == "workspace_non_git_unsupported"
 
 
+@pytest.mark.parametrize("other", ["shared", "shared/inner", "."])
 def test_active_project_workspace_collision_fails_closed(
-    db_session, tmp_path, monkeypatch
+    db_session, tmp_path, monkeypatch, other
 ):
     _fake_git(monkeypatch)
     monkeypatch.setattr(
         "app.services.execution.workspace_authority.get_effective_workspace_root",
         lambda db=None: tmp_path,
     )
-    root = tmp_path / "shared"
-    root.mkdir()
-    (root / ".git").mkdir()
+    for root in {tmp_path / "shared", tmp_path / other}:
+        (root / ".git").mkdir(parents=True)
+    sibling = Project(name="sibling", workspace_path=str(tmp_path / "shared-two"))
+    (tmp_path / "shared-two").mkdir()
     first = Project(name="first", workspace_path="shared")
+    if other != ".":
+        db_session.add(sibling)
     db_session.add(first)
     db_session.flush()
     WorkspaceTargetService(db_session).register(
         first.id, registration_idempotency_key="target-first"
     )
-    second = Project(name="second", workspace_path="shared")
+    second = Project(name="second", workspace_path=str(tmp_path / other))
     db_session.add(second)
     db_session.flush()
     with pytest.raises(WorkspaceAuthorityError) as collision:

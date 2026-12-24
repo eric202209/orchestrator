@@ -479,7 +479,7 @@ def test_probe_sources_are_valid_python():
 
 def _shell_function(script: Path, name: str) -> str:
     text = script.read_text(encoding="utf-8")
-    match = re.search(rf"(?ms)^{name}\(\) \{{\n.*?^\}}\n", text)
+    match = re.search(rf"(?ms)^{name}\(\) \{{[^\n]*\n.*?^\}}\n", text)
     assert match is not None, name
     return match.group(0)
 
@@ -619,7 +619,8 @@ def test_installer_keeps_the_host_pytest_pin_until_another_is_given(tmp_path):
         for name in (
             "select_pytest_image",
             "install_pytest_image",
-            "remove_pytest_image",
+            "write_drop_in",
+            "remove_drop_in",
         )
     )
 

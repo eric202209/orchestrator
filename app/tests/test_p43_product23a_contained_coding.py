@@ -596,16 +596,14 @@ def _v3_request(entries=None, *, profile=PYTEST_PROFILE, version=3, code=None):
 
 def test_v3_binding_covers_snapshot_and_v2_shape_is_unchanged():
     request = _v3_request()
-    verify_authorization(request, launcher_epoch=9, require_epoch=True)
+    verify_authorization(request, launcher_epoch=9)
     wire = request.to_wire()
     assert ExecutionRequest.from_wire(wire) == request
 
     # Re-authenticated wire with different snapshot bytes: digest catches it.
     tampered = dict(wire, workspace_snapshot=[_entry("tests/test_a.py", b"ok = 0\n")])
     with pytest.raises(RequestRejected, match="operation_digest_mismatch"):
-        verify_authorization(
-            ExecutionRequest.from_wire(tampered), launcher_epoch=9, require_epoch=True
-        )
+        verify_authorization(ExecutionRequest.from_wire(tampered), launcher_epoch=9)
     # The pytest profile exists only as v3 with a snapshot, and vice versa.
     for kwargs in (
         {"version": 2},

@@ -303,7 +303,7 @@ export function describeVerificationEvidence(
     if (baseline.status === 'fails_on_baseline') {
       lines.push({
         label,
-        result: `Failed, so they detect a difference. ${NOT_CORRECTNESS}`,
+        result: `The tests listed here failed, so they detect a difference. ${NOT_CORRECTNESS}`,
         tests: baseline.detecting_tests,
       });
     } else if (baseline.status === 'passes_on_baseline') {

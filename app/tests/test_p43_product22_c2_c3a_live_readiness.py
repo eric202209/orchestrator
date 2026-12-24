@@ -127,16 +127,6 @@ def test_wrong_missing_and_previous_instance_epoch_are_rejected(lifecycle, host)
     assert docker.calls == []
 
 
-def test_non_strict_launcher_keeps_c1b_null_epoch_behavior(lifecycle, host):
-    _, db = lifecycle
-    session, task, _, execution = _claimed_attempt(db)
-    docker = FakeDocker()
-    path = host(docker, require_authorization=False)
-    wire = _authorized_request(db, session, task, execution, path=path).to_wire()
-    wire["authorization"]["launcher_epoch"] = None
-    assert _raw(path, wire)["execution_status"] == "SUCCESS"
-
-
 def test_epoch_reply_is_authenticated_and_nonce_bound(tmp_path):
     socket_dir = tmp_path / "s"
     socket_dir.mkdir(mode=0o700)
@@ -257,7 +247,6 @@ def _c2_env(monkeypatch, tmp_path, **overrides):
 def test_c2_instance_config_is_strict_and_isolated(monkeypatch, tmp_path):
     _c2_env(monkeypatch, tmp_path)
     config = host_service._config_from_env()
-    assert config.require_authorization is True
     assert config.max_active == 1 and config.allowed_uid == 10001
     assert config.state_dir == Path("/var/lib/p43-sandbox-bridge-c2")
     assert config.socket_path == Path("/run/p43-sandbox-bridge-c2/launcher.sock")
@@ -267,11 +256,18 @@ def test_c2_instance_config_is_strict_and_isolated(monkeypatch, tmp_path):
 
     _c2_env(monkeypatch, tmp_path, P43_SANDBOX_BRIDGE_INSTANCE=None)
     default = host_service._config_from_env()
-    assert default.require_authorization is False  # deployed C1B unchanged
     assert default.socket_path == Path(
         "/var/lib/p43-sandbox-bridge/socket/launcher.sock"
     )
-    assert default.container_prefix == "p43-sbx-" and not default.socket_group_traverse
+    assert default.container_prefix == "p43-sbx-" and default.socket_group_traverse
+
+    _c2_env(
+        monkeypatch,
+        tmp_path,
+        P43_SANDBOX_BRIDGE_INSTANCE=None,
+        P43_SANDBOX_BRIDGE_ALLOWED_UID="0",
+    )
+    assert not host_service._config_from_env().socket_group_traverse
 
 
 @pytest.mark.parametrize(
@@ -279,6 +275,8 @@ def test_c2_instance_config_is_strict_and_isolated(monkeypatch, tmp_path):
     [
         ({"P43_SANDBOX_BRIDGE_INSTANCE": "c3"}, "unknown_instance"),
         ({"P43_SANDBOX_BRIDGE_ALLOWED_UID": "0"}, "c2_requires_non_root_peer"),
+        ({"P43_SANDBOX_BRIDGE_ALLOWED_UID": "65534"}, "unsupported_allowed_uid"),
+        ({"P43_SANDBOX_BRIDGE_ALLOWED_UID": "-1"}, "unsupported_allowed_uid"),
         ({"RUNTIME_DIRECTORY": "/run/other"}, "c2_runtime_directory_mismatch"),
         ({"RUNTIME_DIRECTORY": None}, "c2_runtime_directory_mismatch"),
     ],
@@ -304,7 +302,6 @@ def _c2_service_config(tmp_path, socket_mode=0o710):
         os.geteuid(),
         key,
         max_active=1,
-        require_authorization=True,
         socket_dir_override=socket_dir,
         socket_group_traverse=True,
         container_prefix=host_service.C2_CONTAINER_PREFIX,
@@ -418,7 +415,7 @@ def test_c2_unit_is_strict_isolated_and_not_enabled_at_boot():
         "User=p43-sandbox\n",
         "/etc/p43-sandbox-bridge/",
         "/opt/p43-sandbox-bridge/",
-        "StateDirectory=p43-sandbox-bridge ",
+        "StateDirectory=p43-sandbox-bridge/",
     ):
         assert shared in c1 and shared not in text, shared
 

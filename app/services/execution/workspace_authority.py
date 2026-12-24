@@ -502,10 +502,14 @@ def _assert_no_active_project_collision(
     )
     for other in projects:
         other_realpath = _collision_realpath(other, db)
-        if other_realpath == realpath:
+        # The rule of the project API: neither folder may contain the other.
+        if other_realpath is not None and (
+            _path_under(Path(other_realpath), Path(realpath))
+            or _path_under(Path(realpath), Path(other_realpath))
+        ):
             raise WorkspaceAuthorityError(
                 "workspace_target_collision",
-                "another active project resolves to the same workspace",
+                "another active project uses this workspace, or one above or below it",
             )
 
 

@@ -500,11 +500,7 @@ def test_source_check_gates_preflight_and_install():
     assert (
         lines.index('need_approval "${1:-}"')
         < lines.index("preflight")
-        < next(
-            i
-            for i, ln in enumerate(lines)
-            if ln.startswith("useradd") or "useradd" in ln
-        )
+        < next(i for i, ln in enumerate(lines) if ln.startswith("create_service_user"))
     )
 
 

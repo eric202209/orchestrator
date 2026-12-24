@@ -6,7 +6,7 @@ The HMAC key is read from a file (systemd credential), never argv/env/logs.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import os
@@ -24,7 +24,19 @@ import time
 import uuid
 import secrets
 
-from .contract import PROFILE, ExecutionRequest, ExecutionResult
+from .authorization import (
+    AUTHORIZATION_VERSION,
+    execution_ref,
+    input_sha256,
+    operation_sha256,
+)
+from .contract import (
+    MAX_REQUEST_AGE_SECONDS,
+    PROFILE,
+    ExecutionRequest,
+    ExecutionResult,
+    RequestRejected,
+)
 from .docker_executor import IMAGE, DockerExecutor, pinned_pytest_image
 from .transport import HostSocketLauncher, SandboxClient, _mac, _receive, _send
 
@@ -37,6 +49,9 @@ C2_SOCKET_DIR = Path("/run/p43-sandbox-bridge-c2")
 SOCKET_NAME = "launcher.sock"
 CLIENT_SOCKET = Path("/run/p43-sandbox-bridge") / SOCKET_NAME
 CLIENT_KEY = Path("/run/secrets/p43-sandbox-bridge.key")
+# The Host shows every UID that it cannot map as this one, and the sandbox runs
+# as it, so it never identifies an application.
+UNMAPPED_UID = 65534
 MAX_ACTIVE = 4
 STOP_GRACE_SECONDS = 20
 DEFAULT_CONTAINER_PREFIX = "p43-sbx-"
@@ -58,7 +73,6 @@ class ServiceConfig:
     key_path: Path
     docker: str = "docker"
     max_active: int = MAX_ACTIVE
-    require_authorization: bool = False
     socket_dir_override: Path | None = None
     socket_group_traverse: bool = False
     container_prefix: str = DEFAULT_CONTAINER_PREFIX
@@ -132,9 +146,14 @@ def _private_dir(path: Path, *, group_traverse: bool = False) -> None:
 def check_directories(config: ServiceConfig) -> None:
     """Socket, ledger and staging must be separate, owner-only, non-symlink directories.
 
-    Only the isolated C2 socket directory may also grant group search (0710).
+    For a non-root client, the socket directory and the state directory above it
+    may also grant group search (0710). Ledger and staging never do.
     """
-    _private_dir(config.state_dir)
+    _private_dir(
+        config.state_dir,
+        group_traverse=config.socket_group_traverse
+        and config.socket_dir_override is None,
+    )
     _private_dir(config.socket_dir, group_traverse=config.socket_group_traverse)
     for path in (config.ledger_path.parent, config.staging_root):
         _private_dir(path)
@@ -168,7 +187,7 @@ def remove_stale_socket(path: Path) -> bool:
 
 
 def check_socket_dir_contents(config: ServiceConfig) -> None:
-    # This directory is the only Host path exposed to ai-agent: it must hold nothing else.
+    # This is the only Launcher directory the application can reach: it must hold nothing else.
     extra = [name for name in os.listdir(config.socket_dir) if name != SOCKET_NAME]
     if extra:
         raise BootstrapError("unexpected_socket_directory_entry")
@@ -297,12 +316,11 @@ def serve(config: ServiceConfig, stop: threading.Event, *, executor=None) -> int
     recovered = recover_orphans(config) if executor is None else {}
     log.info(
         "startup stale_socket_removed=%s recovery=%s allowed_uid=%d max_active=%d"
-        " require_authorization=%s pytest_image=%s",
+        " require_authorization=True pytest_image=%s",
         stale,
         json.dumps(recovered, sort_keys=True),
         config.allowed_uid,
         config.max_active,
-        config.require_authorization,
         pinned_pytest_image() or "unpinned",
     )
     bounded = BoundedExecutor(
@@ -320,7 +338,6 @@ def serve(config: ServiceConfig, stop: threading.Event, *, executor=None) -> int
         config.allowed_uid,
         bounded,
         config.ledger_path,
-        require_authorization=config.require_authorization,
         socket_dir_group_traverse=config.socket_group_traverse,
     )
     try:
@@ -387,60 +404,95 @@ def raw_execute(
         return _receive(sock)
 
 
+def probe_request(launcher_epoch: int) -> ExecutionRequest:
+    """A fixed, harmless request that names no real Task, bound like any other."""
+    request_id, code, timeout = str(uuid.uuid4()), "print(1 + 1)\n", 10
+    issued_at, no_task = int(time.time()), 2**53 - 1
+    return ExecutionRequest(
+        request_id,
+        str(no_task),
+        execution_ref(no_task, 1),
+        str(uuid.uuid4()),
+        PROFILE,
+        code,
+        timeout,
+        issued_at,
+        secrets.token_hex(32),
+        version=2,
+        authorization={
+            "version": AUTHORIZATION_VERSION,
+            "task_execution_id": no_task,
+            "session_id": no_task,
+            "session_instance_id": "client-check",
+            "task_id": no_task,
+            "attempt_number": 1,
+            "worker_identity": "client-check",
+            "dispatch_fence": 1,
+            "dispatch_celery_task_id": "client-check",
+            "operation_sha256": operation_sha256(
+                execution_profile=PROFILE, code=code, timeout_seconds=timeout
+            ),
+            "input_sha256": input_sha256(code),
+            "nonce": request_id,
+            "issued_at": issued_at,
+            "expires_at": issued_at + MAX_REQUEST_AGE_SECONDS,
+            "launcher_epoch": launcher_epoch,
+        },
+    )
+
+
+def peer_check(socket_path: Path) -> str:
+    """How the Launcher answers this process without the key. Executes nothing."""
+    try:
+        reply = raw_execute(socket_path, secrets.token_bytes(32), probe_request(1))
+    except PermissionError:
+        return "EACCES"
+    except OSError as exc:
+        return type(exc).__name__
+    return str(reply.get("error_code"))
+
+
 def client_check(socket_path: Path, key_path: Path) -> dict[str, object]:
-    """Trusted synthetic connectivity check from ai-agent. Fixed code; no Task/Session state."""
+    """Synthetic check of the application's own identity, key and authorization.
+
+    Runs as the application. Fixed code; no Task or Session state.
+    """
     key = load_key(key_path)
+    client = SandboxClient(socket_path, key, connect_timeout=5)
+    bad_key = peer_check(socket_path)
+    if bad_key == "unauthorized_peer":
+        raise BootstrapError(bad_key)
+    epoch = client.launcher_epoch()
 
-    def req() -> ExecutionRequest:
-        return ExecutionRequest(
-            str(uuid.uuid4()),
-            "c1-connectivity",
-            "c1-connectivity",
-            str(uuid.uuid4()),
-            PROFILE,
-            "print(1 + 1)\n",
-            30,
-            int(time.time()),
-            secrets.token_hex(32),
-        )
+    def refusal(request: ExecutionRequest) -> object:
+        reply = raw_execute(socket_path, key, request)
+        return reply.get("execution_status") == "REJECTED" and reply.get("error_code")
 
-    good = req()
-    result = SandboxClient(socket_path, key, connect_timeout=5).execute(good)
-    bad = raw_execute(socket_path, secrets.token_bytes(32), req())
-    probe = (
-        "import socket,sys\ns=socket.socket(socket.AF_UNIX)\n"
-        "try:\n s.connect(sys.argv[1]); print('connected')\nexcept PermissionError: print('EACCES')\n"
-        "except OSError as e: print(type(e).__name__)\n"
-    )
-    nonroot = subprocess.run(
-        ["/usr/bin/python3", "-I", "-c", probe, str(socket_path)],
-        user=65534,
-        group=65534,
-        extra_groups=[],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
+    good = probe_request(epoch)
+    result = client.execute(good)
     checks = {
         "authenticated_success": result.execution_status == "SUCCESS"
         and result.exit_code == 0,
         "output_is_2": result.stdout == "2\n",
         "request_id_correlated": result.request_id == good.request_id,
         "no_artifacts": not result.artifacts,
-        "bad_hmac_rejected": (bad.get("execution_status"), bad.get("error_code"))
-        == ("REJECTED", "invalid_authentication"),
-        "nonroot_peer_denied": nonroot.stdout.strip() == "EACCES",
+        "bad_hmac_rejected": bad_key == "invalid_authentication",
+        "unbound_request_rejected": refusal(
+            replace(probe_request(epoch), version=1, authorization=None)
+        )
+        == "authorization_required",
+        "other_epoch_rejected": refusal(probe_request(epoch + 1))
+        == "launcher_epoch_mismatch",
+        "replay_rejected": refusal(good) == "duplicate_request",
     }
     return {
+        "uid": os.geteuid(),
         "request_id": good.request_id,
         "status": result.execution_status,
         "exit_code": result.exit_code,
         "stdout": result.stdout[:64],
         "error_code": result.error_code,
         "duration": round(result.duration, 3),
-        "bad_hmac": [bad.get("execution_status"), bad.get("error_code")],
-        "nonroot_probe": nonroot.stdout.strip()[:32],
         "checks": checks,
         "verdict": "PASS" if all(checks.values()) else "FAIL",
     }
@@ -455,12 +507,16 @@ def _config_from_env() -> ServiceConfig:
     except (KeyError, ValueError):
         raise BootstrapError("missing_allowed_uid") from None
     instance = os.environ.get("P43_SANDBOX_BRIDGE_INSTANCE", "")
+    if not 0 <= uid < 2**32 - 1 or uid == UNMAPPED_UID:
+        raise BootstrapError("unsupported_allowed_uid")
     if instance == "":
-        return ServiceConfig(STATE_DIR, uid, Path(creds) / "bridge.key")
+        return ServiceConfig(
+            STATE_DIR, uid, Path(creds) / "bridge.key", socket_group_traverse=uid != 0
+        )
     if instance != C2_INSTANCE:
         raise BootstrapError("unknown_instance")
-    # Strict C2: v2 only, current epoch required, non-root Worker peer, one
-    # sandbox at a time, socket in the unit's RuntimeDirectory (0710).
+    # C2: non-root Worker peer, one sandbox at a time, socket in the unit's
+    # RuntimeDirectory (0710).
     if uid == 0:
         raise BootstrapError("c2_requires_non_root_peer")
     runtime_dir = os.environ.get("RUNTIME_DIRECTORY", "")
@@ -471,7 +527,6 @@ def _config_from_env() -> ServiceConfig:
         uid,
         Path(creds) / "bridge.key",
         max_active=1,
-        require_authorization=True,
         socket_dir_override=C2_SOCKET_DIR,
         socket_group_traverse=True,
         container_prefix=C2_CONTAINER_PREFIX,
@@ -484,6 +539,9 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stderr
     )
     command = args[0] if args else ""
+    # The settings that the Gateway uses; the defaults are the container mounts.
+    client_socket = Path(os.environ.get("SANDBOX_BRIDGE_SOCKET") or CLIENT_SOCKET)
+    client_key = Path(os.environ.get("SANDBOX_BRIDGE_KEY_FILE") or CLIENT_KEY)
     try:
         if command == "serve":
             stop = threading.Event()
@@ -506,13 +564,22 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(status(config), sort_keys=True))
             return 0
         if command == "client-check":
-            report = client_check(CLIENT_SOCKET, CLIENT_KEY)
+            report = client_check(client_socket, client_key)
             print(json.dumps(report, sort_keys=True))
             return 0 if report["verdict"] == "PASS" else 1
+        if command == "peer-check":
+            print(peer_check(client_socket))
+            return 0
     except BootstrapError as exc:
         log.error("bootstrap_error=%s", exc)
         return 2
-    print("usage: host_service {serve|status [c2]|client-check}", file=sys.stderr)
+    except (OSError, RequestRejected) as exc:
+        log.error("launcher_error=%s", exc)
+        return 1
+    print(
+        "usage: host_service {serve|status [c2]|client-check|peer-check}",
+        file=sys.stderr,
+    )
     return 64
 
 

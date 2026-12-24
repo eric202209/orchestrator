@@ -897,7 +897,8 @@ def _observe_generated_tests_on_baseline(
         # For example an interface that only the candidate introduces.
         errors = ", ".join(sorted({error or "unknown" for error in failed.values()}))
         return {**record, "cause": f"tests_could_not_run: {errors}"}
-    return {**record, "status": "passes_on_baseline"}
+    # Only other tests are reported, which does not show that the generated ones passed.
+    return {**record, "cause": "only_other_tests_failed"}
 
 
 def _process_start_failure_evidence(exc: OSError) -> dict[str, Any]:

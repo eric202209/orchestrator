@@ -138,7 +138,6 @@ class _Launcher:
             os.geteuid(),
             self._execute,
             tmp_path / "ledger.sqlite3",
-            require_authorization=True,
         )
         self.stop = threading.Event()
         self.thread = threading.Thread(

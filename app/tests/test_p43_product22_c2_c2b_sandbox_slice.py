@@ -210,7 +210,7 @@ def host(tmp_path, monkeypatch):
 
     started = []
 
-    def start(executor, *, require_authorization=True, key=KEY):
+    def start(executor, *, key=KEY):
         socket_dir = tmp_path / f"sock{len(started)}"
         socket_dir.mkdir(mode=0o700)
         path = socket_dir / "launcher.sock"
@@ -220,7 +220,6 @@ def host(tmp_path, monkeypatch):
             os.geteuid(),
             executor,
             tmp_path / f"ledger{len(started)}" / "ledger.sqlite3",
-            require_authorization=require_authorization,
         )
         launcher.started_at -= 60
         stop = threading.Event()

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
 import re
+import secrets
 import time
 from collections import OrderedDict
 from typing import Any, Optional
@@ -166,7 +168,8 @@ def _explicitly_excludes_static_site(text: str) -> bool:
 # credential is part of the key: a vector is reused only under the credential
 # that requested it.
 _QUERY_VECTOR_LIMIT = 128
-_query_vectors: OrderedDict[tuple[str, str, str, str], list[float]] = OrderedDict()
+_CREDENTIAL_FINGERPRINT_KEY = secrets.token_bytes(32)  # this process only
+_query_vectors: OrderedDict[tuple[str, bytes, str, str], list[float]] = OrderedDict()
 
 
 class KnowledgeService:
@@ -499,7 +502,12 @@ class KnowledgeService:
 
     def _query_vector(self, query: str) -> list[float]:
         endpoint = str(getattr(self._embed_client, "base_url", ""))
-        credential = str(getattr(self._embed_client, "api_key", ""))
+        # Keeps entries of different credentials apart without retaining one.
+        credential = hmac.digest(
+            _CREDENTIAL_FINGERPRINT_KEY,
+            str(getattr(self._embed_client, "api_key", "")).encode(),
+            "sha256",
+        )
         key = (endpoint, credential, self._embedding_model, query)
         vector = _query_vectors.pop(key, None)
         if vector is None:

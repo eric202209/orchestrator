@@ -512,9 +512,9 @@ the Launcher for the normal product with `preflight`, `install --operator-approv
 and `verify`. It requires:
 
 - Linux with systemd 247 or later and Docker, with root access on the Host
-- the Orchestrator running as root in one container, without access to the
-  Docker socket. Set `AI_AGENT` to its name if it is not `ai-agent`
-- a root-owned copy of the source that this container cannot write
+- an application without Docker access, under one of the
+  [identities](#application-identity) below
+- a root-owned copy of the source that the application cannot write
 - the base image pinned as `IMAGE` in `app/services/sandbox_bridge/docker_executor.py`.
   The pin covers several architectures; pull it by its full name and digest
 - a pytest image built from it on this Host
@@ -533,12 +533,42 @@ Host, or is not built on the pinned base. The installer stores the ID in a
 root-owned systemd setting and keeps it on later installs, until you give another
 one. The Launcher never pulls an image and refuses an ID that is not exact.
 
+### Application identity
+
+The Launcher serves exactly one user ID, checked by the Host kernel on every
+connection. The application does not need root. Name its identity when you run
+`preflight` and `install`; later installs keep it:
+
+| `P43_SANDBOX_CLIENT` | Application |
+|---|---|
+| not set, or `0:0` | Runs as root in the container `AI_AGENT` (default `ai-agent`) |
+| `UID:GID`, for example `10050:10050` | Runs as this user in the container `AI_AGENT` |
+| Account name | Runs directly on the Host as this unprivileged account |
+
+Use the identity of the worker, which is the only process that contacts the
+Launcher. One account for all services is enough for a single trusted operator.
+
+The installer refuses an identity that it cannot match to a Host user ID with
+certainty (user namespace remapping, rootless Docker, ID 65534), and an account
+with Docker access. A non-root identity gets its own copy of the key.
+
+For a container, install first, then add the two read-only mounts from
+`scripts/maintenance/p43-sandbox-bridge.compose-ai-agent.yml` and recreate it.
+A non-root container mounts `client.key` instead of `bridge.key`. Then run
+`verify` with the same `AI_AGENT`, and with `AI_AGENT_REPO` set to the source
+path inside the container.
+
+To go back to a root container, run `install` with `P43_SANDBOX_CLIENT=0:0`.
+The installer does not change the ownership of the application's own database,
+workspaces or checkpoints.
+
 Platform support:
 
 | Platform | Status |
 |---|---|
 | Linux arm64 (one GX10 deployment) | Live-verified with the default pytest image pin. The Host pin above has not been installed there |
 | Linux x86_64 and other architectures | Not verified. The code forces no architecture, and the Host pins its own pytest image |
+| Application as a non-root user | Implemented and tested without Docker. Not yet verified on a Host |
 | WSL2 | Not supported for contained execution |
 
 The `c2-*` commands, the protected release and `WORKER_ISOLATION_MODE` belong to
@@ -558,6 +588,10 @@ C2_NORMAL_PRODUCT_EXECUTION_ADMISSION=normal-product-gateway-v1
 SANDBOX_BRIDGE_SOCKET=/run/p43-sandbox-bridge/launcher.sock
 SANDBOX_BRIDGE_KEY_FILE=/run/secrets/p43-sandbox-bridge.key
 ```
+
+These are the container paths. An application that runs directly on the Host uses
+`/var/lib/p43-sandbox-bridge/socket/launcher.sock` and
+`/etc/p43-sandbox-bridge/client.key`.
 
 Leave `WORKER_ISOLATION_MODE` unset. Its values belong to the separate protected
 Worker and evaluation deployments. The protected deployment is suspended and is

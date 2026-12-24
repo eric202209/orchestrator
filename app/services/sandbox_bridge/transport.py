@@ -249,7 +249,6 @@ class HostSocketLauncher:
         ],
         ledger_path: str | Path | None = None,
         *,
-        require_authorization: bool = False,
         socket_dir_group_traverse: bool = False,
     ):
         if len(key) < 32:
@@ -259,11 +258,9 @@ class HostSocketLauncher:
             key,
             allowed_uid,
         )
-        # C2-B: when set, only v2 requests with a verified binding execute.
-        self.require_authorization = require_authorization
-        # C2-C3A isolated instance only: the socket directory may additionally
-        # grant group search (0710) so a non-root Worker in that group can
-        # connect; SO_PEERCRED and HMAC still gate every request.
+        # Non-root client only: the socket directory may additionally grant
+        # group search (0710) so that the client can reach the socket;
+        # SO_PEERCRED and HMAC still gate every request.
         self.socket_dir_group_traverse = socket_dir_group_traverse
         self.execute_in_sandbox = execute_in_sandbox
         self.ledger = RequestLedger(
@@ -392,14 +389,9 @@ class HostSocketLauncher:
                 request_id = request.request_id
                 if request.issued_at < self.started_at:
                     raise RequestRejected("request_predates_launcher")
-                if request.version in (2, 3):
-                    verify_authorization(
-                        request,
-                        launcher_epoch=self.epoch,
-                        require_epoch=self.require_authorization,
-                    )
-                elif self.require_authorization:
+                if request.version not in (2, 3):
                     raise RequestRejected("authorization_required")
+                verify_authorization(request, launcher_epoch=self.epoch)
                 if not self.ledger.admit(request_id):
                     raise RequestRejected("duplicate_request")
                 cancel = threading.Event()

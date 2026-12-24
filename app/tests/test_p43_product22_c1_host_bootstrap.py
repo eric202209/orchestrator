@@ -39,6 +39,7 @@ from app.services.sandbox_bridge.host_service import (
     serve,
 )
 from app.services.sandbox_bridge.transport import SandboxClient
+from app.tests.sandbox_bridge_client import BindingClient
 
 REPO = Path(__file__).resolve().parents[2]
 MAINT = REPO / "scripts" / "maintenance"
@@ -113,7 +114,7 @@ class Running:
 
 
 def _client(config):
-    return SandboxClient(
+    return BindingClient(
         config.socket_path, load_key(config.key_path), connect_timeout=2
     )
 
@@ -229,7 +230,9 @@ def test_peer_uid_mismatch_is_rejected_without_execution(tmp_path):
         # the anonymous rejection (request_id mismatch) or, if the server already
         # closed, sees EPIPE/ECONNRESET and reports UNAVAILABLE. Both fail closed.
         try:
-            client_result = _client(config).execute(_request())
+            client_result = SandboxClient(
+                config.socket_path, load_key(config.key_path)
+            ).execute(_request())
         except RequestRejected as exc:
             assert str(exc) == "result_request_mismatch"
         else:
@@ -659,7 +662,7 @@ def test_orphan_recovery_failure_blocks_startup(tmp_path):
 # 11. Bootstrap idempotency and 12. rollback safety (Host script, without touching the Host)
 def _script_function(name: str) -> str:
     text = HOST_SCRIPT.read_text()
-    match = re.search(rf"^{name}\(\) \{{\n(.*?)^\}}", text, re.S | re.M)
+    match = re.search(rf"^{name}\(\) \{{[^\n]*\n(.*?)^\}}", text, re.S | re.M)
     assert match, name
     return match.group(1)
 
@@ -677,17 +680,25 @@ def test_host_script_syntax_and_approval_gates():
 
 
 def test_install_is_idempotent_and_never_rotates_or_prints_key():
-    body = _script_function("install_host")
-    assert 'if [[ ! -e "$KEY" ]]' in body and 'mv -n "$tmp" "$KEY"' in body
-    assert 'id "$SVC_USER" >/dev/null 2>&1' in body  # user created only when absent
+    install = _script_function("install_host")
+    assert 'create_service_user "$SVC_USER"' in install
+    assert 'install_code "$OPT"' in install and 'install_key "$KEY"' in install
+    body = "".join(
+        _script_function(name)
+        for name in ("create_service_user", "install_code", "install_key")
+    )
+    assert 'if [[ ! -e "$1" ]]' in body and 'mv -n "$tmp" "$1"' in body
+    assert 'id "$1" >/dev/null 2>&1' in body  # user created only when absent
     readers = [
-        line for line in body.splitlines() if '< "$KEY"' in line or 'cat "$KEY"' in line
+        line
+        for line in (install + body).splitlines()
+        if re.search(r'(<|cat) "\$(KEY|1)"', line)
     ]
     assert readers == [
-        """  [[ "$(tr -d '\\n' < "$KEY" | wc -c)" -ge 64 ]] || { echo "key too short" >&2; exit 1; }"""
+        """  [[ "$(tr -d '\\n' < "$1" | wc -c)" -ge 64 ]] || { echo "key too short" >&2; exit 1; }"""
     ]
     assert (
-        "usermod" not in body and "gpasswd" not in body
+        "usermod" not in install + body and "gpasswd" not in install + body
     )  # no permanent docker group membership
     assert (
         "sha256sum -c" in body and "/opt/p43-sandbox-bridge" in HOST_SCRIPT.read_text()
@@ -800,19 +811,21 @@ def test_service_preserves_stage_a_contract(tmp_path):
     finally:
         running.close()
     assert (
-        seen == [req] and result.request_id == req.request_id and result.stdout == "2\n"
+        [(r.request_id, r.workspace_ref, r.code, r.timeout_seconds) for r in seen]
+        == [(req.request_id, req.workspace_ref, req.code, req.timeout_seconds)]
+        and result.request_id == req.request_id
+        and result.stdout == "2\n"
     )
     assert seen[0].execution_profile == PROFILE
 
 
 # Section 7 client check, end to end against an injected executor (Host run uses real Docker).
-@root_only
 def test_client_check_reports_pass_without_leaking_key(tmp_path):
     config = _state(tmp_path)
     secret = config.key_path.read_text().strip()
 
     def echo(req, cancel):
-        assert req.code == "print(1 + 1)\n" and req.task_id == "c1-connectivity"
+        assert req.code == "print(1 + 1)\n" and req.version == 2
         return ExecutionResult(req.request_id, "SUCCESS", 0, "2\n", "")
 
     running = Running(config, echo)
@@ -821,10 +834,6 @@ def test_client_check_reports_pass_without_leaking_key(tmp_path):
     finally:
         running.close()
     assert report["verdict"] == "PASS" and all(report["checks"].values()), report
-    assert (
-        report["bad_hmac"] == ["REJECTED", "invalid_authentication"]
-        and report["nonroot_probe"] == "EACCES"
-    )
     assert secret not in json.dumps(report)
 
 

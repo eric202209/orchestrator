@@ -32,6 +32,7 @@ from app.services.sandbox_bridge.staging import (
 )
 from app.services.sandbox_bridge.ledger import RequestLedger
 from app.services.sandbox_bridge.ipc_contract import classify_ipc_observation
+from app.tests.sandbox_bridge_client import BindingClient
 
 
 def ipc_inspection(**changes):
@@ -246,7 +247,7 @@ def test_unix_transport_executes_only_through_injected_sandbox_and_rejects_repla
     deadline = time.monotonic() + 2
     while not socket_path.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
-    client = SandboxClient(socket_path, key)
+    client = BindingClient(socket_path, key)
     req = request()
     first = client.execute(req)
     replay = client.execute(req)
@@ -365,7 +366,7 @@ def test_artifact_manifest_hash_verified_over_transport(tmp_path):
     deadline = time.monotonic() + 2
     while not path.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
-    result = SandboxClient(path, key).execute(request())
+    result = BindingClient(path, key).execute(request())
     stop.set()
     thread.join(timeout=2)
     assert result.execution_status == "SUCCESS" and result.artifacts == [
@@ -395,7 +396,7 @@ def test_artifact_hash_mismatch_is_rejected(tmp_path):
     while not path.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     with pytest.raises(RequestRejected, match="artifact_hash_mismatch"):
-        SandboxClient(path, key).execute(request())
+        BindingClient(path, key).execute(request())
     stop.set()
     thread.join(timeout=2)
 
@@ -436,7 +437,7 @@ def test_launcher_restart_rejects_previously_accepted_request(tmp_path):
         return ExecutionResult(req.request_id, "SUCCESS", 0, "ok", "")
 
     req = request(issued_at=int(time.time()) + 5)
-    client = SandboxClient(sock, key)
+    client = BindingClient(sock, key)
     first_launcher = HostSocketLauncher(sock, key, os.getuid(), execute, ledger_path)
     stop1 = threading.Event()
     thread1 = threading.Thread(
@@ -502,7 +503,7 @@ def test_authorized_cancel_works_and_wrong_secret_does_not(tmp_path):
     while not path.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     req = request()
-    client = SandboxClient(path, key)
+    client = BindingClient(path, key)
     result_box = []
     worker = threading.Thread(
         target=lambda: result_box.append(client.execute(req)), daemon=True
