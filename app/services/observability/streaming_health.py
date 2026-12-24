@@ -11,7 +11,6 @@ from typing import Any, Dict
 _STREAM_KINDS = (
     "session_logs",
     "session_status",
-    "project_logs",
     "mobile_session_logs",
     "mobile_session_sse",
 )

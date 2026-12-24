@@ -137,7 +137,11 @@ from app.services.orchestration.state.session_state import (
 
 
 from app.services.orchestration import is_known_event_type
-from app.dependencies import get_current_active_user, get_current_user
+from app.dependencies import (
+    get_current_active_user,
+    get_current_admin_user,
+    get_current_user,
+)
 from app.services.auth.authorization import (
     get_project_for_user,
     project_access_filter,
@@ -2162,7 +2166,7 @@ def get_session_knowledge_usage_payload(db: Session, session_id: int) -> Dict[st
 @router.post("/checkpoints/orphaned/cleanup")
 async def cleanup_orphaned_checkpoints(
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_active_user),
+    current_user=Depends(get_current_admin_user),
 ):
     """
     Clean checkpoint artifacts for sessions that are missing or soft-deleted.

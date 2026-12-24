@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from app.api.v1.endpoints import project_logs
-from app.models import LogEntry, Project, Session as SessionModel
+from app.models import LogEntry, Session as SessionModel
 from app.services.observability.log_stream import LogStreamService
 from app.services.orchestration.invocation_provenance import (
     CORRELATED,
@@ -310,8 +310,6 @@ def test_persisted_row_and_api_omit_plan_content_and_keep_metadata(monkeypatch):
     class Db:
         def query(self, *entities):
             entity = entities[0]
-            if entity is Project:
-                return _Query([SimpleNamespace(id=99, name="Synthetic project")])
             if entity is SessionModel.id:
                 return _Query([(41,)])
             if entity is LogEntry.level:
@@ -329,7 +327,9 @@ def test_persisted_row_and_api_omit_plan_content_and_keep_metadata(monkeypatch):
         "get_project_logs_summary",
         lambda _self, _project_id: {"total_logs": 1, "by_level": {}, "recent_logs": []},
     )
-    response = project_logs.get_project_logs(project_id=99, db=Db(), limit=10)
+    response = project_logs.get_project_logs(
+        project=SimpleNamespace(id=99, name="Synthetic project"), db=Db(), limit=10
+    )
     _assert_no_canary(json.dumps(response, default=str))
     assert response["logs"][0]["metadata"]["compiled_plan_summary"] == (
         stored["compiled_plan_summary"]

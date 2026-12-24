@@ -6,8 +6,9 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db
-from app.models import User
+from app.models import Project, Session as SessionModel, User
 from app.auth import verify_token
+from app.services.auth.authorization import get_project_for_user, get_session_for_user
 from app.services.session.auth import verify_session_token
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/v1/auth/login", auto_error=False)
@@ -76,6 +77,26 @@ async def get_current_active_user(
         )
 
     return current_user
+
+
+def accessible_project(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+) -> Project:
+    """The route's project, or 404 if it is missing or not the user's."""
+
+    return get_project_for_user(db, project_id, current_user)
+
+
+def accessible_session(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+) -> SessionModel:
+    """The route's session, or 404 if it is missing or not the user's."""
+
+    return get_session_for_user(db, session_id, current_user)
 
 
 def _configured_admin_emails() -> set[str]:

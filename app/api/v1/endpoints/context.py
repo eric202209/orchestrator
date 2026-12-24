@@ -9,7 +9,9 @@ from sqlalchemy.orm import Session
 from typing import Dict, Any, List, Optional
 
 from app.database import get_db
-from app.dependencies import get_current_user
+from app.api.v1.endpoints.tasks import require_task_read_access
+from app.dependencies import accessible_session, get_current_active_user
+from app.services.auth.authorization import get_session_for_user
 from app.services.workspace.context_service import ContextPreservationService
 
 logger = logging.getLogger(__name__)
@@ -21,11 +23,14 @@ router = APIRouter()
 async def save_session_state(
     request: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """Save current session state"""
     try:
         data = request
+        session = get_session_for_user(db, data["session_id"], current_user)
+        if data["project_id"] != session.project_id:
+            raise HTTPException(status_code=404, detail="Project not found")
         context_service = ContextPreservationService(db)
 
         state = context_service.save_session_state(
@@ -48,16 +53,17 @@ async def save_session_state(
 
     except KeyError as e:
         raise HTTPException(status_code=422, detail=f"Missing required field: {e}")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to save session state: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/context/state/{session_id}")
+@router.get("/context/state/{session_id}", dependencies=[Depends(accessible_session)])
 async def get_session_state(
     session_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Get session state"""
     try:
@@ -85,11 +91,12 @@ async def get_session_state(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/context/progress/{session_id}")
+@router.get(
+    "/context/progress/{session_id}", dependencies=[Depends(accessible_session)]
+)
 async def get_state_progress(
     session_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Get state progress summary"""
     try:
@@ -112,11 +119,12 @@ async def get_state_progress(
 async def add_conversation_message(
     request: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """Add message to conversation history"""
     try:
         data = request
+        get_session_for_user(db, data["session_id"], current_user)
         context_service = ContextPreservationService(db)
 
         message = context_service.add_conversation_message(
@@ -134,17 +142,20 @@ async def add_conversation_message(
 
     except KeyError as e:
         raise HTTPException(status_code=422, detail=f"Missing required field: {e}")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to add conversation message: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/context/conversation/{session_id}")
+@router.get(
+    "/context/conversation/{session_id}", dependencies=[Depends(accessible_session)]
+)
 async def get_conversation_history(
     session_id: int,
     limit: int = Query(50, ge=1, le=100),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Get conversation history"""
     try:
@@ -169,11 +180,10 @@ async def get_conversation_history(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/context/summary/{session_id}")
+@router.get("/context/summary/{session_id}", dependencies=[Depends(accessible_session)])
 async def get_context_summary(
     session_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Get summarized context from conversation"""
     try:
@@ -195,11 +205,16 @@ async def get_context_summary(
 async def create_checkpoint(
     request: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """Create task checkpoint"""
     try:
         data = request
+        task = require_task_read_access(db, data["task_id"], current_user)
+        if data.get("session_id") is not None:
+            session = get_session_for_user(db, data["session_id"], current_user)
+            if session.project_id != task.project_id:
+                raise HTTPException(status_code=404, detail="Session not found")
         context_service = ContextPreservationService(db)
 
         checkpoint = context_service.create_checkpoint(
@@ -223,6 +238,8 @@ async def create_checkpoint(
 
     except KeyError as e:
         raise HTTPException(status_code=422, detail=f"Missing required field: {e}")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to create checkpoint: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -232,9 +249,10 @@ async def create_checkpoint(
 async def get_task_checkpoints(
     task_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """Get checkpoints for a task"""
+    require_task_read_access(db, task_id, current_user)
     try:
         context_service = ContextPreservationService(db)
         checkpoints = context_service.get_checkpoints(task_id)
@@ -263,12 +281,15 @@ async def resume_from_checkpoint(
     task_id: int,
     checkpoint_id: Optional[int] = None,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """Resume from checkpoint"""
+    require_task_read_access(db, task_id, current_user)
     try:
         context_service = ContextPreservationService(db)
-        resume_data = context_service.resume_from_checkpoint(task_id, checkpoint_id)
+        resume_data = context_service.resume_from_checkpoint(
+            task_id, checkpoint_id=checkpoint_id
+        )
 
         if not resume_data:
             raise HTTPException(status_code=404, detail="No checkpoints found for task")
@@ -285,11 +306,10 @@ async def resume_from_checkpoint(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/context/export/{session_id}")
+@router.post("/context/export/{session_id}", dependencies=[Depends(accessible_session)])
 async def export_session_context(
     session_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Export full session context"""
     try:
@@ -315,16 +335,17 @@ async def export_session_context(
 async def import_session_context(
     request: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """Import session context"""
     try:
         data = request
+        session = get_session_for_user(db, data["session_id"], current_user)
         context_service = ContextPreservationService(db)
 
         success = context_service.import_session_context(
             session_id=data["session_id"],
-            context_data=data["context_data"],
+            context_data={**data["context_data"], "project_id": session.project_id},
         )
 
         if not success:

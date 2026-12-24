@@ -105,7 +105,6 @@ def test_diagnostics_streaming_shape(authenticated_client):
     for key in (
         "session_logs",
         "session_status",
-        "project_logs",
         "mobile_session_logs",
     ):
         assert key in streaming["streams"]

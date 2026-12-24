@@ -10,7 +10,6 @@ import pytest
 from app.api.v1.endpoints import project_logs
 from app.models import (
     LogEntry,
-    Project,
     Session as SessionModel,
     TaskExecutionChangeSet,
 )
@@ -522,8 +521,6 @@ def test_project_log_api_serializes_safe_compact_invocation_metadata(monkeypatch
 
     class DbForApi:
         def query(self, entity):
-            if entity is Project:
-                return _Query([project])
             if entity is SessionModel.id:
                 return _Query([(31,)])
             if entity is LogEntry:
@@ -535,7 +532,7 @@ def test_project_log_api_serializes_safe_compact_invocation_metadata(monkeypatch
         "get_project_logs_summary",
         lambda _self, _project_id: {"total_logs": 1, "by_level": {"INFO": 1}},
     )
-    result = project_logs.get_project_logs(project_id=17, db=DbForApi(), limit=10)
+    result = project_logs.get_project_logs(project=project, db=DbForApi(), limit=10)
     encoded = json.dumps(result)
     assert reference.invocation_attempt_id in encoded
     assert "synthetic assistant" not in encoded

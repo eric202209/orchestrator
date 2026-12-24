@@ -13,9 +13,14 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.dependencies import get_current_active_user, get_db
-from app.models import LogEntry, Session as SessionModel
+from app.dependencies import (
+    get_current_active_user,
+    get_current_admin_user,
+    get_db,
+)
+from app.models import LogEntry, Project, Session as SessionModel, User
 from app.services.agents.agent_backends import list_supported_backends
+from app.services.auth.authorization import project_access_filter
 from app.services.observability.streaming_health import get_streaming_health_snapshot
 from app.celery_app import celery_app
 
@@ -55,8 +60,8 @@ def _get_queue_health() -> Dict[str, Any]:
         }
 
 
-def _get_session_stats(db: Session) -> Dict[str, Any]:
-    """Return session counts grouped by status and recent failure detail."""
+def _get_session_stats(db: Session, current_user: User) -> Dict[str, Any]:
+    """Return session counts by status and the user's recent failure detail."""
     cutoff = datetime.now(UTC) - timedelta(hours=24)
 
     rows = (
@@ -70,7 +75,9 @@ def _get_session_stats(db: Session) -> Dict[str, Any]:
     recent_failures: List[Dict[str, Any]] = []
     failed_sessions = (
         db.query(SessionModel)
+        .outerjoin(Project, Project.id == SessionModel.project_id)
         .filter(
+            project_access_filter(db, current_user),
             SessionModel.deleted_at.is_(None),
             SessionModel.status == "stopped",
             SessionModel.last_alert_level == "ERROR",
@@ -98,13 +105,20 @@ def _get_session_stats(db: Session) -> Dict[str, Any]:
     }
 
 
-def _get_recent_audit_events(db: Session, limit: int = 20) -> List[Dict[str, Any]]:
-    """Return the most recent structured audit log entries."""
+def _get_recent_audit_events(
+    db: Session, current_user: User, limit: int = 20
+) -> List[Dict[str, Any]]:
+    """Return the most recent structured audit log entries the user may read."""
     import json
 
     rows = (
         db.query(LogEntry)
-        .filter(LogEntry.log_metadata.isnot(None))
+        .outerjoin(SessionModel, SessionModel.id == LogEntry.session_id)
+        .outerjoin(Project, Project.id == SessionModel.project_id)
+        .filter(
+            project_access_filter(db, current_user),
+            LogEntry.log_metadata.isnot(None),
+        )
         .order_by(LogEntry.id.desc())
         .limit(limit)
         .all()
@@ -134,7 +148,7 @@ def _get_recent_audit_events(db: Session, limit: int = 20) -> List[Dict[str, Any
 @router.get("/outcome-rates", tags=["admin"])
 def get_outcome_rates(
     limit: int = 50,
-    current_user=Depends(get_current_active_user),
+    current_user=Depends(get_current_admin_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """
@@ -222,7 +236,7 @@ def get_outcome_rates(
 
 @router.get("/diagnostics", tags=["admin"])
 def get_diagnostics(
-    current_user=Depends(get_current_active_user),
+    current_user=Depends(get_current_admin_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """
@@ -238,8 +252,8 @@ def get_diagnostics(
     backends = [b.to_dict() for b in list_supported_backends()]
     queue = _get_queue_health()
     streaming = get_streaming_health_snapshot()
-    sessions = _get_session_stats(db)
-    audit = _get_recent_audit_events(db)
+    sessions = _get_session_stats(db, current_user)
+    audit = _get_recent_audit_events(db, current_user)
     from app.services.knowledge.readiness import knowledge_readiness_snapshot
 
     knowledge = knowledge_readiness_snapshot(db, probe_embedding=False)

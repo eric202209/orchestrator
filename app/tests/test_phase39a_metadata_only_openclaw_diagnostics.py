@@ -12,7 +12,7 @@ import pytest
 import app.services.agents.openclaw_service as openclaw_service_module
 from app.services.agents.openclaw_service import OpenClawSessionService
 from app.api.v1.endpoints import project_logs
-from app.models import LogEntry, Project, Session as SessionModel
+from app.models import LogEntry, Session as SessionModel
 from app.services.observability.log_stream import LogStreamService
 from app.services.observability.openclaw_diagnostics import (
     OpenClawDiagnosticEvent,
@@ -309,9 +309,6 @@ def _project_log_fixture(metadata: str, message: str):
     class Db:
         def query(self, *entities):
             entity = entities[0]
-            if entity is Project:
-                project = SimpleNamespace(id=99, name="Synthetic project")
-                return _Query([project], first=project)
             if entity is SessionModel.id:
                 return _Query([(41,)])
             if entity is LogEntry.level:
@@ -379,7 +376,9 @@ def test_project_log_api_serializes_metadata_only_records(monkeypatch):
         },
     )
 
-    response = project_logs.get_project_logs(project_id=99, db=db, limit=10)
+    response = project_logs.get_project_logs(
+        project=SimpleNamespace(id=99, name="Synthetic project"), db=db, limit=10
+    )
 
     assert canary not in json.dumps(response)
     assert response["logs"][0]["message"] == (

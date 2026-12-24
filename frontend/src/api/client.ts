@@ -362,16 +362,6 @@ export const projectsAPI = {
       `/projects/${projectId}/logs?${params.toString()}`,
     );
   },
-
-  // WebSocket logs stream for project — fetches a short-lived ticket first
-  getLogsStream: async (projectId: number) => {
-    const { data } = await authAPI.getWsTicket();
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const apiHost = getWebSocketHost();
-    return new WebSocket(
-      `${protocol}//${apiHost}/api/v1/projects/${projectId}/logs/stream?ticket=${data.ticket}`,
-    );
-  },
 };
 
 export const plannerAPI = {

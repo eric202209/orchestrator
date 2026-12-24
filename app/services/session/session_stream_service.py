@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -23,7 +24,10 @@ from app.services.workspace.project_isolation_service import (
 )
 from app.services.observability.log_stream import LogStreamService
 from app.services.session.orchestration_event_bus import orchestration_event_bus
-from app.services.orchestration.lifecycle.authority import derive_lifecycle_authority
+from app.services.orchestration.lifecycle.authority import (
+    LifecycleAuthority,
+    derive_lifecycle_authority,
+)
 from app.services.observability.streaming_health import (
     record_stream_error,
     register_stream_connection,
@@ -53,8 +57,14 @@ def _stream_is_terminal(db: Session, session: SessionModel) -> bool:
     return _stream_lifecycle_authority(db, session).logical_terminal
 
 
+def _encode_lifecycle_state(authority: LifecycleAuthority) -> dict[str, Any]:
+    """Encode lifecycle state for ``send_json``, which rejects datetimes."""
+
+    return jsonable_encoder(authority.as_projection())
+
+
 def _stream_lifecycle_projection(db: Session, session: SessionModel) -> dict[str, Any]:
-    return _stream_lifecycle_authority(db, session).as_projection()
+    return _encode_lifecycle_state(_stream_lifecycle_authority(db, session))
 
 
 def _resolve_event_stream_location(
@@ -463,7 +473,7 @@ async def stream_session_logs(
                     lifecycle_authority = _stream_lifecycle_authority(
                         poll_db, current_session
                     )
-                    lifecycle_projection = lifecycle_authority.as_projection()
+                    lifecycle_projection = _encode_lifecycle_state(lifecycle_authority)
                     query = poll_db.query(LogEntry).filter(
                         LogEntry.session_id == session_id,
                         LogEntry.id > last_log_id,
@@ -641,7 +651,7 @@ async def stream_session_status(
                     break
 
                 lifecycle_authority = _stream_lifecycle_authority(poll_db, current)
-                lifecycle_projection = lifecycle_authority.as_projection()
+                lifecycle_projection = _encode_lifecycle_state(lifecycle_authority)
 
                 snapshot = {
                     "id": current.id,

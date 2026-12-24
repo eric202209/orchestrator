@@ -109,28 +109,37 @@ def _assert_unique_resolved_workspace(
     project_name: str,
     exclude_project_id: Optional[int] = None,
 ) -> None:
+    """Refuse a workspace that is, contains or lies inside another project's.
+
+    A project that keeps its current folder is not in conflict. The refusal does
+    not say which project or folder is affected: it may not be the caller's.
+    """
+
     target_root = resolve_project_workspace_path(workspace_path, project_name, db=db)
     active_projects = (
         db.query(Project)
         .filter(Project.deleted_at.is_(None), Project.retired_at.is_(None))
         .all()
     )
-    for existing in active_projects:
-        if exclude_project_id is not None and existing.id == exclude_project_id:
-            continue
-        existing_root = resolve_project_workspace_path(
-            existing.workspace_path,
-            existing.name,
-            db=db,
+    roots = {
+        existing.id: resolve_project_workspace_path(
+            existing.workspace_path, existing.name, db=db
         )
-        if existing_root == target_root:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Project {existing.id} already uses workspace "
-                    f"{target_root}; choose a distinct project workspace."
-                ),
-            )
+        for existing in active_projects
+    }
+    if roots.pop(exclude_project_id, None) == target_root:
+        return
+    if any(
+        root.is_relative_to(target_root) or target_root.is_relative_to(root)
+        for root in roots.values()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Another active project already uses workspace files in, above or "
+                "below this folder; choose a distinct project workspace."
+            ),
+        )
 
 
 @router.post(
