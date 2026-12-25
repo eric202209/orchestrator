@@ -120,7 +120,8 @@ def test_snapshot_metadata_skips_keep_fail_closed_checks(tmp_path):
         build_workspace_snapshot(root)
     (root / ".agent").unlink()
     (root / "runtime.json").unlink()
-    (root / "runtime.json").symlink_to(root / "pkg" / "runtime.json")
+    (tmp_path / "outside.json").write_text("{}")
+    (root / "runtime.json").symlink_to(tmp_path / "outside.json")
     with pytest.raises(SandboxSnapshotRejected, match="symlink"):
         build_workspace_snapshot(root, task_sandbox_root=True)
 

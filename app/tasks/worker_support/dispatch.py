@@ -406,6 +406,10 @@ def _claim_queued_task_for_worker(
             SessionModel.status: "running",
             SessionModel.is_active: True,
             SessionModel.lifecycle_updated_at: claim_started_at,
+            # A delivery warning ends when the work starts.
+            SessionModel.last_alert_level: None,
+            SessionModel.last_alert_message: None,
+            SessionModel.last_alert_at: None,
         },
         synchronize_session=False,
     )

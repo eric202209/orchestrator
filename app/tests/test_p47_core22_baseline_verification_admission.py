@@ -714,7 +714,7 @@ def test_h_snapshot_refusal_is_recorded_without_a_gateway_call(
 ):
     gateway = _install_gateway(monkeypatch, {})
     root = _workspace(tmp_path / "six")
-    (root / "link.py").symlink_to(root / "six.py")
+    (root / "link.py").symlink_to(tmp_path / "outside.py")
     record = pv.admit_baseline_verification(
         _admission_ctx(root), EVAL18_PLAN, results_cache={}
     )

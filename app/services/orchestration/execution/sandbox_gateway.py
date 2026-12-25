@@ -70,6 +70,7 @@ from app.services.orchestration.execution.sandbox_dependencies import (
     SnapshotRules,
     dependency_entries,
     dependency_pytest_arguments,
+    runner_option_override,
 )
 from app.services.orchestration.worker_boundary import (
     normal_product_contained_execution_mode,
@@ -568,8 +569,10 @@ def build_workspace_snapshot(
 ) -> tuple[list[dict[str, object]], str]:
     """Read the Task workspace into the bounded v3 wire snapshot.
 
-    Fails closed (never skips) on symlinks, special or multiply-linked files,
-    credential-like names, unsafe paths and any bound. The returned digest is
+    Fails closed (never skips) on special or multiply-linked files,
+    credential-like names, unsafe paths and any bound. A symlink to a regular
+    file of the same workspace is sent as that file's content; every other
+    symlink fails closed. The returned digest is
     computed from exactly the bytes sent.
 
     P43-PRODUCT-23B: Orchestrator-owned metadata at the root is not sent. The
@@ -591,6 +594,22 @@ def build_workspace_snapshot(
     entries: list[dict[str, object]] = []
     total = 0
 
+    def linked_file(link: Path) -> Path:
+        try:
+            target = link.resolve()
+        except (OSError, RuntimeError):
+            raise SandboxSnapshotRejected("snapshot_symlink_rejected") from None
+        inside = target.is_relative_to(root) and target.relative_to(root).parts
+        if (
+            not inside
+            or inside[0] == CONTROL_STATE_DIR_NAME
+            or _SNAPSHOT_SKIPPED_DIRS & set(inside)
+            or _credential_like(target.name)
+            or not target.is_file()
+        ):
+            raise SandboxSnapshotRejected("snapshot_symlink_rejected")
+        return target
+
     def walk(directory: Path, prefix: str) -> None:
         nonlocal total
         with os.scandir(directory) as iterator:
@@ -607,8 +626,10 @@ def build_workspace_snapshot(
                 continue
             if child.name.endswith((".pyc", ".pyo")):
                 continue
+            source = directory / child.name
             if stat.S_ISLNK(st.st_mode):
-                raise SandboxSnapshotRejected("snapshot_symlink_rejected")
+                source = linked_file(source)
+                st = source.lstat()
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 raise SandboxSnapshotRejected("snapshot_special_file_rejected")
             if task_sandbox_root and rel == RUNTIME_METADATA_FILENAME:
@@ -623,7 +644,7 @@ def build_workspace_snapshot(
                 raise SandboxSnapshotRejected("snapshot_file_count_exceeded")
             if st.st_size > MAX_SNAPSHOT_FILE_BYTES:
                 raise SandboxSnapshotRejected("snapshot_file_too_large")
-            fd = os.open(directory / child.name, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
             try:
                 opened = os.fstat(fd)
                 if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
@@ -960,6 +981,8 @@ class SandboxExecutionGateway:
                 if len(arguments) + len(source_option) < MAX_PYTEST_ARGS:
                     arguments = dependency_option + arguments
                 arguments = source_option + arguments
+                if len(arguments) < MAX_PYTEST_ARGS:
+                    arguments = arguments + runner_option_override(snapshot)
         except SandboxSnapshotRejected as exc:
             return SandboxGatewayOutcome(False, exc.reason)
         code = encode_tool_invocation(tool, arguments)

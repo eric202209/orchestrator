@@ -36,6 +36,7 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     build_debug_feedback_envelope,
     debug_repair_editable_source_paths,
     debug_repair_source_path,
+    failing_test_ids,
     operator_deleted_source_paths,
     normalize_bounded_debug_repair_payload_detailed,
     parse_bounded_debug_repair_output_strict,
@@ -2531,12 +2532,28 @@ def execute_step_loop(
             )
             if str(item).isdigit()
         )
+        # One repair per attempt, and another only while repairs converge: the
+        # failing tests must be a strict subset of those before the last one.
+        # The step attempt limit and the request budget still bound the total.
+        failing_tests = failing_test_ids(
+            step_record.verification_output or step_output or ""
+        )
+        previous_failing_tests = frozenset(
+            getattr(orchestration_state, "debug_repair_failing_tests", None) or ()
+        )
+        debug_repair_exhausted = (
+            task_execution_id is not None
+            and int(task_execution_id) in debug_repair_used_ids
+            and not (failing_tests and failing_tests < previous_failing_tests)
+        )
         bounded_debug_repair_allowed = (
             debug_feedback_envelope is not None
             and debug_feedback_envelope.eligible_for_debug_repair
             and task_execution_id is not None
-            and int(task_execution_id) not in debug_repair_used_ids
+            and not debug_repair_exhausted
         )
+        if bounded_debug_repair_allowed:
+            orchestration_state.debug_repair_failing_tests = sorted(failing_tests)
         test_repair_evidence = {
             "accepted_path_authority": accepted_path_authority,
             "accepted_plan": accepted_plan_snapshot,
@@ -2584,8 +2601,7 @@ def execute_step_loop(
         if (
             debug_feedback_envelope is not None
             and debug_feedback_envelope.eligible_for_debug_repair
-            and task_execution_id is not None
-            and int(task_execution_id) in debug_repair_used_ids
+            and debug_repair_exhausted
         ):
             terminal_message = (
                 "Phase 7F debug repair budget exhausted for this TaskExecution"
@@ -2873,7 +2889,7 @@ def execute_step_loop(
                     "attempt": current_attempt,
                     "allowed": bounded_debug_repair_allowed,
                     "allowed_reason": (
-                        "eligible failure class and no prior debug repair for TaskExecution"
+                        "eligible failure class and no prior or a converging debug repair for TaskExecution"
                         if bounded_debug_repair_allowed
                         else "Bounded debug repair not eligible or already used for TaskExecution"
                     ),

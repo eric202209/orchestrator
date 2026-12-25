@@ -341,8 +341,6 @@ def test_snapshot_over_the_wire_bound_is_reported_as_never_submitted(
 @pytest.mark.parametrize(
     "name, target",
     [
-        ("internal.py", "pkg/a.py"),
-        ("pkg/parent.py", "../top.py"),
         ("internal_dir", "pkg"),
         ("absolute", "/etc/hostname"),
         ("escaping", "../outside.txt"),
@@ -351,12 +349,23 @@ def test_snapshot_over_the_wire_bound_is_reported_as_never_submitted(
         ("pkg/loop", ".."),
     ],
 )
-def test_every_symlink_kind_stays_refused(tmp_path, name, target):
+def test_symlinks_that_are_not_workspace_files_stay_refused(tmp_path, name, target):
     (tmp_path / "outside.txt").write_text("host content")
     root = _tree(tmp_path, {"pkg/a.py": b"", "top.py": b""})
     (root / name).symlink_to(target)
     with pytest.raises(SandboxSnapshotRejected, match="snapshot_symlink_rejected"):
         build_workspace_snapshot(root)
+
+
+@pytest.mark.parametrize(
+    "name, target", [("internal.py", "pkg/a.py"), ("pkg/parent.py", "../top.py")]
+)
+def test_a_link_to_a_workspace_file_is_sent_as_its_content(tmp_path, name, target):
+    root = _tree(tmp_path, {"pkg/a.py": b"A = 1\n", "top.py": b"A = 1\n"})
+    (root / name).symlink_to(target)
+    entries, _ = build_workspace_snapshot(root)
+    sent = {entry["path"]: base64.b64decode(entry["content"]) for entry in entries}
+    assert sent[name] == b"A = 1\n"
 
 
 # H -------------------------------------------------------------------------

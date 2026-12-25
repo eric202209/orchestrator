@@ -33,6 +33,7 @@ from app.services.session.session_inspection_service import get_session_logs_pay
 from app.services.session.session_runtime_service import (
     queue_checkpoint_resume,
     session_run_generations,
+    settle_refused_dispatches,
 )
 from app.services.workspace.checkpoint_service import CheckpointService
 from app.tasks.worker_support.checkpoint import _restart_plan_in_fresh_workspace
@@ -383,3 +384,51 @@ def test_session_logs_keep_the_part_before_the_pause(paused, broker):
     messages = {log.message for log in logs}
     assert {f"from {before}", f"from {session.instance_id}"} <= messages
     assert "from another-run" not in messages
+
+
+def _due(db, attempt):
+    db.expire_all()
+    attempt.dispatch_next_attempt_at = None
+    db.commit()
+
+
+def test_undelivered_work_is_shown_until_a_worker_claims_it(paused, broker):
+    db, session = paused.db, paused.session
+    broker.down = True
+    _resume(paused)
+    attempt = _latest(db)
+    assert session.last_alert_level == "warning"
+    assert "could not be handed to a Worker" in session.last_alert_message
+
+    broker.down = False
+    _due(db, attempt)
+    workflow.reconcile_task_execution_dispatches(db, publisher=broker.apply_async)
+    db.expire_all()
+    assert "no Worker has started it yet" in session.last_alert_message
+    assert settle_refused_dispatches(db) == []
+
+    assert _claim(db, session, paused.task, attempt) == (True, "claimed")
+    db.expire_all()
+    assert session.last_alert_message is None
+
+
+def test_work_refused_for_good_ends_instead_of_blocking_the_project(
+    paused, broker, monkeypatch
+):
+    db, session = paused.db, paused.session
+    broker.down = True
+    _resume(paused)
+    attempt = _latest(db)
+    _due(db, attempt)
+    late = datetime.now(timezone.utc) + timedelta(hours=1)
+    monkeypatch.setattr(workflow, "trusted_utc_now", lambda: late)
+    workflow.reconcile_task_execution_dispatches(db, publisher=broker.apply_async)
+    db.expire_all()
+    assert (attempt.status, attempt.dispatch_state) == (TaskStatus.PENDING, "REFUSED")
+
+    assert settle_refused_dispatches(db) == [attempt.id]
+    db.expire_all()
+    assert attempt.status == TaskStatus.CANCELLED
+    assert (session.status, session.is_active) == ("paused", False)
+    assert "workflow_deadline_expired" in session.last_alert_message
+    assert settle_refused_dispatches(db) == []

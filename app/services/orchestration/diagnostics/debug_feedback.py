@@ -640,6 +640,32 @@ _MISSING_MODULE_RE = re.compile(
 )
 
 
+def failing_test_ids(output: str) -> frozenset[str]:
+    """Every failing test of one pytest run, or nothing if the list is partial."""
+
+    text = str(output or "")
+    names = frozenset(re.findall(r"(?m)^(?:FAILED|ERROR) (\S+::\S+)", text))
+    counts = re.findall(
+        r"(\d+) (?:failed|errors?)\b", text.rstrip().rpartition("\n")[2]
+    )
+    return names if names and sum(map(int, counts)) == len(names) else frozenset()
+
+
+_UNKNOWN_PYTEST_OPTIONS_RE = re.compile(
+    r"(?m)^\S.*: error: unrecognized arguments: (.+)$"
+)
+
+
+def _configures_pytest_options(baseline_root: Path, names: list[str]) -> bool:
+    text = ""
+    for name in ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"):
+        try:
+            text += (baseline_root / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+    return bool(names) and all(name in text for name in names)
+
+
 def unavailable_baseline_modules(output: str, baseline_root: Path) -> list[str]:
     """Modules the unchanged project imports and the Sandbox does not have.
 
@@ -651,6 +677,12 @@ def unavailable_baseline_modules(output: str, baseline_root: Path) -> list[str]:
     import the candidate added, or any other error, stays a candidate finding.
     """
 
+    options = _UNKNOWN_PYTEST_OPTIONS_RE.search(str(output or ""))
+    if options:
+        # The project's own pytest configuration needs a plugin.
+        names = [item.partition("=")[0] for item in options.group(1).split()]
+        names = [item for item in names if item.startswith("-")]
+        return names if _configures_pytest_options(baseline_root, names) else []
     modules: list[str] = []
     frame = ""
     for line in str(output or "").splitlines():

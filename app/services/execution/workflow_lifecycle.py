@@ -1567,6 +1567,35 @@ def _dispatch_retry_delay(attempt: int) -> timedelta:
     return timedelta(seconds=seconds)
 
 
+def _report_undelivered_work(
+    db: Session, execution: TaskExecution, *, error: str | None, attempt: int
+) -> None:
+    """Show on the Session why queued work has not started; claiming clears it."""
+
+    if error is None and attempt < 2:
+        return
+    from app.services.orchestration.state.persistence import set_session_alert
+
+    session = db.get(SessionModel, execution.session_id)
+    if (
+        session is None
+        or session.status != "running"
+        or session.instance_id != execution.dispatch_session_instance_id
+    ):
+        return
+    problem = (
+        f"could not be handed to a Worker ({error})"
+        if error
+        else "was handed over, but no Worker has started it yet"
+    )
+    set_session_alert(
+        session,
+        "warning",
+        f"Queued work {problem}. Delivery is retried automatically; "
+        "Stop ends the attempt.",
+    )
+
+
 def _publish_one_task_execution_dispatch(
     db: Session,
     task_execution_id: int,
@@ -1699,6 +1728,7 @@ def _publish_one_task_execution_dispatch(
         current.dispatch_next_attempt_at = now + _dispatch_retry_delay(attempt)
         current.dispatch_lease_owner = None
         current.dispatch_lease_expires_at = None
+        _report_undelivered_work(db, current, error=error, attempt=attempt)
         db.commit()
     else:
         db.rollback()

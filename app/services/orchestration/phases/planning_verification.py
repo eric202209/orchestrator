@@ -354,7 +354,10 @@ def classify_baseline_pytest_result(
         missing = _TARGET_NOT_FOUND.search(text)
         if (
             not missing
-            and _CONFTEST_IMPORT_ERROR in text
+            and (
+                _CONFTEST_IMPORT_ERROR in text
+                or "error: unrecognized arguments:" in text
+            )
             and _sandbox_module_unavailable(text, baseline_root)
             and not _implicates_planned_path(text, planned)
         ):

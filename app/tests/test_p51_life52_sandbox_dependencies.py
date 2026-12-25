@@ -167,3 +167,28 @@ def test_the_gateway_uses_the_attempts_own_project(project, db_session):
     assert "rounding.py" in _names(sent) and sent_digest != digest
     assert decode_workspace_snapshot(sent)[1] == sent_digest
     assert option == ["--override-ini=pythonpath=src .sandbox-deps"]
+
+
+@pytest.mark.parametrize(
+    "addopts, kept",
+    [
+        ("--verbose --cov-append --cov-report term --cov tinydb", "--verbose"),
+        ("-n auto -ra --cov=pkg --strict-markers", "-ra --strict-markers"),
+        ("-n4 --ds=site.settings", "--ds=site.settings"),
+        ("-ra", None),
+        ("", None),
+    ],
+)
+def test_only_reporting_plugin_options_are_dropped(project, addopts, kept):
+    _, _, worktree = project
+    _write(worktree, "pytest.ini", f"[pytest]\naddopts = {addopts}\n")
+    snapshot, _ = build_workspace_snapshot(worktree)
+    expected = [] if kept is None else [f"--override-ini=addopts={kept}"]
+    assert deps.runner_option_override(snapshot) == expected
+
+
+def test_an_option_of_an_unavailable_plugin_is_an_environment_limit(tmp_path):
+    output = "ERROR: usage: -c\n-c: error: unrecognized arguments: --ds=x\n"
+    assert unavailable_baseline_modules(output, tmp_path) == []
+    _write(tmp_path, "pytest.ini", "[pytest]\naddopts = --ds=x\n")
+    assert unavailable_baseline_modules(output, tmp_path) == ["--ds"]

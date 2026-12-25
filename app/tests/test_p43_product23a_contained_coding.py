@@ -661,7 +661,7 @@ def test_snapshot_builder_reads_regular_files_and_skips_only_caches(tmp_path):
     "make, reason",
     [
         (
-            lambda r: (r / "link.py").symlink_to(r / "pkg" / "__init__.py"),
+            lambda r: (r / "link.py").symlink_to(r / ".git" / "config"),
             "snapshot_symlink_rejected",
         ),
         (lambda r: (r / "outside").symlink_to("/etc"), "snapshot_symlink_rejected"),

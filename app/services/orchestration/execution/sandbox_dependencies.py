@@ -190,46 +190,82 @@ def dependency_entries(
     ]
 
 
-def _configured_pythonpath(snapshot: list[dict[str, object]]) -> list[str] | None:
-    """The project's own pytest ``pythonpath``; None when it cannot be read."""
+def _pytest_setting(snapshot: list[dict[str, object]], name: str) -> list[str] | None:
+    """One list-valued pytest setting of the project; None when unreadable."""
 
     contents = {
         str(entry["path"]): base64.b64decode(str(entry["content"]))
         for entry in snapshot
         if "/" not in str(entry["path"])
     }
+    if {"pytest.toml", ".pytest.toml"} & set(contents):
+        return None
     # pytest uses the first of these files that configures it.
-    for name, section in (
+    for filename, section in (
         ("pytest.ini", "pytest"),
         (".pytest.ini", "pytest"),
         ("pyproject.toml", None),
         ("tox.ini", "pytest"),
         ("setup.cfg", "tool:pytest"),
     ):
-        if name not in contents:
+        if filename not in contents:
             continue
         try:
-            text = contents[name].decode("utf-8")
+            text = contents[filename].decode("utf-8")
             if section is None:
                 tables = tomllib.loads(text).get("tool", {}).get("pytest", {})
                 options = tables.get("ini_options")
                 if options is None:
-                    if "pythonpath" in tables:
+                    if tables:
                         return None
                     continue
-                value = options.get("pythonpath", [])
+                value = options.get(name, [])
             else:
                 parser = configparser.ConfigParser(interpolation=None, strict=False)
                 parser.read_string(text)
                 if not parser.has_section(section):
-                    if section == "pytest" and name.endswith("pytest.ini"):
+                    if filename.endswith("pytest.ini"):
                         return []
                     continue
-                value = parser.get(section, "pythonpath", fallback="")
+                value = parser.get(section, name, fallback="")
             return shlex.split(value) if isinstance(value, str) else [*map(str, value)]
         except (UnicodeError, ValueError, AttributeError, configparser.Error):
             return None
     return []
+
+
+# Options of common plugins that report on or parallelise a run. Without the
+# plugin pytest refuses to start. No single test's result depends on them, but a
+# project's coverage threshold (--cov-fail-under) is not enforced in the Sandbox.
+_RUNNER_OPTIONS = ("--cov", "--no-cov", "--numprocesses", "--dist", "--html")
+_RUNNER_FLAGS = ("--cov-append", "--cov-branch", "--no-cov", "--no-cov-on-fail")
+
+
+def runner_option_override(snapshot: list[dict[str, object]]) -> list[str]:
+    """Drop reporting-plugin options the Sandbox lacks from the project's own.
+
+    Every other option stays, so one that could change a result still stops
+    the run and is reported as an environment limit.
+    """
+
+    configured = _pytest_setting(snapshot, "addopts")
+    kept: list[str] = []
+    pending = list(configured or [])
+    while pending:
+        option = pending.pop(0)
+        name = option.partition("=")[0]
+        if option == "-n" or name.startswith(_RUNNER_OPTIONS):
+            takes_value = "=" not in option and name not in _RUNNER_FLAGS
+            if takes_value and pending and not pending[0].startswith("-"):
+                pending.pop(0)
+        elif not (
+            option.startswith("-n")
+            and (option[2:].isdigit() or option[2:] in {"auto", "logical"})
+        ):
+            kept.append(option)
+    if kept == (configured or []):
+        return []
+    return [f"--override-ini=addopts={shlex.join(kept)}"]
 
 
 def dependency_pytest_arguments(
@@ -237,10 +273,10 @@ def dependency_pytest_arguments(
 ) -> list[str] | None:
     """Put the dependencies last on the test path, after the project's own."""
 
-    if any(str(entry["path"]) in {"pytest.toml", ".pytest.toml"} for entry in snapshot):
-        return None
-    configured = ["src"] if src_layout else _configured_pythonpath(snapshot)
+    configured = _pytest_setting(snapshot, "pythonpath")
     if configured is None:
         return None
+    if src_layout:
+        configured = ["src"]
     path = shlex.join([*configured, DEPENDENCY_DIR])
     return [f"--override-ini=pythonpath={path}"]

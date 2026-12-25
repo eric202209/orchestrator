@@ -653,9 +653,20 @@ def derive_bounded_debug_repair_appended_tests(
             before, now = observe(snapshot, declared), observe(root, declared)
             if before.content_sha256 is None or now.content_sha256 is None:
                 continue
+            baseline_bytes = (snapshot / path).read_bytes()
+            appended_bytes = content.encode("utf-8")
+            if task_execution_id in (
+                getattr(orchestration_state, "debug_repair_task_execution_ids", None)
+                or ()
+            ) and path in (getattr(current_step_result, "files_changed", None) or ()):
+                # This attempt's own repair rewrote its appended text. The
+                # original bytes must still be there, unchanged and first.
+                live_bytes = (root / path).read_bytes()
+                if live_bytes.startswith(baseline_bytes):
+                    appended_bytes = live_bytes[len(baseline_bytes) :]
             test = AttemptAppendedTest(
-                baseline=(snapshot / path).read_bytes(),
-                appended=content.encode("utf-8"),
+                baseline=baseline_bytes,
+                appended=appended_bytes,
             )
         except (PathAuthorityError, OSError, UnicodeEncodeError):
             continue

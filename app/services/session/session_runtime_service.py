@@ -70,6 +70,7 @@ from app.services.execution.workflow_lifecycle import (
     WorkflowLifecycleError,
     bind_continuation,
     bind_new_root,
+    close_task_workflow,
     configure_task_execution_dispatch,
     enforcement_enabled,
     publish_task_execution_dispatch,
@@ -1177,36 +1178,13 @@ def queue_checkpoint_resume(
         publisher=publisher_from_task(execute_orchestration_task),
     )
     if result.get("state") == "refused":
-        now = datetime.now(timezone.utc)
-        failure = f"Resume was refused before dispatch: {result.get('reason')}"
-        task_execution.failure_category = "dispatch_failed"
-        mark_task_attempt_cancelled(
-            task=None,
-            session_task_link=None,
-            task_execution=task_execution,
-            completed_at=now,
+        _end_refused_dispatch(
+            db,
+            session,
+            task_execution,
+            f"Resume was refused before dispatch: {result.get('reason')}",
+            checkpoint_name=checkpoint_name,
         )
-        mark_session_paused(
-            session, alert_level="error", alert_message=failure[:1000], paused_at=now
-        )
-        db.add(
-            LogEntry(
-                session_id=session_id,
-                session_instance_id=session.instance_id,
-                task_id=task_id,
-                task_execution_id=task_execution.id,
-                level="ERROR",
-                message=failure[:1000],
-                log_metadata=json.dumps(
-                    {
-                        "event_type": "task_dispatch_failed",
-                        "task_execution_id": task_execution.id,
-                        "checkpoint_name": checkpoint_name,
-                    }
-                ),
-            )
-        )
-        db.commit()
         raise HTTPException(status_code=409, detail=result.get("reason"))
 
     return {
@@ -1216,6 +1194,81 @@ def queue_checkpoint_resume(
         "celery_id": celery_task_id,
         "resumed_task_execution_id": parent_id,
     }
+
+
+def _end_refused_dispatch(
+    db: Session,
+    session: SessionModel,
+    task_execution: TaskExecution,
+    failure: str,
+    **details: Any,
+) -> None:
+    """Cancel an attempt that never started and tell the user why."""
+
+    now = datetime.now(timezone.utc)
+    task_execution.failure_category = "dispatch_failed"
+    mark_task_attempt_cancelled(
+        task=None,
+        session_task_link=None,
+        task_execution=task_execution,
+        completed_at=now,
+    )
+    mark_session_paused(
+        session, alert_level="error", alert_message=failure[:1000], paused_at=now
+    )
+    db.add(
+        LogEntry(
+            session_id=session.id,
+            session_instance_id=session.instance_id,
+            task_id=task_execution.task_id,
+            task_execution_id=task_execution.id,
+            level="ERROR",
+            message=failure[:1000],
+            log_metadata=json.dumps(
+                {
+                    "event_type": "task_dispatch_failed",
+                    "task_execution_id": task_execution.id,
+                    **details,
+                }
+            ),
+        )
+    )
+    db.commit()
+
+
+def settle_refused_dispatches(db: Session, *, limit: int = 50) -> list[int]:
+    """End attempts whose delivery was refused for good.
+
+    A refused dispatch is never published again. Left ``PENDING`` it keeps its
+    Session ``running`` and its Project blocked with no work behind it.
+    Continuations keep their own recovery owner.
+    """
+
+    rows = (
+        db.query(TaskExecution, SessionModel)
+        .join(SessionModel, SessionModel.id == TaskExecution.session_id)
+        .filter(
+            TaskExecution.status == TaskStatus.PENDING,
+            TaskExecution.dispatch_state == "REFUSED",
+            SessionModel.status == "running",
+            SessionModel.instance_id == TaskExecution.dispatch_session_instance_id,
+        )
+        .order_by(TaskExecution.id)
+        .limit(limit)
+        .all()
+    )
+    settled: list[int] = []
+    for task_execution, session in rows:
+        _end_refused_dispatch(
+            db,
+            session,
+            task_execution,
+            "Queued work was never started and can no longer be delivered: "
+            f"{task_execution.dispatch_refusal_reason or 'dispatch_refused'}",
+        )
+        close_task_workflow(db, task_execution.id, reason="dispatch_refused")
+        settled.append(task_execution.id)
+    return settled
 
 
 def retry_session_with_stronger_planning_lane(

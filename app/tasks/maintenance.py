@@ -269,7 +269,13 @@ def sweep_stranded_continuation_deliveries(
             limit=max(1, min(int(limit or 50), 50)),
             publisher=execute_orchestration_task.apply_async,
         )
+        from app.services.session.session_runtime_service import (
+            settle_refused_dispatches,
+        )
+
+        settled_dispatches = settle_refused_dispatches(db)
         counts = {
+            "settled_refused_dispatch_count": len(settled_dispatches),
             "inspected_continuation_count": result["inspected_count"],
             "inspected_task_execution_dispatch_count": dispatch_reconciliation[
                 "inspected_count"
