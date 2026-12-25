@@ -190,7 +190,9 @@ def render_task_checklist(task_description: str) -> str:
         'Begin each step description with the statements it covers, such as "R1, R3: ". '
         "Implement a statement in the code before testing it. Write tests from the "
         "statements, not from your code: check the exact stated result, and each "
-        "stated error case. Connect new code to the existing code that must use it, "
+        "stated error case. The existing tests already check unchanged behaviour; "
+        "test it anew only where the shown source or tests establish the exact "
+        "result. Connect new code to the existing code that must use it, "
         "with the signatures shown above."
     )
 

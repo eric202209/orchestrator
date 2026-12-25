@@ -200,7 +200,7 @@ def test_primary_and_correction_both_use_role_owned_debug_repair_runtime(
     # The Execution runtime saw only the step; never a repair or correction.
     assert len(scenario.runtime.prompts) == 1
     assert len(debug_runtime.prompts) == 2
-    assert "Failed replace_in_file targets" in debug_runtime.prompts[1]
+    assert "Problems, with exact current file excerpts" in debug_runtime.prompts[1]
     # Role-owned invocation carries provider options, which a native-tool
     # OpenClaw adapter refuses to represent.
     assert all(option is not None for option in debug_runtime.options)

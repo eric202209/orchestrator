@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
@@ -20,6 +21,14 @@ from app.runtime_naming import (
 )
 from app.services.orchestration.diagnostics.debug_feedback import (
     debug_repair_source_path,
+)
+from app.services.orchestration.diagnostics.public_api_guard import (
+    DEBUG_REPAIR_PUBLIC_API_REMOVED_REASON,
+    detect_debug_repair_public_api_removal,
+)
+from app.services.orchestration.diagnostics.signature_guard import (
+    BOUNDED_DEBUG_REPAIR_SIGNATURE_VIOLATION_REASON,
+    check_bounded_debug_repair_signature_contract,
 )
 from app.services.orchestration.execution.runtime import workspace_snapshot_key
 from app.services.orchestration.operations.file_ops_contract import (
@@ -789,6 +798,81 @@ def _bounded_debug_repair_stale_replace_issues(
     return issues
 
 
+def debug_repair_contract_issues(
+    ops: Any, project_dir: Path, change_set: Optional[Mapping[str, Any]]
+) -> tuple[Optional[str], list[dict[str, Any]]]:
+    """Why an otherwise applicable repair would break existing definitions.
+
+    The refusal itself is decided later and unchanged; this only lets the one
+    correction, which stale text already gets, name the mistake.
+    """
+
+    removals = detect_debug_repair_public_api_removal(project_dir=project_dir, ops=ops)
+    if removals:
+        return DEBUG_REPAIR_PUBLIC_API_REMOVED_REASON, [
+            {
+                "path": removal.path,
+                "reason": "removes names that tests import: "
+                + ", ".join(removal.removed_symbols),
+                "current_excerpt": _current_definitions(
+                    project_dir / removal.path, removal.removed_symbols
+                ),
+            }
+            for removal in removals
+        ]
+    explained = {
+        "duplicate_definition": "defines it a second time; replace the current "
+        "definition instead of adding another one",
+        "signature_changed": "changes the signature of an existing function",
+        "missing_existing_definition": "removes an existing function",
+    }
+    violations = [
+        violation
+        for violation in check_bounded_debug_repair_signature_contract(
+            project_dir=project_dir, ops=ops, change_set=change_set
+        )
+        if violation.violation_type in explained
+    ]
+    return BOUNDED_DEBUG_REPAIR_SIGNATURE_VIOLATION_REASON, [
+        {
+            "path": violation.path,
+            "reason": f"{violation.qualified_name}: "
+            f"{explained[violation.violation_type]}",
+            "current_excerpt": _current_definitions(
+                project_dir / violation.path, [violation.qualified_name]
+            ),
+        }
+        for violation in violations[:5]
+    ]
+
+
+def _current_definitions(path: Path, names: Iterable[str]) -> str:
+    """The exact current text of these definitions, by qualified name."""
+
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines(keepends=True)
+    names = set(names)
+    found: list[str] = []
+
+    def visit(body: Iterable[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if not isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                continue
+            if prefix + node.name in names:
+                first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                found.append("".join(lines[first - 1 : node.end_lineno]))
+            elif isinstance(node, ast.ClassDef):
+                visit(node.body, f"{prefix}{node.name}.")
+
+    try:
+        visit(ast.parse(text).body, "")
+    except (SyntaxError, ValueError):
+        pass
+    return ("\n".join(found) or text)[:6000]
+
+
 def _build_bounded_debug_repair_stale_replace_correction_prompt(
     *,
     debug_data: dict[str, Any],
@@ -802,8 +886,9 @@ def _build_bounded_debug_repair_stale_replace_correction_prompt(
     return (
         "Return only a bare JSON array containing one source repair object. "
         "No markdown. No prose.\n"
-        "The prior Phase 7F ops_fix used stale replace_in_file.old text. "
-        "Correct only the stale operation(s); preserve valid source intent.\n"
+        "The prior repair was not applied, because of the problems listed below. "
+        "Correct only the operation(s) that cause them; keep every other operation "
+        "and its intent.\n"
         "For each failed target, use either:\n"
         "1. replace_in_file with old copied exactly from the current file excerpt; or\n"
         "2. write_file with complete grounded file content preserving imports and public signatures.\n"
@@ -813,7 +898,7 @@ def _build_bounded_debug_repair_stale_replace_correction_prompt(
         f"{example_verification}}}]\n\n"
         "Prior normalized repair object:\n"
         f"{json.dumps(debug_data, indent=2, sort_keys=True)}\n\n"
-        "Failed replace_in_file targets with exact current file excerpts:\n"
+        "Problems, with exact current file excerpts:\n"
         f"{json.dumps(stale_issues, indent=2, sort_keys=True)}\n"
     )
 

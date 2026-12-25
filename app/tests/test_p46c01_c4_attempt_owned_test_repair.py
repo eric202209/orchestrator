@@ -30,6 +30,7 @@ from app.models import (
     TaskExecutionChangeSet,
     TaskStatus,
 )
+from app.services.orchestration.execution import baseline_comparison
 from app.services.agents import agent_runtime
 from app.services.orchestration.execution.executor import ExecutorService
 from app.services.orchestration.execution.structured_op_repair import (
@@ -132,12 +133,27 @@ def attempt(
                 if op.get("content") == ADDED_TEST:
                     op["content"] = added
         seen: list[SimpleNamespace] = []
+        # Added tests on the original source, to describe a failure to Repair.
+        on_original: list[bool] = []
+        failing_alike = baseline_comparison.added_tests_failing_alike
+
+        def observed_failing_alike(*args, **kwargs):
+            on_original.append(True)
+            try:
+                return failing_alike(*args, **kwargs)
+            finally:
+                on_original.pop()
+
+        monkeypatch.setattr(
+            baseline_comparison, "added_tests_failing_alike", observed_failing_alike
+        )
 
         def executor(request, _cancel):
             result = _run_contained(request)
             files, _ = decode_workspace_snapshot(request.workspace_snapshot)
             seen.append(
                 SimpleNamespace(
+                    on_original=bool(on_original),
                     tool=decode_tool_invocation(request.code)[0],
                     args=decode_tool_invocation(request.code)[1],
                     exit=result.exit_code,
@@ -185,7 +201,9 @@ def attempt(
                 pytest_runs=[
                     run
                     for run in seen
-                    if run.tool == "pytest" and "--tb=no" not in run.args
+                    if run.tool == "pytest"
+                    and "--tb=no" not in run.args
+                    and not run.on_original
                 ],
                 # The compact runs that compare with the original project.
                 comparison_runs=[run for run in seen if "--tb=no" in run.args],

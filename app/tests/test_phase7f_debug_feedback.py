@@ -2562,9 +2562,7 @@ def test_phase7f_ops_fix_stale_replace_correction_prevents_partial_mutation(
     # the stale-replace correction both ran on the role-owned DEBUG_REPAIR runtime.
     assert len(runtime.prompts) == 1
     assert len(debug_runtime.prompts) == 2
-    assert "Failed replace_in_file targets with exact current file excerpts" in (
-        debug_runtime.prompts[1]
-    )
+    assert "Problems, with exact current file excerpts" in (debug_runtime.prompts[1])
     assert "def value(total: int) -> int:" in debug_runtime.prompts[1]
     assert source_path.read_text(encoding="utf-8") == (
         "def implemented() -> bool:\n"

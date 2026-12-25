@@ -670,10 +670,8 @@ def test_snapshot_builder_reads_regular_files_and_skips_only_caches(tmp_path):
             lambda r: os.link(r / "pkg" / "__init__.py", r / "hard.py"),
             "snapshot_special_file_rejected",
         ),
-        (lambda r: (r / ".env").write_text("TOKEN=x"), "snapshot_credential_material"),
-        (lambda r: (r / "deploy.pem").write_text("k"), "snapshot_credential_material"),
         (
-            lambda r: (r / "big.bin").write_bytes(b"x" * (MAX_SNAPSHOT_FILE_BYTES + 1)),
+            lambda r: (r / "big.py").write_bytes(b"#" * (MAX_SNAPSHOT_FILE_BYTES + 1)),
             "snapshot_file_too_large",
         ),
     ],
@@ -1011,12 +1009,12 @@ def test_unsupported_commands_and_unavailable_sandbox_fail_closed(
         "python -m pytest tests", 10, None, project_dir=root
     )
     assert result["sandbox_rejection"] == "trusted_execution_context_missing"
-    (root / ".env").write_text("TOKEN=x")
+    (root / "outside").symlink_to("/etc")
     result, _ = _execute_verification_in_sandbox(
         "python -m pytest tests", 10, context, project_dir=root
     )
-    assert result["sandbox_rejection"] == "snapshot_credential_material"
-    (root / ".env").unlink()
+    assert result["sandbox_rejection"] == "snapshot_symlink_rejected"
+    (root / "outside").unlink()
     monkeypatch.setenv("SANDBOX_BRIDGE_SOCKET", str(tmp_path / "absent.sock"))
     result, _ = _execute_verification_in_sandbox(
         "python -m pytest tests", 10, context, project_dir=root

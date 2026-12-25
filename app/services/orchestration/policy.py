@@ -186,12 +186,20 @@ def apply_validation_policy(status: str, *, severity: str, stage: str) -> str:
 
 
 def should_restore_workspace_on_failure(
-    reason: str, policy_profile: str | None = "balanced"
+    reason: str,
+    policy_profile: str | None = "balanced",
+    *,
+    disposable_workspace: bool = False,
 ) -> bool:
     """
     Return True when the workspace should be rolled back to the pre-run
     snapshot.  Preservation takes priority over restoration — if a reason
     matches both lists, it is preserved (safe for resume).
+
+    A disposable Runtime Workspace is discarded after the attempt, so a
+    rollback protects no project file and only destroys the candidate before
+    its Change Set is recorded.  Only an isolation violation, which makes the
+    content untrustworthy, still discards it.
     """
     normalized_reason = str(reason or "").strip().lower()
     profile = get_policy_profile(policy_profile)
@@ -202,6 +210,9 @@ def should_restore_workspace_on_failure(
 
     if any(marker in normalized_reason for marker in ISOLATION_RESTORE_REASON_MARKERS):
         return True
+
+    if disposable_workspace:
+        return False
 
     if profile.workspace_restore_mode == "restore_most_failures":
         return (

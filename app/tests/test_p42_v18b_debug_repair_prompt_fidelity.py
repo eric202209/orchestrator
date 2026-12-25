@@ -61,7 +61,7 @@ STEP_FAILURE = {
 }
 # TE 400 shape: every indentation run collapsed to a single space.
 COLLAPSED_OLD = re.sub(r"\n +", "\n ", SOURCE[: SOURCE.index(FUNCTION_END)])
-CORRECTION_MARKER = "Failed replace_in_file targets with exact current file excerpts:"
+CORRECTION_MARKER = "Problems, with exact current file excerpts:"
 
 
 def _ops_fix(old: str) -> dict:

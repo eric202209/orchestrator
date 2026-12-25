@@ -9,6 +9,7 @@ import json
 import re
 import tokenize
 from dataclasses import asdict, dataclass, field, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Collection, Iterable, Mapping
 
@@ -1603,6 +1604,202 @@ def _outline_pick(
     )
 
 
+# One helper or example test shown whole; a longer one is shown by signature.
+_MAX_TEST_DEFINITION_BYTES = 900
+
+
+def _is_test_definition(node: ast.stmt) -> bool:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return node.name.lstrip("_").startswith("test")
+    return isinstance(node, ast.ClassDef) and any(
+        _is_test_definition(item) for item in node.body
+    )
+
+
+def _definition_lines(node: Any) -> tuple[int, ...]:
+    start = min([node.lineno, *(item.lineno for item in node.decorator_list)])
+    return tuple(range(start, (node.end_lineno or node.lineno) + 1))
+
+
+def _helper_regions(node: ast.stmt, table: tuple[bytes, ...]) -> list[tuple[int, ...]]:
+    """What a test needs to know to use this definition, without its tests."""
+
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return []
+    lines = _definition_lines(node)
+    is_test = _is_test_definition(node)
+    if not isinstance(node, ast.ClassDef) and (
+        is_test or ast.unparse(node.body[-1]) == "..."
+    ):
+        return []
+    if not is_test and sum(len(table[n - 1]) for n in lines) <= (
+        _MAX_TEST_DEFINITION_BYTES
+    ):
+        return [lines]
+    first = max(node.lineno, node.body[0].lineno - 1)
+    header = tuple(range(lines[0], first + 1))
+    if not isinstance(node, ast.ClassDef):
+        return [header]
+    members = [lines for item in node.body for lines in _helper_regions(item, table)]
+    # The class of a test is shown with its tests; any other one is only worth
+    # its room for what it offers them.
+    return [header, *members] if members or is_test else []
+
+
+def _test_outline_pick(
+    relative_path: str,
+    raw: bytes,
+    *,
+    task_text: str,
+    names: Collection[str] | None,
+    room: int,
+) -> SourceRegionPick | None:
+    """The parts of an oversized test module that a new test builds on.
+
+    Its imports, helpers and fixtures, then the existing tests closest to the
+    Task as examples.  With ``names`` the module only supports other tests:
+    just the definitions they use are shown.
+    """
+
+    tree = _parsed_python(relative_path, raw)
+    if tree is None:
+        return None
+    table = _source_line_table(raw.decode("utf-8", errors="replace"))
+    regions: list[tuple[int, ...]] = []
+    if names is None:
+        regions = [(number,) for number in _import_lines(relative_path, raw)]
+    helpers = [
+        node
+        for node in tree.body
+        if names is None or getattr(node, "name", "") in names
+    ]
+    if names is not None:
+        # A helper class inherits what its bases in the same module offer.
+        classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+        for node in helpers:
+            helpers.extend(
+                classes[item.id]
+                for base in getattr(node, "bases", ())
+                for item in ast.walk(base)
+                if isinstance(item, ast.Name)
+                and item.id in classes
+                and classes[item.id] not in helpers
+            )
+    for node in helpers:
+        regions.extend(_helper_regions(node, table))
+    if names is None:
+        words = set(re.findall(r"[A-Za-z]{3,}", task_text.lower()))
+        examples = [
+            node
+            for owner in tree.body
+            for node in (owner.body if isinstance(owner, ast.ClassDef) else [owner])
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and _is_test_definition(node)
+        ]
+
+        def closeness(node: Any) -> tuple[int, int]:
+            lines = _definition_lines(node)
+            text = b"".join(table[n - 1] for n in lines).decode("utf-8", "replace")
+            shared = words & set(re.findall(r"[A-Za-z]{3,}", text.lower()))
+            return -len(shared), len(text)
+
+        regions.extend(
+            lines
+            for lines in map(_definition_lines, sorted(examples, key=closeness))
+            if sum(len(table[n - 1]) for n in lines) <= _MAX_TEST_DEFINITION_BYTES
+        )
+    shown: set[int] = set()
+    for region in regions:
+        trial = shown | set(region)
+        # Blank lines cost less than the marker for leaving them out.
+        for (_, end), (start, _) in pairwise(_line_runs(trial)):
+            gap = range(end + 1, start)
+            if not any(table[number - 1].strip() for number in gap):
+                trial |= set(gap)
+        if (
+            _projection_cost({relative_path: trial}, {relative_path: table})
+            + _PREFIX_MARKER_BYTES
+            <= room
+        ):
+            shown = trial
+    if not shown:
+        return None
+    return SourceRegionPick(
+        path=relative_path,
+        label="helpers used by the tests" if names else "helpers and example tests",
+        origin=REGION_ORIGIN_OUTLINE,
+        lines=tuple(sorted(shown)),
+        support=True,
+        outline=True,
+    )
+
+
+def _test_support_names(
+    root: Path, test_paths: Iterable[str], source_cache: dict[str, str]
+) -> dict[str, set[str]]:
+    """Project modules these tests import helpers from, with the names used.
+
+    Fixtures count too: a test uses one of ``conftest.py`` by parameter name.
+    """
+
+    found: dict[str, set[str]] = {}
+
+    def tree_of(path: Path) -> ast.Module | None:
+        if not path.is_file() or not path.resolve().is_relative_to(root):
+            return None
+        relative = path.relative_to(root).as_posix()
+        text = _read_source_text(path, relative, source_cache)
+        return _parsed_python(relative, (text or "").encode("utf-8"))
+
+    for test_path in test_paths:
+        test = root / test_path
+        tree = tree_of(test)
+        if tree is None:
+            continue
+        for node in tree.body:
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            parts = [part for part in (node.module or "").split(".") if part]
+            bases = [test.parent, root]
+            if node.level:
+                bases = [test.parents[min(node.level, len(test.parents)) - 1]]
+            for base in bases:
+                target = base.joinpath(*parts)
+                module = next(
+                    (
+                        item
+                        for item in (target.with_suffix(".py"), target / "__init__.py")
+                        if parts and item.is_file() or item == target / "__init__.py"
+                    ),
+                    target,
+                )
+                if module.is_file() and module.resolve().is_relative_to(root):
+                    relative = module.relative_to(root).as_posix()
+                    if is_test_path(relative) or test.parent in module.parents:
+                        found.setdefault(relative, set()).update(
+                            alias.name for alias in node.names
+                        )
+                    break
+        arguments = {
+            argument.arg
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            for argument in node.args.args
+        }
+        for directory in test.parents:
+            if not directory.is_relative_to(root):
+                break
+            fixtures = tree_of(directory / "conftest.py")
+            names = arguments & {
+                getattr(node, "name", "")
+                for node in (fixtures.body if fixtures else ())
+            }
+            if names:
+                relative = (directory / "conftest.py").relative_to(root).as_posix()
+                found.setdefault(relative, set()).update(names)
+    return found
+
+
 def _package_export_picks(
     root: Path,
     module_paths: Iterable[str],
@@ -2598,7 +2795,30 @@ def materialize_planner_source_context(
         source_cache=source_cache,
         maximum_files=maximum_files,
     )
-    selected = list(priorities)
+    named_tests = [
+        path
+        for path in priorities
+        if path in expected_set and is_test_path(path) and (root / path).is_file()
+    ]
+    test_support = {
+        path: names
+        for path, names in _test_support_names(root, named_tests, source_cache).items()
+        if path not in expected_set
+    }
+    for path in test_support:
+        priorities[path] = "P3"
+    selected = [path for path in priorities if path not in test_support]
+    # Helpers come just before the tests that use them.
+    first_test = next((i for i, p in enumerate(selected) if p in named_tests), 0)
+    selected[first_test:first_test] = test_support
+    kept_for_tests = (
+        min(
+            MAX_SOURCE_CONTENT_PER_FILE_CHARS * len(named_tests),
+            maximum_total_source_bytes // 3,
+        )
+        if named_tests
+        else 0
+    )
     records: list[MaterializedSourceFile] = [
         MaterializedSourceFile(
             relative_path=relative_path,
@@ -2638,9 +2858,17 @@ def materialize_planner_source_context(
             waiting = [path for path in selected if is_implementation(path)]
             floor = MAX_SOURCE_CONTENT_PER_FILE_CHARS
             ceiling = maximum_total_source_bytes
+            if not region_picks:
+                remaining = max(0, remaining - kept_for_tests)
         else:
             waiting = named_context
-            floor = 0 if relative_path in named_context else remaining
+            if not region_picks and named_tests:
+                waiting = [path for path in selected if not is_implementation(path)]
+                waiting = [p for p in waiting if p in expected_set or p in test_support]
+            floor = 0 if relative_path in waiting else remaining
+            if relative_path in test_support:
+                # Shown once, used by every named test.
+                floor = min(remaining, MAX_SOURCE_CONTENT_PER_FILE_CHARS // 2)
             ceiling = MAX_SOURCE_CONTENT_PER_FILE_CHARS
         share = remaining // max(1, sum(path not in recorded for path in waiting))
         return min(ceiling, max(floor, share))
@@ -2857,6 +3085,17 @@ def materialize_planner_source_context(
                 and full_bytes > cap
                 else None
             )
+            if (
+                (relative_path in named_tests and full_bytes > cap)
+                or relative_path in test_support
+            ) and (match_span is None or match_count > 1):
+                outline = _test_outline_pick(
+                    relative_path,
+                    text.encode("utf-8"),
+                    task_text=task_text,
+                    names=test_support.get(relative_path),
+                    room=cap,
+                )
             if outline is not None:
                 projected, report = project_source_regions(
                     root,
@@ -2864,6 +3103,7 @@ def materialize_planner_source_context(
                     workspace_identity=identity,
                     budget_bytes=cap,
                     source_cache=source_cache,
+                    expected_paths=expected_set,
                     target_hints=target_hints,
                 )
                 if projected and projected[0].content is not None:
@@ -3020,6 +3260,8 @@ def materialize_planner_source_context(
         }
         others = [path for path in unpicked if path not in expected_set]
         named_context[:0] = [path for path in others if Path(path).stem in tested]
+        named_context[:0] = [path for path in others if path in test_support]
+        named_context = _ordered_unique_paths(named_context)
         others = [path for path in others if path not in named_context]
         kept_for_context = min(
             MAX_SOURCE_CONTENT_PER_FILE_CHARS * len(named_context),

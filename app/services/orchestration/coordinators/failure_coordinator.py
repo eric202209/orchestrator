@@ -57,6 +57,10 @@ from app.services.orchestration.state.session_state import (
     mark_session_running,
 )
 from app.services.orchestration.types import OrchestrationRunContext
+from app.services.orchestration.validation.path_authority import PathAuthorityError
+from app.services.orchestration.validation.workspace_guard import (
+    TaskWorkspaceViolationError,
+)
 from app.services.orchestration.worker_boundary import disposable_c2_execution_mode
 from app.services.orchestration.prompt_templates import OrchestrationStatus
 from app.services.workspace.project_mutation_lock import ProjectMutationLockError
@@ -1214,7 +1218,13 @@ class FailureCoordinator:
             )
         try:
             if restore_requested:
-                restore_workspace_snapshot_if_needed("task exception")
+                restore_workspace_snapshot_if_needed(
+                    "workspace isolation violation"
+                    if isinstance(
+                        exc, (TaskWorkspaceViolationError, PathAuthorityError)
+                    )
+                    else "task exception"
+                )
         except Exception as restore_error:
             workspace_restore_failed = True
             logger.error(

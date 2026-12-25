@@ -857,7 +857,10 @@ def _observe_generated_tests_on_baseline(
     from app.services.orchestration.diagnostics.debug_feedback import (
         TEST_DISAGREEMENT_ERRORS,
     )
-    from app.services.orchestration.execution.baseline_comparison import parse_report
+    from app.services.orchestration.execution.baseline_comparison import (
+        original_with_tests,
+        parse_report,
+    )
 
     snapshot_path = change_set.get("snapshot_path")
     if (
@@ -878,25 +881,11 @@ def _observe_generated_tests_on_baseline(
         "status": "not_established",
         "generated_tests": sorted(f"{path}::{name}" for path, name in generated)[:20],
     }
-    with tempfile.TemporaryDirectory(
-        prefix="generated-test-baseline-", ignore_cleanup_errors=True
-    ) as directory:
-        root = Path(directory).resolve() / "baseline"
-        try:
-            # Links stay links, and no test file is read or written through one.
-            shutil.copytree(snapshot, root, symlinks=True)
-            for path in selection.paths:
-                source, target = project_dir / path, root / path
-                if (
-                    source.resolve() != project_dir.resolve() / path
-                    or target.resolve() != target
-                ):
-                    raise OSError(f"test path uses a symbolic link: {path}")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source, target)
+    try:
+        with original_with_tests(snapshot, project_dir, selection.paths) as root:
             returncode, output = run(f"{selection.command} -vv --tb=no", root)
-        except OSError as exc:
-            return {**record, "cause": f"not_executed: {str(exc)[:200]}"}
+    except OSError as exc:
+        return {**record, "cause": f"not_executed: {str(exc)[:200]}"}
     record["exit_code"] = returncode
     if returncode not in {0, 1}:
         causes = {None: "timeout", 2: "collection_error", 5: "no_tests_collected"}
@@ -1954,6 +1943,33 @@ def validate_candidate_delta(
                         "execution_status": "not_executed",
                         "capability_reason": "coverage_plugin_unavailable",
                         "required_percent": threshold,
+                    },
+                )
+            )
+        from app.services.orchestration.execution.sandbox_gateway import (
+            unsent_project_files,
+        )
+
+        unsent = unsent_project_files(project_dir)
+        if unsent:
+            shown = ", ".join(unsent[:3]) + (", ..." if len(unsent) > 3 else "")
+            findings.append(
+                CandidateFinding(
+                    rule_id="project_files_not_available_under_containment",
+                    source="project_files",
+                    category="test",
+                    severity="warning",
+                    attribution="unknown",
+                    repairable=False,
+                    message=(
+                        f"The tests ran without {len(unsent)} project file(s) that "
+                        f"are too large or may hold credentials: {shown}"
+                    ),
+                    evidence={
+                        "execution_status": "not_executed",
+                        "capability_reason": "project_files_not_sent",
+                        "file_count": len(unsent),
+                        "files": unsent[:20],
                     },
                 )
             )

@@ -58,6 +58,7 @@ export interface TaskExecutionChangeSet {
 }
 
 export interface ChangeSetReviewDecision {
+  outcome?: string;
   workspace_review_policy: string;
   held_for_review: boolean;
   reason: string | null;

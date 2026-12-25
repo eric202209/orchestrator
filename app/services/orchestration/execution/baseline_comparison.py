@@ -17,10 +17,13 @@ from __future__ import annotations
 import ast
 import base64
 import re
+import shutil
+import tempfile
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Iterator, Mapping, Optional
 
 # Every outcome by full test ID and each exception type, without tracebacks:
 # the usual report of many failures exceeds the Sandbox output limit.
@@ -452,6 +455,89 @@ def compare_with_original_project(
         added_passed=tuple(sorted({*comparison.added_passed, *alone})),
         passed_alone=tuple(alone),
     )
+
+
+@contextmanager
+def original_with_tests(
+    original: Path, project_dir: Path, paths: Iterable[str]
+) -> Iterator[Path]:
+    """A copy of the original project with only these test files replaced."""
+
+    with tempfile.TemporaryDirectory(
+        prefix="generated-test-baseline-", ignore_cleanup_errors=True
+    ) as directory:
+        root = Path(directory).resolve() / "baseline"
+        # Links stay links, and no test file is read or written through one.
+        shutil.copytree(original, root, symlinks=True)
+        for path in paths:
+            source, target = project_dir / path, root / path
+            if (
+                source.resolve() != project_dir.resolve() / path
+                or target.resolve() != target
+            ):
+                raise OSError(f"test path uses a symbolic link: {path}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+        yield root
+
+
+def added_tests_failing_alike(
+    context: Any, *, project_dir: Path, pytest_args: Iterable[str], output: str
+) -> list[str]:
+    """Added tests that fail with the same report on the original source.
+
+    What such a test reports does not depend on the Task's changes: they do not
+    reach it, or it expects something else of what the project already did.
+    Which of the two is left open. Empty when nothing could be established.
+    """
+
+    from app.services.orchestration.diagnostics.debug_feedback import failure_reports
+    from app.services.orchestration.execution.runtime import pre_run_baseline
+    from app.services.orchestration.execution.sandbox_gateway import (
+        C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+        run_contained_tool,
+    )
+    from app.services.orchestration.validation.integrity import (
+        generated_tests,
+        is_python_test_path,
+        python_test_files,
+    )
+
+    failed = failure_reports(output)
+    recorded = pre_run_baseline(project_dir, context.task_id, context.task_execution_id)
+    if not failed or not recorded or not Path(recorded["snapshot_path"]).is_dir():
+        return []
+    original = Path(recorded["snapshot_path"]).resolve()
+    changed = [
+        path
+        for path in python_test_files(project_dir)
+        if is_python_test_path(path)
+        and not (
+            (original / path).is_file()
+            and (original / path).read_bytes() == (project_dir / path).read_bytes()
+        )
+    ]
+    added = {name for _path, name in generated_tests(project_dir, original, changed)}
+    failed = {
+        name: report
+        for name, report in failed.items()
+        if name.partition("[")[0] in added
+    }
+    if not failed:
+        return []
+    try:
+        with original_with_tests(original, project_dir, changed) as root:
+            exit_code, before = run_contained_tool(
+                replace(context, verification_stage="baseline_comparison"),
+                "pytest",
+                list(pytest_args),
+                root,
+                C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+            )
+    except OSError:
+        return []
+    known = failure_reports(before) if exit_code == 1 else {}
+    return sorted(name for name, report in failed.items() if known.get(name) == report)
 
 
 def describe_established(comparison: BaselineComparison) -> str:

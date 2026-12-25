@@ -27,8 +27,10 @@ afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
 const task = product16.task as unknown as Task;
 const changeSet = product16.change_set as unknown as TaskExecutionChangeSetResponse;
 
-async function renderWithDiff(diff: unknown, candidate: TaskExecutionChangeSetResponse = changeSet) {
-  vi.mocked(tasksAPI.getById).mockResolvedValue({ data: task } as never);
+async function renderWithDiff(
+  diff: unknown, candidate: TaskExecutionChangeSetResponse = changeSet, shownTask: Task = task,
+) {
+  vi.mocked(tasksAPI.getById).mockResolvedValue({ data: shownTask } as never);
   vi.mocked(tasksAPI.getChangeSet).mockResolvedValue({ data: candidate } as never);
   vi.mocked(tasksAPI.getChangeSetDiff).mockResolvedValue({ data: diff as ChangeSetDiffResponse } as never);
   vi.mocked(projectsAPI.getById).mockResolvedValue({ data: { id: 1, name: 'p' } } as never);
@@ -62,6 +64,28 @@ describe('TaskDetail content inspection', () => {
       expect(text).toContain('Needs Review');
       expect(text.toLowerCase()).not.toMatch(/independent(ly)? (verified|correct)|known to be correct/);
       expect(tasksAPI.acceptWorkspace).not.toHaveBeenCalled();
+    } finally { await view.unmount(); }
+  });
+
+  it('shows the kept changes of a failed attempt for inspection only', async () => {
+    const failed = {
+      ...changeSet,
+      review_decision: {
+        ...changeSet.review_decision,
+        outcome: 'execution_not_completed',
+        held_for_review: false,
+        publication_eligible: false,
+      },
+    } as unknown as TaskExecutionChangeSetResponse;
+    const view = await renderWithDiff(completeDiff, failed, {
+      ...task, status: 'failed', workspace_status: 'blocked',
+    } as Task);
+    try {
+      await view.click('Show content changes');
+      const text = view.container.textContent || '';
+      expect(text).toContain('kept for inspection only');
+      expect(text).toContain('+    return 2');
+      expect(text).not.toContain('Accept Changes');
     } finally { await view.unmount(); }
   });
 

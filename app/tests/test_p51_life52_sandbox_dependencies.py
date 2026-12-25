@@ -206,7 +206,8 @@ def test_the_gateway_uses_the_attempts_own_project(project, db_session):
     )
     assert "rounding.py" in _names(sent) and sent_digest != digest
     assert decode_workspace_snapshot(sent)[1] == sent_digest
-    assert option[0] == "--override-ini=pythonpath=src .sandbox-deps"
+    # No test starts a process, so no command plugin is sent or asked for.
+    assert option == ["--override-ini=pythonpath=src .sandbox-deps"]
 
 
 @pytest.mark.parametrize(

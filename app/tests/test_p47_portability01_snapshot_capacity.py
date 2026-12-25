@@ -252,13 +252,13 @@ def _too_many():
 
 
 def _too_large_file():
-    return {"big.bin": b"x" * (MAX_SNAPSHOT_FILE_BYTES + 1)}
+    return {"big.py": b"#" * (MAX_SNAPSHOT_FILE_BYTES + 1)}
 
 
 def _too_large_total():
     count = MAX_SNAPSHOT_BYTES // MAX_SNAPSHOT_FILE_BYTES
-    files = {f"f{i}.bin": b"x" * MAX_SNAPSHOT_FILE_BYTES for i in range(count)}
-    return {**files, "z.bin": b"x"}
+    files = {f"f{i}.py": b"#" * MAX_SNAPSHOT_FILE_BYTES for i in range(count)}
+    return {**files, "z.py": b"#"}
 
 
 @pytest.mark.parametrize(

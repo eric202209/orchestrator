@@ -1033,6 +1033,14 @@ def _execute_verification_in_sandbox(
         success, output = _judge_against_original_project(
             sandbox_context, Path(project_dir), pytest_args, output, evidence
         )
+        if not success:
+            # Read here: the output kept below is shortened and may lose tests.
+            from app.services.orchestration.diagnostics.debug_feedback import (
+                repair_progress,
+            )
+
+            progress = repair_progress(output)
+            evidence["repair_progress"] = progress.to_dict() if progress else None
     return (
         {
             "success": success,
@@ -1059,6 +1067,7 @@ def _judge_against_original_project(
     """
 
     from app.services.orchestration.execution.baseline_comparison import (
+        added_tests_failing_alike,
         compare_with_original_project,
         describe_established,
         failures_to_repair,
@@ -1079,6 +1088,14 @@ def _judge_against_original_project(
                 f"{describe_established(comparison)}"
             )
         focused = failures_to_repair(context, comparison, project_dir=project_dir)
+        evidence["baseline_comparison"]["added_failing_alike"] = (
+            added_tests_failing_alike(
+                context,
+                project_dir=project_dir,
+                pytest_args=pytest_args,
+                output=output,
+            )
+        )
     except SandboxLateResult:
         # The attempt lost its authority; its caller finds that out itself.
         return False, output

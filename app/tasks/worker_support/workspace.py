@@ -35,24 +35,28 @@ def _restore_workspace_snapshot_if_needed(
     force_restore: bool = False,
     lock_already_held: bool = False,
     ownership_fence: Optional[Callable[[], bool]] = None,
+    disposable_workspace: bool = False,
 ) -> Optional[Dict[str, Any]]:
     if not project:
         return None
     should_restore = should_restore_workspace_on_failure(
-        reason, policy_profile=policy_profile_name
+        reason,
+        policy_profile=policy_profile_name,
+        disposable_workspace=disposable_workspace,
     )
     if not should_restore and not force_restore:
         logger.warning(
-            "[ORCHESTRATION] Preserved workspace for task %s after %s; automatic restore is limited to isolation-violation failures",
+            "[ORCHESTRATION] Preserved workspace for task %s after %s",
             task_id,
             reason,
         )
         emit_live(
             "WARN",
             (
-                "[ORCHESTRATION] Preserved the current workspace after "
-                f"{reason}; automatic restore is only applied for "
-                "workspace-isolation violations"
+                f"[ORCHESTRATION] Kept the attempt's changes after {reason}. "
+                "They can be inspected but not accepted"
+                if disposable_workspace
+                else f"[ORCHESTRATION] Preserved the current workspace after {reason}"
             ),
             metadata={
                 "phase": "workspace_restore",

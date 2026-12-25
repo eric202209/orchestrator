@@ -2583,6 +2583,7 @@ def execute_orchestration_task(
             task_service=task_service,
             emit_live=emit_live,
             lock_already_held=runs_in_canonical_baseline,
+            disposable_workspace=_runtime_sandbox is not None,
         )
 
         # Check if task has been running too long (safety check).

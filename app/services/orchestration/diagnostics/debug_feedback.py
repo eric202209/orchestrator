@@ -258,6 +258,19 @@ def _pytest_failures(text: str) -> list[_PytestFailure]:
     return failures
 
 
+def failure_reports(output: str) -> dict[str, tuple[str, ...]]:
+    """What each failed test reported, by name; no name that occurs twice."""
+
+    failures = _pytest_failures(output)
+    names = [failure.name for failure in failures]
+    return {
+        failure.name: report
+        for failure in failures
+        if names.count(failure.name) == 1
+        and (report := tuple(t for _, t in failure.lines if t.startswith("E")))
+    }
+
+
 def _pytest_failure_excerpt(*outputs: str) -> str:
     """Every captured pytest failure within the excerpt limit, else ``""``.
 
@@ -526,9 +539,18 @@ def render_baseline_comparison(envelope: "DebugFeedbackEnvelope") -> str:
         "indeterminate": "it failed then too; whether this is the same failure "
         "could not be established.",
     }.get(str(relation))
+    alike = comparison.get("added_failing_alike") or []
+    unaffected = (
+        "Added tests that report exactly the same failure when the Task's source "
+        f"changes are left out: {', '.join(alike[:5])}. Either the changes do not "
+        "reach what they test, or they expect something else of behaviour the "
+        "project already had; the reported actual value shows that behaviour.\n"
+        if alike
+        else ""
+    )
     if text is None:
-        return ""
-    return (
+        return unaffected
+    return unaffected + (
         "Baseline comparison (this command on the unchanged repository before "
         f"the Task's changes): {text} A failure that already existed may be the "
         "one the Task must fix; it does not make the check optional.\n"
@@ -560,6 +582,22 @@ class RepairProgress:
     # Failing tests that broke before any expectation was checked; None when
     # the output does not show every failure.
     unreached: Optional[frozenset[str]] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "collected": self.collected,
+            "failing": sorted(self.failing),
+            "unreached": None if self.unreached is None else sorted(self.unreached),
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "RepairProgress":
+        unreached = value.get("unreached")
+        return cls(
+            bool(value.get("collected")),
+            frozenset(value.get("failing") or ()),
+            None if unreached is None else frozenset(unreached),
+        )
 
     def improves_on(self, earlier: Optional["RepairProgress"]) -> bool:
         """Collection now works, fewer tests fail, or more reach their check.

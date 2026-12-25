@@ -18,6 +18,7 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     render_test_retirement_rule,
     task_contract_section,
     render_diagnosis_contract,
+    render_baseline_comparison,
     render_failure_ownership,
     render_repair_verification_rule,
 )
@@ -308,6 +309,7 @@ def build_bounded_diff_repair_prompt(
                 appended_tests=appended_tests,
                 accepted_operations=accepted_operations,
             )
+            + render_baseline_comparison(envelope)
         )
         if capsule.primary_file in generated_tests and captured_failures_are_visible(
             envelope, source_context_metadata or {}

@@ -793,6 +793,13 @@ function TaskDetail() {
                   {renderChangeSetFiles('Modified', latestChangeSet.modified_files)}
                   {renderChangeSetFiles('Deleted', latestChangeSet.deleted_files)}
                 </div>
+                {latestChangeSet.changed_count > 0 &&
+                  reviewDecision?.outcome === 'execution_not_completed' && (
+                    <p className="mt-3 text-sm text-slate-400">
+                      This attempt did not finish. Its changes are kept for inspection only: they
+                      are not verified and cannot be accepted.
+                    </p>
+                  )}
                 {latestChangeSet.changed_count === 0 && (
                   <p className="mt-3 text-sm text-slate-400">No file changes were recorded for this execution.</p>
                 )}

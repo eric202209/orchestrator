@@ -44,6 +44,24 @@ def test_a_converging_repair_may_be_followed_by_another(attempt):
     assert facts.review["outcome"] == "hold_for_review"
 
 
+def test_progress_is_measured_on_the_complete_output(attempt):
+    """Many failures do not fit into the shortened output that is kept."""
+
+    many = (
+        "\n\nimport pytest\n\nLIMIT = 0\n\n\n"
+        '@pytest.mark.parametrize("value", range(1, 90))\n'
+        "def test_a_rather_long_name_for_one_of_many_failing_cases(value):\n"
+        "    assert value <= LIMIT\n"
+    )
+    facts = attempt(
+        c4._repair(c4._replace("LIMIT = 0", "LIMIT = 99")),
+        c4._repair(c4._replace(OTHER_WRONG, OTHER_RIGHT)),
+        added=c4.ADDED_TEST + many + "\n\ndef test_other():\n" + OTHER_WRONG,
+    )
+    assert facts.status is TaskStatus.DONE, (facts.rejections, facts.error)
+    assert len(facts.prompts) == 2
+
+
 def test_the_second_repair_still_protects_the_original_tests(attempt):
     facts = attempt(
         c4._repair(c4.FIX),

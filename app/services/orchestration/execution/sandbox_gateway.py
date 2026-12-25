@@ -605,37 +605,72 @@ def _credential_like(name: str) -> bool:
     )
 
 
-def build_workspace_snapshot(
-    project_dir: Path,
-    *,
-    task_sandbox_root: bool = False,
-) -> tuple[list[dict[str, object]], str]:
-    """Read the Task workspace into the bounded v3 wire snapshot.
+def _environment_template(name: str) -> bool:
+    """A committed list of setting names, such as ``.env.example``."""
 
-    Fails closed (never skips) on special or multiply-linked files,
-    credential-like names, unsafe paths and any bound. A symlink to a regular
-    file of the same workspace is sent as that file's content; every other
-    symlink fails closed. The returned digest is
-    computed from exactly the bytes sent.
+    lowered = name.lower()
+    return lowered.startswith(".env.") and lowered.endswith(
+        (".example", ".sample", ".template", ".dist")
+    )
 
-    P43-PRODUCT-23B: Orchestrator-owned metadata at the root is not sent. The
-    root ``.agent`` directory is control state (hydration never copies a
-    project's own, Path Authority rejects declarations naming it). The root
-    ``runtime.json`` is skipped only when ``task_sandbox_root`` says the root
-    is this attempt's Task Sandbox, whose allocator writes it there (hydration
-    never copies a project's own). Neither skip applies below the root.
+
+# Room kept for the project's installed packages when files are left out.
+_OMITTING_SHARE = 0.75
+
+
+def _always_sent(path: str) -> bool:
+    return path.endswith((".py", ".pyi")) or (
+        path.rpartition("/")[2] in _PYTEST_CONFIG_FILES
+    )
+
+
+def _within_limits(sizes: dict[str, int]) -> set[str]:
+    """The files to send of a project that may exceed the snapshot limits.
+
+    Python and pytest configuration always travel. When not everything fits,
+    data beside code is preferred to other files and small files to large ones.
     """
+
+    admitted = dict(sizes)
+    for path, size in sizes.items():
+        if size > MAX_SNAPSHOT_FILE_BYTES:
+            if _always_sent(path):
+                raise SandboxSnapshotRejected("snapshot_file_too_large")
+            del admitted[path]
+    if len(admitted) <= MAX_SNAPSHOT_FILES and (
+        sum(admitted.values()) <= MAX_SNAPSHOT_BYTES
+    ):
+        return set(admitted)
+    sent = {path for path in admitted if _always_sent(path)}
+    total = sum(admitted[path] for path in sent)
+    if len(sent) > MAX_SNAPSHOT_FILES:
+        raise SandboxSnapshotRejected("snapshot_file_count_exceeded")
+    if total > MAX_SNAPSHOT_BYTES:
+        raise SandboxSnapshotRejected("snapshot_too_large")
+    code = {path.partition("/")[0] for path in sent if "/" in path}
+    for path in sorted(
+        admitted.keys() - sent,
+        key=lambda item: (item.partition("/")[0] not in code, admitted[item], item),
+    ):
+        if (
+            len(sent) < MAX_SNAPSHOT_FILES * _OMITTING_SHARE
+            and total + admitted[path] <= MAX_SNAPSHOT_BYTES * _OMITTING_SHARE
+        ):
+            sent.add(path)
+            total += admitted[path]
+    return sent
+
+
+def _snapshot_files(
+    root: Path, *, task_sandbox_root: bool
+) -> tuple[dict[str, tuple[Path, os.stat_result]], list[str]]:
+    """Files to send by path, and the project files that are left out."""
 
     from app.services.workspace.control_state_paths import CONTROL_STATE_DIR_NAME
     from app.services.workspace.workspace_paths import RUNTIME_METADATA_FILENAME
 
-    root = Path(project_dir)
-    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
-        raise SandboxSnapshotRejected("snapshot_root_invalid")
-    if root.resolve() != root:
-        raise SandboxSnapshotRejected("snapshot_root_not_canonical")
-    entries: list[dict[str, object]] = []
-    total = 0
+    found: dict[str, tuple[Path, os.stat_result]] = {}
+    withheld: list[str] = []
 
     def linked_file(link: Path) -> Path:
         try:
@@ -654,7 +689,6 @@ def build_workspace_snapshot(
         return target
 
     def walk(directory: Path, prefix: str) -> None:
-        nonlocal total
         with os.scandir(directory) as iterator:
             children = sorted(iterator, key=lambda entry: entry.name)
         for child in children:
@@ -678,48 +712,95 @@ def build_workspace_snapshot(
             if task_sandbox_root and rel == RUNTIME_METADATA_FILENAME:
                 continue
             if _credential_like(child.name):
-                raise SandboxSnapshotRejected("snapshot_credential_material")
+                withheld.append(rel)
+                continue
             try:
                 validate_snapshot_path(rel)
             except RequestRejected:
                 raise SandboxSnapshotRejected("snapshot_path_invalid") from None
-            if len(entries) >= MAX_SNAPSHOT_FILES:
-                raise SandboxSnapshotRejected("snapshot_file_count_exceeded")
-            if st.st_size > MAX_SNAPSHOT_FILE_BYTES:
-                raise SandboxSnapshotRejected("snapshot_file_too_large")
-            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                opened = os.fstat(fd)
-                if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
-                    raise SandboxSnapshotRejected("snapshot_changed_during_read")
-                chunks = bytearray()
-                while len(chunks) <= MAX_SNAPSHOT_FILE_BYTES:
-                    part = os.read(fd, MAX_SNAPSHOT_FILE_BYTES + 1 - len(chunks))
-                    if not part:
-                        break
-                    chunks.extend(part)
-            finally:
-                os.close(fd)
-            data = bytes(chunks)
-            total += len(data)
-            if len(data) > MAX_SNAPSHOT_FILE_BYTES:
-                raise SandboxSnapshotRejected("snapshot_file_too_large")
-            if total > MAX_SNAPSHOT_BYTES:
-                raise SandboxSnapshotRejected("snapshot_too_large")
-            entries.append(
-                {
-                    "path": rel,
-                    "size": len(data),
-                    "sha256": hashlib.sha256(data).hexdigest(),
-                    "content": base64.b64encode(data).decode("ascii"),
-                }
-            )
+            found[rel] = (source, st)
 
     try:
         walk(root, "")
     except OSError:
         raise SandboxSnapshotRejected("snapshot_read_failed") from None
-    entries.sort(key=lambda entry: str(entry["path"]))
+    sent = _within_limits({path: st.st_size for path, (_source, st) in found.items()})
+    return (
+        {path: found[path] for path in sorted(sent)},
+        sorted([*withheld, *(found.keys() - sent)]),
+    )
+
+
+def unsent_project_files(project_dir: Path) -> list[str]:
+    """Project files a contained run does not see, for the reviewer.
+
+    Environment templates are left out of the list: they hold no test data.
+    """
+
+    try:
+        _sent, unsent = _snapshot_files(Path(project_dir), task_sandbox_root=False)
+    except SandboxSnapshotRejected:
+        return []
+    return [path for path in unsent if not _environment_template(Path(path).name)]
+
+
+def build_workspace_snapshot(
+    project_dir: Path,
+    *,
+    task_sandbox_root: bool = False,
+) -> tuple[list[dict[str, object]], str]:
+    """Read the Task workspace into the bounded v3 wire snapshot.
+
+    Fails closed on special or multiply-linked files, unsafe paths and Python
+    files over any bound. Credential-like files are never read or sent, and
+    other files that do not fit are left out (``unsent_project_files``). A
+    symlink to a regular file of the same workspace is sent as that file's
+    content; every other symlink fails closed. The returned digest is
+    computed from exactly the bytes sent.
+
+    P43-PRODUCT-23B: Orchestrator-owned metadata at the root is not sent. The
+    root ``.agent`` directory is control state (hydration never copies a
+    project's own, Path Authority rejects declarations naming it). The root
+    ``runtime.json`` is skipped only when ``task_sandbox_root`` says the root
+    is this attempt's Task Sandbox, whose allocator writes it there (hydration
+    never copies a project's own). Neither skip applies below the root.
+    """
+
+    root = Path(project_dir)
+    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        raise SandboxSnapshotRejected("snapshot_root_invalid")
+    if root.resolve() != root:
+        raise SandboxSnapshotRejected("snapshot_root_not_canonical")
+    files, _unsent = _snapshot_files(root, task_sandbox_root=task_sandbox_root)
+    entries: list[dict[str, object]] = []
+    for rel, (source, st) in files.items():
+        try:
+            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino, opened.st_size) != (
+                    st.st_dev,
+                    st.st_ino,
+                    st.st_size,
+                ):
+                    raise SandboxSnapshotRejected("snapshot_changed_during_read")
+                data = b""
+                while part := os.read(fd, st.st_size + 1 - len(data)):
+                    data += part
+            finally:
+                os.close(fd)
+        except OSError:
+            raise SandboxSnapshotRejected("snapshot_read_failed") from None
+        if len(data) != st.st_size:
+            raise SandboxSnapshotRejected("snapshot_changed_during_read")
+        entries.append(
+            {
+                "path": rel,
+                "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "content": base64.b64encode(data).decode("ascii"),
+            }
+        )
     if not entries:
         raise SandboxSnapshotRejected("snapshot_empty")
     try:
@@ -861,7 +942,7 @@ def _with_project_dependencies(
         except RequestRejected:
             continue
         options = list(option or []) if entries else []
-        if added is not entries:
+        if commands and added is not entries:
             options += ["-p", COMMANDS_PLUGIN]
         return combined, combined_digest, options
     return snapshot, digest, []
@@ -1220,6 +1301,7 @@ __all__ = [
     "c2_structured_file_ops_authority_check",
     "SandboxSnapshotRejected",
     "build_workspace_snapshot",
+    "unsent_project_files",
     "sandbox_compileall_paths",
     "sandbox_pytest_arguments",
     "src_layout_pytest_arguments",

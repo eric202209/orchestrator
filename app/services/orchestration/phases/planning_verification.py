@@ -149,7 +149,6 @@ _PROJECT_REFUSALS = (
     "snapshot_too_large",
     "snapshot_file_too_large",
     "snapshot_file_count_exceeded",
-    "snapshot_credential_material",
     "snapshot_symlink_rejected",
     "snapshot_shadowed_by_sandbox_image",
 )
@@ -442,6 +441,7 @@ def tests_that_cannot_start(ctx: Any, project_dir: Path) -> str | None:
         SandboxLateResult,
         run_contained_tool,
         sandbox_c2_mode_enabled,
+        unsent_project_files,
     )
     from app.services.orchestration.planning.orientation_import_facts import (
         is_test_path,
@@ -497,10 +497,43 @@ def tests_that_cannot_start(ctx: Any, project_dir: Path) -> str | None:
         return reason if reason in _PROJECT_REFUSALS else None
     # Exit 4: pytest cannot start at all. Exit 2: some file does not load,
     # which matters only when these are the files the Task names.
+    if return_code == 0 and named and unsent_project_files(project_dir):
+        return _tests_need_unsent_files(ctx, project_dir, named[:8])
     if return_code != 4 and not (named and return_code == 2):
         return None
     modules = unavailable_baseline_modules(output, project_dir)
     return f"{SANDBOX_MODULE_UNAVAILABLE}:{','.join(modules)}" if modules else None
+
+
+def _tests_need_unsent_files(
+    ctx: Any, project_dir: Path, named: list[str]
+) -> str | None:
+    """The size refusal, when no named test passes without the unsent files.
+
+    Only asked of a project that is too large to be sent completely. One test
+    that passes shows that the rest of the project is enough to run them.
+    """
+
+    from app.services.orchestration.execution.baseline_comparison import parse_report
+    from app.services.orchestration.execution.sandbox_gateway import (
+        C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+        SandboxLateResult,
+        run_contained_tool,
+    )
+
+    try:
+        return_code, output = run_contained_tool(
+            _baseline_context(ctx),
+            "pytest",
+            ["-vv", "--tb=no", *named],
+            project_dir,
+            C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+        )
+    except (SandboxLateResult, OSError):
+        return None
+    report = parse_report(output) if return_code == 1 else None
+    failed = report is not None and report.failures and not report.passed
+    return "snapshot_too_large" if failed else None
 
 
 def _run_baseline_pytest(
