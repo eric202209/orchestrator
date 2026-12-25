@@ -321,6 +321,15 @@ export function describeVerificationEvidence(
     }
   }
 
+  const olderFailures = behavior?.failures_before_task;
+  if (olderFailures) {
+    lines.push({
+      label: 'Tests that already failed before',
+      result: `${olderFailures.count} failed the same way on the original code and were not judged`,
+      tests: olderFailures.tests,
+    });
+  }
+
   const notExecuted = behavior?.checks_not_executed || [];
   if (notExecuted.length > 0) {
     lines.push({

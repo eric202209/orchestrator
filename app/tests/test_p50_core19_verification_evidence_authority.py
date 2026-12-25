@@ -283,8 +283,8 @@ HEADER = "import pytest\n\nimport app\n\n\n"
     ("generated", "status", "cause"),
     [
         ("    assert app.value() == 2\n", "fails_on_baseline", None),
-        # It passes there, but only test_known is reported, which proves nothing.
-        ("    assert app.value() > 0\n", "not_established", "only_other_tests_failed"),
+        # test_known fails there, which says nothing about the generated test.
+        ("    assert app.value() > 0\n", "passes_on_baseline", None),
         # An interface only the candidate has says nothing about the defect.
         ("    assert app.added() == 3\n", "not_established", "AttributeError"),
         (
@@ -321,7 +321,7 @@ def test_generated_test_is_observed_on_the_unfixed_baseline(
         roots.append(Path(project_dir))
         assert (Path(project_dir) / "app.py").is_file()
         completed = subprocess.run(
-            [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "tests"],
+            [*shlex.split(command), "-p", "no:cacheprovider"],
             cwd=project_dir,
             capture_output=True,
             text=True,

@@ -1415,6 +1415,15 @@ def _task_behavior_verification_continuity(
     ]
     if checks_not_executed:
         base["checks_not_executed"] = checks_not_executed
+    for finding in getattr(candidate_checks, "findings", ()) or ():
+        if finding.rule_id == "focused_pytest_failures_predate_candidate":
+            comparison = finding.evidence["baseline_comparison"]
+            base["failures_before_task"] = {
+                "count": comparison["failure_count"],
+                "tests": [
+                    f"{path}::{name}" for path, name, _error in comparison["failures"]
+                ],
+            }
     # P50-CORE-13: product-source mutation, not the wording-derived profile,
     # decides applicability. The verification profile has no source mutation.
     if not requirement_present or not candidate_source_mutation:
@@ -4800,7 +4809,10 @@ class ValidatorService:
             )
         # P51-CORE-40: an admitted style gate that was not executed is missing
         # verification, so it must not release automatic promotion.
-        if task_behavior_verification.get("checks_not_executed"):
+        # Tests that failed before the Task as well were not judged at all.
+        if task_behavior_verification.get(
+            "checks_not_executed"
+        ) or task_behavior_verification.get("failures_before_task"):
             verification_insufficient = True
         details["validation_evidence"][
             "verification_insufficient"

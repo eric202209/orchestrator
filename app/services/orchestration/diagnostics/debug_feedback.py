@@ -80,9 +80,6 @@ _PYTEST_EXCERPT_MAX_CHARS = 1200
 _PYTEST_SECTION_RE = re.compile(r"=+ (?:(FAILURES|ERRORS)|.+) =+$")
 _PYTEST_RECORD_RE = re.compile(r"_+ (.*[A-Za-z0-9].*) _+$")
 _PYTEST_TOTALS_RE = re.compile(r"=* ?((?:\d+ [a-z]+(?:, )?)+) in [\d.]+s\b")
-_PYTEST_VERBOSE_RESULT_RE = re.compile(
-    r"(\S+\.py)::(.+?) (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b"
-)
 _FAILURE_LOCATION_RE = re.compile(
     r"((?:[A-Za-z]:)?[^\s:'\"]+\.py)(?::|\", line )(\d+)\b"
 )
@@ -454,23 +451,6 @@ def observed_pytest_failures(output: str) -> dict[str, Any]:
     return {"failures": failures[:_OBSERVED_FAILURE_LIMIT], "failure_count": count}
 
 
-def observed_pytest_outcomes(output: str) -> dict[tuple[str, str], set[str]]:
-    """Each test's outcomes in ``pytest -v`` output, by file and test name.
-
-    The cases of a parametrized test share one entry. A test without a result
-    line has no entry.
-    """
-
-    outcomes: dict[tuple[str, str], set[str]] = {}
-    for line in str(output or "").splitlines():
-        result = _PYTEST_VERBOSE_RESULT_RE.match(line)
-        if result:
-            path, test, outcome = result.groups()
-            name = test.partition("[")[0].replace("::", ".")
-            outcomes.setdefault((path, name), set()).add(outcome)
-    return outcomes
-
-
 def observed_pytest_case_count(output: str) -> Optional[int]:
     """Number of cases in pytest's final totals line, when observable."""
 
@@ -486,24 +466,6 @@ def observed_pytest_case_count(output: str) -> Optional[int]:
         summary,
     )
     return sum(map(int, counts)) if counts else None
-
-
-def _complete_failures(observed: Mapping[str, Any]) -> Optional[set[tuple]]:
-    failures = observed.get("failures")
-    count = observed.get("failure_count")
-    if not isinstance(failures, list) or not isinstance(count, int):
-        return None
-    if len(failures) != count:
-        return None
-    # P48-ARCH-06: a test name alone does not identify a failure; the same
-    # name can fail in another file.  A failure without its file (cut block,
-    # or a record made before files were observed) makes the report incomplete.
-    if not all(isinstance(item, Mapping) and item.get("file") for item in failures):
-        return None
-    return {
-        (str(item["file"]), str(item.get("test")), str(item.get("error")))
-        for item in failures
-    }
 
 
 def accepted_baseline_admission(
@@ -538,70 +500,6 @@ def accepted_baseline_admission(
     return record
 
 
-def compare_with_baseline(
-    admission: Optional[Mapping[str, Any]],
-    *,
-    failed_command: str,
-    output: str,
-    return_code: Optional[int] = None,
-) -> Optional[dict[str, Any]]:
-    """What the baseline run of the same command supports about this result.
-
-    ``relation`` is one of: ``no_comparable_baseline`` (the baseline did not
-    run this command to a pass/fail result), ``candidate_passed``,
-    ``baseline_passed`` (the failure was not there before mutation),
-    ``same_failures`` (the same failing tests, by file and name, with the same
-    exception types, both reports complete), ``changed_failures``
-    (``new``/``resolved`` tests),
-    or ``indeterminate`` (a report is cut or unparsable). A same failure says
-    nothing about whether the candidate is correct or the cause environmental.
-    """
-
-    if not admission:
-        return None
-    command = " ".join(str(failed_command or "").split())
-    entry = next(
-        (
-            item
-            for item in admission.get("commands") or []
-            if isinstance(item, Mapping)
-            and " ".join(str(item.get("command") or "").split()) == command
-        ),
-        None,
-    )
-    if not command or entry is None:
-        return None
-    result: dict[str, Any] = {
-        "command": entry.get("command"),
-        "baseline_snapshot_sha256": admission.get("snapshot_sha256"),
-        "baseline_outcome": entry.get("outcome"),
-        "baseline_exit_code": entry.get("exit_code"),
-    }
-    candidate = observed_pytest_failures(output)
-    if entry.get("outcome") not in {"passed", "tests_failed"}:
-        return {**result, "relation": "no_comparable_baseline"}
-    if candidate["failure_count"] == 0 and return_code in (None, 0):
-        return {**result, "relation": "candidate_passed"}
-    if entry.get("outcome") == "passed":
-        relation = "baseline_passed" if candidate["failures"] else "indeterminate"
-        return {**result, "relation": relation}
-    before, after = _complete_failures(entry), _complete_failures(candidate)
-    if before is None or after is None:
-        return {**result, "relation": "indeterminate"}
-    if before == after and return_code in (None, entry.get("exit_code")):
-        return {**result, "relation": "same_failures", "failures": _rows(after)}
-    return {
-        **result,
-        "relation": "changed_failures",
-        "new": _rows(after - before),
-        "resolved": _rows(before - after),
-    }
-
-
-def _rows(failures: set[tuple]) -> list[list[str]]:
-    return [list(item) for item in sorted(failures)]
-
-
 def render_baseline_comparison(envelope: "DebugFeedbackEnvelope") -> str:
     comparison = envelope.baseline_comparison or {}
     relation = comparison.get("relation")
@@ -621,8 +519,8 @@ def render_baseline_comparison(envelope: "DebugFeedbackEnvelope") -> str:
         "changed_failures": "it failed then too, but differently. New: "
         f"{tests(comparison.get('new') or [])}. No longer failing: "
         f"{tests(comparison.get('resolved') or [])}.",
-        "indeterminate": f"it exited {comparison.get('baseline_exit_code')} "
-        "then; whether this is the same failure could not be established.",
+        "indeterminate": "it failed then too; whether this is the same failure "
+        "could not be established.",
     }.get(str(relation))
     if text is None:
         return ""
@@ -801,15 +699,14 @@ def build_debug_feedback_envelope(
     expected_files: Optional[Iterable[str]] = None,
     workspace_path: Any = "",
     verification_refusal: Optional[Mapping[str, Any]] = None,
-    baseline_admission: Optional[Mapping[str, Any]] = None,
+    baseline_comparison: Optional[Mapping[str, Any]] = None,
 ) -> DebugFeedbackEnvelope:
     """Build the envelope; a typed verification refusal decides the class.
 
     P44-CORE-01: a verification that never started is not a source defect,
     whatever its message says, so its class is never one of
-    ``ELIGIBLE_DEBUG_FAILURE_CLASSES``. ``baseline_admission`` (from
-    :func:`accepted_baseline_admission`) adds a baseline comparison for the
-    same command; it never changes the class or eligibility.
+    ``ELIGIBLE_DEBUG_FAILURE_CLASSES``. ``baseline_comparison`` is the one
+    recorded with the failed run; it never changes the class or eligibility.
     """
 
     reasons = [str(reason) for reason in (validator_reasons or []) if str(reason)]
@@ -846,13 +743,8 @@ def build_debug_feedback_envelope(
         ),
         baseline_comparison=(
             None
-            if verification_refusal
-            else compare_with_baseline(
-                baseline_admission,
-                failed_command=str(failed_command or ""),
-                output="\n".join(part for part in [stdout, stderr] if part),
-                return_code=return_code,
-            )
+            if verification_refusal or not baseline_comparison
+            else dict(baseline_comparison)
         ),
     )
 
@@ -1328,6 +1220,68 @@ def captured_failures_are_visible(
     return bool(failures)
 
 
+def _modules_of_failing_tests(
+    failures: Iterable[_PytestFailure], paths: Iterable[str], project_dir: Path
+) -> set[str]:
+    """Those of ``paths`` whose module or definitions a failing test uses."""
+
+    involved: set[str] = set()
+    trees: dict[str, Optional[ast.Module]] = {}
+
+    def tree_of(path: str) -> Optional[ast.Module]:
+        if path not in trees:
+            try:
+                trees[path] = ast.parse((project_dir / path).read_bytes())
+            except (OSError, SyntaxError, ValueError, RecursionError):
+                trees[path] = None
+        return trees[path]
+
+    for failure in failures:
+        location = _failing_test_location(failure, project_dir)
+        tree = tree_of(location[0]) if location else None
+        name = failure.name.partition("[")[0].rpartition(".")[2]
+        tests = [
+            node
+            for node in ast.walk(tree or ast.Module([], []))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+        ]
+        if not tests:
+            continue
+        inside = [node for test in tests for node in ast.walk(test)]
+        used = {node.id for node in inside if isinstance(node, ast.Name)}
+        attributes = {node.attr for node in inside if isinstance(node, ast.Attribute)}
+        modules: set[str] = set()
+        names = set(attributes)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules |= {
+                    alias.name
+                    for alias in node.names
+                    if (alias.asname or alias.name.partition(".")[0]) in used
+                }
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if (alias.asname or alias.name) in used:
+                        names.add(alias.name)
+                        modules |= {f"{node.module or ''}.{alias.name}".strip(".")}
+                        modules |= {node.module} if node.module else set()
+        for path in paths:
+            module = path.removesuffix(".py").removesuffix("/__init__")
+            module = module.removeprefix("src/").replace("/", ".")
+            source = tree_of(path)
+            defined = {
+                node.name
+                for node in (source.body if source else ())
+                if isinstance(
+                    node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                )
+            }
+            if module in modules or defined & names:
+                involved.add(path)
+    return involved
+
+
 def _failing_test_location(
     failure: _PytestFailure, project_dir: Path
 ) -> Optional[tuple[str, int]]:
@@ -1618,6 +1572,12 @@ def build_bounded_debug_repair_changed_file_context(
     failure_chains = {
         path: _failure_chains(failures, path, project_dir) for path in ordered_paths
     }
+    # The budget rarely holds every changed file: the ones the failure is about
+    # come first, otherwise the order stays.
+    involved = _modules_of_failing_tests(failures, ordered_paths, project_dir)
+    ordered_paths.sort(
+        key=lambda path: not (failure_chains.get(path) or path in involved)
+    )
     failing_tests = [path for path in allowed_generated if failure_chains.get(path)]
     if failing_tests:
         others = [path for path in ordered_paths if path not in failing_tests]
@@ -1824,6 +1784,18 @@ def build_bounded_debug_repair_changed_file_context(
                 "start_line": window[3],
                 "end_line": window[4],
             }
+            sibling = (
+                _registered_sibling(content, window_metadata["operation_lines"][-1])
+                if window_metadata["selection"] == "changed_region"
+                else None
+            )
+            if (
+                sibling is not None
+                and not window[3] <= sibling[0] <= window[4]
+                and len("\n".join([*lines, *sibling[1]])) < total_cap()
+            ):
+                lines.extend(sibling[1])
+                windows[relative_path]["sibling_line"] = sibling[0]
             included_paths.append(relative_path)
             truncated_paths.append(relative_path)
             continue
@@ -1881,6 +1853,61 @@ def build_bounded_debug_repair_changed_file_context(
         }
     )
     return rendered, metadata
+
+
+def _registered_sibling(
+    content: str, added_line: int
+) -> Optional[tuple[int, list[str]]]:
+    """The shortest earlier function registered like the one added at a line.
+
+    ``@cli.command()`` or ``@router.get(...)``: how such a function reaches its
+    context is a convention of the file, which an existing one shows.
+    """
+
+    try:
+        body = ast.parse(content).body
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+    def registrations(node: ast.stmt) -> set[str]:
+        """Objects of this file whose attribute decorates the function."""
+
+        calls = (
+            item.func if isinstance(item, ast.Call) else item
+            for item in node.decorator_list
+        )
+        return {
+            call.value.id
+            for call in calls
+            if isinstance(call, ast.Attribute) and isinstance(call.value, ast.Name)
+        } - imported
+
+    # A decorator of an imported module (``@click.option``) registers nothing.
+    imported = {
+        alias.asname or alias.name.partition(".")[0]
+        for node in body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    }
+    functions = [
+        node
+        for node in body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    added = next((node for node in functions if node.end_lineno >= added_line), None)
+    wanted = registrations(added) if added is not None else set()
+    text = content.split("\n")
+    siblings = []
+    for node in functions:
+        if node is added or not registrations(node) & wanted:
+            continue
+        first = min(item.lineno for item in node.decorator_list)
+        siblings.append((first, text[first - 1 : node.end_lineno]))
+    if not siblings:
+        return None
+    first, shown = min(siblings, key=lambda item: len("\n".join(item[1])))
+    last = first + len(shown) - 1
+    return first, [f"[EXISTING, registered the same way: lines {first}-{last}]", *shown]
 
 
 def _accepted_operation_anchor_lines(

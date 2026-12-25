@@ -219,6 +219,16 @@ describe('describeVerificationEvidence', () => {
     );
   });
 
+  it('names the tests that failed before the Task and were not judged', () => {
+    const line = describeBehavior({
+      ...generated,
+      failures_before_task: { count: 16, tests: ['tests/t.py::test_run'] },
+    })[1];
+    expect(line.label).toBe('Tests that already failed before');
+    expect(line.result).toContain('16 failed the same way on the original code');
+    expect(line.tests).toEqual(['tests/t.py::test_run']);
+  });
+
   it('claims nothing when nothing was recorded', () => {
     expect(describeVerificationEvidence(null)).toEqual([]);
     expect(describeBehavior({ status: 'task_specific_evidence_unavailable' }, false)).toEqual([]);

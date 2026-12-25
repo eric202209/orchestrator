@@ -148,7 +148,7 @@ def test_guard_rejects_method_signature_changed(tmp_path):
     )
     post_content = (
         "class TaskStore:\n"
-        "    def summary(self, verbose: bool = False) -> str:\n"
+        "    def summary(self, verbose: bool) -> str:\n"
         "        return ''\n"
     )
     ops = [_write_op("src/medium_cli/store.py", post_content)]

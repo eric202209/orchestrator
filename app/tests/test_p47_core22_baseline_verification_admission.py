@@ -27,6 +27,7 @@ import pytest
 from app.config import settings
 from app.models import TaskExecution, TaskStatus
 from app.services.orchestration.execution import sandbox_gateway
+from app.services.orchestration.execution.runtime import pre_run_baseline
 from app.services.orchestration.phases import planning_verification as pv
 from app.services.orchestration.phases.planning_flow import execute_planning_phase
 from app.services.orchestration.planning.planner import PlannerService
@@ -130,7 +131,7 @@ def c2_route(monkeypatch):
         "C2_NORMAL_PRODUCT_EXECUTION_ADMISSION", "normal-product-gateway-v1"
     )
     monkeypatch.setenv("EXECUTION_ENABLED", "true")
-    monkeypatch.setattr(pv, "_baseline_is_original_workspace", lambda ctx: True)
+    monkeypatch.setattr(pv, "_original_project_dir", lambda ctx, root: root)
 
 
 def _install_gateway(monkeypatch, answers) -> _Gateway:
@@ -913,7 +914,7 @@ def test_k_reused_attempt_is_never_presented_as_baseline(
     db_session.commit()
     ctx = _admission_ctx(root, task_execution_id=first.id)
     ctx.db = db_session
-    assert pv._baseline_is_original_workspace(ctx) is True
+    assert pv._original_project_dir(ctx, root) == root
 
     resumed = TaskExecution(
         session_id=305, task_id=356, attempt_number=2, status=TaskStatus.RUNNING
@@ -926,3 +927,13 @@ def test_k_reused_attempt_is_never_presented_as_baseline(
     record = pv.admit_baseline_verification(ctx, EVAL18_PLAN, results_cache={})
     assert record["reason"] == "workspace_baseline_unproven"
     assert record["unusable"] == [] and gateway.calls == []
+
+    # P51-LIFECYCLE-52: the retry's own pre-run snapshot is the original project.
+    snapshot = Path(pre_run_baseline(root, 356, resumed.id)["snapshot_path"])
+    snapshot.mkdir(parents=True)
+    (snapshot / "six.py").write_text("original\n", encoding="utf-8")
+    (snapshot / "test_six.py").write_text("import six\n", encoding="utf-8")
+    record = pv.admit_baseline_verification(ctx, EVAL18_PLAN, results_cache={})
+    assert record["status"] == "checked"
+    assert record["task_execution_id"] == resumed.id
+    assert [call["project_dir"] for call in gateway.calls] == [snapshot.resolve()]

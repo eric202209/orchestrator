@@ -96,6 +96,30 @@ def _with_rendered_rewrite_sources(
     return materialization if set(admitted) == paths else None
 
 
+def _complete_plan_fallback(
+    ctx: OrchestrationRunContext,
+    reason: str,
+    plan_verdict: Any,
+    blocking_repair_issues: dict[str, Any] | None,
+) -> dict[str, Any]:
+    emit_phase_event(
+        ctx.orchestration_state,
+        ctx.emit_live,
+        level="INFO",
+        phase="planning",
+        message="[ORCHESTRATION] Planning repair needs the complete Plan",
+        details={
+            "repair_lane": "complete_plan",
+            "reason": reason[:300],
+            "validation_reasons": [
+                str(item)[:300] for item in (plan_verdict.reasons or [])[:8]
+            ],
+            "blocking_issues": sorted(blocking_repair_issues or {}),
+        },
+    )
+    return {"action": "fallback"}
+
+
 def attempt_operation_level_repair(
     *,
     ctx: OrchestrationRunContext,
@@ -115,7 +139,9 @@ def attempt_operation_level_repair(
         plan_verdict, blocking_repair_issues
     )
     if not operation_findings:
-        return {"action": "fallback"}
+        return _complete_plan_fallback(
+            ctx, "rejection_not_operation_scoped", plan_verdict, blocking_repair_issues
+        )
     materialization = _with_rendered_rewrite_sources(
         ctx.planner_source_materialization, operation_findings
     )
@@ -125,7 +151,9 @@ def attempt_operation_level_repair(
         project_dir=ctx.orchestration_state.project_dir,
     )
     if operation_route.lane != "operation_level":
-        return {"action": "fallback"}
+        return _complete_plan_fallback(
+            ctx, operation_route.reason, plan_verdict, blocking_repair_issues
+        )
 
     guidance = _collect_repair_guidance(ctx)
     try:
@@ -139,8 +167,10 @@ def attempt_operation_level_repair(
             project_dir=ctx.orchestration_state.project_dir,
             newly_visible_paths=newly_visible_paths,
         )
-    except OperationRepairError:
-        return {"action": "fallback"}
+    except OperationRepairError as exc:
+        return _complete_plan_fallback(
+            ctx, str(exc), plan_verdict, blocking_repair_issues
+        )
     ctx.planner_source_materialization = materialization
 
     emit_phase_event(

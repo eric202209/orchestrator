@@ -106,7 +106,7 @@ def c2_route(monkeypatch):
         "C2_NORMAL_PRODUCT_EXECUTION_ADMISSION", "normal-product-gateway-v1"
     )
     monkeypatch.setenv("EXECUTION_ENABLED", "true")
-    monkeypatch.setattr(pv, "_baseline_is_original_workspace", lambda ctx: True)
+    monkeypatch.setattr(pv, "_original_project_dir", lambda ctx, root: root)
 
 
 def _pin_topology(monkeypatch, topology: ExecutionTopology) -> None:

@@ -936,6 +936,7 @@ def _execute_verification_in_sandbox(
     from app.services.orchestration.execution.sandbox_gateway import (
         SandboxAuthorityError,
         SandboxExecutionGateway,
+        contained_output,
         sandbox_pytest_arguments,
         sandboxable_python_script,
     )
@@ -1015,9 +1016,7 @@ def _execute_verification_in_sandbox(
         return refused(
             result.execution_status.lower(), execution_kind=outcome.execution_kind
         )
-    output = "\n".join(
-        part for part in (result.stdout.strip(), result.stderr.strip()) if part
-    )
+    output = contained_output(result)
     success = result.execution_status == "SUCCESS" and result.exit_code == 0
     returncode = result.exit_code if result.exit_code is not None else 125
     if not success and not output:
@@ -1030,6 +1029,10 @@ def _execute_verification_in_sandbox(
     evidence = contained_verification_evidence(
         raw_command, result, started_at=started_at, ended_at=ended_at, output=output
     )
+    if pytest_args is not None and result.exit_code == 1:
+        success, output = _judge_against_original_project(
+            sandbox_context, Path(project_dir), pytest_args, output, evidence
+        )
     return (
         {
             "success": success,
@@ -1040,6 +1043,46 @@ def _execute_verification_in_sandbox(
         },
         evidence,
     )
+
+
+def _judge_against_original_project(
+    context: Any,
+    project_dir: Path,
+    pytest_args: List[str],
+    output: str,
+    evidence: Dict[str, Any],
+) -> tuple[bool, str]:
+    """Whether failed tests are all older than the attempt, and what to report.
+
+    Passing this way is not a passed check: the evidence keeps the exit code
+    and the comparison, and Completion holds the change for review.
+    """
+
+    from app.services.orchestration.execution.baseline_comparison import (
+        compare_with_original_project,
+        describe_established,
+        failures_to_repair,
+    )
+    from app.services.orchestration.execution.sandbox_gateway import SandboxLateResult
+
+    try:
+        comparison = compare_with_original_project(
+            context, project_dir=project_dir, pytest_args=pytest_args
+        )
+        if comparison is None:
+            return False, output
+        evidence["baseline_comparison"] = comparison.to_dict()
+        if comparison.no_regression:
+            evidence["verification_status"] = "no_new_failures"
+            return True, (
+                "No new failures compared with the original project. "
+                f"{describe_established(comparison)}"
+            )
+        focused = failures_to_repair(context, comparison, project_dir=project_dir)
+    except SandboxLateResult:
+        # The attempt lost its authority; its caller finds that out itself.
+        return False, output
+    return False, focused or output
 
 
 def contained_verification_evidence(

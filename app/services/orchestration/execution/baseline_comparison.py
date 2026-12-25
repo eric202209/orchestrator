@@ -1,0 +1,505 @@
+"""Failing contained tests compared with the attempt's original project.
+
+A project may have tests that already fail in the Sandbox. When a contained
+pytest check fails, the same files are tested on the pre-run snapshot, which is
+the original project for every attempt, first or later. The evidence is taken
+anew per attempt, so it never describes another source, configuration or
+dependency state.
+
+Only tests that fail the same way before and after are set aside, and only when
+they do not reach anything the attempt changed. An older failure can also break
+the tests that run after it; an added test it breaks is judged on its own.
+Everything that cannot be established counts as a failure of the candidate.
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import re
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Optional
+
+# Every outcome by full test ID and each exception type, without tracebacks:
+# the usual report of many failures exceeds the Sandbox output limit.
+_REPORT_FLAGS = ("-vv", "--tb=no")
+_RESULT_LINE = re.compile(
+    r"^(\S+::.+?|\S+) (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b.*\[\s*\d+%\]$"
+)
+_SUMMARY_LINE = re.compile(r"^(FAILED|ERROR) (.+)$")
+_TOTALS_LINE = re.compile(r"^=+ (.*\d+ [a-z].*) in [\d.]+s\b.*=+$")
+_TOTAL = re.compile(r"(\d+) (passed|failed|error)")
+_LISTED_TESTS = 20
+
+
+@dataclass(frozen=True)
+class PytestReport:
+    passed: frozenset[str]
+    # Test ID -> its (outcome, exception type) pairs.
+    failures: Mapping[str, frozenset[tuple[str, str]]]
+    # Skipped, or expected to fail.
+    other: frozenset[str]
+
+
+def parse_report(output: str) -> Optional[PytestReport]:
+    """The outcomes of one ``-vv --tb=no`` run; None unless it is complete."""
+
+    results: dict[str, set[str]] = {}
+    counted = {"passed": 0, "failed": 0, "error": 0}
+    totals: Optional[dict[str, int]] = None
+    summary: list[tuple[str, str]] = []
+    for line in str(output or "").splitlines():
+        result = _RESULT_LINE.match(line)
+        if result:
+            test, outcome = result.groups()
+            results.setdefault(test, set()).add(outcome)
+            if outcome.lower() in counted:
+                counted[outcome.lower()] += 1
+            continue
+        listed = _SUMMARY_LINE.match(line)
+        if listed:
+            summary.append((listed.group(1), listed.group(2)))
+            continue
+        total = _TOTALS_LINE.match(line)
+        if total:
+            totals = dict.fromkeys(counted, 0)
+            for number, name in _TOTAL.findall(total.group(1)):
+                totals[name] += int(number)
+    if totals is None or totals != counted:
+        return None
+    failures: dict[str, set[tuple[str, str]]] = {}
+    for outcome, text in summary:
+        test = max(
+            (
+                known
+                for known, outcomes in results.items()
+                if outcome in outcomes
+                and (text == known or text.startswith(f"{known} - "))
+            ),
+            key=len,
+            default=None,
+        )
+        if test is None:
+            return None
+        error = re.match(r"[A-Za-z_][\w.]*", text[len(test) :].removeprefix(" - "))
+        kind = error.group(0) if error else ""
+        # pytest shows the same failed assertion either way.
+        kind = "AssertionError" if kind == "assert" else kind
+        failures.setdefault(test, set()).add((outcome, kind))
+    failing = {test for test, found in results.items() if found & {"FAILED", "ERROR"}}
+    if failing != set(failures):
+        return None
+    return PytestReport(
+        frozenset(t for t, found in results.items() if found == {"PASSED"}),
+        {test: frozenset(found) for test, found in failures.items()},
+        frozenset(t for t, found in results.items() if found - {"PASSED"})
+        - set(failures),
+    )
+
+
+@dataclass(frozen=True)
+class BaselineComparison:
+    # ``baseline_passed``, ``same_failures``, ``changed_failures``,
+    # ``indeterminate`` or ``no_comparable_baseline``.
+    relation: str
+    # Fail exactly as before and do not reach anything the attempt changed.
+    established: tuple[str, ...] = ()
+    # Fail as before, but the changed code or the Task is involved.
+    relevant: tuple[str, ...] = ()
+    # New or different failures, and tests that no longer run or pass.
+    new: tuple[str, ...] = ()
+    not_run: tuple[str, ...] = ()
+    resolved: tuple[str, ...] = ()
+    # Tests the original project does not have, which pass.
+    added_passed: tuple[str, ...] = ()
+    # Those of them that only pass without the older failures before them.
+    passed_alone: tuple[str, ...] = ()
+    errors: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def no_regression(self) -> bool:
+        return bool(self.established) and not (
+            self.relevant or self.new or self.not_run
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        def rows(tests: Iterable[str]) -> list[list[str]]:
+            return [
+                [*test.partition("::")[::2], self.errors.get(test, "")]
+                for test in list(tests)[:_LISTED_TESTS]
+            ]
+
+        return {
+            "relation": self.relation,
+            "no_regression": self.no_regression,
+            "failures": rows([*self.relevant, *self.established]),
+            "failure_count": len(self.relevant) + len(self.established),
+            "relevant": rows(self.relevant),
+            "new": rows(self.new),
+            "not_run": rows(self.not_run),
+            "resolved": rows(self.resolved),
+            "added_passed": rows(self.added_passed),
+            "passed_alone": rows(self.passed_alone),
+        }
+
+
+def compare_reports(
+    before: PytestReport, after: PytestReport, *, relevant_tests: Iterable[str] = ()
+) -> BaselineComparison:
+    unchanged = {
+        test
+        for test, found in after.failures.items()
+        if before.failures.get(test) == found
+    }
+    relevant = unchanged & set(relevant_tests)
+    new = set(after.failures) - unchanged
+    known = before.passed | set(before.failures)
+    not_run = known - after.passed - set(after.failures)
+    resolved = set(before.failures) & after.passed
+    return BaselineComparison(
+        relation="changed_failures" if new or not_run or resolved else "same_failures",
+        established=tuple(sorted(unchanged - relevant)),
+        relevant=tuple(sorted(relevant)),
+        new=tuple(sorted(new)),
+        not_run=tuple(sorted(not_run)),
+        resolved=tuple(sorted(resolved)),
+        added_passed=tuple(sorted(after.passed - known)),
+        errors={
+            test: ", ".join(sorted({error for _outcome, error in found if error}))
+            for report in (before, after)
+            for test, found in report.failures.items()
+        },
+    )
+
+
+def _broken_by_older_failures(
+    comparison: BaselineComparison, before: PytestReport, after: PytestReport
+) -> list[str]:
+    """The new failures, when an older one may have caused every one of them.
+
+    Only tests the original project does not have, and only with the exception
+    types that its failing tests raise in the same run.
+    """
+
+    known = before.passed | before.other | set(before.failures)
+    kinds = {
+        error
+        for test in comparison.established
+        for _outcome, error in after.failures[test]
+        if error
+    }
+    explained = all(
+        test not in known
+        and all(error in kinds for _outcome, error in after.failures[test])
+        for test in comparison.new
+    )
+    if comparison.relevant or comparison.not_run or not explained:
+        return []
+    return _one_by_one(comparison.new)
+
+
+def _one_by_one(tests: Iterable[str]) -> list[str]:
+    """Tests as pytest arguments; empty when the Sandbox cannot take them."""
+
+    tests = list(tests)
+    fits = len(tests) <= _LISTED_TESTS and all(len(test) <= 500 for test in tests)
+    return tests if fits else []
+
+
+def _definitions(
+    path: str, source: bytes
+) -> dict[tuple[str, str], tuple[set, set, str]]:
+    """``(file, name) -> (names it is reached by, names it uses, content)``."""
+
+    found: dict[tuple[str, str], tuple[set, set, str]] = {}
+
+    def used(nodes: Iterable[ast.AST]) -> set[str]:
+        names: set[str] = set()
+        for node in (child for root in nodes for child in ast.walk(root)):
+            if isinstance(node, ast.Name):
+                names.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                names.add(node.attr)
+            elif isinstance(node, ast.arg):
+                names.add(node.arg)  # a test requests its fixtures this way
+            elif isinstance(node, ast.alias):
+                names.add(node.name.rpartition(".")[2])
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                # Command names and patched attributes are given as text.
+                names.add(node.value.rpartition(".")[2])
+        return names
+
+    def add(name: str, reached_by: set[str], nodes: list[ast.AST]) -> None:
+        content = "\n".join(ast.dump(node) for node in nodes)
+        known = found.get((path, name))
+        if known:  # overloads and conditional definitions share one entry
+            reached_by |= known[0]
+            nodes_used, content = known[1] | used(nodes), known[2] + content
+        else:
+            nodes_used = used(nodes)
+        found[(path, name)] = (reached_by, nodes_used, content)
+
+    def visit(body: Iterable[ast.stmt], prefix: str, owner: str) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = node.name
+                special = owner and name.startswith("__") and name.endswith("__")
+                add(prefix + name, {owner if special else name}, [node])
+            elif isinstance(node, ast.ClassDef):
+                add(
+                    prefix + node.name,
+                    {node.name},
+                    [*node.bases, *node.keywords, *node.decorator_list],
+                )
+                visit(node.body, f"{prefix}{node.name}::", node.name)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if alias.asname:
+                        add(f"{prefix}import {alias.asname}", {alias.asname}, [alias])
+            elif isinstance(node, (ast.If, ast.Try, ast.With)):
+                visit(ast.iter_child_nodes(node), prefix, owner)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                names = {
+                    item.id
+                    for target in targets
+                    for item in ast.walk(target)
+                    if isinstance(item, ast.Name)
+                }
+                for name in names:
+                    add(prefix + name, {name}, [node])
+
+    visit(ast.parse(source).body, "", "")
+    return found
+
+
+def tests_reaching_changes(
+    before: Mapping[str, bytes],
+    after: Mapping[str, bytes],
+    tests: Iterable[str],
+    *,
+    task_text: str = "",
+) -> set[str]:
+    """Those of ``tests`` that may exercise something the attempt changed.
+
+    By name, over the whole project, so it finds too much rather than too
+    little. A test the Task names counts, and a file that cannot be read makes
+    every test count.
+    """
+
+    tests = set(tests)
+    try:
+        old, new = (
+            {
+                key: value
+                for path, source in files.items()
+                if path.endswith(".py")
+                for key, value in _definitions(path, source).items()
+            }
+            for files in (before, after)
+        )
+    except (SyntaxError, ValueError, RecursionError):
+        return tests
+    reached: set[tuple[str, str]] = set()
+    names: set[str] = set()
+    for key in {*old, *new}:
+        if (key in old) != (key in new) or old[key][2] != new[key][2]:
+            reached.add(key)
+            names |= (new.get(key) or old[key])[0]
+    pending = set(new) - reached
+    grew = True
+    while grew:
+        found = {key for key in pending if new[key][1] & names}
+        pending -= found
+        reached |= found
+        added = {name for key in found for name in new[key][0]} - names
+        names |= added
+        grew = bool(added)
+    words = set(re.findall(r"\w+", task_text))
+
+    def reaches(test: str) -> bool:
+        path, _, name = test.partition("[")[0].partition("::")
+        return (path, name) in reached or name.rpartition("::")[2] in words
+
+    return {test for test in tests if reaches(test)}
+
+
+_CACHE: "OrderedDict[tuple, Any]" = OrderedDict()
+
+
+def _remembered(key: tuple, produce: Any) -> Any:
+    """Completion repeats the last Step's check on an unchanged candidate."""
+
+    if key not in _CACHE:
+        value = produce()
+        if value is None:
+            return None
+        _CACHE[key] = value
+        while len(_CACHE) > 32:
+            _CACHE.popitem(last=False)
+    return _CACHE[key]
+
+
+def compare_with_original_project(
+    context: Any, *, project_dir: Path, pytest_args: Iterable[str]
+) -> Optional[BaselineComparison]:
+    """Compare a failed contained check with the attempt's original project.
+
+    None when the attempt has no original snapshot or a contained run was
+    refused. At most two runs, and one when the original passes.
+    """
+
+    from app.models import Task
+    from app.services.orchestration.execution.runtime import pre_run_baseline
+    from app.services.orchestration.execution.sandbox_gateway import (
+        C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+        SandboxSnapshotRejected,
+        build_workspace_snapshot,
+        run_contained_tool,
+    )
+
+    root = Path(project_dir)
+    recorded = pre_run_baseline(root, context.task_id, context.task_execution_id)
+    original = Path(recorded["snapshot_path"]) if recorded else None
+    if original is None or not original.is_dir():
+        return None
+    original = original.resolve()
+    targets = list(
+        dict.fromkeys(
+            argument.partition("::")[0]
+            for argument in pytest_args
+            if not argument.startswith("-")
+        )
+    )
+    known_targets = [target for target in targets if (original / target).exists()]
+    if targets and not known_targets:
+        return BaselineComparison("no_comparable_baseline")
+    try:
+        entries = {place: build_workspace_snapshot(place) for place in (original, root)}
+    except (SandboxSnapshotRejected, OSError):
+        return None
+
+    def run(place: Path, selected: list[str]) -> Optional[tuple[int | None, Any]]:
+        def produce() -> Optional[tuple[int | None, Any]]:
+            try:
+                exit_code, output = run_contained_tool(
+                    replace(context, verification_stage="baseline_comparison"),
+                    "pytest",
+                    [*_REPORT_FLAGS, *selected],
+                    place,
+                    C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+                )
+            except OSError:
+                return None
+            return exit_code, parse_report(output)
+
+        key = (context.task_execution_id, entries[place][1], tuple(selected))
+        return _remembered(key, produce)
+
+    baseline = run(original, known_targets)
+    if baseline is None:
+        return None
+    exit_code, before = baseline
+    if exit_code == 0:
+        return BaselineComparison("baseline_passed")
+    if exit_code != 1:
+        # Not collected, not started or out of time: it says nothing.
+        return BaselineComparison("no_comparable_baseline")
+    if before is None or not before.passed:
+        return BaselineComparison("indeterminate")
+    candidate = run(root, targets)
+    if candidate is None:
+        return None
+    exit_code, after = candidate
+    if exit_code != 1 or after is None:
+        return BaselineComparison("indeterminate")
+
+    before_files, after_files = (
+        {
+            str(entry["path"]): base64.b64decode(str(entry["content"]))
+            for entry in entries[place][0]
+        }
+        for place in (original, root)
+    )
+    task = (
+        context.db.query(Task.title, Task.description)
+        .filter(Task.id == context.task_id)
+        .first()
+    )
+    comparison = compare_reports(
+        before,
+        after,
+        relevant_tests=tests_reaching_changes(
+            before_files,
+            after_files,
+            before.failures,
+            task_text=" ".join(str(part or "") for part in task or ()),
+        ),
+    )
+    alone = _broken_by_older_failures(comparison, before, after)
+    result = run(root, alone) if alone else None
+    if result is None or result[0] != 0 or result[1] is None:
+        return comparison
+    if result[1].passed != set(alone):
+        return comparison
+    return replace(
+        comparison,
+        new=(),
+        added_passed=tuple(sorted({*comparison.added_passed, *alone})),
+        passed_alone=tuple(alone),
+    )
+
+
+def describe_established(comparison: BaselineComparison) -> str:
+    """One line on the tests that were set aside."""
+
+    count = len(comparison.established)
+    shown = ", ".join(comparison.established[:5])
+    more = f" and {count - 5} more" if count > 5 else ""
+    line = (
+        f"{count} test(s) fail exactly as they did before this Task and were not "
+        f"judged: {shown}{more}"
+    )
+    if comparison.passed_alone:
+        line += (
+            f". {len(comparison.passed_alone)} added test(s) pass on their own but "
+            "fail after those, with the same kind of error"
+        )
+    return line
+
+
+def failures_to_repair(
+    context: Any, comparison: BaselineComparison, *, project_dir: Path
+) -> Optional[str]:
+    """The usual pytest report of only the failures the attempt can repair.
+
+    None when nothing was set aside or the tests cannot be named one by one;
+    the caller then keeps the complete output.
+    """
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+        run_contained_tool,
+    )
+
+    tests = _one_by_one([*comparison.new, *comparison.relevant])
+    if not comparison.established or not tests or comparison.not_run:
+        return None
+    try:
+        exit_code, output = run_contained_tool(
+            replace(context, verification_stage="baseline_comparison"),
+            "pytest",
+            ["-q", *tests],
+            Path(project_dir),
+            C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+        )
+    except OSError:
+        return None
+    if exit_code != 1:
+        # They do not fail on their own; only the complete run shows it.
+        return None
+    return f"{output}\n[{describe_established(comparison)}]"

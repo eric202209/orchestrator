@@ -31,7 +31,9 @@ from app.services.orchestration.planning.source_operation_verification import (
 )
 
 
-MAX_REJECTED_OPERATIONS = 3
+# Beyond this the complete Plan is asked for again, which is a larger answer; the
+# character bounds below are what keeps this lane small.
+MAX_REJECTED_OPERATIONS = 8
 MAX_OPERATION_REPAIR_PROMPT_CHARS = 16_000
 MAX_OPERATION_REPAIR_RESPONSE_CHARS = 12_000
 
@@ -378,6 +380,7 @@ def build_operation_repair_prompt(
     )
     items: list[dict[str, Any]] = []
     schema_repairs: list[dict[str, Any]] = []
+    shown_with: dict[str, dict[str, int]] = {}
     rules = [
         "Return only one bare JSON object with exactly the key repairs. "
         "Return one replacement for every rejected identity and no others. "
@@ -410,15 +413,21 @@ def build_operation_repair_prompt(
                     if key != "old" and key not in REPLACE_IN_FILE_OLD_ALIASES
                 },
                 "validator_finding": finding,
-                "source_evidence": {
-                    "status": record.status,
-                    "content": record.content,
-                    "truncated": record.truncated,
-                    "visible_spans": [span.to_dict() for span in record.spans],
-                    "creation_authorized": record.creation_authorized,
-                },
+                # Several operations on one file share its source.
+                "source_evidence": (
+                    {"same_as_operation": shown_with[path]}
+                    if path in shown_with
+                    else {
+                        "status": record.status,
+                        "content": record.content,
+                        "truncated": record.truncated,
+                        "visible_spans": [span.to_dict() for span in record.spans],
+                        "creation_authorized": record.creation_authorized,
+                    }
+                ),
             }
         )
+        shown_with.setdefault(path, identity)
         if anchors:
             rules.append(_ANCHOR_RULES)
             schema_repairs.append(

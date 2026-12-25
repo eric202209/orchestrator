@@ -32,7 +32,6 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     build_bounded_debug_repair_prompt_with_metadata,
     build_bounded_debug_repair_changed_file_context,
     build_bounded_debug_repair_observability,
-    accepted_baseline_admission,
     build_debug_feedback_envelope,
     debug_repair_editable_source_paths,
     debug_repair_source_path,
@@ -1925,10 +1924,8 @@ def execute_step_loop(
                 expected_files=expected_files,
                 workspace_path=orchestration_state.project_dir,
                 verification_refusal=assessment.verification_refusal,
-                baseline_admission=accepted_baseline_admission(
-                    orchestration_state,
-                    task_execution_id=ctx.task_execution_id,
-                    accepted_plan_identity=execution_plan_identity,
+                baseline_comparison=(verification_evidence_summaries or [{}])[-1].get(
+                    "baseline_comparison"
                 ),
             )
         step_finished_event = None

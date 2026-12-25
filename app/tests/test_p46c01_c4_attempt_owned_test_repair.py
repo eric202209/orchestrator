@@ -182,7 +182,13 @@ def attempt(
                 error=db.get(Task, submitted["task_id"]).error_message,
                 executions=db.query(TaskExecution).count(),
                 prompts=provider.prompts,
-                pytest_runs=[run for run in seen if run.tool == "pytest"],
+                pytest_runs=[
+                    run
+                    for run in seen
+                    if run.tool == "pytest" and "--tb=no" not in run.args
+                ],
+                # The compact runs that compare with the original project.
+                comparison_runs=[run for run in seen if "--tb=no" in run.args],
                 review=(change_set.review_decision or {}) if change_set else {},
                 disposition=change_set.disposition if change_set else None,
                 rejections=[
@@ -552,7 +558,7 @@ def test_genuine_source_repair_is_unchanged(attempt):
 
     assert facts.status is TaskStatus.DONE, (facts.rejections, facts.error)
     # The repaired candidate passes; its test then runs once on the original source.
-    candidate, baseline = facts.pytest_runs[-2:]
+    candidate, baseline = facts.pytest_runs[-1], facts.comparison_runs[-1]
     assert candidate.files[SOURCE] == FIXED_TALLY
     assert baseline.files[SOURCE] == BASE_TALLY
     assert ADDED_TEST in candidate.files[TEST] and ADDED_TEST in baseline.files[TEST]

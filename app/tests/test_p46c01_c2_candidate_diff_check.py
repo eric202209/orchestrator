@@ -103,7 +103,8 @@ def _git_backed_candidate(tmp_path: Path) -> tuple[Path, Path]:
 
 
 PASSED_OUTPUT = (
-    "tests/test_tally.py::test_skips_eliminated PASSED [100%]\n1 passed in 0.01s\n"
+    "tests/test_tally.py::test_skips_eliminated PASSED [100%]\n"
+    "===== 1 passed in 0.01s =====\n"
 )
 
 
@@ -210,14 +211,18 @@ def test_te412_clean_git_candidate_is_not_rejected_by_unsupported_command(
     assert {tool for tool, _ in seen} <= {"pytest", "compileall"}
     assert seen
     # The generated test also ran on the unfixed baseline, through the same
-    # admission: the same command, one more time and verbose.
+    # admission: the same command, one more time as a compact report.
     observed = verdict.details["validation_evidence"]["task_behavior_verification"][
         "generated_test_baseline"
     ]
     assert observed["status"] == "passes_on_baseline"  # the double always passes
     assert observed["generated_tests"] == ["tests/test_tally.py::test_skips_eliminated"]
     focused = [args for tool, args in seen if tool == "pytest"]
-    assert len(focused) == 2 and focused[1] == [*focused[0], "-v"]
+    assert len(focused) == 2 and focused[1] == [
+        *focused[0],
+        "-vv",
+        "--tb=no",
+    ]
 
 
 def test_contained_checks_are_reused_only_for_an_identical_candidate(

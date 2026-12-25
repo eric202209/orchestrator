@@ -51,6 +51,10 @@ def check_bounded_debug_repair_signature_contract(
 ) -> list[SignatureViolation]:
     """Return violations where repair ops change existing Python function signatures.
 
+    Passing a new value through a function is not a broken contract while every
+    existing call stays valid. A private function may also gain a required
+    parameter: its callers are in the project, and verification runs them.
+
     A function the attempt itself added is not an existing contract: Repair may
     correct its signature. ``change_set`` names the snapshot that decides this;
     without it every current function counts as existing. For the attempt's own
@@ -101,6 +105,12 @@ def check_bounded_debug_repair_signature_contract(
             continue
 
         contract_violations = _compare_signature_contract(rel_path, pre_tree, post_tree)
+        contract_violations = [
+            violation
+            for violation in contract_violations
+            if violation.violation_type != "signature_changed"
+            or not _only_extends_signature(pre_tree, post_tree, violation)
+        ]
         original = _original_definitions(change_set, rel_path)
         if original is not None:
             contract_violations = [
@@ -501,6 +511,68 @@ def _compare_signature_maps(
             )
         )
     return violations
+
+
+def _only_extends_signature(
+    before: ast.Module, after: ast.Module, violation: SignatureViolation
+) -> bool:
+    """Whether the function only gained parameters that break no known caller."""
+
+    def find(tree: ast.Module) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+        body: list[ast.stmt] = tree.body
+        *owners, name = violation.qualified_name.split(".")
+        for owner in owners:
+            body = [
+                item
+                for node in body
+                if isinstance(node, ast.ClassDef) and node.name == owner
+                for item in node.body
+            ]
+        return [
+            node
+            for node in body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+        ]
+
+    def parameters(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple:
+        args = node.args
+        positional = [*args.posonlyargs, *args.args]
+        defaults = [None] * (len(positional) - len(args.defaults)) + args.defaults
+        text = [
+            (ast.dump(argument), default and ast.dump(default))
+            for argument, default in zip(positional, defaults)
+        ]
+        named = {
+            (ast.dump(argument), default and ast.dump(default))
+            for argument, default in zip(args.kwonlyargs, args.kw_defaults)
+        }
+        rest = [
+            type(node),
+            len(args.posonlyargs),
+            [item and ast.dump(item) for item in (args.vararg, args.kwarg)],
+            [ast.dump(item) for item in node.decorator_list],
+            node.returns and ast.dump(node.returns),
+        ]
+        return text, named, rest
+
+    old, new = find(before), find(after)
+    if len(old) != 1 or len(new) != 1:
+        return False
+    old_text, old_named, old_rest = parameters(old[0])
+    new_text, new_named, new_rest = parameters(new[0])
+    added = new_text[len(old_text) :]
+    if (
+        old_rest != new_rest
+        or new_text[: len(old_text)] != old_text
+        or not old_named <= new_named
+        or (added and old[0].args.vararg)  # it would take over a given argument
+    ):
+        return False
+    private = old[0].name.startswith("_") and not old[0].name.endswith("__")
+    return private or all(
+        default for _argument, default in [*added, *(new_named - old_named)]
+    )
 
 
 def _strict_signature_fingerprint(

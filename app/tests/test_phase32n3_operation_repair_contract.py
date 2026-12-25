@@ -524,6 +524,37 @@ def test_prompt_contains_only_rejected_operation_and_bounded_source(tmp_path):
     assert len(prompt) < 12_000
 
 
+def test_several_operations_on_one_file_stay_in_the_lane_and_share_its_source(
+    tmp_path,
+):
+    """P51-LIFECYCLE-52: four stale edits used to ask for the whole Plan again."""
+
+    materialization = _materialization(tmp_path)
+    plan = _plan()
+    plan[0]["ops"] = [dict(plan[0]["ops"][0]) for _ in range(4)]
+    findings = [
+        _finding(materialization, operation_index=index) for index in range(1, 5)
+    ]
+    request = {
+        "source_materialization": materialization,
+        "project_dir": tmp_path,
+    }
+    route = select_operation_repair_route(findings=findings, **request)
+    assert route.lane == "operation_level"
+    prompt = build_operation_repair_prompt(
+        task_constraints="Update the helper",
+        original_plan=plan,
+        rejected_findings=findings,
+        **request,
+    )
+    evidence = [
+        item["source_evidence"] for item in json.loads(prompt)["rejected_operations"]
+    ]
+    assert evidence[0]["content"] == CURRENT_OLD
+    first = {"step_number": 1, "operation_index": 1}
+    assert evidence[1:] == [{"same_as_operation": first}] * 3
+
+
 def test_invalid_merged_plan_fails_closed(tmp_path):
     materialization = _materialization(tmp_path)
     with pytest.raises(OperationRepairError, match="failed validation"):

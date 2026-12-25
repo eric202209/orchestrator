@@ -370,15 +370,22 @@ def classify_baseline_pytest_result(
     return BASELINE_INDETERMINATE, f"exit_{return_code}"
 
 
-def _baseline_is_original_workspace(ctx: Any) -> bool:
-    """True only for the first TaskExecution of this Session/Task.
+def _original_project_dir(ctx: Any, project_dir: Path) -> Path | None:
+    """The original project of this attempt, or None when it is not proven.
 
-    A later attempt may reuse an interrupted candidate workspace (CORE-13-R1);
-    its current content is never presented as baseline evidence.
+    That is the pre-run snapshot, for a retry as for the first attempt. Without
+    one, only the first TaskExecution's workspace counts: a later attempt may
+    reuse an interrupted candidate (CORE-13-R1).
     """
 
     from app.models import TaskExecution
+    from app.services.orchestration.execution.runtime import pre_run_baseline
 
+    recorded = pre_run_baseline(
+        project_dir, ctx.task_id, getattr(ctx, "task_execution_id", None)
+    )
+    if recorded and Path(recorded["snapshot_path"]).is_dir():
+        return Path(recorded["snapshot_path"]).resolve()
     prior = (
         ctx.db.query(TaskExecution.id)
         .filter(
@@ -388,7 +395,7 @@ def _baseline_is_original_workspace(ctx: Any) -> bool:
         )
         .first()
     )
-    return prior is None
+    return project_dir if prior is None else None
 
 
 def _run_baseline_pytest(
@@ -472,9 +479,11 @@ def admit_baseline_verification(
     if not getattr(ctx, "task_execution_id", None):
         record["reason"] = "task_execution_identity_missing"
         return record
-    if not _baseline_is_original_workspace(ctx):
+    original_dir = _original_project_dir(ctx, project_dir)
+    if original_dir is None:
         record["reason"] = "workspace_baseline_unproven"
         return record
+    project_dir = original_dir
     try:
         _snapshot, digest = build_workspace_snapshot(project_dir)
     except SandboxSnapshotRejected as exc:

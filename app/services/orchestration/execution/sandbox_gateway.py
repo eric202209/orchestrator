@@ -401,10 +401,39 @@ def execute_candidate_command_in_sandbox(
     operation = sandbox_candidate_operation(command, Path(project_dir))
     if operation is None:
         raise OSError("sandbox_gateway_refused:unsupported_operation")
-    tool, args = operation
     context = current_sandbox_execution_context()
     if context is None:
         raise OSError("sandbox_gateway_refused:trusted_execution_context_missing")
+    return run_contained_tool(
+        context, *operation, Path(project_dir), timeout_seconds, command=command
+    )
+
+
+# The Sandbox's working directory, where a test that changes directory makes
+# pytest report absolute paths. They name files of the project.
+_CONTAINED_SOURCE_PATH = re.compile(r"(?<![\w./-])/ws/src/(?=[\w.])")
+
+
+def contained_output(result: ExecutionResult) -> str:
+    """Stdout and stderr of one run, naming project files as the project does."""
+
+    output = "\n".join(
+        part for part in (result.stdout.strip(), result.stderr.strip()) if part
+    )
+    return _CONTAINED_SOURCE_PATH.sub("", output)
+
+
+def run_contained_tool(
+    context: SandboxExecutionContext,
+    tool: str,
+    args: list[str],
+    project_dir: Path,
+    timeout_seconds: int,
+    *,
+    command: str | None = None,
+) -> tuple[int | None, str]:
+    """One recorded Sandbox run of admitted arguments; raises as above."""
+
     try:
         gateway = SandboxExecutionGateway.from_environment()
     except SandboxAuthorityError as exc:
@@ -421,9 +450,7 @@ def execute_candidate_command_in_sandbox(
     if not outcome.accepted or outcome.result is None:
         raise OSError(f"sandbox_gateway_refused:{outcome.reason}")
     result = outcome.result
-    output = "\n".join(
-        part for part in (result.stdout.strip(), result.stderr.strip()) if part
-    )
+    output = contained_output(result)
     if result.execution_status not in {"SUCCESS", "EXECUTION_FAILED", "TIMEOUT"}:
         raise OSError(f"sandbox_gateway_refused:{result.execution_status.lower()}")
     from app.services.orchestration.execution.execution_flow import (
@@ -433,7 +460,11 @@ def execute_candidate_command_in_sandbox(
     _retain_candidate_run(
         context,
         contained_verification_evidence(
-            command, result, started_at=started_at, ended_at=ended_at, output=output
+            command or shlex.join(["python", "-m", tool, *args]),
+            result,
+            started_at=started_at,
+            ended_at=ended_at,
+            output=output,
         ),
     )
     return (None if result.execution_status == "TIMEOUT" else result.exit_code), output
@@ -1173,6 +1204,8 @@ __all__ = [
     "bound_sandbox_execution_context",
     "current_sandbox_execution_context",
     "execute_candidate_command_in_sandbox",
+    "contained_output",
+    "run_contained_tool",
     "c2_structured_file_ops_authority_check",
     "SandboxSnapshotRejected",
     "build_workspace_snapshot",

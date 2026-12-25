@@ -787,6 +787,44 @@ def _execute_command(
     return completed.returncode, _combined_output(completed.stdout, completed.stderr)
 
 
+def _failures_older_than_candidate(
+    project_dir: Path, command: str
+) -> dict[str, Any] | None:
+    """The comparison, when every failure predates the candidate and says so.
+
+    The absence of new failures is not evidence for the change, so at least one
+    test the candidate added must also pass. Otherwise None: the run failed.
+    """
+
+    from app.services.orchestration.execution.baseline_comparison import (
+        compare_with_original_project,
+        describe_established,
+    )
+    from app.services.orchestration.execution.sandbox_gateway import (
+        current_sandbox_execution_context,
+        sandbox_c2_mode_enabled,
+        sandbox_pytest_arguments,
+    )
+
+    context = current_sandbox_execution_context()
+    arguments = sandbox_pytest_arguments(command, project_dir)
+    if context is None or not arguments or not sandbox_c2_mode_enabled():
+        return None
+    comparison = compare_with_original_project(
+        context, project_dir=project_dir, pytest_args=arguments
+    )
+    if (
+        comparison is None
+        or not comparison.no_regression
+        or not comparison.added_passed
+    ):
+        return None
+    return {
+        "summary": describe_established(comparison),
+        "baseline_comparison": comparison.to_dict(),
+    }
+
+
 def _baseline_observation_context():
     """The bound attempt, with its run labelled as a baseline observation."""
 
@@ -818,9 +856,8 @@ def _observe_generated_tests_on_baseline(
 
     from app.services.orchestration.diagnostics.debug_feedback import (
         TEST_DISAGREEMENT_ERRORS,
-        observed_pytest_failures,
-        observed_pytest_outcomes,
     )
+    from app.services.orchestration.execution.baseline_comparison import parse_report
 
     snapshot_path = change_set.get("snapshot_path")
     if (
@@ -857,44 +894,51 @@ def _observe_generated_tests_on_baseline(
                     raise OSError(f"test path uses a symbolic link: {path}")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
-            # -v names every test that ran, so a skipped one is not taken for a pass.
-            returncode, output = run(f"{selection.command} -v", root)
+            returncode, output = run(f"{selection.command} -vv --tb=no", root)
         except OSError as exc:
             return {**record, "cause": f"not_executed: {str(exc)[:200]}"}
     record["exit_code"] = returncode
-    if returncode == 0:
-        outcomes = observed_pytest_outcomes(output)
-        if any(outcomes.get(test) != {"PASSED"} for test in generated):
-            return {**record, "cause": "not_every_generated_test_ran_and_passed"}
-        return {**record, "status": "passes_on_baseline"}
-    if returncode != 1:
+    if returncode not in {0, 1}:
         causes = {None: "timeout", 2: "collection_error", 5: "no_tests_collected"}
         return {**record, "cause": causes.get(returncode, "pytest_did_not_run")}
-    observed = observed_pytest_failures(output)
-    failures = observed["failures"]
-    if observed["failure_count"] != len(failures):
-        return {**record, "cause": "failure_report_incomplete"}
+    report = parse_report(output)
+    if report is None:
+        return {**record, "cause": "report_incomplete"}
+
+    def is_generated(test: str) -> bool:
+        path, _, name = test.partition("[")[0].partition("::")
+        return (path, name.replace("::", ".")) in generated
+
     failed = {
-        f"{path}::{name}": row["error"]
-        for row in failures
-        for path, name in [
-            (row["file"].removeprefix("./"), row["test"].partition("[")[0])
-        ]
-        if (path, name) in generated
+        test: {error for _outcome, error in found}
+        for test, found in report.failures.items()
+        if is_generated(test)
     }
     detecting = sorted(
-        test for test, error in failed.items() if error in TEST_DISAGREEMENT_ERRORS
+        {
+            test.partition("[")[0]
+            for test, errors in failed.items()
+            if errors & TEST_DISAGREEMENT_ERRORS
+        }
     )
     if detecting:
         return {**record, "status": "fails_on_baseline", "detecting_tests": detecting}
-    if any(not row["file"] for row in failures):
-        return {**record, "cause": "failure_report_incomplete"}
     if failed:
         # For example an interface that only the candidate introduces.
-        errors = ", ".join(sorted({error or "unknown" for error in failed.values()}))
+        errors = ", ".join(
+            sorted({e or "unknown" for found in failed.values() for e in found})
+        )
         return {**record, "cause": f"tests_could_not_run: {errors}"}
-    # Only other tests are reported, which does not show that the generated ones passed.
-    return {**record, "cause": "only_other_tests_failed"}
+    passed = {
+        (path, name.replace("::", "."))
+        for path, _, name in (
+            test.partition("[")[0].partition("::") for test in report.passed
+        )
+    }
+    not_passed = {test.partition("[")[0] for test in report.other if is_generated(test)}
+    if not_passed or not generated <= passed:
+        return {**record, "cause": "not_every_generated_test_ran_and_passed"}
+    return {**record, "status": "passes_on_baseline"}
 
 
 def _process_start_failure_evidence(exc: OSError) -> dict[str, Any]:
@@ -1796,6 +1840,7 @@ def validate_candidate_delta(
     focused_returncode: int | None = None
     focused_pytest_result: dict[str, Any] | None = None
     start_error: OSError | None = None
+    only_older_failures = False
     if selection.command:
         commands_run.append(selection.command)
         try:
@@ -1841,6 +1886,26 @@ def validate_candidate_delta(
                         "command": selection.command,
                         "returncode": None,
                         "output": output,
+                    },
+                )
+            )
+        elif returncode == 1 and (
+            older := _failures_older_than_candidate(project_dir, selection.command)
+        ):
+            only_older_failures = True
+            findings.append(
+                CandidateFinding(
+                    rule_id="focused_pytest_failures_predate_candidate",
+                    source="pytest",
+                    category="test",
+                    severity="warning",
+                    attribution="pre_existing",
+                    repairable=False,
+                    message=f"Focused candidate pytest: {older['summary']}",
+                    evidence={
+                        "command": selection.command,
+                        "returncode": returncode,
+                        **older,
                     },
                 )
             )
@@ -1894,7 +1959,7 @@ def validate_candidate_delta(
             )
 
     generated_test_baseline = None
-    if focused_returncode == 0 and sandbox_c2_mode_enabled():
+    if (focused_returncode == 0 or only_older_failures) and sandbox_c2_mode_enabled():
         generated_test_baseline = _observe_generated_tests_on_baseline(
             project_dir=project_dir,
             change_set=change_set,
