@@ -58,6 +58,7 @@ from app.services.orchestration.planning.planning_prompts import (
     VERIFICATION_PROFILE_PLANNING_CONTRACT_LINE,
     build_minimal_planning_prompt as _build_minimal_planning_prompt,
     build_ultra_minimal_planning_prompt as _build_ultra_minimal_planning_prompt,
+    render_task_checklist,
 )
 from app.services.orchestration.planning import repair_prompts
 from app.services.orchestration.planning.repair_prompts import (
@@ -375,6 +376,18 @@ class PlanningRepairOutputContractViolation(RuntimeError):
     def __init__(self, message: str, diagnostics: Optional[Dict[str, Any]] = None):
         super().__init__(message)
         self.runtime_diagnostics = diagnostics or {}
+
+
+# The system message and request options sent beside the planning prompt.
+_REQUEST_ENVELOPE_BYTES = 3000
+
+
+def _fits_provider_request(prompt: str) -> bool:
+    encoded = json.dumps(prompt, ensure_ascii=True)
+    return (
+        len(encoded) + _REQUEST_ENVELOPE_BYTES
+        <= settings.WORKFLOW_BUDGET_MAX_INPUT_BYTES
+    )
 
 
 class PlannerService:
@@ -1905,7 +1918,8 @@ class PlannerService:
         )
         if discovery_block:
             prompt += "\n\n" + discovery_block
-        return prompt
+        checklist = render_task_checklist(task_description)
+        return f"{prompt}\n\n{checklist}" if checklist else prompt
 
     @staticmethod
     def build_ultra_minimal_planning_prompt(
@@ -2819,30 +2833,43 @@ class PlannerService:
             if minimal_first
             else "[ORCHESTRATION] Planning output needed a strict JSON retry; starting minimal prompt attempt"
         )
-        minimal_prompt = cls.build_minimal_planning_prompt(
-            task_description,
-            project_dir,
-            prompt_profile=prompt_profile,
-            workflow_profile=workflow_profile,
-            workflow_phases=workflow_phases,
-            workspace_has_existing_files=workspace_has_existing_files,
-            knowledge_context=knowledge_context,
-            project_structure_capsule=PlannerService._build_project_structure_capsule(
+        advisory = {
+            "project_structure_capsule": PlannerService._build_project_structure_capsule(
                 project_dir
             ),
-            validation_profile=validation_profile,
-            project_context=project_context,
-            workspace_identity=workspace_identity,
-            planner_contract=planner_contract,
-            source_materialization=source_materialization,
-            read_only_observation=read_only_observation,
-            intent_mode=intent_mode,
-        )
-        minimal_prompt = cls.include_execution_capability_contract(
-            minimal_prompt,
-            runtime_service=runtime_service,
-            project_dir=project_dir,
-        )
+            "read_only_observation": read_only_observation,
+        }
+        minimal_prompt = ""
+        for dropped in ("", *advisory):
+            # Source and Task text are never cut here; what only describes them
+            # gives way before the request is refused for its size.
+            if minimal_prompt and _fits_provider_request(minimal_prompt):
+                break
+            if dropped:
+                # An empty capsule stays empty; None would build it again.
+                advisory[dropped] = (
+                    "" if dropped == "project_structure_capsule" else None
+                )
+            minimal_prompt = cls.include_execution_capability_contract(
+                cls.build_minimal_planning_prompt(
+                    task_description,
+                    project_dir,
+                    prompt_profile=prompt_profile,
+                    workflow_profile=workflow_profile,
+                    workflow_phases=workflow_phases,
+                    workspace_has_existing_files=workspace_has_existing_files,
+                    knowledge_context=knowledge_context,
+                    validation_profile=validation_profile,
+                    project_context=project_context,
+                    workspace_identity=workspace_identity,
+                    planner_contract=planner_contract,
+                    source_materialization=source_materialization,
+                    intent_mode=intent_mode,
+                    **advisory,
+                ),
+                runtime_service=runtime_service,
+                project_dir=project_dir,
+            )
         minimal_prompt_chars = len(minimal_prompt)
         minimal_prompt_estimated_tokens = _estimate_prompt_tokens(minimal_prompt)
         ultra_dense_planning_context = (

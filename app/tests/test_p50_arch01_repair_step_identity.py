@@ -113,6 +113,7 @@ def test_removed_check_still_fails_closed(
     assert result == {"status": "failed", "reason": REMOVED}
 
 
+@pytest.mark.usefixtures("small_source_budget")
 @pytest.mark.parametrize("numbering", ["omitted", "positional"])
 def test_ungrounded_edit_is_still_rejected_after_repair(
     tmp_path, monkeypatch, _flow, numbering  # noqa: F811

@@ -4,19 +4,22 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from app.services.orchestration.planning.read_only_discovery import (
     DiscoveryObservation,
     materialize_observation_source_context,
 )
+from app.services.orchestration.planning import source_materialization as sm
 from app.services.orchestration.planning.source_materialization import (
-    MAX_SOURCE_CONTENT_PER_FILE_CHARS,
-    MAX_SOURCE_CONTENT_TOTAL_CHARS,
     materialize_planner_source_context,
     render_repair_source_materialization,
 )
 from app.services.orchestration.validation.candidate_checks import (
     independent_acceptance_pytest_commands,
 )
+
+pytestmark = pytest.mark.usefixtures("small_source_budget")
 
 
 TASK = """Implement Inventory Reservation Support.
@@ -121,7 +124,9 @@ def test_acceptance_oracle_does_not_displace_implementation_source(tmp_path):
     assert service.status == "existing_file_with_materialized_source"
     assert service.truncated is False
     assert service.content == SERVICE_SOURCE
-    assert materialization.materialized_source_bytes <= MAX_SOURCE_CONTENT_TOTAL_CHARS
+    assert (
+        materialization.materialized_source_bytes <= sm.MAX_SOURCE_CONTENT_TOTAL_CHARS
+    )
 
 
 def test_explicit_implementation_file_remains_expected(tmp_path):
@@ -176,5 +181,5 @@ def test_source_budget_contract_is_unchanged(tmp_path):
     root = _workspace(tmp_path)
     materialization = _post_discovery_materialization(root)
 
-    assert materialization.maximum_bytes_per_file == MAX_SOURCE_CONTENT_PER_FILE_CHARS
-    assert materialization.maximum_total_source_bytes == MAX_SOURCE_CONTENT_TOTAL_CHARS
+    assert materialization.maximum_bytes_per_file == sm.MAX_IMPLEMENTATION_SOURCE_CHARS
+    assert materialization.maximum_total_source_bytes == sm.visible_source_budget()

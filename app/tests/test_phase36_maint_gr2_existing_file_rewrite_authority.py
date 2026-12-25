@@ -15,6 +15,8 @@ import os
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from app.services.orchestration.phases.post_plan_source_grounding import (
     ground_post_plan_source_materialization,
 )
@@ -23,6 +25,8 @@ from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
 from app.services.orchestration.validation.validator import ValidatorService
+
+pytestmark = pytest.mark.usefixtures("small_source_budget")
 
 TARGET = "app/router.py"
 CODE = "existing_file_rewrite_requires_complete_planning_source"

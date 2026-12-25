@@ -15,6 +15,8 @@ from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 
 FUNCY_F_FIRST_QUERY = "@run_once|_run_once|run_once_cache|_memoize_once"
 INSTRUCTION = "Use exactly one new bounded read-only action"
@@ -41,7 +43,7 @@ def _act(root: Path, **action):
 
 
 def test_existing_file_head_observation_remains_truthful_and_budgeted(tmp_path: Path):
-    source = "".join(f"prefix_{index} = {index}\n" for index in range(260))
+    source = "".join(f"prefix_{index} = {index}\n" for index in range(800))
     source = source.replace(
         "prefix_220 = 220\n", "def target_symbol(value):\n    return value\n"
     )
@@ -71,7 +73,7 @@ def test_existing_file_head_observation_remains_truthful_and_budgeted(tmp_path: 
 def test_frozen_schema_e_read_file_actions_keep_the_head_projection_truthful(
     tmp_path: Path,
 ):
-    lines = [f"prefix_{index} = {index}\n" for index in range(260)]
+    lines = [f"prefix_{index} = {index}\n" for index in range(800)]
     lines[220] = "def validate(value):\n    return value\n"
     _write_python(tmp_path, "schema/__init__.py", "".join(lines))
     (tmp_path / "test_schema.py").write_text(

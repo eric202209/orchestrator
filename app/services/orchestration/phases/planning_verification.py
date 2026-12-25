@@ -143,6 +143,16 @@ _BASELINE_EXCERPT_CHARS = 600
 BASELINE_PASSED = "passed"
 BASELINE_TESTS_FAILED = "tests_failed"
 BASELINE_UNUSABLE = "unusable"
+SANDBOX_MODULE_UNAVAILABLE = "sandbox_module_unavailable"
+# The project as it is cannot be sent to the Sandbox, whatever a Task changes.
+_PROJECT_REFUSALS = (
+    "snapshot_too_large",
+    "snapshot_file_too_large",
+    "snapshot_file_count_exceeded",
+    "snapshot_credential_material",
+    "snapshot_symlink_rejected",
+    "snapshot_shadowed_by_sandbox_image",
+)
 BASELINE_DEFERRED = "deferred_until_mutation"
 BASELINE_INFRASTRUCTURE = "infrastructure_unavailable"
 BASELINE_REFUSED = "refused"
@@ -339,7 +349,7 @@ def classify_baseline_pytest_result(
         if _implicates_planned_path(text, planned):
             return BASELINE_DEFERRED, "collection_error_in_planned_source"
         if _sandbox_module_unavailable(text, baseline_root):
-            return BASELINE_UNUSABLE, "sandbox_module_unavailable"
+            return BASELINE_UNUSABLE, SANDBOX_MODULE_UNAVAILABLE
         return BASELINE_UNUSABLE, "collection_error"
     if return_code == 4:
         missing = _TARGET_NOT_FOUND.search(text)
@@ -352,7 +362,7 @@ def classify_baseline_pytest_result(
             and _sandbox_module_unavailable(text, baseline_root)
             and not _implicates_planned_path(text, planned)
         ):
-            return BASELINE_UNUSABLE, "sandbox_module_unavailable"
+            return BASELINE_UNUSABLE, SANDBOX_MODULE_UNAVAILABLE
         if not missing:
             return BASELINE_INDETERMINATE, "exit_4_without_missing_target"
         if _touches(missing.group(1).partition("::")[0], planned):
@@ -398,6 +408,101 @@ def _original_project_dir(ctx: Any, project_dir: Path) -> Path | None:
     return project_dir if prior is None else None
 
 
+def _baseline_context(ctx: Any) -> Any:
+    from app.services.orchestration.execution.sandbox_gateway import (
+        SandboxExecutionContext,
+    )
+
+    return SandboxExecutionContext(
+        db=ctx.db,
+        task_execution_id=ctx.task_execution_id,
+        session_id=ctx.session_id,
+        task_id=ctx.task_id,
+        session_instance_id=getattr(ctx.session, "instance_id", None),
+        verification_stage="planning_baseline",
+    )
+
+
+def tests_that_cannot_start(ctx: Any, project_dir: Path) -> str | None:
+    """Why the tests this Task needs cannot run on the unchanged project.
+
+    Collection in the Sandbox needs no provider request. It decides only for a
+    Task that requires test work, or one that already ended this way: another
+    Task of the same project may not need the tests at all.
+    """
+
+    from sqlalchemy import or_
+
+    from app.models import LogEntry
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        unavailable_baseline_modules,
+    )
+    from app.services.orchestration.execution.sandbox_gateway import (
+        C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+        SandboxLateResult,
+        run_contained_tool,
+        sandbox_c2_mode_enabled,
+    )
+    from app.services.orchestration.planning.orientation_import_facts import (
+        is_test_path,
+    )
+    from app.services.orchestration.planning.repair_faithfulness import (
+        extract_required_file_paths,
+    )
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        explicit_test_writing_requirement,
+    )
+
+    if not sandbox_c2_mode_enabled() or not getattr(ctx, "task_execution_id", None):
+        return None
+    if (
+        not explicit_test_writing_requirement(ctx.prompt).required
+        and not ctx.db.query(LogEntry.id)
+        .filter(
+            LogEntry.task_id == ctx.task_id,
+            or_(
+                *(
+                    LogEntry.message.contains(reason, autoescape=True)
+                    for reason in (SANDBOX_MODULE_UNAVAILABLE, *_PROJECT_REFUSALS)
+                )
+            ),
+        )
+        .first()
+    ):
+        return None
+    original = _original_project_dir(ctx, project_dir)
+    if original is None:
+        return None
+    project_dir = original
+    named = [
+        path
+        for path in extract_required_file_paths(ctx.prompt)
+        if path.endswith(".py")
+        and is_test_path(path)
+        and ".." not in Path(path).parts
+        and (project_dir / path).is_file()
+    ]
+    try:
+        return_code, output = run_contained_tool(
+            _baseline_context(ctx),
+            "pytest",
+            ["-qq", "--collect-only", *named[:8]],
+            project_dir,
+            C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+        )
+    except SandboxLateResult:
+        return None
+    except OSError as exc:
+        reason = str(exc).removeprefix("sandbox_gateway_refused:")
+        return reason if reason in _PROJECT_REFUSALS else None
+    # Exit 4: pytest cannot start at all. Exit 2: some file does not load,
+    # which matters only when these are the files the Task names.
+    if return_code != 4 and not (named and return_code == 2):
+        return None
+    modules = unavailable_baseline_modules(output, project_dir)
+    return f"{SANDBOX_MODULE_UNAVAILABLE}:{','.join(modules)}" if modules else None
+
+
 def _run_baseline_pytest(
     ctx: Any, project_dir: Path, command: str
 ) -> tuple[str, str, int | None, str]:
@@ -406,22 +511,13 @@ def _run_baseline_pytest(
     from app.services.orchestration.execution.sandbox_gateway import (
         C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
         SANDBOX_INFRASTRUCTURE_REFUSALS,
-        SandboxExecutionContext,
         SandboxLateResult,
         bound_sandbox_execution_context,
         execute_candidate_command_in_sandbox,
     )
 
-    context = SandboxExecutionContext(
-        db=ctx.db,
-        task_execution_id=ctx.task_execution_id,
-        session_id=ctx.session_id,
-        task_id=ctx.task_id,
-        session_instance_id=getattr(ctx.session, "instance_id", None),
-        verification_stage="planning_baseline",
-    )
     try:
-        with bound_sandbox_execution_context(context):
+        with bound_sandbox_execution_context(_baseline_context(ctx)):
             return_code, output = execute_candidate_command_in_sandbox(
                 project_dir=project_dir,
                 command=command,

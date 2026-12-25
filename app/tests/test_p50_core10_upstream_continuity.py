@@ -40,6 +40,8 @@ from app.tests.test_p46d04_canonical_lifecycle_reliability import (  # noqa: F40
     world,
 )
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 RETAINED = json.loads(
     (Path(__file__).parent / "fixtures/p50_core10/eval09_inventory.json").read_text()
 )

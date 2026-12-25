@@ -17,6 +17,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from app.services.orchestration.execution.executor import ExecutorService
 from app.services.orchestration.phases.post_plan_source_grounding import (
     POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
@@ -50,6 +52,8 @@ from app.tests.test_phase36_maint_gr4_long_file_grounding_continuation import (
     TASK,
     VERIFY,
 )
+
+pytestmark = pytest.mark.usefixtures("small_source_budget")
 
 GR2_CODE = "existing_file_rewrite_requires_complete_planning_source"
 NEW_OLD = NARROW_OLD.replace('prefix="/permissions"', 'prefix=""')

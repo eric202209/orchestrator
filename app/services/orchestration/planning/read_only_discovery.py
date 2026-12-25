@@ -95,6 +95,7 @@ DISCOVERY_ADMISSION_REQUIRED = "REQUIRED_MISSING_GROUNDING"
 # Post-action decisions that are neither "sufficient" nor "act again".
 DISCOVERY_ADMISSION_NOT_REQUIRED = "SKIPPED_SOURCE_NOT_REQUIRED"
 DISCOVERY_ADMISSION_TERMINAL = "TERMINAL_SOURCE_NOT_ACQUIRED"
+PARTIAL_SOURCE_SHOWN = "partial_source_shown"
 
 OBSERVATION_FAILED = "failed"
 DISCOVERY_PATH_MISSING = "discovery_path_missing"
@@ -587,7 +588,7 @@ def assess_discovery_recovery_admission(
             DISCOVERY_ADMISSION_REQUIRED, latest.reason or "discovery_observation_empty"
         )
     partial_source = (
-        DiscoveryAdmission(DISCOVERY_ADMISSION_REQUIRED, "partial_source_shown")
+        DiscoveryAdmission(DISCOVERY_ADMISSION_REQUIRED, PARTIAL_SOURCE_SHOWN)
         if len(_observation_items(observation)) < MAX_DISCOVERY_ACTIONS
         else DiscoveryAdmission(
             DISCOVERY_ADMISSION_SKIPPED, "partial_source_after_action_bound"
@@ -908,17 +909,26 @@ def prepare_discovery_context(
             except DiscoveryUnproductiveError as exc:
                 observation = _unproductive_observation(exc)
             except (DiscoveryContractError, TimeoutError, OSError) as exc:
-                emit_recovery_decision(
-                    DiscoveryAdmission(
-                        DISCOVERY_ADMISSION_TERMINAL,
-                        _bounded_text(exc, 500) or type(exc).__name__,
-                    ),
-                    sequence,
+                if not (
+                    decision.reason == PARTIAL_SOURCE_SHOWN
+                    and str(exc) == "discovery_output_not_json"
+                ):
+                    emit_recovery_decision(
+                        DiscoveryAdmission(
+                            DISCOVERY_ADMISSION_TERMINAL,
+                            _bounded_text(exc, 500) or type(exc).__name__,
+                        ),
+                        sequence,
+                    )
+                    if outcomes and isinstance(exc, DiscoveryContractError):
+                        # Keep type and diagnostics; add what action 1 ended with.
+                        exc.args = (f"{exc}; first_action={decision.reason}",)
+                    raise
+                # Action 1 already supplied source.  An unreadable answer to the
+                # offer of one more look adds nothing and takes nothing away.
+                observation = _unproductive_observation(
+                    DiscoveryUnproductiveError(str(exc))
                 )
-                if outcomes and isinstance(exc, DiscoveryContractError):
-                    # Keep type and diagnostics; add what action 1 ended with.
-                    exc.args = (f"{exc}; first_action={decision.reason}",)
-                raise
             outcomes.append(observation)
             merged = (
                 observation
@@ -1900,6 +1910,7 @@ def _observation_item_lines(
     lines: list[str] = []
     if item.action == "search_text":
         lines.append(f"result_count: {item.result_count}")
+        not_shown: dict[str, list[str]] = {}
         for hit in item.hits:
             if source_materialization is None:
                 lines.append(f"- {hit.path}:{hit.line_number}: {hit.snippet}")
@@ -1908,12 +1919,18 @@ def _observation_item_lines(
                 start <= hit.line_number <= end
                 for start, end in _visible_line_ranges(source_materialization, hit.path)
             )
-            lines.append(
-                f"- {hit.path}:{hit.line_number}"
-                + (
+            if visible:
+                lines.append(
+                    f"- {hit.path}:{hit.line_number}"
                     " (shown under CURRENT SOURCE MATERIALIZATION)"
-                    if visible
-                    else " (source not shown: outside the visible source budget)"
+                )
+            else:
+                not_shown.setdefault(hit.path, []).append(str(hit.line_number))
+        if not_shown:
+            lines.append(
+                "source not shown: "
+                + "; ".join(
+                    f"{path}:{','.join(numbers)}" for path, numbers in not_shown.items()
                 )
             )
     elif item.action == "read_file" and item.status != OBSERVATION_FAILED:

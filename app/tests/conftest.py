@@ -501,3 +501,13 @@ def authenticated_client(api_app) -> Generator[TestClient, None, None]:
         yield client
     finally:
         client.close()
+
+
+@pytest.fixture
+def small_source_budget(monkeypatch):
+    """Show Planning little source, so that a few kilobytes are already partial."""
+
+    from app.services.orchestration.planning import source_materialization
+
+    monkeypatch.setattr(source_materialization, "MAX_SOURCE_CONTENT_TOTAL_CHARS", 5000)
+    monkeypatch.setattr(source_materialization, "MAX_IMPLEMENTATION_SOURCE_CHARS", 2000)

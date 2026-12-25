@@ -62,6 +62,8 @@ from app.tests.test_phase36_maint_gr4_long_file_grounding_continuation import (
     TASK,
 )
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 PERM = "app/api/v1/endpoints/permissions.py"
 OTHER = "app/api/v1/endpoints/users.py"
 PERM_SRC = "".join(

@@ -40,11 +40,14 @@ from app.services.session.session_inspection_service import (
     get_session_digest_payload,
 )
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 FIXTURE = Path(__file__).parent / "fixtures" / "p51_core26_product24.json"
 FIXTURE_SHA256 = "100e75176c712b9a69130b3d18e942b3707ece0bd14bb9078e93657518d51267"
 CASE = json.loads(FIXTURE.read_text(encoding="utf-8"))
 TASK = CASE["task_file_text"].strip()
 TEST_PATH = "tests/test_inventory.py"
+EXPORTS = "stock/__init__.py"  # re-exports the selected module
 NOT_EDITABLE = (
     f"{TEST_PATH} (existing; not editable in this repair: source not materialized)"
 )
@@ -124,7 +127,7 @@ def test_product24_read_supplies_the_existing_test_that_imports_it(
     ctx, support = _discover(monkeypatch, root, TASK, CASE["discovery_action"])
     shown = _shown(ctx.planner_source_materialization)
 
-    assert set(shown) == {"stock/inventory.py", TEST_PATH}
+    assert set(shown) == {EXPORTS, "stock/inventory.py", TEST_PATH}
     assert shown["stock/inventory.py"].content == files["stock/inventory.py"]
     test_record = shown[TEST_PATH]
     assert test_record.content == files[TEST_PATH]
@@ -136,9 +139,9 @@ def test_product24_read_supplies_the_existing_test_that_imports_it(
     # Within the unchanged source budget.
     materialization = ctx.planner_source_materialization
     assert materialization.maximum_total_source_bytes == 5000
-    assert materialization.materialized_source_bytes == len(
-        files["stock/inventory.py"]
-    ) + len(files[TEST_PATH])
+    assert materialization.materialized_source_bytes == sum(
+        len(files[path]) for path in (EXPORTS, "stock/inventory.py", TEST_PATH)
+    )
 
 
 def test_without_a_test_requirement_no_test_source_is_added(monkeypatch, tmp_path):
@@ -148,7 +151,10 @@ def test_without_a_test_requirement_no_test_source_is_added(monkeypatch, tmp_pat
     )
     ctx, support = _discover(monkeypatch, root, task, CASE["discovery_action"])
 
-    assert set(_shown(ctx.planner_source_materialization)) == {"stock/inventory.py"}
+    assert set(_shown(ctx.planner_source_materialization)) == {
+        EXPORTS,
+        "stock/inventory.py",
+    }
     assert not support
 
 

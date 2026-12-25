@@ -16,6 +16,8 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from app.services.orchestration.execution.executor import ExecutorService
 from app.services.orchestration.phases.planning_guidance_enforcement import (
     collect_repair_guidance_block,
@@ -61,6 +63,8 @@ from app.tests.test_phase36_maint_gr4_long_file_grounding_continuation import (
     TASK,
     VERIFY,
 )
+
+pytestmark = pytest.mark.usefixtures("small_source_budget")
 
 UNAVAILABLE = "Legacy replace_in_file is unavailable"
 NON_REPLACE_ONLY = "use only non-replace operations"

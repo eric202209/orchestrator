@@ -88,6 +88,7 @@ def replace_in_attempt_appended_test(
     file and lies entirely in the appended bytes is allowed.  The result must
     keep every baseline byte and baseline top-level statement, bind no name the
     baseline uses, and keep every added test with at least as many assertions.
+    Methods added to the last baseline class may change in place only.
     Only a ``retirable`` test may be removed, and never the last added one.
     This does not judge whether a changed expectation is correct.
     """
@@ -124,19 +125,62 @@ def replace_in_attempt_appended_test(
         if baseline_body:
             return current, "appended_test_structure_changed"
         before = []
-    protected = len(baseline_body)
-    if [ast.dump(node) for node in after[:protected]] != [
-        ast.dump(node) for node in baseline_body
-    ]:
+    changed = _added_statements(baseline_body, after)
+    if changed is None:
         return current, "protected_baseline_content"
+    methods, statements = changed
+    old_methods, old_statements = _added_statements(baseline_body, before) or ([], [])
     if _drops_test_requirement(
-        before[protected:], after[protected:], owned.retirable
+        [*old_methods, *old_statements], [*methods, *statements], owned.retirable
     ) or (
         baseline_body
-        and _may_affect_baseline(baseline_body, before[protected:], after[protected:])
+        and (
+            not _members(methods) <= _members(old_methods)
+            or _may_affect_baseline(baseline_body, old_statements, statements)
+        )
     ):
         return current, "appended_test_structure_changed"
     return updated, None
+
+
+def _added_statements(
+    baseline: list[ast.stmt], body: list[ast.stmt]
+) -> tuple[list[ast.stmt], list[ast.stmt]] | None:
+    """What ``body`` adds to the baseline; None when a baseline part changed.
+
+    Indented text at the end of a file adds members to its last class. They are
+    returned first, as a class of that name holding only the added members.
+    """
+
+    count = len(baseline)
+    head, rest = body[:count], body[count:]
+    if [ast.dump(node) for node in head] == [ast.dump(node) for node in baseline]:
+        return [], rest
+    if len(head) != count or not isinstance(head[-1], ast.ClassDef):
+        return None
+    last, original = head[-1], baseline[-1]
+    kept = len(getattr(original, "body", ()))
+    without = _class_with(last, last.body[:kept])
+    if [ast.dump(node) for node in [*head[:-1], without]] != [
+        ast.dump(node) for node in baseline
+    ]:
+        return None
+    return [_class_with(last, last.body[kept:])], rest
+
+
+def _class_with(node: ast.ClassDef, members: list[ast.stmt]) -> ast.ClassDef:
+    fields = {name: getattr(node, name) for name in node._fields if name != "body"}
+    return ast.ClassDef(**fields, body=members)
+
+
+def _members(classes: list[ast.stmt]) -> set[tuple[type, str]]:
+    """Members of the extended class; one without a name is told by its content."""
+
+    return {
+        (type(member), getattr(member, "name", None) or ast.dump(member))
+        for node in classes
+        for member in getattr(node, "body", ())
+    }
 
 
 def _assertions_by_test(body: list[ast.stmt], prefix: str = "") -> dict[str, int]:
@@ -166,11 +210,13 @@ def added_test_names(owned: AttemptAppendedTest) -> frozenset[str]:
     """Tests in the text the attempt wrote, by the name pytest reports."""
 
     try:
-        protected = len(ast.parse(owned.baseline).body)
-        body = ast.parse(owned.content).body[protected:]
+        added = _added_statements(
+            ast.parse(owned.baseline).body, ast.parse(owned.content).body
+        )
     except (SyntaxError, ValueError, RecursionError):
         return frozenset()
-    return frozenset(_assertions_by_test(body))
+    methods, statements = added or ([], [])
+    return frozenset(_assertions_by_test([*methods, *statements]))
 
 
 def _drops_test_requirement(

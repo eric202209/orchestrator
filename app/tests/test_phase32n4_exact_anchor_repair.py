@@ -36,6 +36,8 @@ from app.services.orchestration.planning.source_materialization import (
 )
 from app.services.orchestration.validation.validator import ValidatorService
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 RETAINED_SHAPES = (

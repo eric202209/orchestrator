@@ -40,6 +40,8 @@ from app.services.orchestration.validation.validator import (
     _source_operation_contract_issues,
 )
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 
 REFERENCE_TARGET = "app/services/workspace/context_service.py"
 

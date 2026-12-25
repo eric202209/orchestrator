@@ -38,6 +38,8 @@ from app.services.orchestration.planning.source_materialization import (
 )
 from app.services.orchestration.validation.validator import ValidatorService
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 
 @pytest.fixture(autouse=True)
 def _pin_floor_repair_budget(monkeypatch):

@@ -1635,13 +1635,10 @@ def _repair_ungrounded_replacements(
         attempt_operation_level_repair,
     )
 
-    regions = refinement.get("regions") or []
+    regions = refinement.get("target_regions") or []
     incomplete = {item["path"] for item in regions if item.get("status") != "complete"}
     newly_visible = frozenset(
-        item["path"]
-        for item in regions
-        if item["path"] in (refinement.get("targets") or [])
-        and item["path"] not in incomplete
+        item["path"] for item in regions if item["path"] not in incomplete
     )
     if not newly_visible:
         return None

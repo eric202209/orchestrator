@@ -29,6 +29,8 @@ from app.services.orchestration.planning.source_materialization import (
 )
 from app.services.orchestration.validation.validator import ValidatorService
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 # Exact DQE C7 wording (docs corpus.json, case C7).
 C7_TASK = (
     'Orchestration task runs never start: the Celery worker logs "Received '
@@ -191,10 +193,14 @@ def _budget_exhausted(tmp_path: Path):
     )
     for index in range(4):
         (root / f"app/aa_big{index}.py").write_text(filler)
-    (root / "app/zz_target.py").write_text("# header\n" + OLD)
+    (root / "app/zz_target.py").write_text("# header\n" + filler + OLD)
     paths = [f"app/aa_big{index}.py" for index in range(4)] + ["app/zz_target.py"]
     materialization = materialize_planner_source_context(
-        root, supporting_paths=paths, workspace_identity=str(root), source_cache={}
+        root,
+        supporting_paths=paths,
+        workspace_identity=str(root),
+        source_cache={},
+        maximum_total_source_bytes=4000,
     )
     return root, materialization
 

@@ -22,6 +22,8 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from app.config import settings
 from app.services.orchestration.phases import planning_support
 from app.services.orchestration.phases.post_plan_source_grounding import (
@@ -45,6 +47,8 @@ from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
     observed_candidate_paths,
 )
+
+pytestmark = pytest.mark.usefixtures("small_source_budget")
 
 ROUTER = "app/api/v1/router.py"
 PERM = "app/api/v1/endpoints/permissions.py"

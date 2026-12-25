@@ -32,6 +32,9 @@ from app.services.orchestration.operations.file_ops_contract import (
     strip_current_directory_prefix,
 )
 from app.services.orchestration.state.persistence import append_orchestration_event
+from app.services.orchestration.planning.direct_import_grounding import (
+    direct_first_party_imports,
+)
 from app.services.orchestration.planning.orientation_import_facts import (
     is_import_fact_source,
     is_test_path,
@@ -79,7 +82,8 @@ _BOUNDED_DEBUG_REPAIR_DIAGNOSIS_MAX_CHARS = 1200
 _PYTEST_EXCERPT_MAX_CHARS = 1200
 _PYTEST_SECTION_RE = re.compile(r"=+ (?:(FAILURES|ERRORS)|.+) =+$")
 _PYTEST_RECORD_RE = re.compile(r"_+ (.*[A-Za-z0-9].*) _+$")
-_PYTEST_TOTALS_RE = re.compile(r"=* ?((?:\d+ [a-z]+(?:, )?)+) in [\d.]+s\b")
+# A count may have two words: "158 subtests passed".
+_PYTEST_TOTALS_RE = re.compile(r"=* ?((?:\d+ [a-z]+(?: [a-z]+)*(?:, )?)+) in [\d.]+s\b")
 _FAILURE_LOCATION_RE = re.compile(
     r"((?:[A-Za-z]:)?[^\s:'\"]+\.py)(?::|\", line )(\d+)\b"
 )
@@ -1468,6 +1472,81 @@ def _model_visible_workspace_relative_paths(
     return rendered
 
 
+_MODULE_WITHOUT_NAME_RE = re.compile(
+    r"module '([A-Za-z_][\w.]*)' has no attribute '|"
+    r"cannot import name '\w+' from '([A-Za-z_][\w.]*)'"
+)
+
+
+def _modules_without_name(output: str, project_dir: Path) -> list[str]:
+    """Project files of the modules an error says lack a name.
+
+    Python raises where the name is used; the file that should provide it,
+    often a package ``__init__``, is in no traceback frame.
+    """
+
+    paths: list[str] = []
+    for match in _MODULE_WITHOUT_NAME_RE.finditer(str(output or "")):
+        relative = (match.group(1) or match.group(2)).replace(".", "/")
+        for prefix in ("", "src/"):
+            for name in (f"{prefix}{relative}.py", f"{prefix}{relative}/__init__.py"):
+                if name not in paths and (project_dir / name).is_file():
+                    paths.append(name)
+    return paths
+
+
+_OBJECT_WITHOUT_NAME_RE = re.compile(
+    r"(?:'([A-Za-z_]\w*)' object|type object '([A-Za-z_]\w*)') has no attribute '"
+)
+_PYTEST_LOCATION_RE = re.compile(r"^([\w./-]+\.py):\d+:", re.MULTILINE)
+_MAX_CLASS_FACT_CHARS = 700
+
+
+def _class_lacking_a_name(output: str, project_dir: Path) -> list[str]:
+    """The project class an error says lacks an attribute, as prompt lines.
+
+    Often a helper of the project's tests, defined in a file the failing one
+    imports and named in no traceback frame. Shown only when it is unambiguous.
+    """
+
+    match = _OBJECT_WITHOUT_NAME_RE.search(str(output or ""))
+    if match is None:
+        return []
+    name = match.group(1) or match.group(2)
+    anchors = [
+        path
+        for path in dict.fromkeys(_PYTEST_LOCATION_RE.findall(output))
+        if ".." not in path and (project_dir / path).is_file()
+    ]
+    imported = direct_first_party_imports(
+        project_dir, anchors, include_test_anchors=True
+    ).resolved
+    found: list[tuple[str, str, ast.ClassDef]] = []
+    for path in dict.fromkeys([*anchors, *imported]):
+        try:
+            source = (project_dir / path).read_text(encoding="utf-8")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError, ValueError, RecursionError):
+            continue
+        found += [
+            (path, source, node)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ClassDef) and node.name == name
+        ]
+    if len(found) != 1:
+        return []
+    path, source, node = found[0]
+    text = "\n".join(source.splitlines()[node.lineno - 1 : node.end_lineno])
+    if len(text) > _MAX_CLASS_FACT_CHARS:
+        members = [
+            f"{item.name}({ast.unparse(item.args)})"
+            for item in node.body
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        text = _excerpt(f"class {name}: " + ", ".join(members), _MAX_CLASS_FACT_CHARS)
+    return [f"--- class {name} in {path} [READ-ONLY]", text]
+
+
 def build_bounded_debug_repair_changed_file_context(
     envelope: DebugFeedbackEnvelope,
     *,
@@ -1559,6 +1638,9 @@ def build_bounded_debug_repair_changed_file_context(
         add_path(path)
     for path in _traceback_python_paths(envelope):
         add_path(path)
+    lacking_name = _modules_without_name(envelope.pytest_excerpt, project_dir)
+    for path in lacking_name:
+        add_path(path)
     for path in allowed_generated:
         if path not in seen:
             seen.add(path)
@@ -1575,6 +1657,7 @@ def build_bounded_debug_repair_changed_file_context(
     # The budget rarely holds every changed file: the ones the failure is about
     # come first, otherwise the order stays.
     involved = _modules_of_failing_tests(failures, ordered_paths, project_dir)
+    involved.update(lacking_name)
     ordered_paths.sort(
         key=lambda path: not (failure_chains.get(path) or path in involved)
     )
@@ -1623,11 +1706,18 @@ def build_bounded_debug_repair_changed_file_context(
     # P43-REPAIR-01: chars a call-chain window adds over the single-frame
     # window it replaces.  Every other file keeps the legacy total budget.
     call_chain_credit = 0
+    # Shown last, but its space is set aside before less relevant files use it.
+    class_fact = _class_lacking_a_name(envelope.pytest_excerpt, project_dir)
+    reserved = len("\n".join(["", *class_fact]))
 
     def total_cap() -> int:
-        return min(
-            _BOUNDED_DEBUG_REPAIR_CALL_CHAIN_MAX_CHARS,
-            _BOUNDED_DEBUG_REPAIR_CHANGED_FILE_CONTEXT_MAX_CHARS + call_chain_credit,
+        return (
+            min(
+                _BOUNDED_DEBUG_REPAIR_CALL_CHAIN_MAX_CHARS,
+                _BOUNDED_DEBUG_REPAIR_CHANGED_FILE_CONTEXT_MAX_CHARS
+                + call_chain_credit,
+            )
+            - reserved
         )
 
     for relative_path in ordered_paths:
@@ -1820,6 +1910,9 @@ def build_bounded_debug_repair_changed_file_context(
 
     if not included_paths:
         return "", metadata
+    reserved = 0
+    if len("\n".join([*lines, *class_fact])) <= total_cap():
+        lines.extend(class_fact)
     rendered = _excerpt("\n".join(lines), total_cap())
     metadata.update(
         {

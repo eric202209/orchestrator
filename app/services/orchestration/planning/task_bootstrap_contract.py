@@ -735,7 +735,7 @@ class ExplicitTestRequirement:
         return bool(self.sentences)
 
 
-def _task_sentences(task_text: str) -> list[str]:
+def task_sentences(task_text: str) -> list[str]:
     sentences: list[str] = []
     # A line that starts in lower case continues a hard-wrapped sentence.
     unwrapped = re.sub(
@@ -811,7 +811,7 @@ def explicit_test_writing_requirement(task_text: str) -> ExplicitTestRequirement
 
     sentences: list[str] = []
     new_file_required = False
-    for sentence in _task_sentences(task_text):
+    for sentence in task_sentences(task_text):
         lowered = sentence.lower()
         clauses = [clause.strip() for clause in re.split(r";", lowered)]
         if any(_clause_requires_new_tests(clause) for clause in clauses):

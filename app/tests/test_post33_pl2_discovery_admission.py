@@ -28,6 +28,8 @@ from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 
 def _materialize(
     root: Path,

@@ -21,6 +21,8 @@ from app.services.orchestration.planning.source_materialization import (
 )
 from app.services.workspace.control_state_paths import ControlStateLocation
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 
 def test_discovery_prompt_redacts_absolute_context_paths_and_guides_relative_paths():
     absolute = "/root/.openclaw/workspace/vault/orchestrator/runtime/tasks/209/432"
@@ -119,7 +121,7 @@ def test_valid_search_hit_reaches_bounded_target_materialization(tmp_path: Path)
     project_dir = tmp_path / "project"
     source = project_dir / "src" / "module.py"
     source.parent.mkdir(parents=True)
-    lines = [f"prefix_{index} = {index}\n" for index in range(260)]
+    lines = [f"prefix_{index} = {index}\n" for index in range(800)]
     lines[220] = "def target_symbol(value):\n"
     source.write_text("".join(lines), encoding="utf-8")
 

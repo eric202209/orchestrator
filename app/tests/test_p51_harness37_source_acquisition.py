@@ -31,12 +31,14 @@ from app.services.orchestration.planning.read_only_discovery import (
     DiscoveryContractError,
     prepare_discovery_context,
 )
+from app.services.orchestration.planning import source_materialization as sm
 from app.services.orchestration.planning.source_materialization import (
-    MAX_SOURCE_CONTENT_TOTAL_CHARS,
     materialize_planner_source_context,
     requests_unnamed_implementation_change,
 )
 from app.services.orchestration.validation.rules import core_execution_capability
+
+pytestmark = pytest.mark.usefixtures("small_source_budget")
 
 # Requirement-shaped, like R1: its only directive verb is "Run".
 TASK = (
@@ -129,7 +131,7 @@ def test_fixture_reproduces_the_r1_shape(project: Path):
     size = (project / "pkg" / "convert.py").stat().st_size
     offset = _module().index("def convert")
 
-    assert MAX_FILE_BYTES < offset and MAX_SOURCE_CONTENT_TOTAL_CHARS < size
+    assert MAX_FILE_BYTES < offset and sm.MAX_SOURCE_CONTENT_TOTAL_CHARS < size
     assert not requests_unnamed_implementation_change(TASK)
 
 
@@ -163,7 +165,7 @@ def test_unseen_region_is_acquired_after_a_prose_wrapped_read(project: Path):
     assert record.truncated  # the whole file is still not shown
     assert (
         ctx.planner_source_materialization.materialized_source_bytes
-        <= MAX_SOURCE_CONTENT_TOTAL_CHARS
+        <= sm.MAX_SOURCE_CONTENT_TOTAL_CHARS
     )
     assert not record.expected and not record.creation_authorized
 
@@ -180,6 +182,21 @@ def test_repeated_prefix_read_reaches_planning_without_a_new_terminal(project: P
     assert decisions[-1][0] != DISCOVERY_ADMISSION_REQUIRED
     record = ctx.planner_source_materialization.file_map()["pkg/convert.py"]
     assert record.truncated and "def convert" not in (record.content or "")
+
+
+def test_an_unreadable_second_answer_keeps_the_source_already_shown(project: Path):
+    ctx, prompts, decisions = _run(
+        project, _read("pkg/convert.py"), "_expire|_evict|_expire|_evict|"
+    )
+
+    assert len(prompts) == 2
+    assert decisions[-1][0] == DISCOVERY_ADMISSION_SKIPPED
+    assert ctx.planner_source_materialization.file_map()["pkg/convert.py"].content
+
+
+def test_an_unsafe_second_request_still_ends_discovery(project: Path):
+    with pytest.raises(DiscoveryContractError, match="discovery_path_unsafe"):
+        _run(project, _read("pkg/convert.py"), _read("../secret.py"))
 
 
 # --- P51-HARNESS-42: Task wording does not end acquisition -----------------

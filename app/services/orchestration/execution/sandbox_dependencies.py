@@ -15,7 +15,9 @@ import ast
 import base64
 import configparser
 import hashlib
+import json
 import os
+import re
 import shlex
 import stat
 import sys
@@ -205,10 +207,10 @@ def _root_files(snapshot: list[dict[str, object]]) -> dict[str, bytes]:
 def _pytest_setting(contents: Mapping[str, bytes], name: str) -> list[str] | None:
     """One list-valued pytest setting of the project; None when unreadable."""
 
-    if {"pytest.toml", ".pytest.toml"} & set(contents):
-        return None
     # pytest uses the first of these files that configures it.
     for filename, section in (
+        ("pytest.toml", None),
+        (".pytest.toml", None),
         ("pytest.ini", "pytest"),
         (".pytest.ini", "pytest"),
         ("pyproject.toml", None),
@@ -220,12 +222,15 @@ def _pytest_setting(contents: Mapping[str, bytes], name: str) -> list[str] | Non
         try:
             text = contents[filename].decode("utf-8")
             if section is None:
-                tables = tomllib.loads(text).get("tool", {}).get("pytest", {})
-                options = tables.get("ini_options")
-                if options is None:
-                    if tables:
-                        return None
-                    continue
+                document = tomllib.loads(text)
+                if filename == "pyproject.toml":
+                    # pytest 9 also reads ``[tool.pytest]`` itself.
+                    options = document.get("tool", {}).get("pytest", {})
+                    options = options.get("ini_options", options)
+                    if not options:
+                        continue
+                else:
+                    options = document.get("pytest", {})
                 value = options.get(name, [])
             else:
                 parser = configparser.ConfigParser(interpolation=None, strict=False)
@@ -284,8 +289,8 @@ def unenforced_coverage_threshold(project_root: Path) -> str | None:
 
     files: dict[str, bytes] = {}
     for name in (
-        *("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"),
-        ".coveragerc",
+        *("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini"),
+        *("pyproject.toml", "tox.ini", "setup.cfg", ".coveragerc"),
     ):
         try:
             files[name] = (Path(project_root) / name).read_bytes()
@@ -344,3 +349,128 @@ def dependency_pytest_arguments(
         configured = ["src"]
     path = shlex.join([*configured, DEPENDENCY_DIR])
     return [f"--override-ini=pythonpath={path}"]
+
+
+COMMANDS_PLUGIN = "sandbox_project_commands"
+_COMMAND_NAME = re.compile(r"[A-Za-z0-9][\w.-]*")
+_COMMAND_TARGET = re.compile(r"[A-Za-z_][\w.]*:[A-Za-z_][\w.]*")
+
+
+def _console_scripts(text: str) -> dict[str, str]:
+    """``console_scripts`` of an ``entry_points`` text in the packaging format."""
+
+    parser = configparser.ConfigParser(
+        interpolation=None, strict=False, delimiters=("=",)
+    )
+    parser.optionxform = str
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return {}
+    if not parser.has_section("console_scripts"):
+        return {}
+    return dict(parser.items("console_scripts"))
+
+
+def _setup_py_scripts(source: bytes) -> dict[str, str]:
+    """Commands a ``setup.py`` states literally; it is read, never run."""
+
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return {}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.keyword) and node.arg == "entry_points"):
+            continue
+        try:
+            value = ast.literal_eval(node.value)
+        except (ValueError, TypeError, SyntaxError):
+            return {}
+        if isinstance(value, dict):
+            value = value.get("console_scripts", [])
+            lines = [value] if isinstance(value, str) else map(str, value)
+            value = "[console_scripts]\n" + "\n".join(lines)
+        return _console_scripts(value) if isinstance(value, str) else {}
+    return {}
+
+
+def _declared_commands(root_files: Mapping[str, bytes]) -> dict[str, str]:
+    """Command name -> ``module:function`` as the project's metadata states it."""
+
+    found: dict[str, str] = _setup_py_scripts(root_files.get("setup.py", b""))
+    try:
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.read_string(root_files.get("setup.cfg", b"").decode("utf-8"))
+        listed = parser.get("options.entry_points", "console_scripts", fallback="")
+        found.update(_console_scripts("[console_scripts]\n" + listed.strip()))
+        metadata = tomllib.loads(root_files.get("pyproject.toml", b"").decode("utf-8"))
+        poetry = metadata.get("tool", {}).get("poetry", {}).get("scripts", {})
+        found.update(poetry)
+        found.update(metadata.get("project", {}).get("scripts", {}))
+    except (UnicodeError, ValueError, AttributeError, TypeError, configparser.Error):
+        pass
+    return found
+
+
+def project_command_entries(
+    snapshot: list[dict[str, object]],
+    dependencies: list[dict[str, object]],
+    project_root: Path | None,
+    *,
+    src_layout: bool,
+) -> list[dict[str, object]]:
+    """Snapshot files that let tests start the project's declared commands.
+
+    Empty unless a Python file starts processes and there is a command, or a
+    dependency a started interpreter needs.
+    """
+
+    commands = _declared_commands(_root_files(snapshot))
+    site = project_site_packages(project_root)
+    for entry in dependencies:
+        distribution, _, name = str(entry["path"]).rpartition("/")
+        if site is None or name != "METADATA":
+            continue
+        listing = site / distribution.removeprefix(f"{DEPENDENCY_DIR}/")
+        text = _read_file(listing / "entry_points.txt", 65_536) or b""
+        for command, target in _console_scripts(
+            text.decode("utf-8", "replace")
+        ).items():
+            commands.setdefault(command, target)
+    valid: dict[str, str] = {}
+    for command, target in commands.items():
+        target = str(target).partition("[")[0].strip()
+        if _COMMAND_NAME.fullmatch(str(command)) and _COMMAND_TARGET.fullmatch(target):
+            valid[str(command)] = target
+    paths = {str(entry["path"]) for entry in snapshot}
+    if (
+        not (valid or dependencies)
+        or f"{COMMANDS_PLUGIN}.py" in paths
+        or any(path.startswith(f"{DEPENDENCY_DIR}/") for path in paths)
+        or not any(
+            b"subprocess" in base64.b64decode(str(entry["content"]))
+            for entry in snapshot
+            if str(entry["path"]).endswith(".py")
+        )
+    ):
+        return []
+    own = (
+        ["src"] if src_layout else _pytest_setting(_root_files(snapshot), "pythonpath")
+    )
+    declared = {
+        "commands": dict(sorted(valid.items())),
+        "paths": [*(own or ["."]), DEPENDENCY_DIR],
+    }
+    plugin = Path(__file__).with_name(f"{COMMANDS_PLUGIN}.py").read_bytes()
+    return [
+        {
+            "path": path,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "content": base64.b64encode(data).decode("ascii"),
+        }
+        for path, data in (
+            (f"{COMMANDS_PLUGIN}.py", plugin),
+            (f"{DEPENDENCY_DIR}/commands.json", json.dumps(declared).encode("utf-8")),
+        )
+    ]

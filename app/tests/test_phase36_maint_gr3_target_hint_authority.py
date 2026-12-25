@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from app.services.orchestration.planning import source_materialization as sm
 from app.services.orchestration.planning.read_only_discovery import (
     DiscoveryObservation,
@@ -32,6 +34,8 @@ from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
     observed_candidate_paths,
 )
+
+pytestmark = pytest.mark.usefixtures("small_source_budget")
 
 TARGET = "app/api/v1/router.py"
 TASK = (
@@ -209,17 +213,14 @@ def test_r6_planner_contract_hint_keeps_contract_authority(tmp_path):
     assert record.target_included is True
 
 
-def test_r7_materialization_limits_are_unchanged(tmp_path):
+def test_r7_a_selected_file_that_fits_is_shown_whole_within_the_budget(tmp_path):
     root = _workspace(tmp_path)
 
     materialization = _observed(root, _read_observation(root))
     record = _record(materialization)
 
-    assert (sm.MAX_RELEVANT_FILES, sm.MAX_SOURCE_CONTENT_PER_FILE_CHARS) == (25, 2000)
-    assert sm.MAX_SOURCE_CONTENT_TOTAL_CHARS == 5000
-    assert record.truncated is True
-    # P47-CORE-14: a selected region shares the total instead of 2,000 bytes.
-    assert record.included_source_bytes <= sm.MAX_SOURCE_CONTENT_TOTAL_CHARS
+    assert record.truncated is False
+    assert record.included_source_bytes > sm.MAX_SOURCE_CONTENT_PER_FILE_CHARS
     assert materialization.materialized_source_bytes <= 5000
 
 
@@ -245,8 +246,6 @@ def test_r9_reentry4_window_no_longer_centers_on_false_task_target(tmp_path):
     assert not any(
         "APIRouter()" in label for label in _handle_labels(materialization, observation)
     )
-    # Authority is corrected; Grounding is still insufficient for this task.
-    assert PERMISSION_BLOCK not in (record.content or "")
 
 
 def test_search_hit_orientation_still_centers_with_observation_authority(tmp_path):

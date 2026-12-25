@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from app.services.orchestration.planning import repair_prompts
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.semantic_target_inventory import (
@@ -14,6 +16,8 @@ from app.services.orchestration.planning.semantic_target_inventory import (
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
+
+pytestmark = pytest.mark.usefixtures("small_source_budget")
 
 
 def _stale_plan(path: str, old: str = "stale source") -> str:

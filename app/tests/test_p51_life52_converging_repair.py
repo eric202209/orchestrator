@@ -5,7 +5,10 @@ from __future__ import annotations
 import pytest
 
 from app.models import TaskStatus
-from app.services.orchestration.diagnostics.debug_feedback import repair_progress
+from app.services.orchestration.diagnostics.debug_feedback import (
+    observed_pytest_case_count,
+    repair_progress,
+)
 from app.services.orchestration.diagnostics.signature_guard import (
     check_bounded_debug_repair_signature_contract,
 )
@@ -181,6 +184,15 @@ def test_what_counts_as_progress():
     assert blocked.improves_on(broken) and not broken.improves_on(blocked)
     assert not blocked.improves_on(blocked) and not broken.improves_on(broken)
     assert not other.improves_on(fewer) and not fewer.improves_on(None)
+
+
+def test_totals_with_subtests_are_complete():
+    def run(error):
+        return _run({"a": error}).replace("3 passed", "502 passed, 158 subtests passed")
+
+    broken, reached = map(repair_progress, map(run, ("AttributeError", "assert")))
+    assert reached.improves_on(broken) and not broken.improves_on(reached)
+    assert observed_pytest_case_count(run("assert")) == 503
 
 
 def test_only_a_complete_failure_list_counts():

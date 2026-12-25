@@ -1008,7 +1008,7 @@ Examples:
 
         proj_dir = project_dir or f"{ws_root}/{slug}"
 
-        compact_task_description = " ".join((task_description or "").split())[:1600]
+        compact_task_description = " ".join((task_description or "").split())[:6000]
         compact_project_context = (
             project_context or "No additional context provided."
         )[:850]

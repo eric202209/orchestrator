@@ -44,6 +44,8 @@ from app.services.orchestration.planning.source_materialization import (
 )
 from app.services.orchestration.validation.validator import ValidatorService
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 TARGET = "app/api/v1/router.py"
 GR2_CODE = "existing_file_rewrite_requires_complete_planning_source"
 TASK = (

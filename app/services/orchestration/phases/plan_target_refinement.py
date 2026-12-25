@@ -47,6 +47,7 @@ from app.services.orchestration.planning.read_only_discovery import (
 from app.services.orchestration.planning.source_materialization import (
     MAX_SELECTED_REGIONS,
     REGION_ORIGIN_PLAN_OLD_TEXT,
+    REGION_ORIGIN_OUTLINE,
     REGION_ORIGIN_PLAN_TARGET,
     SOURCE_STATUS_EXISTING,
     PlannerSourceMaterialization,
@@ -86,38 +87,71 @@ def _read_target(root: Path, relative_path: str) -> bytes | None:
         return None
 
 
-def _old_text_pick(
-    relative_path: str, raw: bytes, old_texts: tuple[str, ...]
-) -> SourceRegionPick | None:
-    """Locate a Plan ``old`` that occurs exactly once; no request needed."""
+def _region_around(
+    relative_path: str, raw: bytes, first: int, last: int, origin: str, room: int
+) -> SourceRegionPick:
+    """The definition around these lines, or their surroundings if it is large."""
+
+    table = raw.splitlines(keepends=True)
+    enclosing = [
+        (region.end_line - region.start_line, qualified, region)
+        for qualified, regions in python_symbol_definitions(relative_path, raw).items()
+        for region in regions
+        if region.start_line <= first
+        and last <= region.end_line
+        and sum(map(len, table[region.start_line - 1 : region.end_line])) <= room
+    ]
+    if enclosing:
+        _, qualified, region = min(enclosing, key=lambda item: item[0])
+        lines = range(region.start_line, region.end_line + 1)
+    else:
+        qualified = ""
+        lines = range(max(1, first - 20), min(len(table), last + 20) + 1)
+    return SourceRegionPick(
+        path=relative_path,
+        label=qualified or f"lines around {first}",
+        origin=origin,
+        lines=tuple(lines),
+    )
+
+
+def _nearest_line(text: str, old: str) -> int | None:
+    """The file's line for an ``old`` that is not exactly there.
+
+    A Plan usually misremembers a few characters: one longer line that both
+    contain, and the file only once, still says which place it meant.
+    """
+
+    lines = [line.strip() for line in text.splitlines()]
+    shared = [
+        line
+        for line in (item.strip() for item in old.splitlines())
+        if len(line) >= 8 and lines.count(line) == 1
+    ]
+    return lines.index(max(shared, key=len)) + 1 if shared else None
+
+
+def _old_text_picks(
+    relative_path: str, raw: bytes, old_texts: tuple[str, ...], room: int
+) -> list[SourceRegionPick]:
+    """The regions the Plan's ``old`` texts mean; no request needed."""
 
     text = raw.decode("utf-8", errors="replace")
+    picks: list[SourceRegionPick] = []
     for old in old_texts:
-        if text.count(old) != 1:
-            continue
-        start = text.index(old)
-        first = text.count("\n", 0, start) + 1
-        last = first + old.count("\n")
-        enclosing = [
-            (region.end_line - region.start_line, qualified, region)
-            for qualified, regions in python_symbol_definitions(
-                relative_path, raw
-            ).items()
-            for region in regions
-            if region.start_line <= first and last <= region.end_line
-        ]
-        if enclosing:
-            _, qualified, region = min(enclosing, key=lambda item: item[0])
-            lines = range(region.start_line, region.end_line + 1)
+        if text.count(old) == 1:
+            first = text.count("\n", 0, text.index(old)) + 1
+            last = first + old.rstrip("\n").count("\n")
+            origin = REGION_ORIGIN_PLAN_OLD_TEXT
+        elif len(raw) > room and (nearest := _nearest_line(text, old)) is not None:
+            first = last = nearest
+            origin = REGION_ORIGIN_PLAN_TARGET
         else:
-            qualified, lines = "", range(max(1, first - 20), last + 21)
-        return SourceRegionPick(
-            path=relative_path,
-            label=qualified or f"lines around {first}",
-            origin=REGION_ORIGIN_PLAN_OLD_TEXT,
-            lines=tuple(lines),
-        )
-    return None
+            continue
+        pick = _region_around(relative_path, raw, first, last, origin, room)
+        if all(pick.lines != other.lines for other in picks):
+            picks.append(pick)
+    return picks
 
 
 def build_selection_outline(
@@ -345,7 +379,7 @@ def _refit_visible_materialization(
     root: Path,
     picks: tuple[SourceRegionPick, ...],
 ) -> tuple[PlannerSourceMaterialization, list[dict[str, Any]]]:
-    """Refit prior and rejected-Plan regions through one fair byte allocation."""
+    """Show the rejected Plan's regions beside the evidence shown so far."""
 
     target_paths = {pick.path for pick in picks}
     visible_files = [
@@ -357,7 +391,7 @@ def _refit_visible_materialization(
     new_target_paths = target_paths - visible_paths
 
     # Keep the existing file-count limit while reserving slots for the rejected
-    # Plan's source files.  Byte allocation below remains shared and non-priority.
+    # Plan's source files.
     existing_path_order = list(
         dict.fromkeys(item.relative_path for item in visible_files)
     )
@@ -373,6 +407,24 @@ def _refit_visible_materialization(
             if item.start_line is not None
             else []
         )
+        if spans and all(
+            getattr(span, "origin", None) == REGION_ORIGIN_OUTLINE
+            for _, _, span in spans
+        ):
+            earlier.append(
+                SourceRegionPick(
+                    path=item.relative_path,
+                    label=spans[0][2].label or "signatures",
+                    origin=REGION_ORIGIN_OUTLINE,
+                    lines=tuple(
+                        number
+                        for start, end, _ in spans
+                        for number in range(start, end + 1)
+                    ),
+                    outline=True,
+                )
+            )
+            continue
         for start, end, span in spans:
             earlier.append(
                 SourceRegionPick(
@@ -389,18 +441,12 @@ def _refit_visible_materialization(
         for item in materialization.files
         if item.relative_path in target_paths and item.expected
     )
-    # Keep every rejected-Plan region within the existing region-count limit.
-    # Earlier evidence receives any remaining region slots; all admitted picks
-    # then share the byte budget before prior evidence receives the remainder.
-    prior_region_slots = max(0, MAX_SELECTED_REGIONS - len(picks))
-    all_picks = (
-        *earlier[:prior_region_slots],
-        *picks,
-        *earlier[prior_region_slots:],
-    )
+    # The repair cannot succeed without the regions the rejected Plan targets;
+    # earlier evidence keeps what is left.
     projected, report = project_source_regions(
         root,
-        all_picks,
+        (*picks, *earlier),
+        priority_picks=len(picks),
         workspace_identity=materialization.workspace_identity,
         budget_bytes=materialization.maximum_total_source_bytes,
         expected_paths=expected,
@@ -469,17 +515,22 @@ def refine_plan_target_evidence(
 
     picks: list[SourceRegionPick] = []
     unresolved: dict[str, bytes] = {}
+    # Each edit of the rejected Plan gets a fair part of the visible source.
+    edits = sum(len(old_texts) for _, old_texts in candidates.values())
+    room = materialization.maximum_total_source_bytes // max(2, edits)
     for path, (raw, old_texts) in candidates.items():
-        pick = _old_text_pick(path, raw, old_texts)
-        if pick is None and 0 < len(raw) <= materialization.maximum_bytes_per_file:
-            pick = SourceRegionPick(
-                path=path,
-                label="complete file",
-                origin=REGION_ORIGIN_PLAN_TARGET,
-                lines=tuple(range(1, len(raw.splitlines()) + 1)),
-            )
-        if pick is not None:
-            picks.append(pick)
+        located = _old_text_picks(path, raw, old_texts, room)
+        if not located and 0 < len(raw) <= materialization.maximum_bytes_per_file:
+            located = [
+                SourceRegionPick(
+                    path=path,
+                    label="complete file",
+                    origin=REGION_ORIGIN_PLAN_TARGET,
+                    lines=tuple(range(1, len(raw.splitlines()) + 1)),
+                )
+            ]
+        if located:
+            picks.extend(located)
         else:
             unresolved[path] = raw
     outcomes: list[dict[str, Any]] = []

@@ -9,6 +9,10 @@ from app.services.orchestration.operations.file_ops_contract import (
     render_supported_file_ops,
 )
 
+# The Task as the user wrote it.  Cutting it drops requirements nobody else
+# states, so the bound only protects the request size.
+MAX_TASK_CHARS = 6000
+
 OPERATOR_GUIDANCE_PRECEDENCE_LINE = (
     "Operator Guidance is project-level instruction. If it conflicts with the "
     "task description, follow Operator Guidance unless a validator/safety rule "

@@ -68,9 +68,11 @@ from app.services.sandbox_bridge.contract import (
 )
 from app.services.sandbox_bridge.transport import RequestNotSubmitted, SandboxClient
 from app.services.orchestration.execution.sandbox_dependencies import (
+    COMMANDS_PLUGIN,
     SnapshotRules,
     dependency_entries,
     dependency_pytest_arguments,
+    project_command_entries,
     runner_option_override,
 )
 from app.services.orchestration.worker_boundary import (
@@ -825,7 +827,7 @@ def _with_project_dependencies(
     *,
     src_layout: bool,
 ) -> tuple[list[dict[str, object]], str, list[str]]:
-    """Add the project virtualenv's imported pure-Python packages, if any."""
+    """Add the project virtualenv's imported packages and declared commands."""
 
     from app.models import Project, Task
     from app.services.workspace.project_isolation_service import (
@@ -847,14 +849,22 @@ def _with_project_dependencies(
         snapshot, root, DEPENDENCY_RULES, image_modules=_SANDBOX_IMAGE_MODULES
     )
     option = dependency_pytest_arguments(snapshot, src_layout=src_layout)
-    if not entries or option is None:
-        return snapshot, digest, []
-    combined = sorted([*snapshot, *entries], key=lambda entry: str(entry["path"]))
-    try:
-        _files, combined_digest = decode_workspace_snapshot(combined)
-    except RequestRejected:
-        return snapshot, digest, []
-    return combined, combined_digest, option
+    if option is None:
+        entries = []
+    commands = project_command_entries(snapshot, entries, root, src_layout=src_layout)
+    for added in ([*entries, *commands], entries):
+        if not added:
+            break
+        combined = sorted([*snapshot, *added], key=lambda entry: str(entry["path"]))
+        try:
+            _files, combined_digest = decode_workspace_snapshot(combined)
+        except RequestRejected:
+            continue
+        options = list(option or []) if entries else []
+        if added is not entries:
+            options += ["-p", COMMANDS_PLUGIN]
+        return combined, combined_digest, options
+    return snapshot, digest, []
 
 
 def _current_worker_identity() -> tuple[int, str, str | None]:
@@ -1033,7 +1043,8 @@ class SandboxExecutionGateway:
                 snapshot, digest, dependency_option = _with_project_dependencies(
                     context, snapshot, digest, src_layout=bool(source_option)
                 )
-                if len(arguments) + len(source_option) < MAX_PYTEST_ARGS:
+                added = len(source_option) + len(dependency_option)
+                if len(arguments) + added <= MAX_PYTEST_ARGS:
                     arguments = dependency_option + arguments
                 arguments = source_option + arguments
                 if len(arguments) < MAX_PYTEST_ARGS:

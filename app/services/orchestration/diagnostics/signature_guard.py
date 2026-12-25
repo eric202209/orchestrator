@@ -274,43 +274,104 @@ def completion_repair_signature_violation_event_details(
     }
 
 
-def build_duplicate_definition_retry_instruction(
-    violations: list[SignatureViolation],
-) -> str:
-    """Build a guard-triggered retry instruction for duplicate_definition violations.
+def merge_repeated_definitions(
+    ops: Any, *, project_dir: Path, change_set: Mapping[str, Any] | None
+) -> Any:
+    """Let Repair correct a function by writing it again.
 
-    Returns a correction block to append to the repair prompt so the model
-    removes wrong-signature duplicate definitions instead of preserving both.
-    Only violations with violation_type == "duplicate_definition" are processed.
+    Models often add a complete corrected function instead of replacing the
+    one that is there. An exact copy is dropped. A different one takes the place
+    of a definition this attempt added, as Python itself would use the later
+    one. A different copy of an original definition stays for the guard above,
+    and so does everything in a test file, where it would replace a test.
     """
-    dup_violations = [
-        v for v in violations if v.violation_type == "duplicate_definition"
-    ]
-    if not dup_violations:
-        return ""
 
-    lines: list[str] = [
-        "SIGNATURE GUARD CORRECTION: Your previous repair output contained duplicate"
-        " function definitions. This violates the signature contract.",
-        "",
-        "For each function listed below:",
-        "  1. Remove the wrong-signature definition entirely.",
-        "  2. Keep exactly one definition with the correct original signature.",
-        "  3. Implement only the function body — do not change any parameter list.",
-        "",
-        "Duplicates to fix:",
-    ]
-    for v in dup_violations:
-        correct_sig = v.pre_signature or ""
-        all_post_sigs = [s.strip() for s in (v.post_signature or "").split("|")]
-        wrong_sigs = [s for s in all_post_sigs if s != correct_sig]
-        lines.append(f"  File:     {v.path}")
-        lines.append(f"  Function: {v.qualified_name}")
-        lines.append(f"  Keep:     {v.qualified_name}{correct_sig}")
-        for ws in wrong_sigs:
-            lines.append(f"  Remove:   {v.qualified_name}{ws}")
-        lines.append("")
-    return "\n".join(lines).rstrip()
+    from app.services.orchestration.planning.orientation_import_facts import (
+        is_test_path,
+    )
+
+    if not isinstance(ops, list):
+        return ops
+    merged: list[Any] = []
+    for op in ops:
+        field = {"append_file": "content", "replace_in_file": "new"}.get(
+            str(op.get("op")) if isinstance(op, dict) else ""
+        )
+        path = str(op.get("path") or "") if field else ""
+        added = op.get(field) if field else None
+        if not path.endswith(".py") or is_test_path(path) or not isinstance(added, str):
+            merged.append(op)
+            continue
+        try:
+            current = (project_dir / declare(path).value).read_text(encoding="utf-8")
+            present = _top_level_sources(current)
+            written = _top_level_sources(added)
+        except (OSError, PathAuthorityError, SyntaxError, ValueError):
+            merged.append(op)
+            continue
+        original = _original_top_level_names(change_set, path)
+        replaced = str(op.get("old") or "")
+        kept = added
+        for name, text in written.items():
+            before = present.get(name)
+            if (
+                before is None
+                or before in replaced
+                or added.count(text) != 1
+                or current.count(before) != 1
+            ):
+                continue
+            if text != before:
+                if original is None or name in original:
+                    continue
+                merged.append(
+                    {
+                        "op": "replace_in_file",
+                        "path": op["path"],
+                        "old": before,
+                        "new": text,
+                    }
+                )
+            kept = kept.replace(text, "", 1)
+        if kept == added:
+            merged.append(op)
+        elif kept.strip() and kept.strip() != replaced.strip():
+            merged.append({**op, field: kept})
+    return merged or ops
+
+
+def _original_top_level_names(
+    change_set: Mapping[str, Any] | None, rel_path: str
+) -> set[str] | None:
+    """Functions and classes from before the attempt; None when unknown."""
+
+    snapshot = Path(str((change_set or {}).get("snapshot_path") or ""))
+    if not change_set or not snapshot.is_dir():
+        return None
+    try:
+        tree = ast.parse((snapshot / rel_path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    except (OSError, SyntaxError, ValueError):
+        return None
+    return {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+
+
+def _top_level_sources(text: str) -> dict[str, str]:
+    """Source of each function and class defined exactly once at top level."""
+
+    lines = text.splitlines(keepends=True)
+    found: dict[str, list[str]] = {}
+    for node in ast.parse(text).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = min([node.lineno, *(item.lineno for item in node.decorator_list)])
+            source = "".join(lines[start - 1 : node.end_lineno]).rstrip("\n")
+            found.setdefault(node.name, []).append(source)
+    return {name: items[0] for name, items in found.items() if len(items) == 1}
 
 
 def _candidate_python_contents(

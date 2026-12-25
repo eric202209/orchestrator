@@ -35,6 +35,8 @@ from app.services.orchestration.planning.source_operation_verification import (
 )
 from app.services.orchestration.validation.validator import ValidatorService
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 
 TARGET = "app/api/v1/endpoints/permissions.py"
 OLD = '@router.get("/permissions/pending")'

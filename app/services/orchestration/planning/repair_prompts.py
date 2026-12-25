@@ -20,6 +20,7 @@ from app.services.orchestration.operations.file_ops_contract import (
     REPLACE_IN_FILE_OLD_ALIASES,
 )
 from app.services.orchestration.planning.prompt_contracts import (
+    MAX_TASK_CHARS,
     render_operation_choice_contract,
     render_existing_file_mutation_contract,
     render_existing_file_write_contract,
@@ -3573,7 +3574,7 @@ def build_compact_stale_replace_repair_prompt(
         else ""
     )
     clean_reasons = _compact_stale_replace_rejection_reasons(rejection_reasons)
-    task = " ".join(str(task_description or "").split())[:1600]
+    task = " ".join(str(task_description or "").split())[:MAX_TASK_CHARS]
     json_content_contract = (
         "write_file.content and append_file.content must be JSON strings; "
         "escape newline characters as \\n; "

@@ -134,6 +134,12 @@ def test_project_modules_are_never_replaced(project):
             '[tool.pytest.ini_options]\npythonpath = ["lib", "app"]\n',
             "lib app .sandbox-deps",
         ),
+        (
+            "pyproject.toml",
+            '[tool.pytest]\npythonpath = ["lib"]\n',
+            "lib .sandbox-deps",
+        ),
+        ("pytest.toml", '[pytest]\npythonpath = ["lib"]\n', "lib .sandbox-deps"),
         ("setup.cfg", "[metadata]\nname = x\n", ".sandbox-deps"),
         ("pyproject.toml", "not toml", None),
     ],
@@ -200,7 +206,7 @@ def test_the_gateway_uses_the_attempts_own_project(project, db_session):
     )
     assert "rounding.py" in _names(sent) and sent_digest != digest
     assert decode_workspace_snapshot(sent)[1] == sent_digest
-    assert option == ["--override-ini=pythonpath=src .sandbox-deps"]
+    assert option[0] == "--override-ini=pythonpath=src .sandbox-deps"
 
 
 @pytest.mark.parametrize(

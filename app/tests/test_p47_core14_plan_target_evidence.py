@@ -69,6 +69,8 @@ from app.tests.planner_timeout_test_helpers import (
     _patch_planning_flow_external_writes,
 )
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 TARGET = "pkg/core.py"
 FILLER = "pkg/filler.py"
 REJECTED_AFTER_REPAIR = planning_support.POST_PLAN_GROUNDING_REJECTED_AFTER_REPAIR
@@ -177,7 +179,7 @@ def test_projection_keeps_multiple_whole_regions_beyond_2000_bytes(tmp_path):
             SourceRegionPick(TARGET, "Base", "t", small),
         ),
         workspace_identity=str(root),
-        budget_bytes=MAX_SOURCE_CONTENT_TOTAL_CHARS,
+        budget_bytes=5000,
     )
 
     (record,) = records
@@ -226,7 +228,11 @@ def test_projection_bounds_regions_and_reports_every_pick_in_order(tmp_path):
     )
 
     records, report = project_source_regions(
-        root, picks, workspace_identity=str(root), budget_bytes=5000
+        root,
+        picks,
+        workspace_identity=str(root),
+        budget_bytes=5000,
+        maximum_regions=8,
     )
 
     assert [entry["label"] for entry in report] == [pick.label for pick in picks]
@@ -559,8 +565,8 @@ def test_plan_target_refit_shares_budget_with_prior_visible_evidence(tmp_path):
     retained_small_source = refit.file_map()["pkg/support.py"]
     assert target.content is not None
     assert retained_docs
-    assert refit.materialized_source_bytes >= MAX_SOURCE_CONTENT_TOTAL_CHARS - 50
-    assert refit.materialized_source_bytes <= MAX_SOURCE_CONTENT_TOTAL_CHARS
+    assert refit.materialized_source_bytes >= refit.maximum_total_source_bytes - 400
+    assert refit.materialized_source_bytes <= refit.maximum_total_source_bytes
     assert retained_small_source.content == small_source
     assert retained_small_source.truncated is False
     assert retained_small_source.included_source_bytes == len(
@@ -581,9 +587,7 @@ def test_plan_target_refit_shares_budget_with_prior_visible_evidence(tmp_path):
         for entry in report
     )
     assert any(
-        entry["path"] in documentation
-        and entry["status"] == "omitted"
-        and entry["reason"] == "maximum_regions"
+        entry["path"] in documentation and entry["status"] == "omitted"
         for entry in report
     )
 

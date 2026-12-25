@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.services.orchestration.planning import source_materialization as sm
+
+pytestmark = pytest.mark.usefixtures("small_source_budget")
 
 FILLER = "".join(
     f"def helper_{n}(value):\n    return value + {n}\n\n\n" for n in range(120)

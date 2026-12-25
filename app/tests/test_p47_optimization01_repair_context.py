@@ -19,6 +19,8 @@ from app.services.project.source_imports import (
     render_source_stub_block,
 )
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 TASK = "Make add treat None as zero in pkg/core.py."
 
 
@@ -117,7 +119,8 @@ def test_a_materialization_omission_reason_is_stated_once(tmp_path):
     # Without the report entry the record itself still states the omission.
     unreported = replace(displaced, region_report=())
     text = render_planner_source_materialization(unreported, provider_safe=True)
-    assert "### pkg/other.py" in text and "content: (not supplied)" in text
+    assert text.count("pkg/other.py") == 1
+    assert "Related files whose source is not shown: pkg/other.py" in text
 
 
 def test_placeholder_functions_are_not_presented_as_required_work(tmp_path):

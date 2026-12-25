@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 from app.services.orchestration.planning.prompt_contracts import (
+    MAX_TASK_CHARS,
     C2_VALID_MINIMAL_JSON_EXAMPLE,
     OPERATOR_GUIDANCE_PRECEDENCE_LINE,
     extract_operator_guidance_block,
@@ -165,6 +166,35 @@ def _apply_profile(prompt: str, prompt_profile: str, apply_prompt_profile: Any) 
     return prompt
 
 
+_MAX_CHECKLIST_CHARS = 2400
+
+
+def render_task_checklist(task_description: str) -> str:
+    """The Task's own statements, numbered, as the last thing Planning reads."""
+
+    from app.services.orchestration.planning.task_bootstrap_contract import (
+        task_sentences,
+    )
+
+    statements = [" ".join(item.split()) for item in task_sentences(task_description)]
+    listed = "\n".join(
+        f"R{number}. {text}" for number, text in enumerate(statements, start=1)
+    )
+    if not statements or len(listed) > _MAX_CHECKLIST_CHARS:
+        return ""
+    return (
+        "## TASK STATEMENTS\n"
+        "The result is judged against every one of these statements, including the "
+        "return values, error cases and unchanged behaviour they mention:\n"
+        f"{listed}\n"
+        'Begin each step description with the statements it covers, such as "R1, R3: ". '
+        "Implement a statement in the code before testing it. Write tests from the "
+        "statements, not from your code: check the exact stated result, and each "
+        "stated error case. Connect new code to the existing code that must use it, "
+        "with the signatures shown above."
+    )
+
+
 def build_minimal_planning_prompt(
     task_description: str,
     project_dir: Path,
@@ -193,7 +223,7 @@ def build_minimal_planning_prompt(
     # Keep the same bounded task allowance as the full Planning prompt.  The
     # compact source context is expendable; task objectives and path/test
     # constraints must not disappear when a fallback is selected.
-    concise_task = " ".join((task_description or "").split())[:1600]
+    concise_task = " ".join((task_description or "").split())[:MAX_TASK_CHARS]
     if str(validation_profile or "") == "verification":
         concise_task = f"{concise_task}\n{VERIFICATION_PROFILE_PLANNING_CONTRACT_LINE}"
     display_project_dir = render_workspace_path_for_prompt(project_dir)
@@ -341,7 +371,7 @@ def build_ultra_minimal_planning_prompt(
     )
     # Keep the same bounded task allowance as the full Planning prompt so the
     # last acceptance or authorization clause is not silently truncated.
-    concise_task = " ".join((task_description or "").split())[:1600]
+    concise_task = " ".join((task_description or "").split())[:MAX_TASK_CHARS]
     if str(validation_profile or "") == "verification":
         concise_task = f"{concise_task}\n{VERIFICATION_PROFILE_PLANNING_CONTRACT_LINE}"
     display_project_dir = render_workspace_path_for_prompt(project_dir)

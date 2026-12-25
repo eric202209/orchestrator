@@ -47,6 +47,8 @@ from app.tests.test_phase36_maint_gr5_planning_visible_narrow_mutation_authority
     _workspace,
 )
 
+pytestmark = pytest.mark.usefixtures("small_source_budget")
+
 OBSERVATION_HEADER = "## READ-ONLY OBSERVATION"
 SOURCE_HEADER = "## CURRENT SOURCE MATERIALIZATION"
 DEFECT = 'prefix="/permissions"'

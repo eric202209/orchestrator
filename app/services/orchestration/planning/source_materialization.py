@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Collection, Iterable, Mapping
 
+from app.config import settings
 from app.services.orchestration.operations.file_ops_contract import (
     strip_current_directory_prefix,
 )
@@ -24,12 +25,18 @@ from app.services.orchestration.planning.repair_faithfulness import (
     extract_required_file_paths,
 )
 
-# These bounds are the existing completion-repair source-reader contract. The
-# reader itself is imported lazily below to avoid importing the phases package
-# while the planning package is initializing.
+# Source shares one provider request with the instructions and the Task, so its
+# budget is what the configured request bound leaves for it: never less than
+# the minimum, never more than the maximum.  See ``visible_source_budget``.
 MAX_RELEVANT_FILES = 25
+MIN_SOURCE_CONTENT_TOTAL_CHARS = 5000
+MAX_SOURCE_CONTENT_TOTAL_CHARS = 10_240
+# One implementation file may take the whole budget: it is what gets edited.
+MAX_IMPLEMENTATION_SOURCE_CHARS = MAX_SOURCE_CONTENT_TOTAL_CHARS
+_REQUEST_BYTES_BESIDE_SOURCE = 18_000
+# Tests and supporting files are context, not the edited implementation: one of
+# them never takes more than this.
 MAX_SOURCE_CONTENT_PER_FILE_CHARS = 2000
-MAX_SOURCE_CONTENT_TOTAL_CHARS = 5000
 # Structural facts are advisory metadata, not source material.  They use the
 # existing selection-outline bound and never consume the visible source
 # budget.
@@ -39,6 +46,19 @@ MAX_STRUCTURAL_OUTLINE_BYTES = 4096
 # the model-visible budget above and never counts as seen source.
 MAX_HIDDEN_VERIFICATION_SOURCE_BYTES = 5000
 _SOURCE_TRUNCATED_MARKER = "... [truncated]"
+
+
+def visible_source_budget(task_text: str = "") -> int:
+    """Source bytes one planning request can carry beside its other parts."""
+
+    room = (
+        int(settings.WORKFLOW_BUDGET_MAX_INPUT_BYTES)
+        - _REQUEST_BYTES_BESIDE_SOURCE
+        - len(str(task_text or "").encode("utf-8"))
+    )
+    return min(
+        MAX_SOURCE_CONTENT_TOTAL_CHARS, max(MIN_SOURCE_CONTENT_TOTAL_CHARS, room)
+    )
 
 
 def _read_source_text(
@@ -103,6 +123,7 @@ SPAN_SELECTED_REGION = "selected_region"
 
 REGION_ORIGIN_SEARCH_HIT = "discovery_search_hit"
 REGION_ORIGIN_READ_FILE = "discovery_read_file"
+REGION_ORIGIN_OUTLINE = "definition_signatures"
 REGION_ORIGIN_PLAN_TARGET = "plan_target_selection"
 REGION_ORIGIN_PLAN_OLD_TEXT = "plan_operation_old_text"
 
@@ -1463,14 +1484,18 @@ def _named_definition(
 #
 # A pick is one region the model selected: the symbol around a search hit, the
 # body a read_file returned, or a symbol it named for a Plan target.  Picks
-# share one visible budget.  Pass 1 gives every pick an equal share; pass 2
-# hands out what is left in pick order, so a short region frees budget and the
-# first region cannot starve the others.  A region is never swapped for other
-# source (no head fallback): what does not fit is reported as truncated or
-# omitted.  Whole lines only; lines two picks share are paid once.
+# share one visible budget.  Code is only useful whole, so regions are granted
+# completely, in pick order, while they fit; a fragment of a further region is
+# shown only from what is left.  A selected file that fits is shown completely,
+# otherwise with its imports.  A region is never swapped for other source (no
+# head fallback): what does not fit is reported as truncated or omitted.  Whole
+# lines only; lines two picks share are paid once.
 # ---------------------------------------------------------------------------
 
 MAX_SELECTED_REGIONS = MAX_SOURCE_CONTENT_TOTAL_CHARS // _STRUCTURAL_HEAD_BUDGET_BYTES
+# Less than this of an incomplete region is noise rather than evidence.
+_MIN_FRAGMENT_BYTES = 400
+_MAX_EXPORT_BYTES = 1000
 _PREFIX_MARKER_BYTES = len(_TRUNCATED_PREFIX_MARKER.encode("utf-8"))
 _SUFFIX_MARKER_BYTES = len(_TRUNCATED_SUFFIX_MARKER.encode("utf-8"))
 _SOURCE_LINE_RE = re.compile(rb"[^\n]*\n|[^\n]+$")
@@ -1486,10 +1511,167 @@ class SourceRegionPick:
     origin: str
     lines: tuple[int, ...]
     support: bool = False
+    # An outline shows signatures only; the rest of its file is not selected.
+    outline: bool = False
 
 
 def _source_line_table(text: str) -> tuple[bytes, ...]:
     return tuple(_SOURCE_LINE_RE.findall(text.encode("utf-8")))
+
+
+def _parsed_python(path: str, raw: bytes) -> ast.Module | None:
+    if not path.endswith(".py"):
+        return None
+    try:
+        return ast.parse(raw.decode("utf-8", errors="replace"))
+    except (RecursionError, SyntaxError, ValueError):
+        return None
+
+
+def _import_lines(path: str, raw: bytes) -> tuple[int, ...]:
+    """Lines of the module-level imports, which decide what an edit may use."""
+
+    tree = _parsed_python(path, raw)
+    return tuple(
+        number
+        for node in (tree.body if tree else ())
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for number in range(node.lineno, (node.end_lineno or node.lineno) + 1)
+    )
+
+
+def _outline_pick(
+    root: Path,
+    relative_path: str,
+    raw: bytes,
+    *,
+    task_text: str,
+    users: Iterable[str],
+) -> SourceRegionPick | None:
+    """The parts of an oversized supporting module that a change depends on.
+
+    First its functions that already call something the Task names and the
+    module imports: they show how the module uses it.  Then the signatures the
+    source already shown (``users``) refers to; without any, all signatures.
+    """
+
+    tree = _parsed_python(relative_path, raw)
+    if tree is None:
+        return None
+
+    def words(text: str) -> set[str]:
+        return set(re.findall(r"[A-Za-z_]\w*", text))
+
+    used = {word for text in users for word in words(text)}
+    named_imports = words(task_text) & {
+        alias.asname or alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+    callers: list[tuple[int, ...]] = []
+    signatures: dict[bool, list[tuple[int, ...]]] = {True: [], False: []}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        start = min([node.lineno, *(item.lineno for item in node.decorator_list)])
+        if named_imports and any(
+            isinstance(item, ast.Name) and item.id in named_imports
+            for item in ast.walk(node)
+        ):
+            callers.append(tuple(range(start, (node.end_lineno or node.lineno) + 1)))
+            continue
+        end = max(node.lineno, node.body[0].lineno - 1)
+        signatures[node.name in used].append(tuple(range(start, end + 1)))
+    table = _source_line_table(raw.decode("utf-8", errors="replace"))
+    room = MAX_SOURCE_CONTENT_PER_FILE_CHARS
+    lines: list[int] = []
+    for region in callers + (signatures[True] or signatures[False]):
+        size = _PREFIX_MARKER_BYTES + sum(len(table[n - 1]) for n in region)
+        if size <= room:
+            room -= size
+            lines.extend(region)
+    if not lines:
+        return None
+    return SourceRegionPick(
+        path=relative_path,
+        label="callers and signatures",
+        origin=REGION_ORIGIN_OUTLINE,
+        lines=tuple(lines),
+        support=True,
+        outline=True,
+    )
+
+
+def _package_export_picks(
+    root: Path,
+    module_paths: Iterable[str],
+    source_cache: dict[str, str] | None,
+) -> tuple[SourceRegionPick, ...]:
+    """Where a package ``__init__`` re-exports names of the selected modules.
+
+    A new definition is only reachable through the package once it is listed
+    there, so the change is incomplete without these lines.
+    """
+
+    modules: dict[str, set[str]] = {}
+    for path in _ordered_unique_paths(module_paths):
+        parent, name = Path(path).parent, Path(path).name
+        if name.endswith(".py") and name != "__init__.py" and not _support_path(path):
+            modules.setdefault((parent / "__init__.py").as_posix(), set()).add(
+                name.removesuffix(".py")
+            )
+    cache = source_cache if source_cache is not None else {}
+    picks: list[SourceRegionPick] = []
+    for path, stems in modules.items():
+        target = (root / path).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            continue
+        raw = (_read_source_text(target, path, cache) or "").encode("utf-8")
+        tree = _parsed_python(path, raw)
+        if tree is None or any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            for node in tree.body
+        ):
+            continue  # A module of its own; its definitions matter more.
+        package = Path(path).parent.name
+        imports: list[ast.stmt] = []
+        listed: list[ast.stmt] = []
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom):
+                head, _, stem = (node.module or "").rpartition(".")
+                if stem in stems and (
+                    (node.level == 1 and not head)
+                    or (node.level == 0 and head.rpartition(".")[2] == package)
+                ):
+                    imports.append(node)
+            elif isinstance(node, ast.Assign) and any(
+                isinstance(item, ast.Name) and item.id == "__all__"
+                for item in node.targets
+            ):
+                listed.append(node)
+        table = _source_line_table(raw.decode("utf-8"))
+        # Whole when small; a long ``__all__`` is left out before the imports are.
+        for nodes in (tree.body, [*imports, *listed], imports) if imports else ():
+            lines = [
+                number
+                for node in nodes
+                for number in range(node.lineno, (node.end_lineno or node.lineno) + 1)
+            ]
+            if nodes is tree.body:
+                lines = list(range(1, len(table) + 1))
+            if sum(len(table[number - 1]) for number in lines) <= _MAX_EXPORT_BYTES:
+                picks.append(
+                    SourceRegionPick(
+                        path=path,
+                        label="package exports",
+                        origin=REGION_ORIGIN_OUTLINE,
+                        lines=tuple(sorted(lines)),
+                        outline=True,
+                    )
+                )
+                break
+    return tuple(picks)
 
 
 def _line_runs(lines: Iterable[int]) -> list[list[int]]:
@@ -1808,6 +1990,12 @@ def build_structural_selection_outline(
     }
 
 
+def _support_path(path: str) -> bool:
+    return is_test_path(path) or not path.endswith(
+        tuple(IMPLEMENTATION_SOURCE_EXTENSIONS)
+    )
+
+
 def _projected_record(
     root: Path,
     relative_path: str,
@@ -2100,13 +2288,33 @@ def project_source_regions(
             position[index] += 1
         return None
 
+    def add_if_it_fits(path: str, lines: Iterable[int]) -> bool:
+        trial = {**shown, path: shown[path] | set(lines)}
+        if _projection_cost(trial, tables) > budget:
+            return False
+        shown[path] = trial[path]
+        return True
+
     first = min(max(0, priority_picks), len(active))
-    reasons: list[str | None] = [grow(index, budget) for index in range(first)]
-    if len(active) > first:
-        share = (budget - _projection_cost(shown, tables)) // (len(active) - first)
-        for index in range(first, len(active)):
-            grow(index, _projection_cost(shown, tables) + share)
-    reasons += [grow(index, budget) for index in range(first, len(active))]
+    for index in range(first):
+        grow(index, budget)
+    whole = {
+        index
+        for index in range(first, len(active))
+        if add_if_it_fits(active[index].path, active[index].lines)
+    }
+    for path in shown:
+        if any(pick.path == path and not pick.outline for pick in active):
+            add_if_it_fits(path, range(1, len(tables[path]) + 1)) or shown[
+                path
+            ] and add_if_it_fits(path, _import_lines(path, b"".join(tables[path])))
+    reasons: list[str | None] = []
+    for index, pick in enumerate(active):
+        if index >= first and index not in whole:
+            left = budget - _projection_cost(shown, tables)
+            if left >= _MIN_FRAGMENT_BYTES or not shown[pick.path]:
+                grow(index, budget)
+        reasons.append("maximum_total_source_bytes")
     if _projection_cost(shown, tables) > budget:  # pragma: no cover - invariant
         raise ValueError("source_projection_exceeded_visible_budget")
 
@@ -2305,8 +2513,8 @@ def materialize_planner_source_context(
     supporting_paths: Iterable[Any] | None = None,
     workspace_identity: Any = None,
     maximum_files: int = MAX_RELEVANT_FILES,
-    maximum_bytes_per_file: int = MAX_SOURCE_CONTENT_PER_FILE_CHARS,
-    maximum_total_source_bytes: int = MAX_SOURCE_CONTENT_TOTAL_CHARS,
+    maximum_bytes_per_file: int | None = None,
+    maximum_total_source_bytes: int | None = None,
     creation_authorized_paths: Iterable[Any] | None = None,
     source_cache: dict[str, str] | None = None,
     observation_hint_text: str = "",
@@ -2325,6 +2533,10 @@ def materialize_planner_source_context(
     grants source or mutation authority; callers must re-ground and verify it.
     """
 
+    if maximum_total_source_bytes is None:
+        maximum_total_source_bytes = visible_source_budget(task_description)
+    if maximum_bytes_per_file is None:
+        maximum_bytes_per_file = MAX_IMPLEMENTATION_SOURCE_CHARS
     root = Path(project_dir).resolve()
     identity = _workspace_identity_text(root, workspace_identity)
     region_picks = tuple(region_picks or ())
@@ -2411,7 +2623,27 @@ def materialize_planner_source_context(
     ]
     unresolved_mentions: list[str] = []
     region_report: list[dict[str, Any]] = []
+    named_context: list[str] = []
     total_bytes = 0
+
+    def _file_share(relative_path: str) -> int:
+        """Edited implementation shares the budget; other files are capped."""
+
+        def is_implementation(path: str) -> bool:
+            return path in expected_set and not _support_path(path)
+
+        recorded = {item.relative_path for item in records}
+        remaining = maximum_total_source_bytes - total_bytes
+        if is_implementation(relative_path):
+            waiting = [path for path in selected if is_implementation(path)]
+            floor = MAX_SOURCE_CONTENT_PER_FILE_CHARS
+            ceiling = maximum_total_source_bytes
+        else:
+            waiting = named_context
+            floor = 0 if relative_path in named_context else remaining
+            ceiling = MAX_SOURCE_CONTENT_PER_FILE_CHARS
+        share = remaining // max(1, sum(path not in recorded for path in waiting))
+        return min(ceiling, max(floor, share))
 
     def _materialize_one(index: int, relative_path: str) -> None:
         nonlocal total_bytes
@@ -2579,7 +2811,9 @@ def materialize_planner_source_context(
             elif target_hints:
                 hint_status = TARGET_HINT_NOT_FOUND
             remaining = maximum_total_source_bytes - total_bytes
-            cap = min(maximum_bytes_per_file, remaining)
+            if remaining < _MIN_FRAGMENT_BYTES and not is_expected:
+                remaining = remaining if full_bytes <= remaining else 0
+            cap = min(maximum_bytes_per_file, remaining, _file_share(relative_path))
             region = _select_source_region(
                 text, budget_bytes=cap, match_span=match_span
             )
@@ -2604,6 +2838,39 @@ def materialize_planner_source_context(
                 match_count = 0
                 hint_status = TARGET_HINT_NOT_FOUND
                 region = _select_source_region(text, budget_bytes=cap, match_span=None)
+            outline = (
+                _outline_pick(
+                    root,
+                    relative_path,
+                    text.encode("utf-8"),
+                    task_text=task_text,
+                    users=[item.content for item in records if item.content],
+                )
+                if (
+                    match_span is None
+                    or match_count > 1
+                    # A searched name is often only imported here.
+                    or selected_hint.authority == HINT_AUTHORITY_DISCOVERY_OBSERVATION
+                )
+                and not is_expected
+                and not is_test_path(relative_path)
+                and full_bytes > cap
+                else None
+            )
+            if outline is not None:
+                projected, report = project_source_regions(
+                    root,
+                    (outline,),
+                    workspace_identity=identity,
+                    budget_bytes=cap,
+                    source_cache=source_cache,
+                    target_hints=target_hints,
+                )
+                if projected and projected[0].content is not None:
+                    records.append(replace(projected[0], priority=priority))
+                    region_report.extend(report)
+                    total_bytes += projected[0].included_source_bytes
+                    return
             if region is None:
                 content = None
                 status = SOURCE_STATUS_OMITTED
@@ -2715,9 +2982,10 @@ def materialize_planner_source_context(
             _materialize_one(index, relative_path)
     else:
         # P47-CORE-14 staged allocation, one visible budget: Task-declared
-        # files first, then model-selected regions (search-hit symbols and
-        # read_file bodies) through the shared projection, then the remaining
-        # deterministic support (imports, other observed paths), then
+        # implementation first, then model-selected regions (search-hit symbols
+        # and read_file bodies) through the shared projection, then the tests
+        # and documents the Task names from the share kept for them, then the
+        # remaining deterministic support (imports, other observed paths), then
         # selections that fell only on tests or documentation.
         picks = _with_authoritative_hint_picks(
             root,
@@ -2725,13 +2993,50 @@ def materialize_planner_source_context(
             target_hints,
             source_cache,
         )
+        exports = _package_export_picks(
+            root,
+            [
+                *(path for path in expected if not _support_path(path)),
+                *(pick.path for pick in picks if not pick.support),
+            ],
+            source_cache,
+        )
+        taken = {*expected_set, *(pick.path for pick in picks)}
+        exports = tuple(pick for pick in exports if pick.path not in taken)
+        picks = (*picks, *exports)
         pick_paths = set(_ordered_unique_paths(pick.path for pick in picks))
-        declared = [path for path in selected if path in expected_set]
-        others = [path for path in selected if path not in expected_set]
+        unpicked = [path for path in selected if path not in pick_paths]
+        named_context = [
+            path
+            for path in unpicked
+            if path in expected_set and _support_path(path) and (root / path).is_file()
+        ]
+        # ``tests/test_cli.py`` names the module it is about, so that module
+        # shares what is kept for the files the Task names.
+        tested = {
+            Path(path).stem.removeprefix("test_").removesuffix("_test")
+            for path in expected_set
+            if is_test_path(path)
+        }
+        others = [path for path in unpicked if path not in expected_set]
+        named_context[:0] = [path for path in others if Path(path).stem in tested]
+        others = [path for path in others if path not in named_context]
+        kept_for_context = min(
+            MAX_SOURCE_CONTENT_PER_FILE_CHARS * len(named_context),
+            maximum_total_source_bytes // 3,
+        )
         stages: list[tuple[str, Any]] = [
-            ("paths", [path for path in declared if path not in pick_paths]),
+            (
+                "paths",
+                [
+                    path
+                    for path in unpicked
+                    if path in expected_set and path not in named_context
+                ],
+            ),
             ("picks", tuple(pick for pick in picks if not pick.support)),
-            ("paths", [path for path in others if path not in pick_paths]),
+            ("paths", named_context),
+            ("paths", others),
             ("picks", tuple(pick for pick in picks if pick.support)),
         ]
         position = 0
@@ -2743,10 +3048,23 @@ def materialize_planner_source_context(
                 continue
             if not items:
                 continue
-            remaining_bytes = max(0, maximum_total_source_bytes - total_bytes)
-            items, named_first = _task_named_picks_first(
-                root, items, task_text, source_cache, remaining_bytes
+            waiting = not any(item.relative_path in named_context for item in records)
+            remaining_bytes = max(
+                0,
+                maximum_total_source_bytes
+                - total_bytes
+                - (kept_for_context if waiting else 0),
             )
+            leading = tuple(pick for pick in items if pick in exports)
+            items, named_first = _task_named_picks_first(
+                root,
+                tuple(pick for pick in items if pick not in exports),
+                task_text,
+                source_cache,
+                remaining_bytes,
+            )
+            items = (*leading, *items)
+            named_first += len(leading)
             projected, report = project_source_regions(
                 root,
                 items,
@@ -2830,6 +3148,8 @@ def _selected_region_lines(item: MaterializedSourceFile) -> list[str]:
     regions = list(item.spans)
     if not regions:
         return []
+    if all(span.origin == REGION_ORIGIN_OUTLINE for span in regions):
+        return ["visible_regions: selected definitions; other code is not shown."]
     return [
         "visible_regions: "
         + "; ".join(
@@ -3109,10 +3429,12 @@ def _render_provider_planner_source_materialization(
         for entry in materialization.region_report[:16]
         if entry.get("status") == "displaced"
     }
+    not_shown = []
     for item in materialization.files:
         # The region report below already states an unexpected file's displacement.
-        displaced_record = item.content is None and not item.expected
-        if displaced_record and item.relative_path in displaced:
+        if item.content is None and not item.expected:
+            if item.relative_path not in displaced:
+                not_shown.append(item.relative_path)
             continue
         handle = handles.get(item.relative_path)
         record_lines = [
@@ -3131,6 +3453,8 @@ def _render_provider_planner_source_materialization(
             lines.extend(["content:", item.content])
         else:
             lines.append("content: (not supplied)")
+    if not_shown:
+        lines.append("Related files whose source is not shown: " + ", ".join(not_shown))
     lines.extend(_region_report_lines(materialization))
     if materialization.unavailable_reasons:
         lines.append(

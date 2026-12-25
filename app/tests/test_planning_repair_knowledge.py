@@ -340,6 +340,7 @@ def test_stale_replace_repair_over_budget_uses_compact_stale_prompt(
     assert "write_file.content and append_file.content must be JSON strings" in prompt
 
 
+@pytest.mark.usefixtures("small_source_budget")
 def test_compact_stale_replace_prompt_caps_current_file_excerpt(tmp_path):
     from app.services.orchestration.planning import repair_prompts
 
