@@ -142,6 +142,17 @@ def test_image_module_list_matches_the_image_definition():
     assert names <= sandbox_gateway._SANDBOX_IMAGE_MODULES
 
 
+def _own_arguments(executor) -> list[list[str]]:
+    """Per pytest run its arguments, without the hang limit of that run."""
+
+    runs = [decode_tool_invocation(call.code) for call in executor.calls]
+    assert {tool for tool, _ in runs} == {"pytest"}
+    return [
+        [arg for arg in arguments if "faulthandler_timeout" not in arg]
+        for _, arguments in runs
+    ]
+
+
 def test_src_layout_runs_the_same_way_for_step_baseline_and_candidate(
     claimed, host, no_local_step_execution, workspace, tmp_path
 ):
@@ -163,8 +174,7 @@ def test_src_layout_runs_the_same_way_for_step_baseline_and_candidate(
     observed = latest_contained_execution(db)
     assert observed["task_execution_id"] == context.task_execution_id
     assert observed["process_exit_code"] == 0
-    codes = [decode_tool_invocation(call.code) for call in executor.calls]
-    assert codes == [("pytest", [OPTION, "tests", "-q"])] * 2
+    assert _own_arguments(executor) == [[OPTION, "tests", "-q"]] * 2
 
     # F: a candidate defect in the src package is still rejected.
     (workspace / "src/acme/__init__.py").write_text("VALUE = 2\n")
@@ -175,10 +185,7 @@ def test_src_layout_runs_the_same_way_for_step_baseline_and_candidate(
     # A: a flat project's request is unchanged.
     (flat / "tests" / "test_flat.py").write_text("import pkg\n\n\ndef test(): pass\n")
     assert c23._pytest_step(flat, context, command)["status"] == "completed"
-    assert decode_tool_invocation(executor.calls[-1].code) == (
-        "pytest",
-        ["tests", "-q"],
-    )
+    assert _own_arguments(executor)[-1] == ["tests", "-q"]
 
 
 def test_src_layout_conftest_import_runs(
@@ -365,8 +372,8 @@ def test_child_import_parity_for_step_baseline_and_candidate(
             project_dir=workspace, command=command, timeout_seconds=10
         )
     assert code == 0
-    requests = {call.code for call in executor.calls}
-    assert len(executor.calls) == 2 and len(requests) == 1
+    first, second = _own_arguments(executor)
+    assert first == second
 
 
 # --- Attribution: Sandbox failure is not a candidate failure -----------------

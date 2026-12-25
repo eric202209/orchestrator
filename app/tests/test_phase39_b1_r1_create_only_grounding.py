@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.services.orchestration.context.assembly import assemble_planning_prompt
 from app.services.orchestration.prompt_templates import OrchestrationState
 from app.services.project import source_imports
 from app.services.project.source_imports import (
@@ -225,13 +224,3 @@ def _planning_context(project_dir: Path) -> SimpleNamespace:
         workflow_profile="default",
         orchestration_state=state,
     )
-
-
-def test_b1_fixture_passes_planning_prompt_assembly(tmp_path: Path):
-    project = _b1_project(tmp_path)
-
-    prompt = assemble_planning_prompt(_planning_context(project), {})
-
-    assert "## TEST CONTRACT SUMMARY" in prompt
-    assert f"- {TARGET} (missing module)" in prompt
-    assert not (project / TARGET).exists()

@@ -1,20 +1,12 @@
 import asyncio
-import logging
-import json
 
-import pytest
 from app.services.orchestration.phases.planning_flow import (
     _PlanningRetryState,
     _classify_planning_timeout_failure,
     _compress_project_context_for_planning,
 )
 
-from app.services.orchestration.planning.planner import (
-    PlannerService,
-    MINIMAL_PLANNING_PROMPT_TOKEN_DIAGNOSTIC_THRESHOLD,
-)
-
-from app.services.orchestration.policy import PLANNING_REPAIR_TIMEOUT_SECONDS
+from app.services.orchestration.planning.planner import PlannerService
 
 
 def test_openclaw_session_lock_is_classified_distinctly():
@@ -375,108 +367,6 @@ def test_planning_repair_uses_registry_no_thinking_chat_path(db_session, monkeyp
     assert captured["payload"]["enable_thinking"] is False
     assert captured["payload"]["chat_template_kwargs"] == {"enable_thinking": False}
     assert captured["payload"]["think"] is False
-
-
-def test_stale_replace_planning_repair_captures_prompt_and_registry_result(
-    db_session, monkeypatch, tmp_path
-):
-    from app.services.orchestration.planning import planner as planner_module
-
-    monkeypatch.setattr(
-        planner_module.settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 16_000
-    )
-
-    monkeypatch.setattr(
-        planner_module,
-        "STALE_REPLACE_REPAIR_DIAGNOSTIC_DIR",
-        tmp_path / "planning-stale-replace-repair",
-    )
-    monkeypatch.setattr(planner_module.settings, "PLANNING_REPAIR_ENABLED", True)
-    monkeypatch.setattr(
-        planner_module.settings,
-        "PLANNING_REPAIR_BASE_URL",
-        "http://localhost:8000/v1",
-    )
-    monkeypatch.setattr(planner_module.settings, "PLANNING_REPAIR_MODEL", "qwen-local")
-    monkeypatch.setattr(
-        planner_module.settings,
-        "PLANNING_REPAIR_DISABLE_THINKING",
-        True,
-    )
-
-    class Response:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {"content": '[{"step_number":1}]'},
-                    }
-                ],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 4},
-            }
-
-    class Client:
-        def __init__(self, timeout):
-            self.timeout = timeout
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
-
-        async def post(self, url, headers, json):
-            return Response()
-
-    class Runtime:
-        db = db_session
-
-        def get_backend_metadata(self):
-            return {"backend": "local_openclaw", "model_family": "qwen3.6:27B"}
-
-    monkeypatch.setattr(planner_module.httpx, "AsyncClient", Client)
-    prompt = "repair stale replace"
-    captured = PlannerService._capture_stale_replace_repair_prompt(
-        repair_prompt=prompt,
-        reason="post_repair_stale_replace_fallback: stale_replace_ops_steps",
-        session_id=1,
-        task_id=2,
-        repair_attempt_number=1,
-        repair_prompt_build_seconds=0.123,
-        malformed_output_chars=12,
-        validation_error_chars=34,
-        knowledge_context_chars=56,
-        includes_project_context=True,
-        includes_non_project_context=True,
-    )
-
-    result = asyncio.run(
-        PlannerService._invoke_repair_prompt(
-            Runtime(),
-            prompt,
-            repair_timeout=60,
-            diagnostic_context={
-                **captured,
-                "stale_replace_repair_diagnostic": True,
-            },
-        )
-    )
-
-    diagnostic_dir = (
-        tmp_path / "planning-stale-replace-repair" / captured["prompt_sha256_12"]
-    )
-    metadata = json.loads((diagnostic_dir / "prompt_metadata.json").read_text())
-    assert result["backend"] == "openai_chat_completions"
-    assert result["planning_repair_runtime_role"] == "repair"
-    assert metadata["prompt_chars"] == len(prompt)
-    assert metadata["repair_reason"].startswith("post_repair_stale_replace_fallback")
-    assert "direct_no_thinking_result.json" not in {
-        path.name for path in diagnostic_dir.iterdir()
-    }
 
 
 def test_direct_planning_uses_runtime_ollama_model_for_hyphen_alias(monkeypatch):
@@ -863,76 +753,6 @@ def test_planning_repair_registry_failure_preserves_fallback_behavior(
     )
     assert captured["direct_timeout"] == 60
     assert captured["fallback_prompt"] == "repair me"
-
-
-def test_minimal_prompt_retry_flags_ultra_dense_prompt_without_changing_retry(
-    tmp_path,
-    monkeypatch,
-):
-    events = []
-    captured = {}
-    huge_prompt = "x" * (MINIMAL_PLANNING_PROMPT_TOKEN_DIAGNOSTIC_THRESHOLD * 4 + 1)
-
-    class Runtime:
-        async def execute_task(self, prompt, **kwargs):
-            captured["prompt"] = prompt
-            captured["kwargs"] = kwargs
-            return {"status": "completed", "output": "[]"}
-
-    monkeypatch.setattr(
-        PlannerService,
-        "build_minimal_planning_prompt",
-        staticmethod(lambda *args, **kwargs: huge_prompt),
-    )
-
-    PlannerService.retry_with_minimal_prompt(
-        runtime_service=Runtime(),
-        task_description="Build a small Python health checker",
-        project_dir=tmp_path,
-        timeout_seconds=300,
-        logger=logging.getLogger("test.ultra_dense_minimal_prompt_diagnostics"),
-        emit_live=lambda level, message, metadata=None: events.append(
-            (level, message, metadata or {})
-        ),
-        reason="dense_planning_context",
-        workflow_profile="default",
-    )
-
-    ultra_dense_events = [
-        metadata
-        for _, _, metadata in events
-        if metadata.get("reason") == "ultra_dense_planning_context"
-    ]
-
-    assert ultra_dense_events
-    assert ultra_dense_events[0]["ultra_dense_planning_context"] is True
-    assert ultra_dense_events[0]["minimal_prompt_estimated_tokens"] > (
-        MINIMAL_PLANNING_PROMPT_TOKEN_DIAGNOSTIC_THRESHOLD
-    )
-    assert captured["prompt"].startswith("## EXECUTION CAPABILITY CONTRACT")
-    assert captured["prompt"].endswith(huge_prompt)
-    assert captured["kwargs"]["diagnostic_label"] == "MINIMAL_PLANNING"
-
-
-def test_minimal_planning_prompt_keeps_workflow_rules_for_existing_fullstack_workspace():
-    prompt = PlannerService.build_minimal_planning_prompt(
-        "Bring the existing frontend and backend to dev-ready state",
-        project_dir=__import__("pathlib").Path("/tmp/project"),
-        workflow_profile="fullstack_scaffold",
-        workflow_phases=[
-            "create_frontend_skeleton",
-            "create_backend_skeleton",
-            "wire_api_config",
-            "verify_dev_startup",
-        ],
-        workspace_has_existing_files=True,
-    )
-
-    assert "Workflow profile: fullstack_scaffold" in prompt
-    assert "Extend or verify existing files instead of re-scaffolding" in prompt
-    assert "Never use parent-directory traversal like `../backend`" in prompt
-    assert "`verification` must be a single shell string or null" in prompt
-    assert "No heredocs, background processes" in prompt
 
 
 def test_large_planning_context_is_compressed_before_first_attempt():

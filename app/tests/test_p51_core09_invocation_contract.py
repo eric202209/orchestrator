@@ -19,40 +19,32 @@ from app.services.agents.runtime_configuration import (
 )
 from app.services.agents.runtime_invocation import (
     RuntimeInvocationOptions,
-    completion_repair_invocation_options,
     debug_repair_invocation_options,
-)
-from app.services.orchestration.planning.planning_prompts import (
-    build_minimal_planning_prompt,
-    build_ultra_minimal_planning_prompt,
-)
-from app.services.orchestration.planning.repair_prompts import (
-    build_planning_repair_prompt,
+    planning_repair_invocation_options,
 )
 from app.services.observability.planning_provider_evidence import (
     inspect_chat_completion_response,
 )
 from app.services.orchestration.validation import candidate_checks
-from app.services.orchestration.validation.validator import ValidatorService
 from app.services.orchestration.types import CandidateFinding, CandidateValidationResult
 from app.services.orchestration.policy import apply_validation_policy
 
 
-def test_completion_repair_options_resolve_existing_repair_reasoning_policy(
+def test_repair_options_resolve_existing_repair_reasoning_policy(
     monkeypatch,
 ):
     monkeypatch.setattr(settings, "PLANNING_REPAIR_DISABLE_THINKING", True)
 
-    options = completion_repair_invocation_options(max_output_tokens=2048)
+    options = planning_repair_invocation_options(max_output_tokens=2048)
 
     assert options.max_output_tokens == 2048
     assert options.reasoning_enabled is False
 
 
-def test_completion_repair_explicit_reasoning_override_wins(monkeypatch):
+def test_repair_explicit_reasoning_override_wins(monkeypatch):
     monkeypatch.setattr(settings, "PLANNING_REPAIR_DISABLE_THINKING", True)
 
-    options = completion_repair_invocation_options(
+    options = planning_repair_invocation_options(
         max_output_tokens=2048,
         reasoning_enabled=True,
     )
@@ -130,7 +122,7 @@ async def test_completion_repair_contract_reaches_generic_chat_adapter(
         "Return one repair step.",
         timeout_seconds=30,
         diagnostic_metadata={"stage": "completion_repair"},
-        invocation_options=completion_repair_invocation_options(max_output_tokens=2048),
+        invocation_options=planning_repair_invocation_options(max_output_tokens=2048),
     )
 
     assert result["output"] == '{"commands": []}'
@@ -211,7 +203,7 @@ async def test_unknown_generic_chat_endpoint_keeps_provider_default_reasoning(
         "Return one repair step.",
         timeout_seconds=30,
         diagnostic_metadata={"stage": "completion_repair"},
-        invocation_options=completion_repair_invocation_options(max_output_tokens=2048),
+        invocation_options=planning_repair_invocation_options(max_output_tokens=2048),
     )
 
     assert result["output"] == '{"commands": []}'
@@ -378,7 +370,7 @@ async def test_ollama_translation_serializes_provider_neutral_repair_options(
         "system",
         "user",
         diagnostic_metadata={"stage": "completion_repair"},
-        invocation_options=completion_repair_invocation_options(max_output_tokens=2048),
+        invocation_options=planning_repair_invocation_options(max_output_tokens=2048),
     )
 
     assert result == "ok"
@@ -471,7 +463,7 @@ async def test_reasoning_only_length_response_is_successfully_observed_once(
     result = await runtime.execute_task(
         "Return one repair step.",
         timeout_seconds=30,
-        invocation_options=completion_repair_invocation_options(max_output_tokens=2048),
+        invocation_options=planning_repair_invocation_options(max_output_tokens=2048),
     )
 
     assert result["output"] == ""
@@ -688,45 +680,3 @@ def test_ambiguous_or_negative_formatting_mentions_do_not_admit_blocking(
         )
         is False
     )
-
-
-def test_b4_uses_one_to_four_steps_and_preserves_accepted_bounds(tmp_path: Path):
-    prompt_args = {
-        "task_description": "Inspect and verify the workspace.",
-        "project_dir": tmp_path,
-    }
-    prompts = (
-        build_minimal_planning_prompt(**prompt_args),
-        build_ultra_minimal_planning_prompt(**prompt_args),
-        build_planning_repair_prompt(
-            task_description="Inspect and verify the workspace.",
-            malformed_output="[]",
-            project_dir=tmp_path,
-        ),
-    )
-
-    assert all("one to four" in prompt for prompt in prompts)
-    assert all("2 to 4" not in prompt for prompt in prompts)
-
-    one_step = [
-        {
-            "step_number": 1,
-            "description": "Inspect the workspace",
-            "commands": ["true"],
-            "verification": "true",
-            "rollback": None,
-            "expected_files": [],
-            "ops": [],
-        }
-    ]
-    assert ValidatorService.validate_plan_schema(one_step)["valid"] is True
-
-    five_steps = [dict(one_step[0], step_number=index) for index in range(1, 6)]
-    outcome = ValidatorService.validate_plan(
-        five_steps,
-        output_text="[]",
-        task_prompt="Inspect the workspace.",
-        execution_profile="planning",
-    )
-    assert outcome.repairable is True
-    assert any("max: 4" in reason for reason in outcome.reasons)

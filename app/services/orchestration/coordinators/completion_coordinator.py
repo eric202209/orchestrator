@@ -41,11 +41,6 @@ from app.services.orchestration.phases.completion_summary import (
 from app.services.orchestration.phases.completion_deterministic_repair import (
     attempt_deterministic_candidate_repair,
 )
-from app.services.orchestration.phases.completion_repair_capsule import (
-    CompletionRepairProgress,
-    classify_completion_repair_progress,
-    completion_repair_finding_signature,
-)
 from app.services.orchestration.phases.completion_workspace import (
     _scope_workspace_consistency_to_task_changes,
 )
@@ -61,7 +56,6 @@ from app.services.orchestration.state.execution_states import (
 )
 from app.services.orchestration.state.persistence import (
     append_orchestration_event,
-    attach_failure_envelope,
     load_accepted_path_authority,
     record_validation_verdict,
     save_orchestration_checkpoint,
@@ -70,7 +64,6 @@ from app.services.orchestration.state.session_state import mark_session_paused
 from app.services.orchestration.types import OrchestrationRunContext, ValidationVerdict
 from app.services.orchestration.validation.accepted_path_authority import (
     accepted_plan_identity as accepted_plan_digest,
-    plan_identity_text,
 )
 from app.services.orchestration.validation.candidate_checks import (
     candidate_delta_identity,
@@ -88,22 +81,7 @@ from app.services.workspace.control_state_paths import (
     project_control_state_location,
 )
 from app.services.workspace.control_state_paths import control_state_of
-
-
-def _completion_plan_identity(plan: Any) -> str:
-    """Canonical in-memory identity for the already accepted Plan.
-
-    Delegates to the single plan-identity authority so that the value the
-    Accepted Path Authority binds and the value this coordinator compares are
-    the same canonical serialization, not two lookalikes.
-    """
-
-    return plan_identity_text(plan)
-
-
-def _completion_candidate_scope(validation: Any) -> tuple[str, ...]:
-    details = getattr(validation, "details", {}) or {}
-    return tuple(sorted(str(path) for path in details.get("authorized_scope", [])))
+from app.services.workspace.system_settings import get_effective_workspace_review_policy
 
 
 def _publication_validation_log_metadata(
@@ -203,95 +181,6 @@ def _step_verification_results(orchestration_state: Any) -> list[dict[str, Any]]
         }
         for result in (orchestration_state.execution_results or [])
     ]
-
-
-def _retain_completion_repair_verification_evidence(
-    validation: Any, repair_result: dict[str, Any]
-) -> None:
-    """Carry provider verification evidence into the canonical verdict details."""
-
-    provider_verification = repair_result.get("provider_verification") or {}
-    validation.details.update(
-        {
-            key: provider_verification.get(key)
-            for key in (
-                "verification_command_valid",
-                "verification_command",
-                "verification_exit_code",
-                "verification_passed",
-                "verification_output_preview",
-            )
-        }
-    )
-
-
-def _completion_repair_failure_diagnostics(
-    validation: Any, repair_result: Mapping[str, Any]
-) -> tuple[str, str, list[str]]:
-    """Preserve the triggering validation finding beside the repair outcome."""
-
-    repair_reason = str(repair_result.get("reason") or "unknown reason")[:500]
-    validation_reasons = [
-        str(reason or "").strip()[:300]
-        for reason in list(getattr(validation, "reasons", []) or [])[:5]
-        if str(reason or "").strip()
-    ]
-    original_text = "; ".join(validation_reasons)[:1200]
-    if original_text:
-        message = (
-            f"Completion repair failed: {repair_reason}; "
-            f"original validation: {original_text}"
-        )
-    else:
-        message = f"Completion repair failed: {repair_reason}"
-    return message, repair_reason, validation_reasons
-
-
-def _annotate_completion_repair_progress(
-    *,
-    before_validation: Any,
-    after_validation: Any,
-    orchestration_state: Any,
-    repair_budget: int,
-    accepted_plan_identity: str,
-    accepted_candidate_scope: tuple[str, ...],
-) -> CompletionRepairProgress:
-    """Classify one iteration and retain its bounded convergence evidence."""
-
-    progress = classify_completion_repair_progress(
-        before_validation,
-        after_validation,
-    )
-    plan_unchanged = (
-        _completion_plan_identity(orchestration_state.plan) == accepted_plan_identity
-    )
-    scope_unchanged = (
-        _completion_candidate_scope(after_validation) == accepted_candidate_scope
-    )
-    if not plan_unchanged or not scope_unchanged:
-        progress = CompletionRepairProgress.NO_PROGRESS_OR_REGRESSION
-
-    budget_used = int(orchestration_state.completion_repair_attempts)
-    after_validation.details.update(
-        {
-            "completion_repair_iteration": budget_used,
-            "completion_repair_before_identity": before_validation.candidate_identity,
-            "completion_repair_after_identity": after_validation.candidate_identity,
-            "completion_repair_before_finding_signature": completion_repair_finding_signature(
-                before_validation
-            ),
-            "completion_repair_after_finding_signature": completion_repair_finding_signature(
-                after_validation
-            ),
-            "completion_repair_progress": progress.value,
-            "canonical_progress": progress.value,
-            "completion_repair_budget_used": budget_used,
-            "completion_repair_budget_remaining": max(repair_budget - budget_used, 0),
-            "completion_repair_plan_unchanged": plan_unchanged,
-            "completion_repair_scope_unchanged": scope_unchanged,
-        }
-    )
-    return progress
 
 
 def _build_gating_change_set(
@@ -518,11 +407,9 @@ class CompletionCoordinator:
         # Deferred imports from completion_flow so that test patches on
         # completion_flow.* are respected at call time.
         from app.services.orchestration.phases.completion_flow import (
-            _attempt_completion_repair,
             _resolve_template_review_policy,
             _run_evaluator,
             _write_progress_notes,
-            get_effective_workspace_review_policy,
         )
 
         db = ctx.db
@@ -852,145 +739,13 @@ class CompletionCoordinator:
                 )
                 db.commit()
 
-        if completion_validation.repairable_findings and not (
-            (completion_validation.details or {}).get(
-                "candidate_authority_invariant_failed"
-            )
-        ):
-            accepted_plan_identity = _completion_plan_identity(orchestration_state.plan)
-            accepted_candidate_scope = _completion_candidate_scope(
-                completion_validation
-            )
-            repair_result: Dict[str, Any] = {
-                "status": "skipped",
-                "reason": "no_completion_repair_iteration",
-            }
-            while completion_validation.repairable_findings:
-                completion_validation_before_repair = completion_validation
-                # No provider request or candidate edit for a stopped attempt.
-                _require_active_attempt()
-                db.commit()
-                repair_result = _attempt_completion_repair(
-                    ctx=ctx,
-                    completion_validation=completion_validation,
-                    save_orchestration_checkpoint_fn=save_orchestration_checkpoint_fn,
-                    accepted_path_authority=candidate_authority,
-                    require_active_attempt=_require_active_attempt,
-                )
-                if repair_result.get("status") != "success":
-                    break
-                completion_validation = ValidatorService.validate_task_completion(
-                    project_dir=orchestration_state.project_dir,
-                    plan=orchestration_state.plan,
-                    task_prompt=prompt,
-                    execution_profile=execution_profile,
-                    workspace_consistency=workspace_consistency,
-                    title=task.title if task else None,
-                    description=task.description if task else None,
-                    acceptance_task_prompt=acceptance_task_prompt,
-                    acceptance_authority_status=acceptance_authority_status,
-                    relaxed_mode=orchestration_state.relaxed_mode,
-                    completion_evidence=_gating_completion_evidence(rebuild=True),
-                    validation_severity=ctx.validation_severity,
-                    workflow_stage=ctx.workflow_stage,
-                    is_first_ordered_task=bool(task and task.plan_position == 1),
-                    accepted_path_authority=candidate_authority,
-                    accepted_path_authority_error=candidate_authority_error,
-                    require_accepted_path_authority=True,
-                )
-                _retain_completion_repair_verification_evidence(
-                    completion_validation, repair_result
-                )
-                repair_progress = _annotate_completion_repair_progress(
-                    before_validation=completion_validation_before_repair,
-                    after_validation=completion_validation,
-                    orchestration_state=orchestration_state,
-                    repair_budget=ctx.completion_repair_budget,
-                    accepted_plan_identity=accepted_plan_identity,
-                    accepted_candidate_scope=accepted_candidate_scope,
-                )
-                record_validation_verdict(
-                    db,
-                    session_id,
-                    task_id,
-                    orchestration_state,
-                    completion_validation,
-                    task_execution_id=ctx.task_execution_id,
-                )
-                db.commit()
-                if (
-                    repair_progress != CompletionRepairProgress.PARTIAL_PROGRESS
-                    or orchestration_state.completion_repair_attempts
-                    >= ctx.completion_repair_budget
-                ):
-                    break
-
-            if repair_result.get("status") != "success":
-                (
-                    completion_error,
-                    completion_failure_reason,
-                    original_validation_reasons,
-                ) = _completion_repair_failure_diagnostics(
-                    completion_validation, repair_result
-                )
-                orchestration_state.status = OrchestrationStatus.ABORTED
-                orchestration_state.abort_reason = completion_error
-                task_execution = (
-                    db.query(TaskExecution)
-                    .filter(TaskExecution.id == ctx.task_execution_id)
-                    .first()
-                    if ctx.task_execution_id
-                    else None
-                )
-                _require_active_attempt()
-                mark_task_attempt_failed(
-                    task=task,
-                    session_task_link=session_task_link,
-                    task_execution=task_execution,
-                    error_message=completion_error,
-                    completed_at=datetime.now(UTC),
-                    workspace_status="blocked",
-                )
-                task.current_step = len(orchestration_state.plan)
-                if session:
-                    mark_session_paused(
-                        session,
-                        alert_level="error",
-                        alert_message=completion_error[:2000],
-                    )
-                db.commit()
-                emit_live(
-                    "ERROR",
-                    f"[ORCHESTRATION] Completion repair failed: {completion_failure_reason}",
-                    metadata={
-                        "phase": OrchestrationPhase.COMPLETION_REPAIR,
-                        "reason": completion_failure_reason,
-                        "original_validation_reasons": original_validation_reasons,
-                    },
-                )
-                save_orchestration_checkpoint_fn(
-                    db, session_id, task_id, prompt, orchestration_state
-                )
-                append_orchestration_event(
-                    project_dir=control_state_of(orchestration_state),
-                    session_id=session_id,
-                    task_id=task_id,
-                    event_type=EventType.PHASE_FINISHED,
-                    details={
-                        "phase": "task_summary",
-                        "status": "repair_failed",
-                        "task_status": str(task.status.value if task else "failed"),
-                    },
-                    phase="task_summary",
-                    coordinator="CompletionCoordinator",
-                )
-                write_project_state_snapshot_fn(db, project, task, session_id)
-                return {
-                    "status": "failed",
-                    "reason": TerminalReason.COMPLETION_REPAIR_FAILED,
-                }
-
-        if completion_validation.warning:
+        # The attempt's repairs are over: what the tests or this gate still
+        # refuse ends it. A remaining error refuses it at every severity.
+        completion_accepted = (
+            completion_validation.accepted
+            and not completion_validation.repairable_findings
+        )
+        if completion_accepted and completion_validation.warning:
             emit_live(
                 "WARN",
                 "[ORCHESTRATION] Task completion passed with validator warnings",
@@ -1002,7 +757,7 @@ class CompletionCoordinator:
                 },
             )
 
-        if not completion_validation.accepted:
+        if not completion_accepted:
             debug_feedback_envelope = build_debug_feedback_envelope(
                 task_execution_id=ctx.task_execution_id,
                 task_id=task_id,
@@ -1039,68 +794,53 @@ class CompletionCoordinator:
                 phase="task_summary",
                 coordinator="CompletionCoordinator",
             )
-            # Candidate Repair is the only automatic recovery path.
-            # Non-repairable and unknown findings fail closed.
-
-            # ABORT path — fires when original validation failed and recovery did not
-            # succeed, OR when recovery succeeded but re-validation still rejected.
-            if not completion_validation.accepted:
-                completion_error = "Completion validation failed: " + "; ".join(
-                    completion_validation.reasons[:5]
+            completion_error = "Completion validation failed: " + "; ".join(
+                completion_validation.reasons[:5]
+            )
+            orchestration_state.status = OrchestrationStatus.ABORTED
+            orchestration_state.abort_reason = completion_error
+            task_execution = (
+                db.query(TaskExecution)
+                .filter(TaskExecution.id == ctx.task_execution_id)
+                .first()
+                if ctx.task_execution_id
+                else None
+            )
+            _require_active_attempt()
+            mark_task_attempt_failed(
+                task=task,
+                session_task_link=session_task_link,
+                task_execution=task_execution,
+                error_message=completion_error,
+                completed_at=datetime.now(UTC),
+                workspace_status="blocked",
+            )
+            task.current_step = len(orchestration_state.plan)
+            if session:
+                mark_session_paused(
+                    session,
+                    alert_level="error",
+                    alert_message=completion_error[:2000],
                 )
-                orchestration_state.status = OrchestrationStatus.ABORTED
-                orchestration_state.abort_reason = completion_error
-                task_execution = (
-                    db.query(TaskExecution)
-                    .filter(TaskExecution.id == ctx.task_execution_id)
-                    .first()
-                    if ctx.task_execution_id
-                    else None
-                )
-                _require_active_attempt()
-                mark_task_attempt_failed(
-                    task=task,
-                    session_task_link=session_task_link,
-                    task_execution=task_execution,
-                    error_message=completion_error,
-                    completed_at=datetime.now(UTC),
-                    workspace_status="blocked",
-                )
-                task.current_step = len(orchestration_state.plan)
-                if session:
-                    mark_session_paused(
-                        session,
-                        alert_level="error",
-                        alert_message=completion_error[:2000],
-                    )
-                db.commit()
-                emit_live(
-                    "ERROR",
-                    "[ORCHESTRATION] Task completion failed validation",
-                    metadata={
-                        "phase": "task_validation",
-                        "validation_status": completion_validation.status,
-                        "profile": completion_validation.profile,
-                        "reasons": completion_validation.reasons[:10],
-                    },
-                )
-                save_orchestration_checkpoint_fn(
-                    db, session_id, task_id, prompt, orchestration_state
-                )
-                write_project_state_snapshot_fn(db, project, task, session_id)
-                return {
-                    "status": "failed",
-                    "reason": (
-                        "completion_repair_partial_progress_budget_exhausted"
-                        if completion_validation.details.get(
-                            "completion_repair_progress"
-                        )
-                        == CompletionRepairProgress.PARTIAL_PROGRESS.value
-                        else TerminalReason.COMPLETION_VALIDATION_FAILED
-                    ),
-                }
-            # else: recovery succeeded and re-validation accepted — fall through to
-            # success path.
+            db.commit()
+            emit_live(
+                "ERROR",
+                "[ORCHESTRATION] Task completion failed validation",
+                metadata={
+                    "phase": "task_validation",
+                    "validation_status": completion_validation.status,
+                    "profile": completion_validation.profile,
+                    "reasons": completion_validation.reasons[:10],
+                },
+            )
+            save_orchestration_checkpoint_fn(
+                db, session_id, task_id, prompt, orchestration_state
+            )
+            write_project_state_snapshot_fn(db, project, task, session_id)
+            return {
+                "status": "failed",
+                "reason": TerminalReason.COMPLETION_VALIDATION_FAILED,
+            }
 
         task_change_set = None
         workspace_review_policy = get_effective_workspace_review_policy(
@@ -1130,7 +870,7 @@ class CompletionCoordinator:
                 ),
             )
 
-        # Completion repair may have changed the candidate after the first
+        # Deterministic repair may have changed the candidate after the first
         # read-only delta. Refresh the final operator projection from the
         # persisted Change Set, which owns the final baseline comparison.
         effective_changed_files = _effective_change_paths(task_change_set)

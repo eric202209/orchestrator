@@ -41,11 +41,6 @@ from app.services.orchestration.recovery.recovery_strategy_registry import (
 )
 from app.services.orchestration.state.persistence import record_live_log
 from app.services.orchestration.lifecycle.transitions import schedule_continuation
-from app.services.orchestration.planning.repair_prompts import (
-    PLANNING_REPAIR_INTACT_PLAN_MAX_CHARS,
-    PLANNING_REPAIR_MAX_MALFORMED_OUTPUT_CHARS,
-    compact_invalid_output_excerpt,
-)
 from app.services.orchestration.planning.task_bootstrap_contract import (
     BootstrapTaskType,
     validate_task1_bootstrap_contract,
@@ -627,28 +622,3 @@ def _plan_json_of_length(target_chars: int) -> str:
         if len(text) >= target_chars:
             return text
         index += 1
-
-
-def test_intact_json_plan_is_not_truncated_in_repair_excerpt():
-    plan_text = _plan_json_of_length(2200)
-    assert len(plan_text) > PLANNING_REPAIR_MAX_MALFORMED_OUTPUT_CHARS
-    assert len(plan_text) <= PLANNING_REPAIR_INTACT_PLAN_MAX_CHARS
-    excerpt = compact_invalid_output_excerpt(plan_text)
-    assert "...<truncated malformed planning output>..." not in excerpt
-    assert json.loads(excerpt) == json.loads(plan_text)
-
-
-def test_oversized_json_plan_still_truncates():
-    # P44-CORE-03 (D2): an oversized parseable Plan is no longer cut by
-    # character offset; it is summarized within the existing intact-Plan bound.
-    plan_text = _plan_json_of_length(PLANNING_REPAIR_INTACT_PLAN_MAX_CHARS + 500)
-    excerpt = compact_invalid_output_excerpt(plan_text)
-    assert excerpt != plan_text
-    assert excerpt.startswith("[REJECTED PLAN SUMMARY:")
-    assert len(excerpt) <= PLANNING_REPAIR_INTACT_PLAN_MAX_CHARS
-
-
-def test_non_plan_json_over_limit_still_truncates():
-    text = "prose " * 300
-    excerpt = compact_invalid_output_excerpt(text)
-    assert "...<truncated malformed planning output>..." in excerpt

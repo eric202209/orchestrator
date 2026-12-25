@@ -17,12 +17,15 @@ from types import SimpleNamespace
 import pytest
 
 from app.services.orchestration.diagnostics import debug_feedback as dfb
+from app.services.orchestration.diagnostics.change_repair import (
+    build_change_repair_prompt,
+)
 from app.services.orchestration.diagnostics.evidence_capsule import (
+    render_evidence_section,
     collect_workspace_evidence,
 )
 from app.services.orchestration.phases import execution_loop
 from app.services.orchestration.planning import read_only_discovery as rod
-from app.services.orchestration.planning import repair_prompts
 from app.services.orchestration.planning.direct_import_grounding import (
     declared_deletion_importers,
 )
@@ -38,7 +41,6 @@ from app.services.orchestration.validation.path_authority import GrantClass
 from app.services.orchestration.validation.validator import ValidatorService
 from app.services.session.execution_policy import classify_failure
 from app.tests.test_p48_arch04_cross_lifecycle_path_identity import _authority
-from app.tests.test_p50_core10_upstream_continuity import _rendered_repair
 
 FIXTURE = Path(__file__).parent / "fixtures" / "p51_core02_cases.json"
 FIXTURE_SHA256 = "7726ea3b7de7e9ef976a7bca0c23630bdeba8a7192b6703f3ee7887b2a121cdc"
@@ -116,70 +118,6 @@ def test_fixture_is_the_vendored_evidence():
 # --- R1: Planning Repair keeps the Task requirements -------------------------
 
 
-def test_kitchen_gr2_repair_request_carries_the_whole_task(monkeypatch, tmp_path):
-    root = _project(tmp_path, "kitchen")
-    prompt = _rendered_repair(
-        monkeypatch,
-        root,
-        plan=[{"description": "x", "ops": []}],
-        reasons=[GR2],
-        task=KITCHEN_TASK,
-    )
-    flat = " ".join(KITCHEN_TASK.split())
-    assert "Task objective (preserve): " + flat in prompt
-    # The requirement lines the 420-char fragment used to cut are present.
-    assert "shopping_list() adds up the same ingredient" in prompt
-    assert "Keep the public API" in prompt
-    assert prompt.count("Task objective (preserve):") == 1
-    assert len(prompt) <= repair_prompts.effective_repair_prompt_max_chars()
-
-
-@pytest.mark.parametrize(
-    ("reasons", "expected_chars"),
-    [
-        ([GR2], 1600),
-        (["post_plan_grounding_target_unresolved: x"], 1600),
-        (["python_write_file_drops_referenced_definitions: kitchen/units.py"], 1600),
-        ([SHAPE_ONLY], None),
-        (["missing required field"], None),
-    ],
-)
-def test_full_and_compact_builders_share_one_objective_decision(
-    tmp_path, reasons, expected_chars
-):
-    line = repair_prompts._repair_task_objective_line(
-        KITCHEN_TASK,
-        malformed_output="[]",
-        rejection_reasons=reasons,
-        bootstrap_task_type=None,
-    )
-    full = repair_prompts.build_planning_repair_prompt(
-        KITCHEN_TASK, "[]", tmp_path, rejection_reasons=reasons
-    )
-    compact = repair_prompts.build_compact_planning_repair_prompt(
-        "[]", rejection_reasons=reasons, task_description=KITCHEN_TASK
-    )
-    if expected_chars is None:
-        # Shape-only and generic repairs stay objective-free.
-        assert line == ""
-        assert "Task objective (preserve)" not in full
-        assert "Task objective (preserve)" not in compact
-    else:
-        assert line and len(line) <= len("Task objective (preserve): \n") + 1600
-        assert line in full and line in compact
-
-
-def test_long_task_is_bounded_and_says_it_is_cut():
-    long_task = KITCHEN_TASK + " Extra requirement." * 200
-    line = repair_prompts._repair_task_objective_line(
-        long_task,
-        malformed_output="[]",
-        rejection_reasons=[GR2],
-        bootstrap_task_type=None,
-    )
-    assert len(line) <= len("Task objective (preserve): \n") + 1600
-
-
 # --- R2: importers of declared deletion targets -----------------------------
 
 
@@ -238,7 +176,7 @@ def test_signup_importers_reach_the_planning_request(monkeypatch, tmp_path):
         record = shown[path]
         assert record.content == CASES["signup"]["files"][path]
         assert record.expected is False and record.creation_authorized is False
-    block = materialization.to_prompt_block(provider_safe=True)
+    block = materialization.to_prompt_block()
     assert "forms/schema.py" in block and "SIGNUP_FIELDS = {" in block
     assert support[-1]["deletion_importers"] == [
         "forms/__init__.py",
@@ -491,21 +429,21 @@ def test_fallback_prompt_shows_schema_read_only_and_no_recreate(tmp_path):
         failure_context=envelope.stderr_excerpt,
         deleted_paths=deleted,
     )
-    result = dfb.build_bounded_debug_repair_prompt_with_metadata(
+    result = build_change_repair_prompt(
         envelope,
-        capsule,
-        source_edit_context=True,
-        prior_source_paths=["forms/validators.py", "forms/__init__.py"],
+        task_description=SIGNUP_TASK,
+        evidence=render_evidence_section(capsule),
         editable_source_paths=["forms/validators.py", "forms/__init__.py"],
         deleted_source_paths=deleted,
     )
     prompt = result.prompt
-    assert "--- forms/schema.py [READ-ONLY" in prompt
+    assert "### forms/schema.py" in prompt
     assert "from .legacy_rules import is_email, is_phone" in prompt
-    assert "Editable source path(s) under the accepted Plan: " in prompt
-    assert "Possible source repair path(s)" not in prompt
+    may_change = prompt.split("## WHAT YOU MAY CHANGE")[1].split("## ANSWER")[0]
+    assert "- forms/validators.py" in may_change
+    assert "- forms/schema.py" not in may_change
     assert "create this module file" not in prompt
-    assert "do not recreate it" in prompt
+    assert "not to be recreated: forms/legacy_rules.py" in prompt
 
 
 def test_ordinary_missing_module_keeps_the_create_guidance(tmp_path):
@@ -515,11 +453,13 @@ def test_ordinary_missing_module_keeps_the_create_guidance(tmp_path):
     capsule = collect_workspace_evidence(
         envelope.failure_class, root, failure_context=envelope.stderr_excerpt
     )
-    prompt = dfb.build_bounded_debug_repair_prompt_with_metadata(
-        envelope, capsule, source_edit_context=True
+    prompt = build_change_repair_prompt(
+        envelope,
+        task_description=SIGNUP_TASK,
+        evidence=render_evidence_section(capsule),
     ).prompt
     assert "create this module file" in prompt
-    assert "do not recreate it" not in prompt
+    assert "not to be recreated" not in prompt
 
 
 def test_admission_refuses_readonly_and_deleted_and_admits_granted(tmp_path):

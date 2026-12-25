@@ -15,7 +15,6 @@ from types import SimpleNamespace
 from app.services.orchestration.diagnostics.debug_feedback import (
     DebugFeedbackEnvelope,
     bounded_debug_repair_ops_authority_rejection,
-    build_bounded_debug_repair_prompt_with_metadata,
     normalize_bounded_debug_repair_payload_detailed,
 )
 from app.services.orchestration.execution.executor import ExecutorService
@@ -140,122 +139,6 @@ def _envelope(project_dir: Path) -> DebugFeedbackEnvelope:
         workspace_path=str(project_dir),
         failure_class="pytest_failure",
     )
-
-
-def _write_e2e_fixture(project_dir: Path) -> None:
-    (project_dir / "pagekit").mkdir()
-    (project_dir / "tests").mkdir()
-    (project_dir / "pagekit" / "__init__.py").write_text(
-        "from pagekit.paging import paginate\n", encoding="utf-8"
-    )
-    (project_dir / "pagekit" / "paging.py").write_text(
-        "def paginate(items):\n    return items\n", encoding="utf-8"
-    )
-    (project_dir / "tests" / "test_pagination_acceptance.py").write_text(
-        "from pagekit import paginate\n\n"
-        "def test_acceptance():\n    assert paginate([1, 2]) == [1, 2]\n",
-        encoding="utf-8",
-    )
-
-
-def test_authorized_two_file_repair_executes_and_preserves_independent_acceptance(
-    tmp_path,
-):
-    _write_e2e_fixture(tmp_path)
-    acceptance = tmp_path / "tests" / "test_pagination_acceptance.py"
-    acceptance_before = acceptance.read_bytes()
-    authority = _authority(tmp_path)
-    initial_ops = [
-        {
-            "op": "replace_in_file",
-            "path": "pagekit/paging.py",
-            "old": "    return items",
-            "new": "    return list(items)",
-        },
-        {
-            "op": "write_file",
-            "path": "tests/test_pagination_regression.py",
-            "content": (
-                "from pagekit import paginate\n\n"
-                "def test_generated_regression():\n"
-                "    assert paginate([8, 9]) == [9]\n"
-            ),
-        },
-    ]
-    initial = ExecutorService.execute_file_ops(
-        tmp_path, initial_ops, accepted_path_authority=authority
-    )
-    assert initial["success"] is True
-    result = StepResult(
-        step_number=1,
-        status="failed",
-        files_changed=initial["files_changed"],
-        created_files=["tests/test_pagination_regression.py"],
-        task_execution_id=404,
-        workspace_identity=str(tmp_path.resolve()),
-        accepted_plan_identity=accepted_plan_identity(PLAN),
-    )
-    state = _state(tmp_path)
-    state.execution_results = [result]
-    generated_paths = derive_bounded_debug_repair_generated_test_paths(
-        accepted_path_authority=authority,
-        accepted_plan=PLAN,
-        orchestration_state=state,
-        current_step_result=result,
-        task_execution_id=404,
-        task_execution_status="running",
-        project_dir=tmp_path,
-        task=SimpleNamespace(workspace_status="isolated", promoted_at=None),
-    )
-    assert generated_paths == ("tests/test_pagination_regression.py",)
-    prompt = build_bounded_debug_repair_prompt_with_metadata(
-        _envelope(tmp_path),
-        prior_source_paths=["pagekit/paging.py"],
-        authorized_generated_test_paths=generated_paths,
-    )
-    assert "## CURRENT CONTENT OF AUTHORIZED GENERATED TEST FILES" in prompt.prompt
-    assert "assert paginate([8, 9]) == [9]" in prompt.prompt
-    assert "Existing baseline tests" in prompt.prompt
-
-    repair_ops = [
-        {
-            "op": "replace_in_file",
-            "path": "pagekit/paging.py",
-            "old": "    return list(items)",
-            "new": "    return list(items)",
-        },
-        {
-            "op": "replace_in_file",
-            "path": "tests/test_pagination_regression.py",
-            "old": "== [9]",
-            "new": "== [8, 9]",
-        },
-    ]
-    assert (
-        bounded_debug_repair_ops_authority_rejection(
-            repair_ops,
-            authority=authority,
-            project_dir=tmp_path,
-            generated_test_paths=generated_paths,
-        )
-        is None
-    )
-    repaired = ExecutorService.execute_file_ops(
-        tmp_path,
-        repair_ops[1:],
-        accepted_path_authority=authority,
-        debug_repair_generated_test_paths=generated_paths,
-    )
-    assert repaired["success"] is True
-    completed = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q"],
-        cwd=tmp_path,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert acceptance.read_bytes() == acceptance_before
 
 
 def test_existing_and_unknown_test_paths_remain_rejected(tmp_path):

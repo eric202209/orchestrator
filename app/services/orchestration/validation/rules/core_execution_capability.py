@@ -22,6 +22,10 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from app.services.orchestration.planning.change_contract import (
+    contained_route,
+    render_contained_execution_contract,
+)
 from app.services.agents.agent_backends import (
     EXECUTION_TOPOLOGY_REQUIRED_CAPABILITIES,
     ExecutionTopology,
@@ -475,6 +479,8 @@ def render_planning_execution_capability_contract(
             "GR2 validation. Keep genuine verification requirements in the Plan."
         )
 
+    if contained_route():
+        return render_contained_execution_contract()
     inspections, verifications = local_executor_command_examples(Path(project_dir))
     missing = (
         capabilities.missing_execution_capabilities(ExecutionTopology.AGENT_RUNTIME)

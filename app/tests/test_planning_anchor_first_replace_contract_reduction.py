@@ -13,16 +13,8 @@ import pytest
 from app.services.orchestration.planning.normalization import (
     normalize_blank_line_divergent_replace_anchors,
 )
-from app.services.orchestration.planning.operation_repair_anchors import (
-    DERIVATION_BLANK_LINE_TOLERANT,
-    DERIVATION_MINIMAL_DIVERGENT,
-    derive_operation_anchors,
-)
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
-)
-from app.services.orchestration.planning.source_operation_verification import (
-    verify_replace_in_file,
 )
 
 
@@ -94,87 +86,7 @@ def _normalize(root: Path, plan: list[dict], materialization):
 # --- B. zero semantic handles + unique deterministic legacy anchor ----------
 
 
-def test_blank_line_divergent_anchor_is_realigned_onto_current_source(tmp_path):
-    materialization = _materialize(tmp_path)
-    plan = _plan(_replace("mod.py", BLANK_LINE_DIVERGENT_OLD, BLANK_LINE_DIVERGENT_NEW))
-
-    # Before: the model's own anchor is rejected as stale.
-    assert not verify_replace_in_file(
-        materialization, "mod.py", BLANK_LINE_DIVERGENT_OLD, tmp_path
-    ).verified
-
-    normalized, report = _normalize(tmp_path, plan, materialization)
-
-    assert report["changed"] is True
-    assert report["reason"] == "blank_line_divergent_replace_anchor_realigned"
-    assert report["normalized_anchors"][0]["path"] == "mod.py"
-    assert (
-        report["normalized_anchors"][0]["derivation"] == DERIVATION_BLANK_LINE_TOLERANT
-    )
-
-    injected = normalized[0]["ops"][0]["old"]
-    # Orchestrator now owns the exact bytes, and they verify.
-    assert injected in GROUPED_IMPORTS
-    assert verify_replace_in_file(
-        materialization, "mod.py", injected, tmp_path
-    ).verified
-    # No non-blank line outside the model's own `old` entered the anchor.
-    assert [line for line in injected.splitlines() if line.strip()] == [
-        line for line in BLANK_LINE_DIVERGENT_OLD.splitlines() if line.strip()
-    ]
-    # The model's semantic contribution is untouched.
-    assert normalized[0]["ops"][0]["new"] == BLANK_LINE_DIVERGENT_NEW
-    # Applying the plan leaves the rest of the file intact.
-    applied = GROUPED_IMPORTS.replace(injected, BLANK_LINE_DIVERGENT_NEW, 1)
-    assert "def handler():" in applied
-    assert "from app.time_utils import utc_now" in applied
-
-
 # --- the minimal-divergent derivation must never be injected first-path -----
-
-
-def test_minimal_divergent_anchor_is_never_substituted_first_path(tmp_path):
-    """Injecting a trimmed anchor while keeping the model's `new` would corrupt."""
-
-    # Reproduces durable record log_entries.id=12820: the trailing lines of the
-    # operation are unchanged, so the minimal-divergent derivation trims the
-    # anchor down to the single import line it actually edits.
-    source = (
-        "from datetime import datetime\n\n\ndef utc_now():\n    return datetime.now()\n"
-    )
-    materialization = _materialize(tmp_path, source=source)
-    old = "from datetime import datetime\ndef utc_now():\n    return datetime.now()"
-    new = (
-        "from datetime import datetime, timezone\n"
-        "from app.time_utils import stamp\n"
-        "def utc_now():\n"
-        "    return datetime.now()"
-    )
-
-    anchors = derive_operation_anchors(
-        step_number=1,
-        operation_index=1,
-        relative_path="mod.py",
-        version_identity="v",
-        original_old=old,
-        original_new=new,
-        full_source=source,
-    )
-    trimmed = [a for a in anchors if a.derivation == DERIVATION_MINIMAL_DIVERGENT]
-    assert trimmed and trimmed[0].text == "from datetime import datetime"
-
-    normalized, report = _normalize(
-        tmp_path, _plan(_replace("mod.py", old, new)), materialization
-    )
-    # A blank-line-tolerant anchor exists here too, so the realignment fires --
-    # but it must be the full region, never the trimmed minimal-divergent one.
-    if report["changed"]:
-        injected = normalized[0]["ops"][0]["old"]
-        assert [line for line in injected.splitlines() if line.strip()] == [
-            line for line in old.splitlines() if line.strip()
-        ]
-    else:
-        assert normalized[0]["ops"][0]["old"] == old
 
 
 def test_trimmed_minimal_divergent_only_case_fails_closed(tmp_path):
@@ -434,21 +346,6 @@ def test_non_dict_steps_and_missing_ops_are_preserved(tmp_path):
 
 
 # --- production wiring -------------------------------------------------------
-
-
-def test_production_planning_flow_uses_the_realignment_helper():
-    from app.services.orchestration.phases import planning_flow, planning_support
-
-    assert (
-        planning_flow._apply_replace_anchor_realignment
-        is planning_support.apply_replace_anchor_realignment
-    )
-    source = Path(planning_flow.__file__).read_text(encoding="utf-8")
-    # It must run before the whole-file escalation fallback, so an exact anchor
-    # is preferred over rewriting the entire file.
-    assert source.index("_apply_replace_anchor_realignment(ctx, sanitized_plan)") < (
-        source.index("normalize_stale_replace_ops_to_small_file_writes(\n")
-    )
 
 
 def test_realignment_helper_emits_evidence_for_the_relocation(tmp_path):

@@ -9,23 +9,18 @@ op-path check and the GR13 repair reasons with the compact repair prompt.
 from __future__ import annotations
 
 import inspect
-import json
 
 import pytest
 
 from app.services.orchestration.operations.file_ops_contract import (
     strip_current_directory_prefix,
 )
-from app.services.orchestration.phases import planning_support
 from app.services.orchestration.phases.planning_verification import (
     _strengthen_weak_expected_file_verifications,
     _test_exists_verification_targets,
 )
 from app.services.orchestration.phases.post_plan_source_grounding import (
-    DETAIL_REPLACE_OLD_TEXT_ABSENT,
     FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE,
-    POST_PLAN_GROUNDING_CAPACITY_EXCEEDED,
-    POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
     PostPlanSourceGroundingResult,
 )
 from app.services.orchestration.planning.normalization import (
@@ -247,48 +242,3 @@ def _replace_plan(path: str) -> list[dict]:
             "ops": [{"op": "replace_in_file", "path": path, "old": "a", "new": "b"}],
         }
     ]
-
-
-@pytest.mark.parametrize(
-    ("grounding", "fact", "absent"),
-    [
-        (
-            _grounding(
-                POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
-                path="app/x.py",
-                detail=DETAIL_REPLACE_OLD_TEXT_ABSENT,
-            ),
-            "old text does not occur in that file's current source",
-            "no complete authoritative source",
-        ),
-        (
-            _grounding(
-                POST_PLAN_GROUNDING_CAPACITY_EXCEEDED,
-                detail="grounding would exceed the hidden verification source bound",
-            ),
-            "grounding would exceed the hidden verification source bound",
-            "an existing file",
-        ),
-        (
-            _grounding(
-                POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
-                path="app/x.py",
-                detail="deterministic source builder did not return complete evidence",
-            ),
-            "no complete authoritative source; replace_in_file cannot be admitted",
-            "old text",
-        ),
-    ],
-)
-def test_repair_reasons_state_the_producer_failure(grounding, fact, absent):
-    reasons = planning_support._post_plan_grounding_repair_reasons(
-        _replace_plan("app/x.py"), grounding
-    )
-    assert reasons[0].startswith(grounding.failure_code)
-    assert fact in reasons[1]
-    assert not any(absent in reason for reason in reasons)
-    assert len(reasons) == 3 and all(len(reason) <= 100 for reason in reasons)
-    prompt = PlannerService.build_compact_planning_repair_prompt(
-        json.dumps(_replace_plan("app/x.py")), rejection_reasons=reasons
-    )
-    assert all(reason in prompt for reason in reasons)

@@ -20,8 +20,6 @@ import pytest
 from app.config import settings
 from app.models import Task, TaskStatus
 from app.services.orchestration.phases import planning_grounding_integration
-from app.services.orchestration.phases import planning_repair_arbitration_control
-from app.services.orchestration.phases.planning_support import _PlanningRetryState
 from app.services.orchestration.planning.read_only_discovery import (
     DISCOVERY_ADMISSION_REQUIRED,
     MAX_FILE_BYTES,
@@ -34,7 +32,6 @@ from app.services.orchestration.planning.source_materialization import (
 )
 from app.services.orchestration.validation.parsing import extract_structured_text
 from app.services.orchestration.validation.validator import ValidatorService
-from app.tests import test_arbitration_seam_fixes as seam
 from app.tests import test_p46c01_c3_planning_circuit_breaker as c3
 from app.tests.test_post33_d1r1_recovery_escalation_ceiling import (
     _FirstAttemptSelfTask,
@@ -445,39 +442,6 @@ def test_b_implementation_that_does_not_exist_yet_is_not_demanded(tmp_path):
 # ── C: a rejected Plan's targets are proposals ───────────────────────────────
 
 
-def _arbitrate(monkeypatch, root, text, previous, repaired, *, position=1):
-    seam._monkeypatch_append_event(monkeypatch)
-    monkeypatch.setattr(
-        planning_repair_arbitration_control,
-        "_finalize_planning_terminal_failure",
-        lambda *a, **k: None,
-    )
-    ctx = seam._ctx(
-        plan=copy.deepcopy(repaired),
-        project_dir=root,
-        prompt=text,
-        execution_profile="full_lifecycle",
-        plan_position=position,
-    )
-    ctx.planner_contract = None
-    repairs: list[dict] = []
-    retry_state = _PlanningRetryState()
-    retry_state.repair_prompt_used = True
-    retry_state.last_repair_reason = "plan_contains_immediate_repair_issues"
-    result = planning_repair_arbitration_control.arbitrate_planning_repair_candidate(
-        ctx=ctx,
-        retry_state=retry_state,
-        previous_plan=copy.deepcopy(previous),
-        immediate_repair_issues={},
-        planning_phase_event=None,
-        output_text=json.dumps(repaired),
-        planning_timeout_seconds=60,
-        prompt_profile=None,
-        repair_planning_output=lambda **k: repairs.append(k) or {"output": "[]"},
-    )
-    return (result.get("result") or {}).get("reason"), result, retry_state, repairs
-
-
 REGRESSION_TEST = {
     "step_number": 3,
     "description": "Add focused regression tests for half-up rounding",
@@ -509,40 +473,6 @@ def _completed_repair() -> list[dict]:
     fix["step_number"] = 1
     fix["verification"] = "python -m pytest tests/test_invoice_acceptance.py -q"
     return [fix, {**copy.deepcopy(REGRESSION_TEST), "step_number": 2}]
-
-
-@pytest.mark.parametrize("position", [1, 2])
-def test_c_repair_may_correct_the_rejected_plans_target(
-    tmp_path, monkeypatch, position
-):
-    reason, result, _state, _repairs = _arbitrate(
-        monkeypatch,
-        _frozen(tmp_path, "c"),
-        TASKS["c"]["text"],
-        REPAIR_C["previous_plan"],
-        _completed_repair(),
-        position=position,
-    )
-
-    assert reason is None
-    assert result["action"] == "none"
-
-
-def test_c_retained_repair_is_refused_for_its_missing_tests(tmp_path, monkeypatch):
-    reason, result, state, repairs = _arbitrate(
-        monkeypatch,
-        _frozen(tmp_path, "c"),
-        TASKS["c"]["text"],
-        REPAIR_C["previous_plan"],
-        REPAIR_C["repaired_plan"],
-    )
-
-    assert reason is None and result["action"] == "continue"
-    # The existing bounded second pass, opened by the missing tests.
-    assert state.last_repair_reason == (
-        "post_repair_task1_bootstrap_contract_second_pass"
-    )
-    assert "asks for tests" in " ".join(repairs[0]["rejection_reasons"])
 
 
 @pytest.mark.parametrize("position", [1, 2])
@@ -581,37 +511,6 @@ SRC = {
     "pkg/other.py": "a = 1\n",
     "tests/test_fmt.py": "from pkg.formatters import fmt\n\n\ndef test_f():\n    fmt()\n",
 }
-
-
-@pytest.mark.parametrize(
-    ("text", "previous", "repaired"),
-    [
-        ("Fix the sums in pkg/core.py.", _edit("pkg/core.py"), _edit("pkg/other.py")),
-        # Phase 12H: the module an existing test imports may not be renamed.
-        (
-            "Fix the import error.",
-            _edit("pkg/formatters.py", "write_file"),
-            _edit("pkg/formatter.py", "write_file"),
-        ),
-        # No source change left at all.
-        (
-            "Fix the sums.",
-            _edit("pkg/core.py"),
-            {**_edit("pkg/core.py"), "ops": [], "expected_files": []},
-        ),
-    ],
-    ids=["task-path", "imported-module", "no-source-left"],
-)
-def test_c_genuine_requirements_cannot_be_dropped(
-    tmp_path, monkeypatch, text, previous, repaired
-):
-    root = _write(tmp_path, SRC)
-
-    reason, *_rest = _arbitrate(
-        monkeypatch, root, text, [previous], [repaired], position=2
-    )
-
-    assert reason == REGRESSION
 
 
 def test_c_corrected_target_gains_no_authority_outside_the_project(tmp_path):

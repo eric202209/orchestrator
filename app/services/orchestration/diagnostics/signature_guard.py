@@ -17,12 +17,6 @@ from app.services.orchestration.validation.path_authority import (
 BOUNDED_DEBUG_REPAIR_SIGNATURE_VIOLATION_REASON = (
     "bounded_execution_debug_repair_signature_contract_violation"
 )
-COMPLETION_REPAIR_SIGNATURE_VIOLATION_REASON = (
-    "completion_repair_signature_contract_violation"
-)
-COMPLETION_REPAIR_POST_DIFF_VIOLATION_REASON = (
-    "completion_repair_post_execution_signature_drift_violation"
-)
 
 
 @dataclass(frozen=True)
@@ -32,15 +26,6 @@ class SignatureViolation:
     violation_type: str
     pre_signature: str | None
     post_signature: str | None
-
-
-@dataclass(frozen=True)
-class CompletionRepairSignatureGuardResult:
-    """Pre-apply completion-repair signature-guard outcome."""
-
-    checked: bool
-    candidate_unavailable: bool
-    violations: list[SignatureViolation]
 
 
 def check_bounded_debug_repair_signature_contract(
@@ -185,92 +170,6 @@ def signature_violation_event_details(
         "bounded_execution_debug_repair_signature_violation_types": sorted(
             {v.violation_type for v in violations}
         ),
-    }
-
-
-def check_completion_repair_signature_contract(
-    *,
-    project_dir: Path,
-    ops: Any,
-) -> CompletionRepairSignatureGuardResult:
-    """Strictly check previewable completion-repair Python edits without mutation.
-
-    This deliberately does not execute command-only repairs to obtain a preview.
-    E45 continues to use its name-only comparison above; completion repair alone
-    uses the strict fingerprint below.
-    """
-    if not isinstance(ops, list) or not ops:
-        return CompletionRepairSignatureGuardResult(
-            checked=False, candidate_unavailable=True, violations=[]
-        )
-
-    candidate_contents = _candidate_python_contents(project_dir, ops)
-    candidate_unavailable = _has_unsimulatable_python_ops(ops, project_dir)
-    violations: list[SignatureViolation] = []
-    for rel_path, post_content in candidate_contents.items():
-        current_path = project_dir / rel_path
-        try:
-            pre_content = current_path.read_text(encoding="utf-8")
-        except OSError:
-            # New files have no existing source contract to preserve.
-            continue
-
-        try:
-            post_tree = ast.parse(post_content)
-        except SyntaxError as exc:
-            violations.append(
-                SignatureViolation(
-                    path=rel_path,
-                    qualified_name="<module>",
-                    violation_type="post_parse_error",
-                    pre_signature=None,
-                    post_signature=str(exc)[:200],
-                )
-            )
-            continue
-
-        try:
-            pre_tree = ast.parse(pre_content)
-        except SyntaxError:
-            # There is no reliable existing AST contract to compare.
-            continue
-
-        violations.extend(_compare_signature_contract(rel_path, pre_tree, post_tree))
-
-    return CompletionRepairSignatureGuardResult(
-        checked=True,
-        candidate_unavailable=candidate_unavailable,
-        violations=violations,
-    )
-
-
-def completion_repair_signature_violation_event_details(
-    result: CompletionRepairSignatureGuardResult,
-) -> dict[str, Any]:
-    """Return non-sensitive completion-repair guard telemetry."""
-    violations = result.violations
-    return {
-        "completion_repair_signature_guard_checked": result.checked,
-        "completion_repair_signature_guard_candidate_unavailable": (
-            result.candidate_unavailable
-        ),
-        "completion_repair_signature_violation_count": len(violations),
-        "completion_repair_signature_violation_types": sorted(
-            {v.violation_type for v in violations}
-        ),
-        "completion_repair_signature_violation_paths": sorted(
-            {v.path for v in violations}
-        ),
-        "completion_repair_signature_violations": [
-            {
-                "path": v.path,
-                "qualified_name": v.qualified_name,
-                "violation_type": v.violation_type,
-                "pre_signature": v.pre_signature,
-                "post_signature": v.post_signature,
-            }
-            for v in violations
-        ],
     }
 
 
@@ -698,75 +597,4 @@ def _ast_representation(node: ast.AST | None) -> str | None:
         ast.dump(node, annotate_fields=True, include_attributes=False)
         if node is not None
         else None
-    )
-
-
-def snapshot_public_python_signatures(
-    project_dir: Path,
-    rel_paths: list[str],
-) -> dict[str, dict[str, list[str]]]:
-    """Fingerprint public Python functions in the given relative paths.
-
-    Returns {rel_path: {qualified_name: [fingerprint]}} for each existing .py
-    file.  Skips missing files and files that fail to parse silently.
-    """
-    snapshot: dict[str, dict[str, list[str]]] = {}
-    for raw in rel_paths:
-        try:
-            clean = declare(str(raw or "").strip()).value
-        except PathAuthorityError:
-            continue
-        if not clean.endswith(".py"):
-            continue
-        abs_path = project_dir / clean
-        try:
-            content = abs_path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        try:
-            tree = ast.parse(content)
-        except SyntaxError:
-            continue
-        sigs = {
-            name: [f"{role}:{fingerprint}" for role, fingerprint in definitions]
-            for name, definitions in _collect_contract_signatures(tree).items()
-        }
-        if sigs:
-            snapshot[clean] = sigs
-    return snapshot
-
-
-def check_post_execution_signature_drift(
-    pre_snapshot: dict[str, dict[str, list[str]]],
-    project_dir: Path,
-) -> CompletionRepairSignatureGuardResult:
-    """Compare pre-execution signature snapshot against current workspace state.
-
-    Used as a fallback guard for command-only completion repairs where E59 could
-    not preview structured file ops (candidate_unavailable=True).  Fires after
-    the repair has already been applied by the external runtime.
-    """
-    violations: list[SignatureViolation] = []
-    files_checked = 0
-    for rel_path, pre_sigs in pre_snapshot.items():
-        abs_path = project_dir / rel_path
-        try:
-            content = abs_path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        try:
-            tree = ast.parse(content)
-        except SyntaxError:
-            continue
-        files_checked += 1
-        post_sigs = _collect_contract_signatures(tree)
-        pre_contract = {
-            name: [(item.split(":", 1)[0], item.split(":", 1)[1]) for item in values]
-            for name, values in pre_sigs.items()
-        }
-        violations.extend(_compare_signature_maps(rel_path, pre_contract, post_sigs))
-    return CompletionRepairSignatureGuardResult(
-        checked=files_checked > 0,
-        candidate_unavailable=False,
-        violations=violations,
     )

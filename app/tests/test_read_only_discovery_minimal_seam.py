@@ -11,7 +11,9 @@ import uuid
 
 import pytest
 
-from app.services.orchestration.context.assembly import assemble_planning_prompt
+from app.services.orchestration.planning.change_prompt import (
+    render_observation_for_change,
+)
 from app.services.orchestration.planning.read_only_discovery import (
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
@@ -22,12 +24,9 @@ from app.services.orchestration.planning.read_only_discovery import (
     build_discovery_prompt,
     execute_discovery_request,
     parse_discovery_request,
-    render_discovery_observation,
 )
-from app.services.orchestration.prompt_templates import OrchestrationState
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
-    materialized_source_content,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -58,7 +57,7 @@ def test_task_218_search_reveals_maintenance_and_focused_test_without_writes():
     assert "app/tasks/maintenance.py" in paths
     assert "app/tests/test_maintenance_task_session_cleanup.py" in paths
     assert sentinel.read_bytes() == before
-    rendered = render_discovery_observation(observation)
+    rendered = render_observation_for_change(observation, None)
     assert "app/tasks/maintenance.py" in rendered
     assert "test_maintenance_task_session_cleanup.py" in rendered
     assert len(rendered.encode("utf-8")) <= MAX_OBSERVATION_BYTES
@@ -89,58 +88,7 @@ def test_task_218_observation_becomes_current_source_materialization():
     )
     assert focused_test.status
     assert maintenance.version_identity
-    assert "target_id" not in render_discovery_observation(observation)
-
-
-def test_observation_is_injected_into_existing_final_planning_prompt(tmp_path):
-    target = tmp_path / "maintenance.py"
-    target.write_text(
-        "def scheduled_task_execution():\n    return 1\n", encoding="utf-8"
-    )
-    materialization = materialize_planner_source_context(
-        tmp_path,
-        task_description="Fix the discovered maintenance implementation.",
-        supporting_paths=["maintenance.py"],
-    )
-    observation = DiscoveryObservation(
-        action="search_text",
-        status="completed",
-        hits=(
-            SearchHit(
-                path="maintenance.py",
-                line_number=1,
-                snippet="def scheduled_task_execution():",
-            ),
-        ),
-    )
-    state = OrchestrationState(
-        session_id="discovery-prompt-test",
-        task_description="Fix the discovered maintenance implementation.",
-        project_name="discovery-prompt-test",
-        project_context="Existing workspace.",
-        task_id=1,
-    )
-    state._project_dir_override = str(tmp_path)
-    ctx = SimpleNamespace(
-        db=None,
-        prompt="Fix the discovered maintenance implementation.",
-        execution_profile="full_lifecycle",
-        workflow_profile="default",
-        planning_adaptation_profile="local_qwen_json_array",
-        orchestration_state=state,
-        planner_source_materialization=materialization,
-        read_only_observation=observation,
-        planner_contract=None,
-    )
-
-    prompt = assemble_planning_prompt(ctx, {"file_count": 1, "source_file_count": 1})
-
-    assert "## READ-ONLY OBSERVATION" in prompt
-    # P47-CORE-14: the hit location stays in the observation; its source is
-    # shown once, under the materialization.
-    assert "maintenance.py:1 (shown under CURRENT SOURCE MATERIALIZATION)" in prompt
-    assert "CURRENT SOURCE MATERIALIZATION" in prompt
-    assert prompt.count("def scheduled_task_execution") == 1
+    assert "target_id" not in render_observation_for_change(observation, None)
 
 
 @pytest.mark.parametrize(
@@ -173,7 +121,7 @@ def test_empty_search_is_bounded_no_result_evidence():
     assert observation.result_count == 0
     assert observation.reason == "no_matches"
     assert observation.materialization_paths() == ()
-    assert "result_count: 0" in render_discovery_observation(observation)
+    assert render_observation_for_change(observation, None) == ""
 
 
 def test_search_fails_closed_without_ripgrep(monkeypatch):
@@ -219,7 +167,8 @@ def test_search_uses_shell_false_and_caps_many_results(monkeypatch):
     assert observation.result_count == MAX_SEARCH_RESULTS
     assert observation.truncated
     assert (
-        len(render_discovery_observation(observation).encode()) <= MAX_OBSERVATION_BYTES
+        len(render_observation_for_change(observation, None).encode())
+        <= MAX_OBSERVATION_BYTES
     )
 
 
@@ -268,25 +217,6 @@ def test_read_file_rejects_symlink_segment(tmp_path):
 
     with pytest.raises(DiscoveryContractError, match="symlink"):
         execute_discovery_request(tmp_path, request)
-
-
-def test_source_race_observation_does_not_override_current_materialization(tmp_path):
-    source = tmp_path / "current.py"
-    source.write_text("before", encoding="utf-8")
-    request = parse_discovery_request('{"action":"read_file","path":"current.py"}')
-    observation = execute_discovery_request(tmp_path, request)
-    source.write_text("after", encoding="utf-8")
-
-    materialization = materialize_planner_source_context(
-        tmp_path,
-        task_description="Read current.py",
-        expected_paths=observation.materialization_paths(),
-    )
-
-    assert observation.content == "before"
-    assert (
-        materialized_source_content(materialization, "current.py", tmp_path) == "after"
-    )
 
 
 def test_discovery_prompt_is_small_and_excludes_executable_plan_contract():
@@ -404,7 +334,7 @@ def test_search_accepts_existing_files_and_directory_scopes(paths):
 
     assert observation.result_count > 0
     assert observation.result_count <= MAX_SEARCH_RESULTS
-    assert len(render_discovery_observation(observation).encode("utf-8")) <= (
+    assert len(render_observation_for_change(observation, None).encode("utf-8")) <= (
         MAX_OBSERVATION_BYTES
     )
 
@@ -433,7 +363,7 @@ def test_task_222_retained_action_is_accepted_without_target_evidence():
         }
         for hit in observation.hits
     )
-    assert len(render_discovery_observation(observation).encode("utf-8")) <= (
+    assert len(render_observation_for_change(observation, None).encode("utf-8")) <= (
         MAX_OBSERVATION_BYTES
     )
 
@@ -582,7 +512,7 @@ def test_search_observation_cap_is_a_utf8_byte_cap():
         ),
     )
 
-    rendered = render_discovery_observation(observation)
+    rendered = render_observation_for_change(observation, None)
     assert len(rendered.encode("utf-8")) <= MAX_OBSERVATION_BYTES
 
 

@@ -1161,28 +1161,6 @@ class PlanningRepairResponseEvidence:
         }
         self._persist()
 
-    def record_planner_contract(
-        self,
-        *,
-        status: str,
-        input_content: Any,
-        normalized_content: Any = None,
-        reason: str | None = None,
-        fenced: bool | None = None,
-    ) -> None:
-        self.document["planner_output_contract"] = {
-            "status": str(status),
-            "reason": str(reason)[:500] if reason else None,
-            "fenced": fenced,
-            "input": _evidence_representation(input_content),
-            "normalized": (
-                _evidence_representation(normalized_content)
-                if normalized_content is not None
-                else None
-            ),
-        }
-        self._persist()
-
     def record_planning_parse(
         self,
         *,

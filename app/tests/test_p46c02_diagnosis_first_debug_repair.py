@@ -23,19 +23,12 @@ import pytest
 
 from app.models import TaskStatus
 from app.services.orchestration.diagnostics.debug_feedback import (
-    build_bounded_debug_repair_changed_file_context,
-    build_bounded_debug_repair_prompt_with_metadata,
     build_debug_feedback_envelope,
     parse_bounded_debug_repair_output_strict,
-)
-from app.services.orchestration.diagnostics.diff_capsule import (
-    build_bounded_diff_repair_prompt,
-    build_diff_capsule,
 )
 from app.services.orchestration.execution.structured_op_repair import (
     AttemptAppendedTest,
 )
-from app.tests import test_p43_repair_01_debug_repair_call_chain_context as p43
 from app.tests import test_p46c01_c4_attempt_owned_test_repair as c4
 from app.tests.test_p46c01_c2_candidate_diff_check import (
     ADDED_TEST,
@@ -57,8 +50,6 @@ TE416_FAILURES = {
     96: "test_transfer_skips_several_eliminated_candidates",
     120: "test_ballot_exhausted_when_no_continuing_candidate",
 }
-# Prompt size of the same reconstructed states at the entering HEAD 78be23b.
-HEAD_PROMPT_CHARS = {"416": 12084, "413": 12522}
 DIAGNOSIS = "The appended test expects a wrong value; the source follows the Task."
 
 
@@ -109,55 +100,8 @@ def _rebuild(root: Path, execution: str, **envelope_fields) -> dict:
     }
 
 
-def _bounded(state: dict, **overrides):
-    kwargs = {
-        "prior_source_paths": [SOURCE],
-        "authorized_generated_test_paths": list(state["appended_tests"]),
-        **{key: value for key, value in state.items() if key != "envelope"},
-        **overrides,
-    }
-    return build_bounded_debug_repair_prompt_with_metadata(state["envelope"], **kwargs)
-
-
-def _diff(state: dict, **overrides) -> str:
-    """The diff-scoped prompt for a step that itself appended the tests."""
-
-    envelope = state["envelope"]
-    tests = state["appended_tests"]
-    context, metadata = build_bounded_debug_repair_changed_file_context(
-        envelope,
-        prior_source_paths=[SOURCE],
-        allowed_source_paths=[SOURCE],
-        allowed_generated_test_paths=list(tests),
-        appended_test_paths=tests,
-        accepted_operations=state["accepted_operations"],
-    )
-    capsule = build_diff_capsule(
-        pre_checksum={TEST: tests[TEST].baseline.decode()},
-        project_dir=Path(envelope.workspace_path),
-        changed_files=[TEST],
-        envelope=envelope,
-    )
-    kwargs = {
-        "envelope": envelope,
-        "source_context": context,
-        "source_context_metadata": metadata,
-        "repair_target_paths": metadata[f"{CONTEXT}_paths"],
-        "authorized_generated_test_paths": list(tests),
-        "appended_tests": tests,
-        "prior_source_paths": [SOURCE],
-        "accepted_operations": state["accepted_operations"],
-        **overrides,
-    }
-    return build_bounded_diff_repair_prompt(capsule, None, **kwargs)
-
-
 def _body(source: str, name: str) -> str:
     return f"def {name}(" + source.split(f"def {name}(", 1)[1].split("\n\n\n", 1)[0]
-
-
-def _test_context(prompt: str) -> str:
-    return prompt.split(f"--- {TEST}\n", 1)[1]
 
 
 def test_fixture_is_the_retained_evidence():
@@ -186,7 +130,7 @@ def test_te416_every_captured_failure_is_extracted(tmp_path):
         "where 1 = Round(counts={'A': 1, 'B': 1}, exhausted=1, eliminated='B')",
     ):
         assert detail in excerpt
-    assert len(excerpt) <= 1200
+    assert len(excerpt) <= 3000
 
 
 def test_passing_assertions_do_not_displace_failures(tmp_path):
@@ -237,7 +181,7 @@ def test_large_failure_sets_stay_bounded_and_say_so(tmp_path):
 
     shown = excerpt.count(": AssertionError")
     assert 10 <= shown < count
-    assert len(excerpt) <= 1200
+    assert len(excerpt) <= 3000
     assert f"{count - shown} more captured failures not shown" in excerpt
 
 
@@ -281,148 +225,6 @@ def test_non_pytest_failure_keeps_the_line_based_excerpt(tmp_path):
 # --- Context selection --------------------------------------------------------
 
 
-def test_te416_every_failing_test_body_is_visible_within_existing_bounds(tmp_path):
-    state = _rebuild(tmp_path, "416")
-    content = (tmp_path / TEST).read_text(encoding="utf-8")
-
-    for prompt in ((result := _bounded(state)).prompt, _diff(state)):
-        context = _test_context(prompt)
-        for name in TE416_FAILURES.values():
-            assert _body(content, name).rstrip() in context, name
-        # The changed source region is still shown next to the tests.
-        assert "if next_candidate in continuing:" in prompt
-    assert result.metadata[f"{CONTEXT}_chars"] <= 5000
-    window = result.metadata[f"{CONTEXT}_windows"][TEST]
-    assert window["selection"] == "independent_failures"
-    assert window["failure_lines"] == [70, 96, 120]
-    assert window["dropped_failure_lines"] == []
-    assert len(result.prompt) <= HEAD_PROMPT_CHARS["416"]
-
-
-def test_te413_visibility_is_not_degraded(tmp_path):
-    state = _rebuild(tmp_path, "413")
-    lines = (tmp_path / TEST).read_text(encoding="utf-8").split("\n")
-
-    result = _bounded(state)
-
-    # Lines 53-99 were visible at the entering HEAD.
-    assert "\n".join(lines[52:99]) in _test_context(result.prompt)
-    for value in ("{'Blue': 13, 'Red': 8} == {'Blue': 10, 'Red': 8}", "assert 5 == 12"):
-        assert value in result.prompt
-    assert len(result.prompt) <= HEAD_PROMPT_CHARS["413"]
-
-
-def _far_apart_tests(count: int, filler: int) -> tuple[str, list[int]]:
-    """``count`` tests too far apart for one window, and their failing lines."""
-
-    text, lines = "", []
-    for index in range(count):
-        text += f"def test_{index}():\n    assert {index} == -1\n\n\n"
-        lines.append(text.count("\n") - 2)
-        text += "".join(
-            f"def test_ok_{index}_{i}():\n    assert {i} == {i}\n\n\n"
-            for i in range(filler)
-        )
-    return text, lines
-
-
-@pytest.mark.parametrize("owner", ["appended", "created"])
-def test_independent_failures_get_independent_windows(tmp_path, owner):
-    text, failing = _far_apart_tests(3, 80)
-    path = "tests/test_far.py"
-    _write(tmp_path, {path: text})
-    stdout = "=== FAILURES ===\n" + "".join(
-        _failure(f"test_{i}", f"{path}:{line}") for i, line in enumerate(failing)
-    )
-    context, metadata = build_bounded_debug_repair_changed_file_context(
-        _envelope(tmp_path, stdout),
-        allowed_generated_test_paths=[path],
-        appended_test_paths=[path] if owner == "appended" else (),
-    )
-
-    for index in range(3):
-        assert f"def test_{index}():\n    assert {index} == -1" in context
-    window = metadata[f"{CONTEXT}_windows"][path]
-    assert window["selection"] == "independent_failures"
-    assert len(window["windows"]) == 3
-    assert "def test_ok_1_40" not in context
-    assert len(context) <= 5000
-
-
-def test_many_independent_failures_stay_within_the_context_bound(tmp_path):
-    text, failing = _far_apart_tests(12, 40)
-    path = "tests/test_far.py"
-    _write(tmp_path, {path: text})
-    stdout = "=== FAILURES ===\n" + "".join(
-        _failure(f"test_{i}", f"{path}:{line}") for i, line in enumerate(failing)
-    )
-    context, metadata = build_bounded_debug_repair_changed_file_context(
-        _envelope(tmp_path, stdout), allowed_generated_test_paths=[path]
-    )
-    window = metadata[f"{CONTEXT}_windows"][path]
-
-    assert len(context) <= 5000
-    assert window["failure_lines"] + window["dropped_failure_lines"] == sorted(
-        {*window["failure_lines"], *window["dropped_failure_lines"]}
-    )
-
-
-def test_one_failure_with_several_frames_is_still_one_call_chain(tmp_path):
-    """A freshly extracted single failure keeps the historical chain window."""
-
-    source = "".join(
-        f"def f{i}(x):\n"
-        + f"    y{i} = x  # filler line\n" * 36
-        + f"    return {call}\n\n\n"
-        for i, call in ((1, "x / 0"), (0, "f1(x)"), (2, "x"))
-    )
-    path = "pkg/chain.py"
-    _write(tmp_path, {path: source, "pkg/__init__.py": ""})
-    outer, inner = (
-        source[: source.index(t)].count("\n") + 1 for t in ("f1(x)\n", "x / 0")
-    )
-    stdout = (
-        "=== FAILURES ===\n____ test_a ____\n\n    def test_a():\n>       f0(1)\n\n"
-        "tests/test_a.py:4: \n_ _ _ _ _ _\n"
-        f"{path}:{outer}: in f0\n    return f1(x)\n"
-        f"{path}:{inner}: in f1\n    return x / 0\nE   ZeroDivisionError: division\n"
-        "=== short test summary info ===\n1 failed in 0.1s\n"
-    )
-    _context, metadata = build_bounded_debug_repair_changed_file_context(
-        _envelope(tmp_path, stdout), prior_source_paths=[path]
-    )
-
-    window = metadata[f"{CONTEXT}_windows"][path]
-    assert window["selection"] == "traceback_call_chain"
-    assert window["frame_lines"] == [outer, inner]
-
-
-def test_dotconf_call_chain_window_survives_the_new_extraction(tmp_path):
-    """Same window as P43-REPAIR-01, now from the retained raw pytest output."""
-
-    historical = p43._workspace(tmp_path)
-    output = _fixture()["dotconf_p12_output"]
-    envelope = _envelope(
-        tmp_path, output, stderr=output, failed_command=historical.failed_command
-    )
-    result = p43._build(tmp_path, envelope)
-
-    window = result.metadata[f"{CONTEXT}_windows"][p43.PARSER]
-    assert window == {
-        "selection": "traceback_call_chain",
-        "frame_lines": [75, 118],
-        "dropped_frame_lines": [46],
-        "start_line": 69,
-        "end_line": 122,
-    }
-    assert "_ test_quoted_value_with_hash_then_inline_comment _" in (
-        envelope.pytest_excerpt
-    )
-    assert "^^^" not in envelope.pytest_excerpt
-    # The failing acceptance test is not file context, so its output stays.
-    assert "def test_quoted_value_with_hash_then_inline_comment" in result.prompt
-
-
 # --- Ownership ----------------------------------------------------------------
 
 
@@ -432,118 +234,7 @@ def _ownership(prompt: str) -> str:
     ]
 
 
-def test_te416_failures_are_labelled_as_appended_text(tmp_path):
-    state = _rebuild(tmp_path, "416")
-    for prompt in (_bounded(state).prompt, _diff(state)):
-        section = _ownership(prompt)
-        assert f"appended by this attempt: {TEST}:70, {TEST}:96, {TEST}:120" in section
-        assert "does not say what is wrong" in section
-        assert "baseline" not in section.split("\n", 1)[1]
-
-
-def test_each_ownership_class_is_labelled_from_existing_evidence(tmp_path):
-    files = {
-        "tests/test_base.py": "def test_a():\n    assert 0\n",
-        "tests/test_new.py": "def test_b():\n    assert 0\n",
-        "tests/test_mixed.py": "def test_c():\n    assert 0\n",
-        "tests/test_app.py": "def test_d():\n    assert 0\n\n\ndef test_e():\n    assert 0\n",
-        "pkg/__init__.py": "",
-    }
-    _write(tmp_path, files)
-    owned = AttemptAppendedTest(
-        b"def test_d():\n    assert 0\n", b"\n\ndef test_e():\n    assert 0\n"
-    )
-    locations = (
-        "tests/test_base.py:2",
-        "tests/test_new.py:2",
-        "tests/test_mixed.py:2",
-        "tests/test_app.py:2",
-        "tests/test_app.py:6",
-    )
-    stdout = "=== FAILURES ===\n" + "".join(
-        _failure(f"test_{i}", location) for i, location in enumerate(locations)
-    )
-    prompt = build_bounded_debug_repair_prompt_with_metadata(
-        _envelope(tmp_path, stdout),
-        prior_source_paths=["pkg/mod.py"],
-        authorized_generated_test_paths=["tests/test_new.py", "tests/test_app.py"],
-        appended_tests={"tests/test_app.py": owned},
-        # The attempt also edited test_mixed.py, but C4 could not prove what.
-        accepted_operations=[
-            {"op": "replace_in_file", "path": "tests/test_mixed.py", "new": "x"},
-            {"op": "write_file", "path": "tests/test_new.py", "content": "x"},
-            {"op": "append_file", "path": "tests/test_app.py", "content": "x"},
-        ],
-    ).prompt
-    section = _ownership(prompt)
-
-    assert (
-        "baseline (protected): tests/test_base.py:2, tests/test_app.py:2\n" in section
-    )
-    assert "created by this attempt: tests/test_new.py:2" in section
-    assert "appended by this attempt: tests/test_app.py:6" in section
-    assert "not established (protected): tests/test_mixed.py:2" in section
-
-
-def test_ownership_without_attempt_operations_is_not_established(tmp_path):
-    _write(tmp_path, {"tests/test_a.py": "def test_a():\n    assert 0\n"})
-    stdout = "=== FAILURES ===\n" + _failure("test_a", "tests/test_a.py:2")
-    prompt = build_bounded_debug_repair_prompt_with_metadata(
-        _envelope(tmp_path, stdout)
-    ).prompt
-
-    assert "not established (protected): tests/test_a.py:2" in _ownership(prompt)
-
-
 # --- Prompt contract ----------------------------------------------------------
-
-
-def test_mixed_repair_prompt_does_not_require_a_source_edit(tmp_path):
-    state = _rebuild(tmp_path, "416")
-    for prompt in (_bounded(state).prompt, _diff(state)):
-        assert "Required source target path" not in prompt
-        assert "source repair object" not in prompt
-        assert "Possible source repair path" in prompt
-        assert "line 51 to the end of the file" in prompt
-        for possibility in (
-            "implementation",
-            "test input",
-            "test expectation",
-            "baseline regression",
-            "uncertain",
-        ):
-            assert possibility in prompt
-        assert prompt.index('"diagnosis"') < prompt.index('"ops"')
-
-
-def test_source_only_repair_still_protects_tests(tmp_path):
-    state = _rebuild(tmp_path, "416")
-    prompt = _bounded(
-        state, appended_tests={}, authorized_generated_test_paths=[]
-    ).prompt
-
-    assert "- Do not edit tests or verifier commands." in prompt
-    assert "- Possible source repair path(s):" in prompt
-    assert "Required source target path" not in prompt
-
-
-def test_assertions_outside_the_captured_failures_are_not_presented(tmp_path):
-    """``parse_ballot`` assertions belong to passing tests of both attempts."""
-
-    for name, attempt in (("a", "413"), ("b", "416")):
-        prompt = _bounded(_rebuild(tmp_path / name, attempt)).prompt
-        contract = prompt.split("Debug source contract:", 1)[1].split("\n\n", 1)[0]
-        assert "parse_ballot(" not in contract
-        assert "Expected behavior" not in contract
-
-
-def test_distinct_stderr_is_kept_when_the_pytest_copy_is_dropped(tmp_path):
-    state = _rebuild(tmp_path, "416")
-    state["envelope"].stderr_excerpt = "distinct stderr diagnostic"
-    prompt = _bounded(state).prompt
-
-    assert "distinct stderr diagnostic" in prompt
-    assert "stdout_excerpt" not in prompt
 
 
 def test_cut_copy_of_the_same_output_is_not_a_second_failure(tmp_path):
@@ -553,19 +244,6 @@ def test_cut_copy_of_the_same_output_is_not_a_second_failure(tmp_path):
 
     assert excerpt.count("_ test_quoted_value_with_hash_then_inline_comment _") == 1
     assert "dotconf/parser.py:118: ParseError" in excerpt
-
-
-def test_no_acceptance_or_reference_material_is_rendered(tmp_path):
-    state = _rebuild(tmp_path, "416")
-    for prompt in (_bounded(state).prompt, _diff(state)):
-        assert "acceptance_criteria" not in prompt
-        assert "test_p46c01_acceptance" not in prompt
-        # Corrected forms of the wrong inputs and expectation.
-        for answer in (
-            '[("Red",)] * 8',
-            'eliminated == "E"\n    assert result.rounds[1]',
-        ):
-            assert answer not in prompt
 
 
 # --- Response contract --------------------------------------------------------

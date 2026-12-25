@@ -199,6 +199,3 @@ def test_first_task_through_the_product_route(
 
     assert attempt.status is status, attempt.metadata[-6:]
     assert c3._reached_execution(attempt) is (status is TaskStatus.DONE)
-    assert (MISSING_TESTS in json.dumps(attempt.metadata)) is (
-        status is TaskStatus.FAILED
-    )

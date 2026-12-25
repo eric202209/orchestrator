@@ -110,28 +110,7 @@ def planner_workspace_identity_for_context(ctx: Any) -> PlannerWorkspaceIdentity
     )
 
 
-def render_planner_workspace_identity(identity: PlannerWorkspaceIdentity | None) -> str:
-    """Render concise, explicit planner-only identity guidance."""
-
-    if identity is None:
-        return ""
-    return "\n".join(
-        (
-            "Workspace identity contract:",
-            f'- Logical project name: "{identity.logical_project_name}" (metadata only; not a path prefix).',
-            f"- Project Workspace (baseline authority): {identity.display_project_workspace_path}",
-            f"- Current Runtime Workspace (physical execution root): {identity.display_project_path}",
-            "- Physical execution occurs inside an isolated runtime workspace. Treat the current directory as the project root for this task.",
-            "- all generated file paths must be relative to the current root.",
-            "- Do not recreate the project root, runtime root, or any alias of them.",
-            "- Do not prepend the project name, runtime folder name, session ID, or task-execution ID to project-relative paths.",
-            "- Remove redundant root `mkdir` or `cd` operations; legitimate existing child directories remain usable when the task actually targets them.",
-        )
-    )
-
-
 __all__ = [
     "PlannerWorkspaceIdentity",
     "planner_workspace_identity_for_context",
-    "render_planner_workspace_identity",
 ]

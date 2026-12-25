@@ -780,8 +780,8 @@ def test_validator_flags_fullstack_workflow_phase_order_drift():
         workflow_profile="fullstack_scaffold",
     )
 
-    assert verdict.repairable is True
-    assert "workflow phase order" in " ".join(verdict.reasons)
+    assert "workflow phase order" in " ".join(verdict.details["observations"])
+    assert "workflow phase order" not in " ".join(verdict.reasons)
     assert verdict.details["workflow_phase_violations"] == [2]
 
 

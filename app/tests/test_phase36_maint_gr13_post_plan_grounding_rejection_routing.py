@@ -27,26 +27,17 @@ import pytest
 
 from app.config import settings
 from app.services.orchestration.error_handler import EnhancedErrorHandler
-from app.services.orchestration.phases import planning_support
-from app.services.orchestration.phases.planning_flow import execute_planning_phase
 from app.services.orchestration.phases.post_plan_source_grounding import (
     FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE,
     POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
-    POST_PLAN_GROUNDING_SYMLINK,
     POST_PLAN_GROUNDING_VERSION_STALE,
     ground_post_plan_source_materialization,
 )
-from app.services.orchestration.planning.planner import PlannerService
+from app.services.orchestration.planning import source_materialization as sm
 from app.services.orchestration.planning.source_materialization import (
-    MAX_SOURCE_CONTENT_PER_FILE_CHARS,
     materialize_planner_source_context,
 )
-from app.services.orchestration.recovery.failure_classifier import FailureClassifier
-from app.services.orchestration.recovery.recovery_strategy_registry import (
-    RecoveryStrategyRegistry,
-)
 from app.services.orchestration.types import OrchestrationRunContext
-from app.services.orchestration.validation.parsing import extract_structured_text
 from app.services.orchestration.validation.validator import ValidatorService
 from app.services.session.execution_policy import (
     classify_failure,
@@ -74,7 +65,6 @@ PLACEHOLDER = (
     "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n"
     '@router.get("/pending")\nasync def pending():\n    return {"pending": []}\n'
 )
-REJECTED_AFTER_REPAIR = planning_support.POST_PLAN_GROUNDING_REJECTED_AFTER_REPAIR
 OBSERVATION_HEADER = "## READ-ONLY OBSERVATION"
 SOURCE_HEADER = "## CURRENT SOURCE MATERIALIZATION"
 DEFECT = 'prefix="/permissions"'
@@ -167,42 +157,6 @@ def _isolate_flow(monkeypatch):
     )
 
 
-def _install_providers(monkeypatch, calls: _Calls, initial, repaired) -> None:
-    """Discovery reads router.py (the REENTRY-6 shape); Planning is canned."""
-
-    async def planning_lock(cls, runtime_service, prompt, **kwargs):
-        if kwargs.get("diagnostic_label") == "PLANNING_DISCOVERY":
-            calls.discovery += 1
-            return {
-                "status": "completed",
-                "output": json.dumps({"action": "read_file", "path": TARGET}),
-            }
-        calls.planning += 1
-        return {"status": "completed", "output": json.dumps(initial)}
-
-    async def fake_repair(runtime_service, repair_prompt, repair_timeout, **kwargs):
-        calls.repair_prompts.append(repair_prompt)
-        return {"status": "completed", "output": json.dumps(repaired)}
-
-    original_repair_output = PlannerService.repair_output.__func__
-
-    def recording_repair_output(cls, *args, **kwargs):
-        calls.repair_kwargs.append(kwargs)
-        return original_repair_output(cls, *args, **kwargs)
-
-    monkeypatch.setattr(
-        PlannerService,
-        "_execute_task_with_planning_lock",
-        classmethod(planning_lock),
-    )
-    monkeypatch.setattr(
-        PlannerService, "_invoke_repair_prompt", staticmethod(fake_repair)
-    )
-    monkeypatch.setattr(
-        PlannerService, "repair_output", classmethod(recording_repair_output)
-    )
-
-
 def _context(root: Path, initial) -> OrchestrationRunContext:
     state = MagicMock()
     state.project_dir = root
@@ -247,35 +201,6 @@ def _context(root: Path, initial) -> OrchestrationRunContext:
         "json",
     )
     return ctx
-
-
-def _run(tmp_path: Path, monkeypatch, initial, repaired):
-    root = _workspace(tmp_path)
-    calls = _Calls()
-    _install_providers(monkeypatch, calls, initial, repaired)
-    terminal = []
-    original_finalize = planning_support._finalize_planning_terminal_failure
-
-    def recording_finalize(**kwargs):
-        terminal.append(kwargs)
-        return original_finalize(**kwargs)
-
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.planning_support."
-        "_finalize_planning_terminal_failure",
-        recording_finalize,
-    )
-    ctx = _context(root, initial)
-    result = execute_planning_phase(
-        ctx=ctx,
-        workspace_review={"has_existing_files": True},
-        extract_structured_text=extract_structured_text,
-        extract_plan_steps=lambda value: value if isinstance(value, list) else None,
-        looks_like_truncated_multistep_plan=lambda text, plan: False,
-        normalize_plan_with_live_logging=lambda *args, **kwargs: args[3],
-        workspace_violation_error_cls=RuntimeError,
-    )
-    return root, ctx, calls, terminal, result
 
 
 def _section(prompt: str, header: str) -> str:
@@ -337,120 +262,7 @@ def test_r2_destructive_whole_file_plan_never_validates(tmp_path):
 # --- R4–R7, R8, R11, R13, R17: bounded repair in the real flow ------------
 
 
-def test_r4_to_r8_rejection_enters_one_bounded_repair_then_terminates(
-    tmp_path, monkeypatch
-):
-    plan = _destructive_plan()
-    root, ctx, calls, terminal, result = _run(tmp_path, monkeypatch, plan, plan)
-
-    # R4/R8/R17: one repair, the re-grounded repair is rejected identically,
-    # and the attempt ends deterministically with the retry-exempt reason.
-    assert result == {"status": "failed", "reason": REJECTED_AFTER_REPAIR}
-    assert len(calls.repair_prompts) == 1
-    assert [call["failure_type"] for call in terminal] == [REJECTED_AFTER_REPAIR]
-    assert POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE in terminal[0]["failure_reason"]
-    # CORE-15: the initial large-file prefix consumes the existing second
-    # Discovery opportunity; the lifecycle remains bounded at two actions.
-    assert (calls.discovery, calls.planning) == (2, 1)
-
-    # R5: the repair receives the typed rejection reason.
-    kwargs = calls.repair_kwargs[0]
-    assert kwargs["reason"].startswith(POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE)
-    reasons = kwargs["rejection_reasons"]
-    assert (
-        reasons[0] == f"{POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE}: Plan mutates {PERM}"
-    )
-    assert "existing file has no complete authoritative source" in reasons[1]
-    assert "write_file cannot be admitted" in reasons[1]
-    # The rejection is exposed, not solved: no target or edit is suggested.
-    assert not any("router.py" in reason for reason in reasons)
-
-    # R6: GR12 continuity — the repair keeps the observation and sees the
-    # permission include/prefix region, plus the rejected Plan.  P47-CORE-14:
-    # the region the read selected is canonical source, rendered once.
-    prompt = calls.repair_prompts[0]
-    assert OBSERVATION_HEADER in prompt
-    assert DEFECT in _section(prompt, SOURCE_HEADER)
-    assert DEFECT not in _section(prompt, OBSERVATION_HEADER)
-    assert reasons[0][:100] in prompt
-    assert "/pending" in prompt
-
-    # R7: authority is unchanged.  The canonical record is the truncated
-    # router read region; permissions.py never became evidence (a whole-file
-    # write is not a narrow target the refinement may show).
-    assert kwargs["read_only_observation"] is ctx.read_only_observation
-    canonical = kwargs["source_materialization"]
-    assert sorted(canonical.file_map()) == [TARGET]
-    assert canonical.file_map()[TARGET].truncated
-    assert PERM not in ctx.planner_source_materialization.file_map()
-
-    # R11: nothing executed or mutated.
-    assert (root / PERM).read_text(encoding="utf-8") == PERM_SRC
-    assert (root / TARGET).read_text(encoding="utf-8") == ROUTER
-
-
-def test_r9_repair_to_another_ungrounded_long_file_remains_rejected(
-    tmp_path, monkeypatch
-):
-    root, _, calls, terminal, result = _run(
-        tmp_path, monkeypatch, _destructive_plan(), _destructive_plan(OTHER)
-    )
-
-    assert result == {"status": "failed", "reason": REJECTED_AFTER_REPAIR}
-    assert len(calls.repair_prompts) == 1
-    assert OTHER in terminal[0]["failure_reason"]
-    assert (root / OTHER).read_text(encoding="utf-8") != PLACEHOLDER
-
-
-def test_r10_groundable_repair_continues_to_ordinary_validation(tmp_path, monkeypatch):
-    root, ctx, calls, terminal, result = _run(
-        tmp_path, monkeypatch, _destructive_plan(), _narrow_router_plan()
-    )
-
-    assert len(calls.repair_prompts) == 1
-    assert result == {"status": "completed"}
-    assert terminal == []
-    admitted_ops = [
-        operation
-        for step in ctx.orchestration_state.plan
-        for operation in step.get("ops") or []
-    ]
-    assert [(op["op"], op["path"]) for op in admitted_ops] == [
-        ("replace_in_file", TARGET)
-    ]
-    # Admission only; Planning executes nothing.
-    assert (root / TARGET).read_text(encoding="utf-8") == ROUTER
-
-
 # --- R15/R16: other classes keep their existing routing --------------------
-
-
-def test_r15_safety_denial_stays_terminal_without_repair(tmp_path, monkeypatch):
-    root = _workspace(tmp_path)
-    link = "app/api/v1/endpoints/linked.py"
-    (root / link).symlink_to(root / PERM)
-    assert _grounding(root, _destructive_plan(link)).failure_class is None
-
-    flow_root = tmp_path / "flow"
-    _workspace(flow_root)
-    (flow_root / link).symlink_to(flow_root.resolve() / PERM)
-    calls = _Calls()
-    _install_providers(
-        monkeypatch, calls, _destructive_plan(link), _narrow_router_plan()
-    )
-    ctx = _context(flow_root.resolve(), _destructive_plan(link))
-    result = execute_planning_phase(
-        ctx=ctx,
-        workspace_review={"has_existing_files": True},
-        extract_structured_text=extract_structured_text,
-        extract_plan_steps=lambda value: value if isinstance(value, list) else None,
-        looks_like_truncated_multistep_plan=lambda text, plan: False,
-        normalize_plan_with_live_logging=lambda *args, **kwargs: args[3],
-        workspace_violation_error_cls=RuntimeError,
-    )
-
-    assert result == {"status": "failed", "reason": POST_PLAN_GROUNDING_SYMLINK}
-    assert calls.repair_prompts == []
 
 
 def test_r16_stale_source_and_internal_invariants_are_not_plan_target_class(
@@ -485,15 +297,6 @@ def test_r16_stale_source_and_internal_invariants_are_not_plan_target_class(
 # --- R12–R14, R18: retry and reflection authority --------------------------
 
 
-def test_r12_r13_terminal_rejection_is_not_task_retry_authority():
-    exc = RuntimeError(REJECTED_AFTER_REPAIR)
-
-    assert EnhancedErrorHandler().should_retry(exc, "task_execution") is False
-    category = classify_failure(str(exc), "", {"failure_phase": "execution"})
-    assert category == "planning_contract_violation"
-    assert is_retry_exempt_category(category)
-
-
 def test_r14_transient_failures_remain_retryable():
     handler = EnhancedErrorHandler()
 
@@ -522,45 +325,14 @@ def test_r14_other_grounding_codes_keep_existing_retry_policy():
         assert EnhancedErrorHandler().should_retry(RuntimeError(code), "x") is True
 
 
-def test_r18_reflection_cannot_reopen_the_deterministic_failure():
-    exc = RuntimeError(REJECTED_AFTER_REPAIR)
-    event = FailureClassifier.classify(exc, None, session_id=1306, task_id=1306)
-
-    decision = RecoveryStrategyRegistry.route(
-        event,
-        session_id=1306,
-        task_id=1306,
-    )
-
-    assert decision.strategy == "terminal"
-
-
 # --- R21/R25: bound and bfd670e compact-repair compatibility ---------------
 
 
 def test_r21_grounding_byte_bound_is_unchanged(tmp_path):
     root = _workspace(tmp_path)
 
-    assert MAX_SOURCE_CONTENT_PER_FILE_CHARS == 2000
     grounding = _grounding(root, _destructive_plan())
-    assert grounding.materialization.maximum_bytes_per_file == 2000
-
-
-def test_r25_compact_observation_prompt_keeps_typed_reason(tmp_path):
-    root = _workspace(tmp_path)
-    grounding = _grounding(root, _destructive_plan())
-    reasons = planning_support._post_plan_grounding_repair_reasons(
-        _destructive_plan(), grounding
+    assert (
+        grounding.materialization.maximum_bytes_per_file
+        == sm.MAX_SOURCE_CONTENT_TOTAL_CHARS
     )
-    guidance = f"{OBSERVATION_HEADER}\nadvisory read_file {TARGET}\n{DEFECT}\n"
-
-    prompt = PlannerService.build_compact_planning_repair_prompt(
-        json.dumps(_destructive_plan()),
-        rejection_reasons=reasons,
-        guidance_block=guidance,
-    )
-
-    assert OBSERVATION_HEADER in prompt and DEFECT in prompt
-    # bfd670e cuts each reason at 100 chars; the typed facts survive intact.
-    assert all(len(reason) <= 100 for reason in reasons)
-    assert all(reason in prompt for reason in reasons)

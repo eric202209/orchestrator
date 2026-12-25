@@ -13,6 +13,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from app.services.orchestration.planning.change_prompt import (
+    render_observation_for_change,
+)
 from app.services.orchestration.phases import planning_grounding_integration
 from app.services.orchestration.planning import read_only_discovery
 from app.services.orchestration.planning.read_only_discovery import (
@@ -23,7 +26,6 @@ from app.services.orchestration.planning.read_only_discovery import (
     DiscoveryContractError,
     DiscoveryUnproductiveError,
     parse_discovery_request,
-    render_discovery_observation,
 )
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
@@ -203,9 +205,6 @@ def test_retained_first_response_gets_one_truthful_recovery(
     assert "first valid Discovery observation" not in recovery
     assert str(root) not in recovery
     assert run.files[source].content
-    # What Planning is shown keeps the first outcome beside the second.
-    rendered = render_discovery_observation(run.ctx.read_only_observation)
-    assert "## DISCOVERY ACTION 1" in rendered and f"reason: {reason}" in rendered
 
 
 # P51-HARNESS-37: RETAINED_D runs no action, so it no longer spends action 1;
@@ -470,7 +469,4 @@ def test_capture_keeps_each_action_and_its_bounded_facts(root, monkeypatch, tmp_
 
 
 def test_missing_file_is_not_rendered_as_an_empty_file():
-    rendered = render_discovery_observation(MISSING)
-
-    assert "reason: discovery_path_missing" in rendered
-    assert "(empty)" not in rendered
+    assert render_observation_for_change(MISSING, None) == ""

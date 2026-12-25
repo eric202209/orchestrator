@@ -445,6 +445,16 @@ def unresolved_python_names(tree: ast.Module) -> Optional[frozenset[tuple[str, i
     return frozenset(unresolved)
 
 
+def module_level_names(text: str) -> frozenset[str]:
+    """The names a module binds itself: definitions, imports, assignments."""
+
+    try:
+        module = compile(text, "<candidate>", "exec", dont_inherit=True, optimize=0)
+    except (SyntaxError, ValueError, RecursionError):
+        return frozenset()
+    return frozenset(_stored_names(module))
+
+
 def _stored_names(code: CodeType) -> set[str]:
     return {
         instruction.argval
@@ -624,6 +634,10 @@ def _scan_test_evidence(
                 "verifies",
                 [ast.dump(node)],
                 line=node.lineno,
+                # Comparing two equal calls is also how a test shows that
+                # nothing changed; only its reader can tell.
+                severity="warning",
+                confidence="low",
             )
     undefined: dict[str, list[int]] = {}
     for name, line in undefined_test_names(
@@ -636,6 +650,9 @@ def _scan_test_evidence(
             f"Python test references an obvious undefined name: {name}",
             [(name, owner(line)) for line in lines],
             line=lines[0],
+            # Python can bind the name at run time; running the test tells.
+            severity="warning",
+            confidence="medium",
         )
     return found
 

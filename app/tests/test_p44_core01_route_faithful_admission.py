@@ -205,8 +205,8 @@ def test_c2_contract_advertises_no_inspection_or_shell_channel(c2_mode, pagekit)
         "admitted inspection commands may share a step",
     ):
         assert unavailable not in contract, unavailable
-    assert "pytest -q tests" in contract
-    assert "Plan ops from" in contract
+    assert "python -m pytest" in contract
+    assert "Files change only through `ops`" in contract
 
 
 # --- Controls ----------------------------------------------------------------------

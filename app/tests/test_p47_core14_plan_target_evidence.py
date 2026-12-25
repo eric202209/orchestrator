@@ -12,25 +12,21 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
-import logging
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 
-from app.services.execution.workflow_budget import BudgetOutcome
-from app.services.execution.workflow_lifecycle import WorkflowResourceExhausted
-from app.services.orchestration.phases import planning_support
+from app.services.orchestration.planning.change_prompt import (
+    render_observation_for_change,
+)
 from app.services.orchestration.phases import plan_target_refinement as ptr
-from app.services.orchestration.phases.planning_flow import execute_planning_phase
 from app.services.orchestration.phases.post_plan_source_grounding import (
     FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE,
     POST_PLAN_GROUNDING_CAPACITY_EXCEEDED,
     POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
     ground_post_plan_source_materialization,
 )
-from app.services.orchestration.planning import repair_prompts
 from app.services.orchestration.planning import source_materialization as sm
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.read_only_discovery import (
@@ -40,7 +36,6 @@ from app.services.orchestration.planning.read_only_discovery import (
     materialize_observation_source_context,
     observation_region_picks,
     parse_discovery_request,
-    render_discovery_observation,
 )
 from app.services.orchestration.planning.source_materialization import (
     MAX_HIDDEN_VERIFICATION_SOURCE_BYTES,
@@ -53,27 +48,11 @@ from app.services.orchestration.planning.source_materialization import (
     project_source_regions,
     resolve_python_symbol,
 )
-from app.services.orchestration.types import OrchestrationRunContext
-from app.services.orchestration.validation.parsing import extract_structured_text
-from app.services.orchestration.validation.validator import ValidatorService
-from app.services.agents.runtime_invocation import RuntimeInvocationOptions
-from app.services.observability.planning_provider_evidence import (
-    PlanningRepairResponseEvidence,
-)
-from app.services.session.execution_policy import (
-    classify_failure,
-    is_celery_retry_exempt_category,
-    is_retry_exempt_category,
-)
-from app.tests.planner_timeout_test_helpers import (
-    _patch_planning_flow_external_writes,
-)
 
 pytestmark = pytest.mark.usefixtures("small_source_budget")
 
 TARGET = "pkg/core.py"
 FILLER = "pkg/filler.py"
-REJECTED_AFTER_REPAIR = planning_support.POST_PLAN_GROUNDING_REJECTED_AFTER_REPAIR
 
 
 def _function(name: str, body_lines: int) -> str:
@@ -318,15 +297,14 @@ def test_search_hit_selects_the_enclosing_symbol_and_observation_has_no_source(
         materialize=materialize_planner_source_context,
         source_cache={},
     )
-    rendered = render_discovery_observation(observation, materialization)
+    rendered = render_observation_for_change(observation, materialization)
 
     assert [pick.label for pick in picks] == ["Base.help_record"]
     record = materialization.file_map()[TARGET]
     assert OLD_REF in record.content
-    assert f"{TARGET}:{line} (shown under CURRENT SOURCE MATERIALIZATION)" in rendered
+    # A line the shown source holds is not repeated; one it lacks is.
     assert "if self.is_flag" not in rendered
-    # Without the canonical projection the legacy rendering is unchanged.
-    assert "if self.is_flag" in render_discovery_observation(observation)
+    assert "if self.is_flag" in render_observation_for_change(observation, None)
 
 
 # --- Separate budgets and routing --------------------------------------------
@@ -355,10 +333,6 @@ def test_correct_plan_for_an_unseen_target_grounds_with_a_full_visible_budget(
         <= MAX_HIDDEN_VERIFICATION_SOURCE_BYTES
     )
     assert merged.file_map()[TARGET].planning_visible is False
-    # Hidden evidence never satisfies complete-visible-source (GR2).
-    assert not sm.provider_complete_existing_source_available(
-        dataclasses.replace(merged, files=(merged.file_map()[TARGET],))
-    )
 
 
 def test_recoverable_target_evidence_failures_share_one_class(tmp_path):
@@ -451,68 +425,6 @@ def _refine_ctx(root: Path, materialization, plan):
     )
 
 
-def _refine(ctx, retry_state=None):
-    retry_state = retry_state or SimpleNamespace(plan_target_selection_used=False)
-    report = ptr.refine_plan_target_evidence(
-        ctx=ctx,
-        retry_state=retry_state,
-        planning_timeout_seconds=60,
-        emit_phase_event=lambda *args, **kwargs: None,
-    )
-    return report, retry_state
-
-
-def test_unique_old_text_is_located_without_a_request(tmp_path, monkeypatch):
-    root = _workspace(tmp_path)
-    _, materialization = _filled_materialization(root)
-    calls = _Selection(monkeypatch, "{}")
-    # The fenced old text occurs once; only its region was never shown.
-    ctx = _refine_ctx(root, materialization, _plan(OLD_REF, NEW_REF))
-
-    report, _ = _refine(ctx)
-
-    assert calls.prompts == [] and report["requests"] == 0
-    refined = ctx.planner_source_materialization
-    assert OLD_REF in refined.file_map()[TARGET].content
-    assert refined.file_map()[TARGET].planning_visible is True
-    assert refined.materialized_source_bytes <= MAX_SOURCE_CONTENT_TOTAL_CHARS
-
-
-def test_one_selection_request_puts_the_selected_region_in_view(tmp_path, monkeypatch):
-    root = _workspace(tmp_path)
-    _, materialization = _filled_materialization(root)
-    calls = _Selection(
-        monkeypatch,
-        json.dumps({"regions": [{"path": TARGET, "symbol": "Option.help_record"}]}),
-    )
-    ctx = _refine_ctx(root, materialization, _plan(INVENTED_OLD, NEW_REF))
-
-    report, retry_state = _refine(ctx)
-
-    assert len(calls.prompts) == 1 and report["requests"] == 1
-    assert calls.metadata[0]["stage"] == "plan_target_selection"
-    assert retry_state.plan_target_selection_used is True
-    assert report["outline_bytes"] <= ptr.MAX_OUTLINE_BYTES
-    assert "- Base (class) lines" in calls.prompts[0]
-    assert ": describe, help_record" in calls.prompts[0]
-    assert report["resolution"] == [
-        {"path": TARGET, "symbol": "Base.help_record", "status": "resolved"}
-    ]
-    refined = ctx.planner_source_materialization
-    record = refined.file_map()[TARGET]
-    assert OLD_REF in record.content and record.planning_visible
-    assert refined.materialized_source_bytes <= MAX_SOURCE_CONTENT_TOTAL_CHARS
-    # Earlier visible source that no longer fits is reported, not dropped silently.
-    statuses = {entry["path"]: entry["status"] for entry in refined.region_report}
-    assert statuses.get(FILLER) in {None, "displaced", "complete", "truncated"}
-    block = refined.to_prompt_block(provider_safe=True)
-    assert "Base.help_record lines" in block
-
-    # Non-renewable: a second refinement sends nothing.
-    again, _ = _refine(ctx, retry_state)
-    assert len(calls.prompts) == 1 and again["requests"] == 0
-
-
 def test_plan_target_refit_shares_budget_with_prior_visible_evidence(tmp_path):
     root = _workspace(tmp_path)
     small_source = "def normalize_flag(value):\n    return bool(value)\n"
@@ -592,561 +504,16 @@ def test_plan_target_refit_shares_budget_with_prior_visible_evidence(tmp_path):
     )
 
 
-@pytest.mark.parametrize(
-    "response, outcome",
-    [
-        ("not json", "selection_response_malformed"),
-        (json.dumps({"regions": [{"path": TARGET}]}), "selection_response_malformed"),
-        (json.dumps({"regions": [], "extra": 1}), "selection_response_malformed"),
-        (
-            json.dumps({"regions": [{"path": "pkg/other.py", "symbol": "x"}]}),
-            "selection_path_not_offered",
-        ),
-        (
-            json.dumps(
-                {"regions": [{"path": TARGET, "symbol": f"s{i}"} for i in range(5)]}
-            ),
-            "selection_too_many_regions",
-        ),
-    ],
-)
-def test_invalid_selection_responses_change_nothing(
-    tmp_path, monkeypatch, response, outcome
-):
-    root = _workspace(tmp_path)
-    _, materialization = _filled_materialization(root)
-    _Selection(monkeypatch, response)
-    ctx = _refine_ctx(root, materialization, _plan(INVENTED_OLD, NEW_REF))
-
-    report, _ = _refine(ctx)
-
-    assert report["selection"] == outcome
-    assert report["outcome"] == "no_target_region_resolved"
-    assert ctx.planner_source_materialization is materialization
-
-
-def test_unknown_symbol_unsupported_language_and_too_many_targets(
-    tmp_path, monkeypatch
-):
-    root = _workspace(tmp_path)
-    (root / "pkg/view.js").write_text("function view() { return 1 }\n" * 90, "utf-8")
-    _, materialization = _filled_materialization(root)
-
-    _Selection(
-        monkeypatch, json.dumps({"regions": [{"path": TARGET, "symbol": "nope"}]})
-    )
-    report, _ = _refine(
-        _refine_ctx(root, materialization, _plan(INVENTED_OLD, NEW_REF))
-    )
-    assert report["resolution"] == [
-        {"path": TARGET, "symbol": "nope", "status": "symbol_unknown"}
-    ]
-
-    js_plan = _plan(INVENTED_OLD, NEW_REF)
-    js_plan[0]["ops"][0]["path"] = "pkg/view.js"
-    calls = _Selection(monkeypatch, "{}")
-    report, _ = _refine(_refine_ctx(root, materialization, js_plan))
-    assert calls.prompts == []
-    assert report["resolution"] == [
-        {"path": "pkg/view.js", "status": "structural_selection_unsupported"}
-    ]
-
-    many = _plan(INVENTED_OLD, NEW_REF)
-    for path in ("pkg/a.py", "pkg/b.py"):
-        (root / path).write_text("def a():\n    return 1\n", "utf-8")
-        many[0]["ops"].append(
-            {"op": "replace_in_file", "path": path, "old": "x", "new": "y"}
-        )
-    report, _ = _refine(_refine_ctx(root, materialization, many))
-    assert report == report | {"outcome": "too_many_targets", "requests": 0}
-
-
-def test_small_target_is_shown_whole_without_a_request(tmp_path, monkeypatch):
-    root = _workspace(tmp_path)
-    source = "function view() { return 1 }\n"
-    (root / "pkg/view.js").write_text(source, "utf-8")
-    _, materialization = _filled_materialization(root)
-    plan = _plan(INVENTED_OLD, NEW_REF)
-    plan[0]["ops"][0]["path"] = "pkg/view.js"
-    calls = _Selection(monkeypatch, "{}")
-    ctx = _refine_ctx(root, materialization, plan)
-
-    report, _ = _refine(ctx)
-
-    assert calls.prompts == [] and report["requests"] == 0
-    assert report["outcome"] == "target_evidence_visible"
-    record = ctx.planner_source_materialization.file_map()["pkg/view.js"]
-    assert record.planning_visible and source.strip() in record.content
-
-
-def test_outline_is_bounded_with_truthful_omission():
-    raw = "".join(
-        f"def function_number_{i:04d}(value):\n    return value\n" for i in range(400)
-    )
-
-    outline, meta = ptr.build_selection_outline({"pkg/many.py": raw.encode()})
-
-    assert meta["outline_bytes"] <= ptr.MAX_OUTLINE_BYTES
-    assert meta["symbols_omitted"] > 0
-    assert f"outline truncated: {meta['symbols_omitted']} symbols not shown" in outline
-
-
 # --- Repair source consolidation ----------------------------------------------
 
 
-def test_repair_builder_uses_the_canonical_materialization(tmp_path, monkeypatch):
-    root = _workspace(tmp_path)
-    _, materialization = _filled_materialization(root)
-
-    def refuse(*args, **kwargs):
-        raise AssertionError("repair builder re-materialized source")
-
-    monkeypatch.setattr(repair_prompts, "materialize_planner_source_context", refuse)
-    built = repair_prompts.build_planning_repair_prompt_with_metadata(
-        TASK,
-        json.dumps(_plan(INVENTED_OLD, NEW_REF)),
-        root,
-        rejection_reasons=["plan_target_ungroundable"],
-        source_materialization=materialization,
-    )
-
-    metadata = built.metadata["planner_source_materialization"]
-    assert metadata["role"] == "planning_attempt_materialization"
-    assert built.prompt.count("## CURRENT SOURCE MATERIALIZATION") == 1
-
-
 # --- Full Planning flow (provider seams scripted) ------------------------------
-
-
-class _Calls:
-    def __init__(self):
-        self.discovery = 0
-        self.selection = 0
-        self.planning = 0
-        self.repair_prompts: list[str] = []
-
-
-def _install(monkeypatch, calls, initial, repaired, selection):
-    async def lock(cls, runtime_service, prompt, **kwargs):
-        metadata = kwargs.get("diagnostic_metadata") or {}
-        if metadata.get("stage") == "plan_target_selection":
-            calls.selection += 1
-            return {"status": "completed", "output": selection}
-        if kwargs.get("diagnostic_label") == "PLANNING_DISCOVERY":
-            calls.discovery += 1
-            return {
-                "status": "completed",
-                "output": json.dumps({"action": "read_file", "path": FILLER}),
-            }
-        calls.planning += 1
-        return {"status": "completed", "output": json.dumps(initial)}
-
-    async def repair(runtime_service, repair_prompt, repair_timeout, **kwargs):
-        calls.repair_prompts.append(repair_prompt)
-        return {"status": "completed", "output": json.dumps(repaired)}
-
-    monkeypatch.setattr(
-        PlannerService, "_execute_task_with_planning_lock", classmethod(lock)
-    )
-    monkeypatch.setattr(PlannerService, "_invoke_repair_prompt", staticmethod(repair))
-
-
-@pytest.fixture
-def _flow(monkeypatch):
-    _patch_planning_flow_external_writes(monkeypatch)
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.planning_flow._build_reasoning_artifact",
-        lambda *args, **kwargs: {
-            "intent": "Correct the flag help",
-            "workspace_facts": [],
-            "planned_actions": [],
-            "verification_plan": ["Compile the module"],
-        },
-    )
-    monkeypatch.setattr(
-        ValidatorService,
-        "validate_reasoning_artifact",
-        staticmethod(
-            lambda *args, **kwargs: type(
-                "Verdict", (), {"accepted": True, "status": "accepted", "reasons": []}
-            )()
-        ),
-    )
-    monkeypatch.setattr(
-        repair_prompts.settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 32768
-    )
-
-
-class _WorkspaceViolation(Exception):
-    pass
-
-
-def _run(tmp_path, monkeypatch, initial, repaired, selection="{}"):
-    root = _workspace(tmp_path)
-    calls = _Calls()
-    _install(monkeypatch, calls, initial, repaired, selection)
-    terminal = []
-    original = planning_support._finalize_planning_terminal_failure
-
-    def record(**kwargs):
-        terminal.append(kwargs)
-        return original(**kwargs)
-
-    for owner in ("planning_support", "planning_operation_repair_control"):
-        monkeypatch.setattr(
-            f"app.services.orchestration.phases.{owner}."
-            "_finalize_planning_terminal_failure",
-            record,
-        )
-    state = MagicMock()
-    state.project_dir = root
-    state.project_context = ""
-    state.plan = []
-    state.current_step_index = 0
-    state.reasoning_artifact = None
-
-    class Runtime:
-        def get_backend_metadata(self):
-            return {}
-
-    task = MagicMock()
-    task.title = "Correct the flag help"
-    task.description = TASK
-    ctx = OrchestrationRunContext(
-        db=MagicMock(),
-        session=MagicMock(),
-        project=MagicMock(),
-        task=task,
-        session_task_link=MagicMock(),
-        session_id=1414,
-        task_id=1414,
-        prompt=TASK,
-        timeout_seconds=300,
-        execution_profile="full_lifecycle",
-        validation_profile="standard",
-        runs_in_canonical_baseline=False,
-        orchestration_state=state,
-        runtime_service=Runtime(),
-        task_service=MagicMock(),
-        logger=logging.getLogger("test.core14"),
-        emit_live=lambda *args, **kwargs: None,
-        error_handler=MagicMock(),
-    )
-    ctx.error_handler.attempt_json_parsing = lambda output, **kwargs: (
-        True,
-        json.loads(output),
-        "json",
-    )
-    result = execute_planning_phase(
-        ctx=ctx,
-        workspace_review={"has_existing_files": True},
-        extract_structured_text=extract_structured_text,
-        extract_plan_steps=lambda value: value if isinstance(value, list) else None,
-        looks_like_truncated_multistep_plan=lambda text, plan: False,
-        normalize_plan_with_live_logging=lambda *args, **kwargs: args[3],
-        workspace_violation_error_cls=_WorkspaceViolation,
-    )
-    return root, ctx, calls, terminal, result
-
-
-def test_flow_a_correct_plan_needs_zero_added_requests(tmp_path, monkeypatch, _flow):
-    plan = _plan(OLD_REF, NEW_REF)
-    root, ctx, calls, terminal, result = _run(tmp_path, monkeypatch, plan, plan)
-
-    assert result == {"status": "completed"}, terminal
-    assert (calls.selection, len(calls.repair_prompts)) == (0, 0)
-    assert calls.planning == 1
-    assert (root / TARGET).read_text(encoding="utf-8") == CORE
 
 
 SELECT_REGION = json.dumps(
     {"regions": [{"path": TARGET, "symbol": "Option.help_record"}]}
 )
 TESTS = "tests/test_core.py"
-
-
-def _plan_with_test(old: str) -> list[dict]:
-    """The source fix plus a generated test appended to an unseen file."""
-
-    return [
-        *_plan(old, NEW_REF),
-        {
-            "step_number": 2,
-            "description": "Cover the flag help",
-            "commands": [],
-            "verification": f"python -m pytest -q {TESTS}",
-            "rollback": None,
-            "expected_files": [TESTS],
-            "ops": [
-                {
-                    "op": "append_file",
-                    "path": TESTS,
-                    "content": "\n\ndef test_last():\n"
-                    "    assert Option(['a', 'b']).help_record(None) == 'b'\n",
-                }
-            ],
-        },
-    ]
-
-
-def _repairs(old: str, **identity) -> dict:
-    operation = {"op": "replace_in_file", "path": TARGET, "old": old, "new": NEW_REF}
-    return {
-        "repairs": [
-            {
-                "step_number": 1,
-                "operation_index": 1,
-                "replacement_operation": operation,
-                **identity,
-            }
-        ]
-    }
-
-
-@pytest.fixture
-def _existing_tests(monkeypatch):
-    original = _workspace
-
-    def workspace(root):
-        root = original(root)
-        (root / "tests").mkdir()
-        (root / TESTS).write_text(
-            "from pkg.core import Option\n\n\ndef test_opts():\n"
-            "    assert Option(['a']).opts == ['a']\n",
-            encoding="utf-8",
-        )
-        return root
-
-    monkeypatch.setitem(globals(), "_workspace", workspace)
-
-
-def test_flow_b_grounding_failure_corrects_one_operation_and_keeps_the_rest(
-    tmp_path, monkeypatch, _flow, _existing_tests
-):
-    initial = _plan_with_test(INVENTED_OLD)
-    full_repairs = []
-    monkeypatch.setattr(
-        PlannerService,
-        "repair_output",
-        classmethod(lambda cls, **kwargs: full_repairs.append(kwargs)),
-    )
-    root, ctx, calls, terminal, result = _run(
-        tmp_path, monkeypatch, initial, _repairs(OLD_REF), SELECT_REGION
-    )
-
-    assert result == {"status": "completed"}, terminal
-    assert (calls.selection, len(calls.repair_prompts)) == (1, 1)
-    assert full_repairs == []
-    plan = ctx.orchestration_state.plan
-    assert plan[0]["ops"] == _plan(OLD_REF, NEW_REF)[0]["ops"]
-    assert plan[1]["ops"] == initial[1]["ops"]
-    assert plan[1]["verification"] == initial[1]["verification"]
-    # The one request shows the Task, the acquired source and the kept test.
-    envelope = json.loads(calls.repair_prompts[0])
-    (rejected,) = envelope["rejected_operations"]
-    assert envelope["task"].startswith(TASK)
-    assert OLD_REF in rejected["source_evidence"]["content"]
-    assert envelope["preserved_plan"][1]["ops"] == initial[1]["ops"]
-    assert "INVENTED" not in json.dumps(rejected) and INVENTED_OLD not in (
-        json.dumps(rejected)
-    )
-    # Newly shown source grants no authority of its own.
-    assert not ctx.planner_source_materialization.file_map()[TARGET].expected
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        _repairs(INVENTED_OLD),  # still not in the source
-        _repairs("def tail_3(value):\n"),  # in the file, but never shown
-        _repairs("    return value\n"),  # ambiguous
-        _repairs(OLD_REF, step_number=2),  # a preserved operation
-        _plan(OLD_REF, NEW_REF),  # a regenerated Plan
-    ],
-)
-def test_flow_b_unverified_operation_answer_ends_after_one_request(
-    tmp_path, monkeypatch, _flow, _existing_tests, answer
-):
-    root, ctx, calls, terminal, result = _run(
-        tmp_path, monkeypatch, _plan_with_test(INVENTED_OLD), answer, SELECT_REGION
-    )
-
-    assert result == {"status": "failed", "reason": "planning_operation_repair_failed"}
-    assert (calls.selection, len(calls.repair_prompts)) == (1, 1)
-    category = classify_failure(
-        f"{result['reason']}: {terminal[0]['failure_reason']}",
-        "",
-        {"failure_phase": "execution"},
-    )
-    assert is_retry_exempt_category(category)
-    assert (root / TARGET).read_text(encoding="utf-8") == CORE
-
-
-@pytest.mark.parametrize("raised", [True, False])
-def test_flow_b_provider_failure_is_not_a_rejected_repair_answer(
-    tmp_path, monkeypatch, _flow, raised
-):
-    """The provider's own error is reported, and no other request follows."""
-
-    requests = []
-
-    def unavailable(cls, **kwargs):
-        requests.append(kwargs)
-        if raised:
-            raise RuntimeError("PROVIDER_REQUEST_BUDGET_EXHAUSTED")
-        return {"status": "failed", "error": "PROVIDER_REQUEST_BUDGET_EXHAUSTED"}
-
-    monkeypatch.setattr(PlannerService, "repair_operations", classmethod(unavailable))
-    root, ctx, calls, terminal, result = _run(
-        tmp_path, monkeypatch, _plan(INVENTED_OLD, NEW_REF), [], SELECT_REGION
-    )
-
-    assert result["status"] == "failed"
-    assert result["reason"] != "planning_operation_repair_failed"
-    assert "PROVIDER_REQUEST_BUDGET_EXHAUSTED" in ctx.orchestration_state.abort_reason
-    assert len(requests) == 1 and calls.repair_prompts == []
-
-
-def test_flow_b_a_spent_request_budget_keeps_its_own_category(
-    tmp_path, monkeypatch, _flow
-):
-    """As a parse error it would be retried, although no request is left."""
-
-    def refused(cls, **kwargs):
-        raise WorkflowResourceExhausted(
-            BudgetOutcome.PROVIDER_REQUEST_BUDGET_EXHAUSTED,
-            stage="planning_repair",
-            runtime_role="repair",
-        )
-
-    monkeypatch.setattr(PlannerService, "repair_operations", classmethod(refused))
-    *_, result = _run(
-        tmp_path, monkeypatch, _plan(INVENTED_OLD, NEW_REF), [], SELECT_REGION
-    )
-    assert result["failure_category"] == "resource_exhaustion"
-    assert is_celery_retry_exempt_category(
-        classify_failure(
-            result["reason"], "", {"failure_category": "resource_exhaustion"}
-        )
-    )
-
-
-def test_flow_c_a_plan_with_another_defect_still_gets_the_full_repair(
-    tmp_path, monkeypatch, _flow
-):
-    initial = _plan(INVENTED_OLD, NEW_REF)
-    initial[0]["verification"] = "echo ok"
-    root, ctx, calls, terminal, result = _run(
-        tmp_path, monkeypatch, initial, _plan(OLD_REF, NEW_REF), SELECT_REGION
-    )
-
-    assert result == {"status": "completed"}, terminal
-    assert (calls.selection, len(calls.repair_prompts)) == (1, 1)
-    assert "rejected_operations" not in calls.repair_prompts[0]
-    assert OLD_REF in calls.repair_prompts[0]
-
-
-def test_flow_d_repeated_invented_text_terminates_after_one_repair(
-    tmp_path, monkeypatch, _flow
-):
-    invented = _plan(INVENTED_OLD, NEW_REF)
-    root, ctx, calls, terminal, result = _run(
-        tmp_path, monkeypatch, invented, invented, "not json"
-    )
-
-    assert result == {"status": "failed", "reason": REJECTED_AFTER_REPAIR}
-    assert calls.selection == 1 and len(calls.repair_prompts) == 1
-    assert [call["failure_type"] for call in terminal] == [REJECTED_AFTER_REPAIR]
-    assert POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE in terminal[0]["failure_reason"]
-    category = classify_failure(
-        terminal[0]["failure_reason"] + " " + REJECTED_AFTER_REPAIR,
-        "",
-        {"failure_phase": "execution"},
-    )
-    assert is_retry_exempt_category(category)
-    assert (root / TARGET).read_text(encoding="utf-8") == CORE
-
-
-def test_flow_e_unseen_whole_file_rewrite_keeps_the_correct_operation(
-    tmp_path, monkeypatch, _flow
-):
-    """The ARCH-11 loss: full Repair regenerated a correct unaffected edit."""
-
-    units, labels = "pkg/units.py", "pkg/labels.py"
-    old_units = "FACTOR = 1\n\n\ndef convert(amount):\n    return amount\n"
-    original = _workspace
-
-    def workspace(root):
-        root = original(root)
-        (root / units).write_text(old_units, encoding="utf-8")
-        (root / labels).write_text(
-            "from pkg.units import convert\n\n\ndef label(amount):\n"
-            "    return str(convert(amount))\n",
-            encoding="utf-8",
-        )
-        return root
-
-    monkeypatch.setitem(globals(), "_workspace", workspace)
-    # Discovery's one read already shows the filler; both targets are unseen.
-    monkeypatch.setitem(globals(), "FILLER", "pkg/__init__.py")
-
-    def step(number, path, operation):
-        return {
-            "step_number": number,
-            "description": f"Correct {path}",
-            "commands": [],
-            "verification": f"python -m py_compile {path}",
-            "rollback": None,
-            "expected_files": [path],
-            "ops": [{"path": path, **operation}],
-        }
-
-    rewritten = old_units.replace("return amount", "return amount * FACTOR")
-    label = (
-        "from pkg.units import convert\n\n\ndef label(amount):\n"
-        "    return f'{convert(amount)} g'\n"
-    )
-    initial = [
-        step(
-            1,
-            units,
-            {
-                "op": "replace_in_file",
-                "old": "    return amount\n",
-                "new": "    return amount * FACTOR\n",
-            },
-        ),
-        step(
-            2,
-            labels,
-            {"op": "write_file", "content": "def label(amount):\n    return 'g'\n"},
-        ),
-    ]
-    answer = {
-        "repairs": [
-            {
-                "step_number": 2,
-                "operation_index": 1,
-                "replacement_operation": {
-                    "op": "write_file",
-                    "path": labels,
-                    "content": label,
-                },
-            }
-        ]
-    }
-    root, ctx, calls, terminal, result = _run(tmp_path, monkeypatch, initial, answer)
-
-    assert result == {"status": "completed"}, terminal
-    assert len(calls.repair_prompts) == 1
-    plan = ctx.orchestration_state.plan
-    assert plan[0] == initial[0]
-    assert plan[1]["ops"][0]["content"] == label
-    (rejected,) = json.loads(calls.repair_prompts[0])["rejected_operations"]
-    assert rejected["identity"]["relative_path"] == labels
-    assert "from pkg.units import convert" in rejected["source_evidence"]["content"]
-    assert "anchor_id" not in json.loads(calls.repair_prompts[0])["instruction"]
-    assert rewritten not in calls.repair_prompts[0]
 
 
 def test_flow_omitted_record_is_replaced_not_duplicated(tmp_path):
@@ -1177,91 +544,6 @@ def test_flow_omitted_record_is_replaced_not_duplicated(tmp_path):
     paths = [item.relative_path for item in result.materialization.files]
     assert paths.count(TARGET) == 1
     assert result.materialization.file_map()[TARGET].status == SOURCE_STATUS_EXISTING
-
-
-def test_opt_in_target_selection_uses_private_provider_capture_without_raw_duplicate(
-    tmp_path, monkeypatch
-):
-    evidence_path = tmp_path / "planning-evidence" / "selection" / "provider.json"
-    evidence = PlanningRepairResponseEvidence(
-        evidence_path,
-        correlation_id="selection-call",
-        backend="openai_chat_completions",
-        model="synthetic-model",
-        role="planning",
-        endpoint="http://provider.test/v1/chat/completions",
-        logical_timeout_seconds=30,
-        transport_timeout_seconds=30,
-        capture_scope="planning_generation",
-    )
-    evidence.start(
-        prompt="synthetic selection prompt",
-        payload_keys=["model", "messages"],
-        wire_payload={
-            "model": "synthetic-model",
-            "messages": [{"role": "user", "content": "synthetic"}],
-        },
-        identity={
-            "project_id": 1,
-            "task_id": 2,
-            "session_id": 3,
-            "task_execution_id": 4,
-            "attempt": 1,
-            "stage": "plan_target_selection",
-        },
-    )
-    evidence.complete()
-    discovery_capture_path = tmp_path / "discovery" / "raw.json"
-    seen = {}
-
-    async def lock(cls, runtime_service, prompt, **kwargs):
-        seen.update(kwargs)
-        return {
-            "status": "completed",
-            "output": json.dumps(
-                {"regions": [{"path": TARGET, "symbol": "Option.help_record"}]}
-            ),
-            "diagnostics": {"provider_response_evidence": {"path": str(evidence_path)}},
-        }
-
-    monkeypatch.setattr(
-        ptr.settings, "PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE", True
-    )
-    monkeypatch.setattr(
-        ptr, "_default_discovery_capture_path", lambda _ctx: discovery_capture_path
-    )
-    monkeypatch.setattr(
-        PlannerService,
-        "planning_generation_invocation_options",
-        staticmethod(
-            lambda _runtime: RuntimeInvocationOptions(
-                provider_response_evidence_path=str(evidence_path),
-                provider_response_evidence_correlation_id="selection-call",
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        PlannerService, "_execute_task_with_planning_lock", classmethod(lock)
-    )
-
-    ctx = _refine_ctx(tmp_path, SimpleNamespace(files=(), file_map=lambda: {}), [])
-    text, failure, returned_path = ptr._request_selection(ctx, "synthetic prompt", 30)
-    selected, parse_failure = ptr.parse_selection_response(text, {TARGET})
-    ptr._record_selection_parse_evidence(
-        returned_path,
-        status="accepted" if parse_failure is None else "rejected",
-        reason=parse_failure,
-        selected=selected,
-        output=text,
-    )
-
-    document = PlanningRepairResponseEvidence.load(evidence_path).document
-    assert failure is None and parse_failure is None
-    assert returned_path == str(evidence_path)
-    assert seen["diagnostic_metadata"]["stage"] == "plan_target_selection"
-    assert "invocation_options" in seen
-    assert not discovery_capture_path.exists()
-    assert document["stage_outcomes"]["target_selection_parse"]["status"] == "accepted"
 
 
 def test_a_symbol_the_task_names_is_shown_whole_before_other_selections(tmp_path):

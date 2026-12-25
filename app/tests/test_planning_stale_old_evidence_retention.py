@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from app.services.orchestration.phases.planning_support import (
     STALE_REPLACE_TEXT_MAX_CHARS,
     _extract_stale_replace_evidence_from_plan,
-    _planning_invalid_commands_after_repair_details,
+    _terminal_validation_failure_details,
 )
 from app.services.orchestration.planning.source_materialization import (
     SOURCE_STATUS_EXISTING,
@@ -165,6 +165,7 @@ def test_success_path_does_not_create_stale_evidence():
 def test_terminal_failure_details_attach_exact_validator_finding():
     plan = _plan("old", "new")
     verdict = SimpleNamespace(
+        reasons=["old text not found"],
         details={
             "source_operation_findings": [
                 {
@@ -174,20 +175,15 @@ def test_terminal_failure_details_attach_exact_validator_finding():
                     "source_version_identity": "version-2",
                 }
             ]
-        }
+        },
     )
-    details = _planning_invalid_commands_after_repair_details(
-        plan=plan,
-        blocking_repair_issues={"stale_replace_ops_steps": [1]},
-        blocking_plan_verdict=verdict,
-        retry_state=SimpleNamespace(planning_root_cause="stale_replace"),
-        model_lane_limitation={"runtime_rewrite_added": False},
-        source_materialization=None,
+    details = _terminal_validation_failure_details(
+        verdict, plan=plan, source_materialization=None
     )
     item = details["stale_replace_evidence"][0]
     assert item["operation_index"] == 1
     assert item["source_version_identity"] == "version-2"
-    assert details["stale_old_text"] == ["old"]
+    assert item["submitted_old"] == "old"
 
 
 def _classify_later(item, current_source, available_paths=None):

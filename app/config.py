@@ -379,11 +379,7 @@ class Settings(BaseSettings):
     # Off by default. Read-only; load only, never rebuilds during prompt assembly.
     # No effect on planning behavior when False.
     REPO_MEMORY_INJECTION_ENABLED: bool = False
-    # Priority 7: inject requirements_excerpt and implementation_plan_excerpt from
-    # PlanningArtifact into Task 2+ planning prompt via a dedicated post-shaping
-    # block. Off by default. When True, PSS block suppresses artifact lines to
-    # avoid duplication. Requires PSS_CONTINUATION_INJECTION_ENABLED=True for full
-    # task-history + constraint-language coverage.
+    # Has no effect any more; it stays because the worker identity records it.
     ARTIFACT_CONTINUATION_ENABLED: bool = False
     # HG-P1a: dedicated HumanGuidance table.
     # When False (default), the existing LogEntry path for operator-guidance is authoritative.

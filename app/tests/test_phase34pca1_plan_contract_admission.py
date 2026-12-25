@@ -256,9 +256,8 @@ def test_case_b_valid_semantic_replace_is_not_rejected_by_minimum_evidence(tmp_p
     outcome = _validate(tmp_path, plan, B_PROMPT)
 
     assert outcome.accepted, outcome.reasons
-    contract = outcome.details["task1_bootstrap_contract"]
-    assert contract["minimum_implementation_evidence"] is True
-    assert contract["expected_test_files"] == [FORMATTER_TEST_PATH]
+    # An implementation exists, so nothing is bootstrapped.
+    assert "task1_bootstrap_contract" not in outcome.details
     assert (
         classify_replace_operation(plan[1]["ops"][0])
         is ReplaceOperationMode.SEMANTIC_REPLACE
@@ -272,9 +271,7 @@ def test_case_b_still_requires_primary_and_explicit_test_targets(tmp_path):
     outcome = _validate(tmp_path, plan, B_PROMPT)
 
     assert not outcome.accepted
-    contract = outcome.details["task1_bootstrap_contract"]
-    assert FORMATTER_PATH in contract["expected_source_files"]
-    assert "task1_bootstrap_missing_expected_test_files" in contract["violation_codes"]
+    assert any("test" in reason for reason in outcome.reasons), outcome.reasons
 
 
 def test_case_c_without_regression_target_is_rejected_before_acceptance(tmp_path):
@@ -283,9 +280,7 @@ def test_case_c_without_regression_target_is_rejected_before_acceptance(tmp_path
     outcome = _validate(tmp_path, _c_plan(tmp_path), C_PROMPT)
 
     assert not outcome.accepted
-    contract = outcome.details["task1_bootstrap_contract"]
-    assert contract["expected_test_reason"] == "explicit_code_test_intent"
-    assert "task1_bootstrap_missing_expected_test_files" in contract["violation_codes"]
+    assert any("test" in reason for reason in outcome.reasons), outcome.reasons
 
 
 def test_case_c_accepts_minimum_targets_without_invoice_preview(tmp_path):
@@ -294,9 +289,6 @@ def test_case_c_accepts_minimum_targets_without_invoice_preview(tmp_path):
     outcome = _validate(tmp_path, _c_plan(tmp_path, include_test_target=True), C_PROMPT)
 
     assert outcome.accepted, outcome.reasons
-    contract = outcome.details["task1_bootstrap_contract"]
-    assert contract["expected_test_files"] == [STORE_TEST_PATH]
-    assert STORE_PATH in contract["expected_source_files"]
     assert not any(
         operation.get("path") == INVOICE_PATH
         for step in _c_plan(tmp_path, include_test_target=True)

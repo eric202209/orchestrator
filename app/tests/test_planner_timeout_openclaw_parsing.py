@@ -1,15 +1,9 @@
-import asyncio
-import logging
 import json
 import hashlib
 from unittest.mock import MagicMock
 
 import pytest
-from app.services.orchestration.planning.planner import (
-    PlannerService,
-    PlanningRepairBudgetExceeded,
-    PLANNING_REPAIR_PROMPT_MAX_CHARS,
-)
+from app.services.orchestration.planning.planner import PlannerService
 
 from app.services.orchestration.validation.validator import ValidatorService
 
@@ -204,98 +198,6 @@ def test_openclaw_planning_diagnostics_log_keeps_task_execution_id():
     metadata = json.loads(entry.log_metadata)
     assert metadata["output_channel_used"] == "stderr"
     assert metadata["stderr_contains_model_content"] is True
-
-
-def test_minimal_first_logging_is_not_strict_json_retry():
-    events = []
-
-    class Runtime:
-        async def execute_task(self, prompt, timeout_seconds=300, **kwargs):
-            return {"output": '[{"step_number":1}]'}
-
-    PlannerService.retry_with_minimal_prompt(
-        runtime_service=Runtime(),
-        task_description="Build a page",
-        project_dir=__import__("pathlib").Path("/tmp/project"),
-        timeout_seconds=300,
-        logger=__import__("logging").getLogger("test"),
-        emit_live=lambda level, message, metadata=None: events.append(
-            (level, message, metadata or {})
-        ),
-        reason="dense_planning_context",
-    )
-
-    warn_messages = [message for level, message, _ in events if level == "WARN"]
-    assert any("Planning context is dense" in message for message in warn_messages)
-    assert all("strict JSON retry" not in message for message in warn_messages)
-
-
-def test_planning_repair_budget_fails_fast_without_retry():
-    runtime = type(
-        "Runtime",
-        (),
-        {
-            "execute_task": lambda *args, **kwargs: (_ for _ in ()).throw(
-                AssertionError("repair should be skipped before runtime call")
-            )
-        },
-    )()
-    oversized_output = '[{"step_number":1,"description":"' + ("x" * 12000) + '"}]'
-
-    from app.services.orchestration import planning as planning_pkg
-
-    original_budget = planning_pkg.planner.REPAIR_PROMPT_MAX_CHARS
-    original_alias_budget = planning_pkg.planner.PLANNING_REPAIR_PROMPT_MAX_CHARS
-    planning_pkg.planner.REPAIR_PROMPT_MAX_CHARS = 200
-    planning_pkg.planner.PLANNING_REPAIR_PROMPT_MAX_CHARS = 200
-    try:
-        try:
-            PlannerService.repair_output(
-                runtime_service=runtime,
-                task_description="Build a page",
-                malformed_output=oversized_output,
-                project_dir=__import__("pathlib").Path("/tmp/project"),
-                timeout_seconds=300,
-                logger=__import__("logging").getLogger("test"),
-                emit_live=lambda *a, **kw: None,
-                reason="json_parse_failed",
-                rejection_reasons=["commands must be array " + ("z" * 400)] * 4,
-                knowledge_context=type(
-                    "KnowledgeCtx",
-                    (),
-                    {
-                        "retrieved_items": [
-                            type(
-                                "Ref",
-                                (),
-                                {
-                                    "knowledge_type": "format_guide",
-                                    "title": "Hint",
-                                    "content": "y" * 2000,
-                                },
-                            )(),
-                            type(
-                                "Ref",
-                                (),
-                                {
-                                    "knowledge_type": "task_example",
-                                    "title": "Hint 2",
-                                    "content": "q" * 2000,
-                                },
-                            )(),
-                        ]
-                    },
-                )(),
-            )
-        except PlanningRepairBudgetExceeded as exc:
-            assert "malformed_output=" in str(exc)
-            assert "validation_error=" in str(exc)
-            assert "knowledge_context=" in str(exc)
-        else:
-            raise AssertionError("Expected PlanningRepairBudgetExceeded")
-    finally:
-        planning_pkg.planner.REPAIR_PROMPT_MAX_CHARS = original_budget
-        planning_pkg.planner.PLANNING_REPAIR_PROMPT_MAX_CHARS = original_alias_budget
 
 
 def test_validator_schema_requires_full_planner_step_shape():

@@ -363,87 +363,6 @@ def planner_contract_test_paths(
     )
 
 
-def render_planner_repair_contract_context(
-    planner_contract: Mapping[str, Any] | None,
-) -> str:
-    """Render a compact repair contract with explicit materialization duties.
-
-    The initial planner benefits from the complete registered payload. Repair
-    needs a smaller operational capsule: retaining the same authoritative facts
-    while removing duplicated nested contract JSON keeps the bounded repair
-    prompt below its fail-closed character limit.
-    """
-
-    if not isinstance(planner_contract, Mapping) or not planner_contract:
-        return ""
-
-    registered = _contract_nested_mapping(
-        planner_contract, "registered_scenario_contract"
-    )
-    review = _contract_nested_mapping(planner_contract, "review_contract")
-    if not review:
-        review = _contract_nested_mapping(registered, "review_contract")
-    publication = _contract_nested_mapping(planner_contract, "publication_contract")
-    if not publication:
-        publication = _contract_nested_mapping(registered, "publication_contract")
-    scenario_id = _contract_first_value(
-        planner_contract, "scenario_id"
-    ) or registered.get("scenario_id")
-    contract_id = _contract_first_value(planner_contract, "contract_id")
-    contract_version = _contract_first_value(
-        planner_contract, "contract_version", "version"
-    )
-    source_expectation = _contract_first_value(
-        planner_contract, "source_expectation"
-    ) or registered.get("source_expectation")
-    test_expectation = _contract_first_value(
-        planner_contract, "test_expectation"
-    ) or registered.get("test_expectation")
-    review_expectation = _contract_first_value(
-        planner_contract, "review_expectation"
-    ) or review.get("expectation")
-    publication_expectation = _contract_first_value(
-        planner_contract, "publication_expectation"
-    ) or publication.get("expectation")
-    source_paths = planner_contract_source_paths(planner_contract)
-    test_paths = planner_contract_test_paths(planner_contract)
-    specification_version = registered.get("specification_version")
-
-    def render_paths(paths: tuple[str, ...]) -> str:
-        return ", ".join(paths) if paths else "(none declared)"
-
-    lines = [
-        "## AUTHORITATIVE REGISTERED PLANNER REPAIR CONTRACT",
-        "Use these registered facts unchanged. Do not infer or override them from task wording or workspace discovery.",
-        "registered_contract_identity: "
-        + json.dumps(
-            {
-                "contract_id": contract_id,
-                "contract_version": contract_version,
-                "scenario_id": scenario_id,
-            },
-            separators=(",", ":"),
-        ),
-        f"contract_id: {contract_id or '(missing)'}",
-        f"contract_version: {contract_version or '(missing)'}",
-        f"scenario_id: {scenario_id or '(missing)'}",
-        f"specification_version: {specification_version or '(not supplied)'}",
-        f"source_expectation: {source_expectation or '(missing)'}",
-        f"authoritative source paths requiring concrete operations: {render_paths(source_paths)}",
-        f"test_expectation: {test_expectation or '(missing)'}",
-        f"authoritative test paths requiring concrete operations: {render_paths(test_paths)}",
-        f"review_expectation: {review_expectation or '(not supplied)'}",
-        f"publication_expectation: {publication_expectation or '(not supplied)'}",
-        "Repair obligations:",
-        "- Workspace discovery is not a prerequisite; the named paths may be absent until this plan creates them.",
-        "- For SOURCE_PRESENT, use concrete structured ops.write_file, ops.append_file, or ops.replace_in_file operations for every authoritative source path.",
-        "- For EXPECTED_TEST_PRESENT or EXPECTED_TEST_GENERATED, use concrete structured file operations for every authoritative test path.",
-        "- Include runnable implementation and test steps plus a real verification command; inspection-only, verification-only, test-only, placeholder-only, and expected_files-only plans are invalid.",
-        "- Use only the exact registered paths above; do not fabricate unrelated paths or change review/publication policy.",
-    ]
-    return "\n".join(lines)
-
-
 __all__ = [
     "PLANNER_CONTRACT_ID",
     "PLANNER_CONTRACT_VERSION",
@@ -459,6 +378,5 @@ __all__ = [
     "planner_contract_source_paths",
     "planner_contract_test_paths",
     "render_planner_contract_context",
-    "render_planner_repair_contract_context",
     "truthy_structural_facts",
 ]

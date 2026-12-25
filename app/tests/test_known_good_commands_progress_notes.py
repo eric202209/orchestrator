@@ -8,11 +8,9 @@ Constraints:
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 
 from app.services.orchestration.phases.completion_flow import (
     _PROGRESS_NOTES_COMMAND_MAX_CHARS,
@@ -300,90 +298,3 @@ def test_write_progress_notes_accumulates_across_tasks(tmp_path):
     assert "node -e" in notes
     assert "Task 1" in notes
     assert "Task 2" in notes
-
-
-# ---------------------------------------------------------------------------
-# Slice H + I integration: commands survive assemble_planning_prompt at 800 chars
-# ---------------------------------------------------------------------------
-
-
-def test_known_good_commands_survive_planning_prompt_after_slice_h(tmp_path):
-    """Commands written to progress_notes must reach the assembled planning prompt.
-
-    Reproduces the Task 2+ chain:
-    1. Task 1 completes — progress_notes.md written with known_good_commands.
-    2. _inject_progress_notes_into_context prepends notes to project_context.
-    3. assemble_planning_prompt shapes context at 800-char budget (Slice H).
-    4. The command strings must appear in the final planning prompt.
-    """
-    from types import SimpleNamespace
-    from app.services.orchestration.context.assembly import assemble_planning_prompt
-    from app.services.orchestration.prompt_templates import OrchestrationState
-    from app.tasks.worker_support.context import _inject_progress_notes_into_context
-
-    # Step 1: write progress_notes for a completed task
-    notes_dir = tmp_path / ".agent"
-    notes_dir.mkdir()
-    state_task1 = _make_state(
-        str(tmp_path),
-        plan=[
-            {
-                "step_number": 1,
-                "commands": ["npm install", "npm test"],
-            },
-            {
-                "step_number": 2,
-                "commands": ["node -e \"require('./app')\""],
-            },
-        ],
-        execution_results=[_make_step_result(1), _make_step_result(2)],
-    )
-    _write_progress_notes(
-        orchestration_state=state_task1,
-        task=_make_task("Setup project"),
-        prompt="Setup the project",
-        summary="Installed deps, ran tests",
-        logger=_make_logger(),
-    )
-    assert (tmp_path / ".agent" / "progress_notes.md").exists()
-
-    # Step 2: inject progress_notes into a Task 2 orchestration state
-    orch_state = OrchestrationState(
-        session_id="test-1",
-        task_description="Add feature to the project",
-        project_name="test-project",
-        project_context="",
-        task_id=2,
-    )
-    orch_state._project_dir_override = str(tmp_path)
-    orch_state.phase_history = []
-    orch_state.validation_history = []
-
-    inject_logger = _make_logger()
-    _inject_progress_notes_into_context(
-        orchestration_state=orch_state,
-        logger=inject_logger,
-    )
-    assert (
-        "npm install" in orch_state.project_context
-    ), "Known good commands not injected into project_context"
-
-    # Step 3: assemble planning prompt
-    ctx = SimpleNamespace(
-        db=None,
-        prompt="Add feature to the project",
-        execution_profile="full_lifecycle",
-        workflow_profile="default",
-        orchestration_state=orch_state,
-        session_id=1,
-        task_id=2,
-    )
-    planning_prompt = assemble_planning_prompt(ctx, {})
-
-    # Step 4: assert commands survive the 800-char shaping budget
-    assert (
-        "npm install" in planning_prompt
-    ), "npm install not found in planning prompt — known_good_commands lost at shaping"
-    assert (
-        "node -e" in planning_prompt
-    ), "node -e not found in planning prompt — verification command lost at shaping"

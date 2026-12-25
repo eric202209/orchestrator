@@ -355,7 +355,6 @@ class OrchestrationRunContext:
     error_handler: Any
     policy_profile_name: str = "balanced"
     validation_severity: str = "standard"
-    completion_repair_budget: int = 1
     workflow_profile: str = "default"
     workflow_stage: Optional[str] = None
     task_execution_id: Optional[int] = None

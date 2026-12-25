@@ -609,36 +609,6 @@ def _classify_bootstrap_task_type(
     }
 
 
-def planning_bootstrap_task_type(
-    task_prompt: str,
-    planner_contract: Mapping[str, Any] | None = None,
-) -> BootstrapTaskType:
-    """Reuse bootstrap classification for prompt-time verification guidance.
-
-    Initial Planning has no Plan paths yet. It applies the canonical classifier
-    to explicit Task and registered source/test paths; pathless report/document
-    Tasks use the same bounded artifact vocabulary. The Validator remains the
-    authority after a Plan exists.
-    """
-
-    from app.services.orchestration.planning.repair_faithfulness import (
-        extract_required_file_paths,
-    )
-    from app.services.orchestration.planning.planner_contract_registry import (
-        planner_contract_source_paths,
-        planner_contract_test_paths,
-    )
-
-    paths = set(extract_required_file_paths(task_prompt))
-    paths.update(planner_contract_source_paths(planner_contract))
-    paths.update(planner_contract_test_paths(planner_contract))
-    task_type, _evidence = _classify_bootstrap_task_type(
-        task_prompt=task_prompt,
-        all_paths=paths,
-    )
-    return task_type
-
-
 def _verification_commands(plan: list[dict[str, Any]]) -> list[str]:
     commands: list[str] = []
     for step in plan:

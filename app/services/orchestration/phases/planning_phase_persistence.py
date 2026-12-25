@@ -18,6 +18,22 @@ def emit_planning_phase_finished(
     plan_verdict: Any,
     planning_phase_event: dict[str, Any] | None,
 ) -> None:
+    emit_planning_phase_ended(
+        ctx,
+        details={
+            "status": plan_verdict.status,
+            "step_count": len(ctx.orchestration_state.plan),
+        },
+        planning_phase_event=planning_phase_event,
+    )
+
+
+def emit_planning_phase_ended(
+    ctx: OrchestrationRunContext,
+    *,
+    details: dict[str, Any],
+    planning_phase_event: dict[str, Any] | None,
+) -> None:
     try:
         phase_finished_event = append_orchestration_event(
             project_dir=ctx.control_state_location,
@@ -25,11 +41,7 @@ def emit_planning_phase_finished(
             task_id=ctx.task_id,
             event_type=EventType.PHASE_FINISHED,
             parent_event_id=(planning_phase_event or {}).get("event_id"),
-            details={
-                "phase": "planning",
-                "status": plan_verdict.status,
-                "step_count": len(ctx.orchestration_state.plan),
-            },
+            details={"phase": "planning", **details},
         )
         write_orchestration_state_snapshot(
             project_dir=ctx.orchestration_state.project_dir,

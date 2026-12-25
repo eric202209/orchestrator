@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -249,6 +250,34 @@ class ChangesetService:
                 digest.update(chunk)
         return digest.hexdigest()
 
+    def _is_unchanged_link(
+        self,
+        relative: str,
+        project_root: Path,
+        target_root: Path,
+        before: dict[str, Path],
+        after: dict[str, Path],
+    ) -> bool:
+        """Whether only the project file behind an existing symlink changed.
+
+        That file is in the change set under its own path. The project must
+        still have the same link, and the snapshot the same content for both.
+        """
+
+        from app.services.orchestration.validation.workspace_guard import (
+            link_to_project_file,
+        )
+
+        target = link_to_project_file(after[relative], target_root)
+        original = project_root / relative
+        return (
+            target in before
+            and target in after
+            and original.is_symlink()
+            and os.readlink(original) == os.readlink(after[relative])
+            and self._file_digest(before[relative]) == self._file_digest(before[target])
+        )
+
     def _artifact_files_root(self, project: Project, task_execution_id: int) -> Path:
         return self._change_set_dir(project, task_execution_id) / "files"
 
@@ -481,6 +510,9 @@ class ChangesetService:
             relative
             for relative in before_paths & after_paths
             if self._file_digest(before[relative]) != self._file_digest(after[relative])
+            and not self._is_unchanged_link(
+                relative, project_root, target_root, before, after
+            )
         )
 
         return {

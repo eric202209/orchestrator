@@ -31,7 +31,6 @@ from app.services.orchestration.planning.read_only_discovery import (
     execute_discovery_request,
     materialize_observation_source_context,
     prepare_discovery_context,
-    render_discovery_observation,
 )
 from app.services.orchestration.planning.source_materialization import (
     MAX_SOURCE_CONTENT_PER_FILE_CHARS,
@@ -247,7 +246,7 @@ def test_discovery_read_exposes_the_defect_that_grounding_alone_does_not(dotconf
         observation=observation,
         materialize=materialize_planner_source_context,
     )
-    assert DEFECT_MARKER in render_discovery_observation(observation)
+    assert DEFECT_MARKER in refreshed.to_prompt_block()
     assert refreshed.file_map()[REGRESSION].creation_authorized
     assert refreshed.materialized_source_bytes <= refreshed.maximum_total_source_bytes
 

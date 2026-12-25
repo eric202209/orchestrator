@@ -73,24 +73,12 @@ def _patch_planning_flow_external_writes(monkeypatch):
         lambda *args, **kwargs: {},
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.planning_repair_arbitration_control.append_orchestration_event",
-        lambda *args, **kwargs: {},
-    )
-    monkeypatch.setattr(
         "app.services.orchestration.phases.planning_flow.write_orchestration_state_snapshot",
         lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(
         "app.services.orchestration.phases.planning_flow.emit_phase_event",
         lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.planning_repair_arbitration_control.emit_phase_event",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.planning_flow.assemble_planning_prompt",
-        lambda *args, **kwargs: "mock planning prompt",
     )
     monkeypatch.setattr(
         "app.services.orchestration.phases.planning_flow._retrieve_knowledge",

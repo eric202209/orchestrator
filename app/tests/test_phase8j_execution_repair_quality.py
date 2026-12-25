@@ -14,8 +14,6 @@ from app.services.orchestration.execution.execution_flow import (
 )
 from app.services.orchestration.diagnostics.debug_feedback import (
     DebugFeedbackEnvelope,
-    build_bounded_debug_repair_prompt,
-    normalize_bounded_debug_repair_payload,
     normalize_bounded_debug_repair_payload_detailed,
 )
 from app.services.orchestration.diagnostics.public_api_guard import (
@@ -219,77 +217,6 @@ def test_command_fix_requires_runnable_shell_token(cmd, expected):
 # --- normalize_bounded_debug_repair_payload: prose command rejection ---
 
 
-def test_normalize_prose_command_rejected():
-    payload = [
-        {
-            "title": "fix verification",
-            "command": "Replace the verification command with pytest tests/unit/",
-            "verification_command": "pytest tests/unit/",
-        }
-    ]
-    assert normalize_bounded_debug_repair_payload(payload) is None
-
-
-def test_normalize_real_shell_command_stays_command_fix():
-    payload = [
-        {
-            "title": "run tests",
-            "command": "python -m pytest app/tests/ -q",
-            "verification_command": "python -m pytest app/tests/ -q --tb=no",
-        }
-    ]
-    result = normalize_bounded_debug_repair_payload(payload)
-    assert result is not None
-    assert result["fix_type"] == "command_fix"
-    assert result["fix"] == "python -m pytest app/tests/ -q"
-
-
-def test_normalize_rejects_pure_sed_command_fix_for_semantic_pytest_failure():
-    envelope = DebugFeedbackEnvelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=0,
-        failure_phase="execution",
-        failed_command="pytest -q",
-        return_code=1,
-        workspace_path=".",
-        failure_class="pytest_failure",
-        pytest_excerpt="pytest: error: unrecognized arguments: --uppercase",
-    )
-    payload = [
-        {
-            "title": "patch option spelling",
-            "command": "sed -i 's/--uppercase/--uppercase /' src/small_cli/cli.py",
-            "verification_command": "pytest -q",
-        }
-    ]
-
-    assert normalize_bounded_debug_repair_payload(payload, envelope=envelope) is None
-
-
-def test_normalize_rejects_pure_sed_command_fix_for_semantic_validation_failure():
-    envelope = DebugFeedbackEnvelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=0,
-        failure_phase="execution",
-        failed_command='python -c "import src.small_cli.cli"',
-        return_code=1,
-        workspace_path=".",
-        failure_class="completion_validation_failed",
-        stderr_excerpt="NameError: name 'cli' is not defined",
-    )
-    payload = [
-        {
-            "title": "patch typer name",
-            "command": "sed -i 's/^cli = typer.Typer()/cli = typer.Typer(name=\"cli\")/' src/small_cli/cli.py",
-            "verification_command": 'python -c "import src.small_cli.cli"',
-        }
-    ]
-
-    assert normalize_bounded_debug_repair_payload(payload, envelope=envelope) is None
-
-
 def test_source_edit_context_rejects_transient_python_command_fix():
     envelope = DebugFeedbackEnvelope(
         task_execution_id=1,
@@ -350,46 +277,6 @@ def test_source_edit_context_rejects_sed_command_fix_before_retry():
     assert result.rejection_reason == "source_context_command_fix_rejected"
 
 
-def test_source_edit_context_accepts_structured_ops_fix():
-    envelope = DebugFeedbackEnvelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=0,
-        failure_phase="execution",
-        failed_command="python -m pytest -q",
-        return_code=1,
-        workspace_path=".",
-        failure_class="pytest_failure",
-        changed_files=["src/small_cli/cli.py"],
-    )
-    payload = [
-        {
-            "title": "Wire uppercase flag durably",
-            "command": "python -m pytest -q",
-            "verification_command": "python -m pytest -q",
-            "expected_files": ["src/small_cli/cli.py"],
-            "ops": [
-                {
-                    "op": "replace_in_file",
-                    "path": "src/small_cli/cli.py",
-                    "old": "print(format_message(args.message))",
-                    "new": "message = args.message.upper() if args.uppercase else args.message\n    print(format_message(message))",
-                }
-            ],
-        }
-    ]
-
-    result = normalize_bounded_debug_repair_payload(
-        payload,
-        envelope=envelope,
-        source_edit_context=True,
-    )
-
-    assert result is not None
-    assert result["fix_type"] == "ops_fix"
-    assert result["ops"][0]["path"] == "src/small_cli/cli.py"
-
-
 def test_explicit_ops_fix_accepts_source_ops_without_command():
     envelope = DebugFeedbackEnvelope(
         task_execution_id=1,
@@ -429,80 +316,6 @@ def test_explicit_ops_fix_accepts_source_ops_without_command():
     assert result.rejection_reason is None
 
 
-def test_source_edit_context_accepts_wrapped_structured_ops_fix():
-    envelope = DebugFeedbackEnvelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=0,
-        failure_phase="execution",
-        failed_command="python -m pytest -q",
-        return_code=1,
-        workspace_path=".",
-        failure_class="pytest_failure",
-        changed_files=["src/small_cli/cli.py"],
-    )
-    payload = [
-        {
-            "title": "Wire uppercase flag durably",
-            "command": "echo bad >> src/small_cli/cli.py",
-            "verification_command": "python -m pytest -q",
-            "ops": [
-                {
-                    "replace_in_file": {
-                        "path": "src/small_cli/cli.py",
-                        "old": "print(format_message(args.message))",
-                        "new": "message = args.message.upper() if args.uppercase else args.message\n    print(format_message(message))",
-                    }
-                }
-            ],
-        }
-    ]
-
-    result = normalize_bounded_debug_repair_payload(
-        payload,
-        envelope=envelope,
-        source_edit_context=True,
-    )
-
-    assert result is not None
-    assert result["fix_type"] == "ops_fix"
-    assert result["fix"] == ""
-    assert result["ops"] == [
-        {
-            "op": "replace_in_file",
-            "path": "src/small_cli/cli.py",
-            "old": "print(format_message(args.message))",
-            "new": "message = args.message.upper() if args.uppercase else args.message\n    print(format_message(message))",
-        }
-    ]
-
-
-def test_normalize_allows_command_fix_that_runs_verifier_for_pytest_failure():
-    envelope = DebugFeedbackEnvelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=0,
-        failure_phase="execution",
-        failed_command="pytest -q",
-        return_code=1,
-        workspace_path=".",
-        failure_class="pytest_failure",
-        pytest_excerpt="pytest: error: unrecognized arguments: --uppercase",
-    )
-    payload = [
-        {
-            "title": "run focused verification",
-            "command": "python -m pytest tests/test_cli.py -q",
-            "verification_command": "python -m pytest tests/test_cli.py -q",
-        }
-    ]
-
-    result = normalize_bounded_debug_repair_payload(payload, envelope=envelope)
-
-    assert result is not None
-    assert result["fix_type"] == "command_fix"
-
-
 def test_source_repair_rejects_touch_command_for_import_symbol_failure(tmp_path):
     source_dir = tmp_path / "src" / "small_cli"
     source_dir.mkdir(parents=True)
@@ -537,40 +350,6 @@ def test_source_repair_rejects_touch_command_for_import_symbol_failure(tmp_path)
 
     assert result.payload is None
     assert result.rejection_reason == "source_repair_command_fix_rejected"
-
-
-def test_non_source_command_failure_still_allows_command_fix():
-    envelope = DebugFeedbackEnvelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=0,
-        failure_phase="execution",
-        failed_command="pytest -q",
-        return_code=1,
-        workspace_path=".",
-        failure_class="missing_dependency",
-    )
-    payload = [
-        {
-            "title": "Install missing test dependency",
-            "command": "pip install pytest",
-            "verification_command": "pytest -q",
-        }
-    ]
-
-    result = normalize_bounded_debug_repair_payload(
-        payload,
-        envelope=envelope,
-        source_edit_context=False,
-    )
-
-    assert result is not None
-    assert result["fix_type"] == "command_fix"
-
-
-def test_normalize_rejects_missing_command():
-    payload = [{"title": "no command", "verification_command": "pytest"}]
-    assert normalize_bounded_debug_repair_payload(payload) is None
 
 
 def test_normalize_detailed_records_unsupported_shape():
@@ -619,11 +398,6 @@ def test_normalize_detailed_records_semantic_string_edit_rejection():
 
     assert result.payload is None
     assert result.rejection_reason == "semantic_string_edit_rejected"
-
-
-def test_normalize_rejects_missing_verification():
-    payload = [{"title": "no verify", "command": "pytest tests/"}]
-    assert normalize_bounded_debug_repair_payload(payload) is None
 
 
 # --- _infer_debug_payload_from_text: prose command handling ---
@@ -676,24 +450,6 @@ def test_command_fix_strips_short_run_label_before_validation():
         "cd /tmp/example && node -e \"console.log('patched')\""
     )
     assert is_runnable_shell_command_fix(command) is True
-
-
-def test_debug_repair_prompt_rejects_prose_commands_and_heredoc_rewrites():
-    envelope = DebugFeedbackEnvelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=0,
-        failure_phase="execution",
-        failed_command="pytest tests/",
-        return_code=1,
-        workspace_path=".",
-        failure_class="pytest_failure",
-    )
-
-    prompt = build_bounded_debug_repair_prompt(envelope)
-
-    assert "runnable shell strings, not prose instructions" in prompt
-    assert "Do not use heredoc rewrites" in prompt
 
 
 def test_debugging_prompt_names_typed_structured_op_repair():

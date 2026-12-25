@@ -18,9 +18,6 @@ from app.services.orchestration.phases.execution_local_steps import (
     _execute_read_only_inspection_step,
     local_step_commands_are_executable,
 )
-from app.services.orchestration.phases.planning_support import (
-    _build_repair_rejection_reasons,
-)
 from app.services.orchestration.validation.rules.core_execution_capability import (
     plan_steps_with_unsupported_commands,
 )
@@ -151,16 +148,6 @@ def test_unsupported_command_is_repair_required_under_structured_topology(
     assert "Plan ops for edits" in visible
     assert "keep goal, scope, checks" in visible
     assert "from order_service" in reason
-
-
-def test_capability_feedback_reaches_planning_repair(workspace):
-    outcome = _validate(
-        _workflow_a_inspection_plan(),
-        workspace,
-        ExecutionTopology.STRUCTURED_ORCHESTRATOR,
-    )
-    repair_reasons = _build_repair_rejection_reasons(outcome.reasons, outcome.details)
-    assert any("unsupported_step_command" in reason for reason in repair_reasons)
 
 
 @pytest.mark.parametrize("topology", [ExecutionTopology.AGENT_RUNTIME, None])

@@ -4,7 +4,6 @@ import json
 import hashlib
 import logging
 import os
-import shlex
 from types import SimpleNamespace
 
 import pytest
@@ -23,13 +22,11 @@ from app.models import (
 )
 from app.services.orchestration.events.event_types import EventType
 from app.services.orchestration.state.persistence import read_orchestration_events
-from app.services.orchestration.phases.completion_flow import (
-    _scope_workspace_consistency_to_task_changes,
-)
 from app.services.orchestration.coordinators.completion_coordinator import (
     CompletionCoordinator,
 )
 from app.services.orchestration.phases.completion_workspace import (
+    _scope_workspace_consistency_to_task_changes,
     _stack_set_for_paths,
 )
 from app.services.orchestration.execution.runtime import workspace_snapshot_key
@@ -1421,10 +1418,9 @@ def test_removed_final_verification_gate_cannot_override_candidate_acceptance(
     db_session, tmp_path, monkeypatch
 ):
     ctx, execution = _seed_finalize_ctx(db_session, tmp_path)
-    repair_calls = []
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -1434,15 +1430,6 @@ def test_removed_final_verification_gate_cannot_override_candidate_acceptance(
         ),
     )
 
-    def _fake_repair(ctx, completion_validation, save_orchestration_checkpoint_fn):
-        repair_calls.append(completion_validation)
-        return {"status": "success", "step": {"description": "repair"}}
-
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._attempt_completion_repair",
-        _fake_repair,
-    )
-
     result = _complete_task(
         ctx=ctx,
         write_project_state_snapshot_fn=lambda *args, **kwargs: None,
@@ -1450,12 +1437,11 @@ def test_removed_final_verification_gate_cannot_override_candidate_acceptance(
     )
 
     assert result["status"] == "completed"
-    assert repair_calls == []
     assert ctx.orchestration_state.debug_repair_task_execution_ids == []
     assert ctx.task.status == TaskStatus.DONE
 
 
-def test_finalize_reuses_workspace_consistency_across_completion_validations(
+def test_finalize_analyzes_the_workspace_once_for_one_completion_validation(
     db_session, tmp_path, monkeypatch
 ):
     ctx, execution = _seed_finalize_ctx(db_session, tmp_path)
@@ -1467,19 +1453,15 @@ def test_finalize_reuses_workspace_consistency_across_completion_validations(
         validations.append(kwargs["workspace_consistency"])
         return ValidationVerdict(
             stage="task_completion",
-            status=("repair_required" if len(validations) == 1 else "accepted"),
+            status="accepted",
             profile="implementation",
-            reasons=(["needs completion repair"] if len(validations) == 1 else []),
+            reasons=[],
             details={"expected_core_files": ["calc_smoke.py"]},
         )
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         fake_validate_task_completion,
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._attempt_completion_repair",
-        lambda **kwargs: {"status": "success", "step": {"description": "repair"}},
     )
 
     result = _complete_task(
@@ -1490,8 +1472,7 @@ def test_finalize_reuses_workspace_consistency_across_completion_validations(
 
     assert result["status"] == "completed"
     assert counting_service.analyze_calls == 1
-    assert len(validations) >= 2
-    assert all(consistency is validations[0] for consistency in validations)
+    assert len(validations) == 1
     assert ctx.task.status == TaskStatus.DONE
 
 
@@ -1502,7 +1483,7 @@ def test_finalize_uses_deterministic_summary_when_runtime_summary_times_out(
     ctx.runtime_service = _FailingSummaryRuntime()
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -1543,7 +1524,7 @@ def test_auto_advance_preserves_current_timeout_budget(
     db_session.commit()
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -1613,7 +1594,7 @@ def test_provider_free_auto_advance_replays_next_task_stored_plan(
         return next_task
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -1665,7 +1646,7 @@ def test_auto_completion_stamps_change_set_metadata_on_trivial_publish(
     (workspace_dir / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -1675,7 +1656,7 @@ def test_auto_completion_stamps_change_set_metadata_on_trivial_publish(
         ),
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_baseline_publish",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_baseline_publish",
         lambda **kwargs: ValidationVerdict(
             stage="baseline_publish",
             status="accepted",
@@ -1732,7 +1713,7 @@ def test_auto_completion_flushes_done_state_before_next_task_lookup(
     db_session.commit()
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -1742,7 +1723,7 @@ def test_auto_completion_flushes_done_state_before_next_task_lookup(
         ),
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_baseline_publish",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_baseline_publish",
         lambda **kwargs: ValidationVerdict(
             stage="baseline_publish",
             status="accepted",
@@ -1780,7 +1761,7 @@ def test_auto_completion_marks_session_completed_when_no_work_remains(
     db_session.commit()
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -1790,7 +1771,7 @@ def test_auto_completion_marks_session_completed_when_no_work_remains(
         ),
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_baseline_publish",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_baseline_publish",
         lambda **kwargs: ValidationVerdict(
             stage="baseline_publish",
             status="accepted",
@@ -1845,7 +1826,7 @@ def test_auto_completion_holds_nontrivial_change_set_for_manual_review(
     (workspace_dir / "old.md").unlink()
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -1895,7 +1876,7 @@ def test_canonical_root_completion_archives_task_path_metadata(
     )
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -1932,7 +1913,7 @@ def test_runtime_sandboxed_completion_leaves_workspace_ready_not_promoted(
     ctx.runtime_workspace_used = True
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -1975,7 +1956,7 @@ def test_runtime_sandboxed_auto_promote_materializes_change_set(
     ctx.runs_in_canonical_baseline = True
     ctx.runtime_workspace_used = True
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.get_effective_workspace_review_policy",
+        "app.services.orchestration.coordinators.completion_coordinator.get_effective_workspace_review_policy",
         lambda default_policy, db=None: "auto_publish_all",
     )
     snapshot_key = workspace_snapshot_key(ctx.task_id, execution.id)
@@ -1996,7 +1977,7 @@ def test_runtime_sandboxed_auto_promote_materializes_change_set(
     )
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -2047,11 +2028,11 @@ def test_auto_publish_all_policy_holds_deleting_change_set_whole(
     (workspace_dir / "old.md").unlink()
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.get_effective_workspace_review_policy",
+        "app.services.orchestration.coordinators.completion_coordinator.get_effective_workspace_review_policy",
         lambda default_policy, db=None: "auto_publish_all",
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -2061,7 +2042,7 @@ def test_auto_publish_all_policy_holds_deleting_change_set_whole(
         ),
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_baseline_publish",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_baseline_publish",
         lambda **kwargs: ValidationVerdict(
             stage="baseline_publish",
             status="accepted",
@@ -2116,11 +2097,11 @@ def test_evaluator_needs_review_holds_before_auto_publish(
     (workspace_dir / "README.md").write_text("after\n", encoding="utf-8")
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.get_effective_workspace_review_policy",
+        "app.services.orchestration.coordinators.completion_coordinator.get_effective_workspace_review_policy",
         lambda default_policy, db=None: "auto_publish_all",
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -2175,7 +2156,7 @@ def test_successful_later_task_does_not_complete_session_with_failed_link(
     db_session.commit()
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -2216,11 +2197,11 @@ def test_hold_all_policy_holds_trivial_change_set_for_manual_review(
     (workspace_dir / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.get_effective_workspace_review_policy",
+        "app.services.orchestration.coordinators.completion_coordinator.get_effective_workspace_review_policy",
         lambda default_policy, db=None: "hold_all",
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: ValidationVerdict(
             stage="task_completion",
             status="accepted",
@@ -2251,120 +2232,6 @@ def test_hold_all_policy_holds_trivial_change_set_for_manual_review(
     assert payload["auto_publish_skipped"] is True
     assert payload["workspace_review_policy"] == "hold_all"
     assert payload["warning_flags"] == []
-
-
-def test_removed_final_verification_route_does_not_create_second_repair_authority(
-    db_session, tmp_path, monkeypatch
-):
-    ctx, execution = _seed_finalize_ctx(db_session, tmp_path)
-    ctx.orchestration_state.debug_repair_task_execution_ids = [execution.id]
-    repair_calls = []
-
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
-        lambda **kwargs: ValidationVerdict(
-            stage="task_completion",
-            status="accepted",
-            profile="implementation",
-            reasons=[],
-            details={"expected_core_files": ["calc_smoke.py"]},
-        ),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._attempt_completion_repair",
-        lambda *args, **kwargs: repair_calls.append(args) or {"status": "success"},
-    )
-
-    result = _complete_task(
-        ctx=ctx,
-        write_project_state_snapshot_fn=lambda *args, **kwargs: None,
-        save_orchestration_checkpoint_fn=lambda *args, **kwargs: None,
-    )
-
-    assert result["status"] == "completed"
-    assert repair_calls == []
-    assert ctx.task.status == TaskStatus.DONE
-
-
-def test_removed_completion_verification_route_has_no_separate_repair_budget(
-    db_session, tmp_path, monkeypatch
-):
-    ctx, execution = _seed_finalize_ctx(db_session, tmp_path)
-    # Phase 24A-9-shaped setup: three completed steps before final verification.
-    for step_number in (2, 3):
-        ctx.orchestration_state.plan.append(
-            {
-                "step_number": step_number,
-                "description": f"Completed step {step_number}",
-                "commands": ["true"],
-                "verification": "true",
-                "expected_files": [],
-            }
-        )
-        ctx.orchestration_state.execution_results.append(
-            StepResult(step_number=step_number, status="success", output="ok")
-        )
-    ctx.orchestration_state.debug_repair_task_execution_ids = [execution.id]
-    ctx.orchestration_state.completion_repair_attempts = 0
-    runtime_outputs = [
-        {"output": "Task summary"},
-        {
-            "output": (
-                '{"repair_step":{"description":"repair import",'
-                '"ops":[{"op":"write_file","path":"tests/test_config.py",'
-                '"content":"def test_ok():\\n    assert True\\n"}],'
-                '"verification":"python -m pytest -q",'
-                '"expected_files":["tests/test_config.py"]}}'
-            )
-        },
-        {"output": "repair applied"},
-    ]
-
-    class _Runtime:
-        async def execute_task(self, prompt, timeout_seconds=None):
-            return runtime_outputs.pop(0)
-
-        def get_backend_metadata(self):
-            return {"backend": "fake", "model_family": "test"}
-
-    ctx.runtime_service = _Runtime()
-
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
-        lambda **kwargs: ValidationVerdict(
-            stage="task_completion",
-            status="accepted",
-            profile="implementation",
-            reasons=[],
-            details={"expected_core_files": ["tests/test_config.py"]},
-        ),
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.assess_step_execution",
-        lambda **kwargs: SimpleNamespace(
-            step_status="success",
-            step_output="repair applied",
-            error_message="",
-            missing_files=[],
-            stub_files=[],
-            tool_failures=[],
-            correction_hints=[],
-            verification_output="",
-            validation_verdict=None,
-        ),
-    )
-
-    result = _complete_task(
-        ctx=ctx,
-        write_project_state_snapshot_fn=lambda *args, **kwargs: None,
-        save_orchestration_checkpoint_fn=lambda *args, **kwargs: None,
-    )
-
-    assert result["status"] == "completed"
-    assert ctx.orchestration_state.completion_repair_attempts == 0
-    assert ctx.task.status == TaskStatus.DONE
-    assert ctx.task.current_step == 3
-    assert len(ctx.orchestration_state.execution_results) == 3
 
 
 def test_baseline_publish_preflight_projects_deleted_candidate_paths(tmp_path):

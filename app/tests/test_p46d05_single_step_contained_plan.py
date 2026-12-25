@@ -15,10 +15,6 @@ import pytest
 
 from app.config import settings
 from app.models import LogEntry, Task, TaskStatus
-from app.services.orchestration.phases.planning_plan_shape import (
-    single_step_plan_is_complete_for_contained_route,
-    split_repaired_single_step_full_lifecycle_plan,
-)
 from app.tests.test_p41_product_01_deterministic_e2e import _calculator_plan
 from app.tests.test_p46d04_canonical_lifecycle_reliability import (  # noqa: F401
     _launcher,
@@ -110,9 +106,9 @@ def test_single_step_coding_plan_runs_without_synthetic_inspection(
     _assert_held_for_review(world)
     assert repairs == []
     assert launcher.requests
-    assert [step["step_number"] for step in steps] == [1, 2]
+    assert [step["step_number"] for step in steps] == [1]
     assert steps[0]["ops"] == _calculator_plan()[0]["ops"]
-    assert steps[1]["verification"] == _calculator_plan()[0]["verification"]
+    assert steps[0]["verification"] == _calculator_plan()[0]["verification"]
     assert "rg --files" not in json.dumps(steps)
 
 
@@ -154,7 +150,9 @@ def test_coding_plan_without_required_verification_is_still_refused(
     assert world.state()["task"] == TaskStatus.FAILED
 
 
-def test_model_requested_inspection_is_still_refused(world, monkeypatch):  # noqa: F811
+def test_model_requested_inspection_is_left_out_and_never_run(
+    world, monkeypatch  # noqa: F811
+):
     launcher = _launcher(monkeypatch)
     inspect = {
         "step_number": 1,
@@ -165,53 +163,13 @@ def test_model_requested_inspection_is_still_refused(world, monkeypatch):  # noq
         "expected_files": [],
     }
     edit = {**_calculator_plan()[0], "step_number": 2}
-    _run(world, [inspect, edit])
+    steps, repairs, _ = _run(world, [inspect, edit])
 
-    assert launcher.requests == []
-    assert world.state()["task"] == TaskStatus.FAILED
-
-
-def test_repair_that_shrinks_a_multi_step_plan_is_still_stopped(
-    world, monkeypatch  # noqa: F811
-):
-    """An operation-only Plan is complete on its own, not as a collapsed repair."""
-
-    launcher = _launcher(monkeypatch)
-    edit = _calculator_plan()[0]
-    refused = {
-        "step_number": 2,
-        "description": "Inspect the result.",
-        "commands": ["ls"],
-        "verification": None,
-        "rollback": None,
-        "expected_files": [],
+    _assert_held_for_review(world)
+    assert repairs == []
+    assert "rg --files" not in json.dumps(steps)
+    assert launcher.requests
+    assert {json.loads(request.code)["tool"] for request in launcher.requests} <= {
+        "pytest",
+        "compileall",
     }
-    _, repairs, messages = _run(
-        world, [edit, refused], repair=[{**edit, "verification": None}]
-    )
-
-    assert repairs
-    assert launcher.requests == []
-    assert world.state()["task"] == TaskStatus.FAILED
-    assert any("still a single-step plan after repair" in m for m in messages)
-
-
-@pytest.mark.parametrize("contained", [True, False])
-def test_shape_rules_depend_on_the_route(monkeypatch, contained):
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.planning_plan_shape"
-        "._contained_verification_route",
-        lambda: contained,
-    )
-    split = split_repaired_single_step_full_lifecycle_plan(_calculator_plan())
-    inspected = [s for s in split if s["commands"] == ["rg --files . | sort"]]
-    assert len(inspected) == (0 if contained else 1)
-    assert [s["step_number"] for s in split] == list(range(1, len(split) + 1))
-
-    complete = single_step_plan_is_complete_for_contained_route
-    assert complete(_documentation_plan()) is contained
-    # A declared verification keeps its own step.
-    assert complete(_documentation_plan("python -m pytest -q")) is False
-    # Without file operations there is nothing to deliver.
-    assert complete([{**_documentation_plan()[0], "ops": []}]) is False
-    assert complete(_documentation_plan() * 2) is False

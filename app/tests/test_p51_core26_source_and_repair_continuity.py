@@ -12,30 +12,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from app.config import settings
 from app.models import Project, Session as SessionModel, Task, TaskExecution
 from app.models import TaskStatus
-from app.services.orchestration.phases.planning_support import (
-    _SECOND_REPAIR_VALIDATOR_POLICIES,
-    _task1_bootstrap_second_repair_rejection_reasons,
-)
 from app.services.orchestration.planning import read_only_discovery as rod
 from app.services.orchestration.planning.orientation_import_facts import (
     reverse_import_neighbors,
 )
-from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
 from app.services.orchestration.types import OrchestrationRunContext
-from app.services.orchestration.validation.validator import ValidatorService
 from app.services.session.session_inspection_service import (
     get_session_digest_payload,
 )
@@ -239,106 +231,6 @@ def test_reverse_import_facts_keep_excluding_tests_by_default(tmp_path):
 # --- C2: the second Repair after the retained first Repair -----------------
 
 
-def _second_repair_prompt(monkeypatch, tmp_path, *, supply_tests: bool) -> str:
-    """The bootstrap-targeted Repair prompt for the retained first Repair Plan."""
-
-    # PRODUCT-24 ran with the deployment repair context (200,000 tokens); CI has
-    # no .env, and the unset default renders the compact Repair prompt instead.
-    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 200_000)
-    root = _project(tmp_path, CASE["baseline_files"])
-    if not supply_tests:
-        monkeypatch.setattr(rod, "required_test_importers", lambda *a, **k: ())
-    ctx, _support = _discover(monkeypatch, root, TASK, CASE["discovery_action"])
-    plan = CASE["first_repair_plan"]
-    output_text = json.dumps(plan, indent=2)
-    verdict = ValidatorService.validate_plan(
-        plan,
-        output_text=output_text,
-        task_prompt=TASK,
-        execution_profile="full_lifecycle",
-        project_dir=root,
-        is_first_ordered_task=True,
-        source_materialization=ctx.planner_source_materialization,
-    )
-    # The retained refusal: bootstrap wants the Task's test work.
-    assert not verdict.accepted
-    assert verdict.details["task1_bootstrap_contract"]["violation_codes"] == [
-        "task1_bootstrap_missing_expected_test_files"
-    ]
-    policy = _SECOND_REPAIR_VALIDATOR_POLICIES["task1_bootstrap_contract"]
-    fragments = _task1_bootstrap_second_repair_rejection_reasons(
-        retry_state=SimpleNamespace(task1_bootstrap_rejection_contract=None),
-        plan_verdict=verdict,
-        rejection_text=policy.rejection_template,
-    )
-    sent: list[str] = []
-
-    class _Captured(Exception):
-        pass
-
-    async def capture(prompt, **_kwargs):
-        sent.append(prompt)
-        raise _Captured
-
-    with pytest.raises(_Captured):
-        PlannerService.repair_output(
-            SimpleNamespace(invoke_prompt=capture),
-            TASK,
-            output_text,
-            root,
-            120,
-            logging.getLogger(__name__),
-            lambda *a, **k: None,
-            reason=f"{policy.retry_reason}: " + "; ".join(fragments),
-            rejection_reasons=fragments,
-            workspace_has_existing_files=True,
-            source_materialization=ctx.planner_source_materialization,
-            read_only_observation=ctx.read_only_observation,
-        )
-    return sent[0]
-
-
-def test_before_correction_the_required_test_target_was_declared_not_editable(
-    monkeypatch, tmp_path
-):
-    prompt = _second_repair_prompt(monkeypatch, tmp_path, supply_tests=False)
-
-    assert NOT_EDITABLE in prompt
-    assert f"### {TEST_PATH}" not in prompt
-
-
-def test_second_repair_keeps_the_source_fix_and_can_extend_the_existing_test(
-    monkeypatch, tmp_path
-):
-    prompt = _second_repair_prompt(monkeypatch, tmp_path, supply_tests=True)
-    fix = CASE["first_repair_plan"][0]["ops"][0]["new"]
-
-    # The retained implementation operation is offered for preservation ...
-    assert json.dumps(fix)[1:-1] in prompt
-    assert "Keep the source fix and add a test step." in prompt
-    assert (
-        "Required materialization paths from the rejected plan: stock/inventory.py"
-        in prompt
-    )
-    # ... and the outstanding test work now names an editable, visible target.
-    assert EDITABLE in prompt
-    assert NOT_EDITABLE not in prompt
-    assert f"### {TEST_PATH}" in prompt
-    assert "from stock.inventory import low_stock_skus" in prompt
-    # The test obligation itself is unchanged.
-    assert "Required test work" in prompt
-
-
-def test_test_mutation_location_is_stated_once(monkeypatch, tmp_path):
-    prompt = _second_repair_prompt(monkeypatch, tmp_path, supply_tests=True)
-
-    assert prompt.count("following the existing convention, such as") == 1
-    assert (
-        "or use write_file at a new path following the existing convention, "
-        "such as tests/test_<topic>.py. A new path must not already exist"
-    ) in prompt
-
-
 # --- C4: truthful continuation and retained final Repair evidence ----------
 
 
@@ -407,11 +299,6 @@ def test_final_validator_refusal_keeps_the_last_repair_triplet(tmp_path, monkeyp
     artifacts = sorted(control.rglob("*_failed.json"))
     assert len(artifacts) == 1
     triplet = json.loads(artifacts[0].read_text(encoding="utf-8"))
-    assert triplet["arbitration"]["arbitration_action"] == (
-        "validator_rejected_after_repair"
-    )
-    assert any(
-        p43.FINDING in reason for reason in triplet["arbitration"]["validation_reasons"]
-    )
+    assert any(p43.FINDING in reason for reason in triplet["arbitration"]["reasons"])
     assert triplet["repair_prompt"] == calls.repair_prompts[-1]
     assert json.loads(triplet["repaired_plan_raw"]) == plan

@@ -2,9 +2,6 @@
 
 from pathlib import Path
 
-from app.services.orchestration.phases.planning_repair_arbitration_control import (
-    preserve_repair_verification_obligations,
-)
 from app.services.orchestration.types import ValidationVerdict
 from app.services.orchestration.validation.validator import ValidatorService
 from app.tests.test_phase36_maint_gr7_candidate_semantic_verification_authority import (
@@ -13,55 +10,6 @@ from app.tests.test_phase36_maint_gr7_candidate_semantic_verification_authority 
     _hold_payload,
     _seed_auto_publish,
 )
-
-
-def test_planning_repair_preserves_dropped_step_verification_obligation():
-    previous_plan = [
-        {
-            "step_number": 1,
-            "description": "Implement the requested behavior",
-            "commands": [],
-            "verification": "python -m pytest -q tests/test_behavior.py",
-            "expected_files": ["app.py"],
-            "ops": [
-                {
-                    "op": "replace_in_file",
-                    "path": "app.py",
-                    "old": "before",
-                    "new": "after",
-                }
-            ],
-        }
-    ]
-    repaired_plan = [
-        {
-            **previous_plan[0],
-            "verification": None,
-        }
-    ]
-
-    preserved = preserve_repair_verification_obligations(
-        previous_plan,
-        repaired_plan,
-    )
-
-    assert preserved["restored_steps"] == [1]
-    assert preserved["unresolved_steps"] == []
-    assert preserved["plan"][0]["verification"] == previous_plan[0]["verification"]
-
-
-def test_planning_repair_reports_removed_verification_step_as_unresolved():
-    previous_plan = [
-        {
-            "step_number": 2,
-            "verification": "python -m pytest -q tests/test_behavior.py",
-        }
-    ]
-
-    preserved = preserve_repair_verification_obligations(previous_plan, [])
-
-    assert preserved["restored_steps"] == []
-    assert preserved["unresolved_steps"] == [2]
 
 
 def test_existing_tests_passing_is_not_task_specific_behavioral_acceptance(

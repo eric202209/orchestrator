@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ast
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 import errno
 import hashlib
 import inspect
@@ -15,7 +15,6 @@ import re
 import tempfile
 import threading
 import time
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -26,7 +25,6 @@ from ..policy import (
     MINIMAL_PLANNING_TIMEOUT_SECONDS,
     PLANNING_REPAIR_NO_OUTPUT_TIMEOUT_SECONDS,
     PLANNING_REPAIR_TIMEOUT_SECONDS,
-    STRICT_JSON_RETRY_TIMEOUT_SECONDS,
     ULTRA_MINIMAL_PLANNING_TIMEOUT_SECONDS,
 )
 from app.config import settings
@@ -52,56 +50,22 @@ from app.services.orchestration.operations.file_ops_contract import (
     classify_replace_operation,
     operation_has_file_op_path,
 )
+from app.services.orchestration.planning.change_prompt import build_change_prompt
 from app.services.orchestration.planning.orientation_import_facts import is_test_path
-from app.services.orchestration.planning.planning_prompts import (
-    PLANNING_VALID_MINIMAL_JSON_EXAMPLE,
-    VERIFICATION_PROFILE_PLANNING_CONTRACT_LINE,
-    build_minimal_planning_prompt as _build_minimal_planning_prompt,
-    build_ultra_minimal_planning_prompt as _build_ultra_minimal_planning_prompt,
-    render_task_checklist,
-)
-from app.services.orchestration.planning import repair_prompts
-from app.services.orchestration.planning.repair_prompts import (
-    PLANNING_REPAIR_COMPACT_MALFORMED_OUTPUT_CHARS,
-    PLANNING_REPAIR_MAX_MALFORMED_OUTPUT_CHARS,
-    PLANNING_REPAIR_PROMPT_MAX_CHARS,
-    REPAIR_PROMPT_MAX_CHARS,
-    build_compact_planning_repair_prompt as _build_compact_planning_repair_prompt,
-    build_planning_repair_prompt as _build_planning_repair_prompt,
-    build_planning_repair_prompt_with_metadata as _build_planning_repair_prompt_with_metadata,
-    compact_invalid_output_excerpt as _compact_invalid_output_excerpt,
-    effective_repair_prompt_max_chars as _effective_repair_prompt_max_chars,
-    render_repair_knowledge_block as _render_repair_knowledge_block,
+from app.services.orchestration.planning.prompt_contracts import (
+    render_operator_guidance,
 )
 from app.services.orchestration.planning.planner_contract_registry import (
     planner_grounding_evidence,
-    render_planner_repair_contract_context,
-)
-from app.services.orchestration.planning.read_only_discovery import (
-    render_discovery_observation,
-)
-from app.services.orchestration.planning.source_materialization import (
-    describe_provider_visible_source,
-    observed_candidate_paths,
 )
 from app.services.orchestration.planning.source_operation_verification import (
     verify_replace_in_file,
-)
-from app.services.orchestration.planning.repair_evidence import (
-    record_pending_planning_repair_triplet,
 )
 from app.services.observability.planning_provider_evidence import (
     begin_planning_provider_evidence_from_runtime,
     inspect_chat_completion_response,
     PlanningRepairResponseEvidence,
     planning_response_evidence_target_from_runtime,
-)
-from app.services.orchestration.planning.workspace_identity import (
-    PlannerWorkspaceIdentity,
-)
-from app.services.project.index_service import (
-    build_project_index,
-    render_project_structure_capsule,
 )
 from .plan_sanitizer import (
     _command_is_placeholder_only,
@@ -117,7 +81,6 @@ from .plan_sanitizer import (
 
 _logger = logging.getLogger(__name__)
 
-MINIMAL_PLANNING_PROMPT_TOKEN_DIAGNOSTIC_THRESHOLD = 6000
 DIRECT_PLANNING_PROMPT_CHAR_CAP = 12000
 # Planning's own generation contract (PHASE34-PGR1).  Planning is a structured
 # transformation task: it must spend its completion budget emitting the Plan
@@ -146,10 +109,6 @@ OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS = float(
 OPENCLAW_PLANNING_LOCK_POLL_SECONDS = float(
     os.environ.get("ORCHESTRATOR_OPENCLAW_PLANNING_LOCK_POLL_SECONDS", "0.05")
 )
-STALE_REPLACE_REPAIR_DIAGNOSTIC_DIR = Path(
-    "docs/roadmap/reports/runtime/planning-stale-replace-repair"
-)
-STALE_REPLACE_REPAIR_TIMEOUT_SECONDS = 120.0
 WORKSPACE_PLAN_REFERENCE_RE = re.compile(
     r"(?i)(?:^|[\s`'\"(])(?:[A-Za-z0-9_./-]*/)?plan\.json(?:$|[\s`'\":,.)])"
 )
@@ -163,21 +122,6 @@ PLANNING_STEP_REQUIRED_KEYS = (
 )
 
 
-def _repair_prompt_budget() -> int:
-    """Planner-side repair budget, honouring a planner-level pinned cap.
-
-    Compatibility tests pin ``PLANNING_REPAIR_PROMPT_MAX_CHARS`` on this module
-    to exercise the oversized-prompt path, and that pin stays authoritative.
-    The comparison is against the unpinned floor owned by ``repair_prompts`` so
-    that pinning both planner aliases still resolves as a pin. Every other call
-    resolves the Phase 32N-1 context-derived budget.
-    """
-
-    if PLANNING_REPAIR_PROMPT_MAX_CHARS < repair_prompts.REPAIR_PROMPT_MAX_CHARS:
-        return PLANNING_REPAIR_PROMPT_MAX_CHARS
-    return _effective_repair_prompt_max_chars()
-
-
 def _repair_relative_path(value: Any) -> str:
     """Normalize an explicit current-directory prefix without losing dot dirs."""
 
@@ -185,135 +129,6 @@ def _repair_relative_path(value: Any) -> str:
     while normalized.startswith("./"):
         normalized = normalized[2:]
     return Path(normalized).as_posix() if normalized else ""
-
-
-def _compact_repair_observation_block(observation_block: str) -> str:
-    """Keep bounded advisory facts when the fail-safe repair floor is tight.
-
-    The canonical source projection owns source bytes.  Under the 8,000
-    character fail-safe floor, the observation's structural outline can be
-    discarded while its advisory identity, action, status and path facts stay
-    useful to the repair provider.
-    """
-
-    keep_prefixes = (
-        "## READ-ONLY OBSERVATION",
-        "## DISCOVERY ACTION ",
-        "This is bounded,",
-        "It is advisory context only;",
-        "action:",
-        "status:",
-        "reason:",
-        "path:",
-        "content:",
-        "result_count:",
-        "truncated:",
-    )
-    compact_lines = [
-        line
-        for line in observation_block.splitlines()
-        if line.startswith(keep_prefixes)
-        or (
-            line.startswith("- ")
-            and (
-                "shown under CURRENT SOURCE MATERIALIZATION" in line
-                or "source not shown:" in line
-            )
-        )
-    ]
-    return "\n".join(compact_lines)
-
-
-def _repair_source_evidence(
-    repair_prompt: str,
-    *,
-    entering_materialization: Any,
-    builder_metadata: Any,
-    read_only_observation: Any,
-) -> Dict[str, Any]:
-    """Durable record of the source evidence the repair provider actually received.
-
-    The repair builder's internal materialization is listed separately and is
-    never provider evidence unless its record was rendered (GRRC G1).
-    """
-
-    entering = describe_provider_visible_source(
-        repair_prompt,
-        entering_materialization,
-        origin="entering_planning_materialization",
-    )
-    builder_files = (
-        list(builder_metadata.get("files") or [])
-        if isinstance(builder_metadata, dict)
-        # P47-CORE-14: a builder given the attempt's canonical materialization
-        # has no separate records; the entering records above are the source.
-        and builder_metadata.get("role") != "planning_attempt_materialization"
-        else []
-    )
-    builder = [
-        {
-            "origin": "repair_builder_materialization",
-            "relative_path": item.get("relative_path"),
-            "start_line": item.get("start_line"),
-            "end_line": item.get("end_line"),
-            "provider_visible": bool(item.get("provider_visible")),
-            "suppression_reason": item.get("provider_suppression_reason"),
-        }
-        for item in builder_files
-    ]
-    provider_visible = [record for record in entering if record["provider_visible"]]
-    provider_visible.extend(
-        {
-            "origin": "repair_builder_materialization",
-            **{
-                key: item.get(key)
-                for key in (
-                    "relative_path",
-                    "status",
-                    "expected",
-                    "version_identity",
-                    "content_hash",
-                    "start_byte",
-                    "end_byte",
-                    "start_line",
-                    "end_line",
-                    "truncated",
-                    "provider_rendering",
-                    "provider_rendered_bytes",
-                    "provider_rendered_sha256",
-                )
-            },
-        }
-        for item in builder_files
-        if item.get("provider_visible")
-    )
-    observation_visible = "## READ-ONLY OBSERVATION" in repair_prompt
-    observation: Optional[Dict[str, Any]] = None
-    if read_only_observation is not None or observation_visible:
-        content = getattr(read_only_observation, "content", None)
-        observation = {
-            "origin": "gr12_read_only_observation",
-            "authority": "advisory",
-            "provider_visible": observation_visible,
-            "action": getattr(read_only_observation, "action", None),
-            "status": getattr(read_only_observation, "status", None),
-            "paths": list(getattr(read_only_observation, "paths", ()) or ()),
-            "truncated": getattr(read_only_observation, "truncated", None),
-            "content_sha256": (
-                hashlib.sha256(content.encode("utf-8")).hexdigest()
-                if isinstance(content, str)
-                else None
-            ),
-        }
-    return {
-        "entering_materialization": entering,
-        "builder_materialization": builder,
-        "provider_visible_source": provider_visible,
-        "provider_visible_source_paths": sorted(
-            {str(record["relative_path"]) for record in provider_visible}
-        ),
-        "provider_visible_advisory_observation": observation,
-    }
 
 
 def _estimate_prompt_tokens(prompt: str) -> int:
@@ -382,7 +197,7 @@ class PlanningRepairOutputContractViolation(RuntimeError):
 _REQUEST_ENVELOPE_BYTES = 3000
 
 
-def _fits_provider_request(prompt: str) -> bool:
+def fits_provider_request(prompt: str) -> bool:
     encoded = json.dumps(prompt, ensure_ascii=True)
     return (
         len(encoded) + _REQUEST_ENVELOPE_BYTES
@@ -435,24 +250,6 @@ class PlannerService:
 
         text = str(value or "").lower()
         return any(marker in text for marker in OPENCLAW_SESSION_LOCK_MARKERS)
-
-    @staticmethod
-    @contextmanager
-    def _openclaw_planning_lock():
-        OPENCLAW_PLANNING_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with OPENCLAW_PLANNING_LOCK_PATH.open("a", encoding="utf-8") as handle:
-            wait_started_at = time.monotonic()
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            lock_diagnostics = {
-                "planning_lock_path": str(OPENCLAW_PLANNING_LOCK_PATH),
-                "planning_lock_wait_seconds": round(
-                    time.monotonic() - wait_started_at, 3
-                ),
-            }
-            try:
-                yield lock_diagnostics
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     @staticmethod
     @asynccontextmanager
@@ -1211,20 +1008,6 @@ class PlannerService:
             return cls._attach_planning_lock_diagnostics(result, lock_diagnostics)
 
     @staticmethod
-    def select_prompt_profile(
-        backend_name: Optional[str],
-        model_family: Optional[str],
-    ) -> str:
-        backend = (backend_name or "").strip().lower()
-        model = (model_family or "").strip().lower()
-        capability = PlannerService.model_capability_label(backend, model)
-        if backend == "local_openclaw" and capability == "local_qwen_small_strict":
-            return "local_qwen_small_json_array"
-        if backend == "local_openclaw" and ("qwen" in model or model == "local"):
-            return "local_qwen_json_array"
-        return "default"
-
-    @staticmethod
     def model_capability_label(
         backend_name: Optional[str],
         model_family: Optional[str],
@@ -1243,33 +1026,6 @@ class PlannerService:
         if "gpt" in model:
             return "remote_structured_capable"
         return "standard"
-
-    @staticmethod
-    def apply_prompt_profile(prompt: str, prompt_profile: str = "default") -> str:
-        if prompt_profile not in {
-            "local_qwen_json_array",
-            "local_qwen_small_json_array",
-        }:
-            return prompt
-
-        # Rendered as bullets, not numbers: this block is appended to prompts
-        # whose own rule lists already use 1..N, and numbered entries here
-        # collided with different rules carrying the same numbers.
-        profiled = (
-            f"{prompt.rstrip()}\n\n"
-            "Output discipline for this model:\n"
-            "- Return only a JSON array of steps. Do not wrap it in an object.\n"
-            "- Do not include `payloads`, `text`, `finalAssistantVisibleText`, markdown prose, or commentary.\n"
-            "- The first non-whitespace character must be `[` and the last must be `]`.\n"
-            "- Do not describe the file contents outside the JSON fields for each step.\n"
-        )
-        if prompt_profile == "local_qwen_small_json_array":
-            profiled += (
-                "- Use the smallest valid plan shape for the workflow profile; prefer 2-3 concrete steps over broad multi-step choreography.\n"
-                "- Prefer typed `ops` for file writes. Use only verification forms admitted by the resolved execution capability contract; do not require a Python command for every implementation step.\n"
-                "- Do not include speculative future files in `expected_files`; list only files materialized by typed ops or already present in the workspace.\n"
-            )
-        return profiled
 
     @staticmethod
     def looks_salvageable_planning_output(output_text: str) -> bool:
@@ -1295,7 +1051,7 @@ class PlannerService:
         ) or lowered.startswith("[")
 
     @staticmethod
-    def should_retry_with_minimal_prompt(
+    def reports_timeout_or_overflow(
         planning_result: Dict[str, Any], output_text: str = ""
     ) -> bool:
         error_text = (planning_result.get("error") or "").lower()
@@ -1307,57 +1063,6 @@ class PlannerService:
             "timeout",
         )
         return any(marker in combined_text for marker in retry_markers)
-
-    @staticmethod
-    def should_start_with_minimal_prompt(
-        task_prompt: str,
-        project_context: str,
-    ) -> bool:
-        combined = f"{task_prompt or ''}\n{project_context or ''}"
-        lowered_context = (project_context or "").lower()
-        lowered_task = (task_prompt or "").lower()
-        implementation_markers = (
-            "set up",
-            "setup",
-            "build",
-            "create",
-            "implement",
-            "frontend",
-            "backend",
-            "fastapi",
-            "node.js",
-            "react",
-            "vite",
-            "clean architecture",
-        )
-        dense_context_markers = (
-            "hydrated baseline sources available directly in this workspace",
-            "canonical baseline available",
-            "earlier ordered tasks already completed and can be reused",
-            "promoted workspaces already accepted into the project baseline",
-        )
-        compact_task_markers = (
-            "regression test",
-            "test suite",
-            "integration test",
-            "spec file",
-            "unit test",
-            "inspection",
-            "analyze",
-            "review",
-        )
-        task_looks_implementation_heavy = any(
-            marker in lowered_task for marker in implementation_markers
-        )
-        return (
-            len(combined) > 8000
-            or len(project_context or "") > 3500
-            or any(marker in lowered_context for marker in dense_context_markers)
-            or (
-                any(marker in lowered_task for marker in compact_task_markers)
-                and not task_looks_implementation_heavy
-            )
-        )
 
     _uses_background_process = staticmethod(_uses_background_process)
     _command_is_plain_english_file_instruction = staticmethod(
@@ -1726,85 +1431,6 @@ class PlannerService:
         return hints
 
     @staticmethod
-    def stale_replace_fallback_hints(
-        plan: Optional[List[Dict[str, Any]]],
-        project_dir: Path,
-        *,
-        max_hints: int = 2,
-        max_excerpt_chars: int = 1200,
-    ) -> List[str]:
-        hints: List[str] = []
-        root = Path(project_dir).resolve()
-        for index, step in enumerate(plan or [], start=1):
-            if len(hints) >= max_hints or not isinstance(step, dict):
-                break
-            for operation_index, operation in enumerate(step.get("ops") or [], start=1):
-                if len(hints) >= max_hints or not isinstance(operation, dict):
-                    break
-                if str(operation.get("op") or "").strip() != "replace_in_file":
-                    continue
-                if (
-                    classify_replace_operation(operation)
-                    is not ReplaceOperationMode.LEGACY_REPLACE
-                ):
-                    continue
-                rel_path = _repair_relative_path(operation.get("path"))
-                old_text = operation.get("old")
-                if not rel_path or not isinstance(old_text, str) or not old_text:
-                    continue
-                path = (root / rel_path).resolve()
-                try:
-                    path.relative_to(root)
-                except ValueError:
-                    hints.append(
-                        "patch_strategy_fallback_required: "
-                        f"step {index} op {operation_index} target escapes workspace ({rel_path}); "
-                        "do not retry this replace_in_file operation"
-                    )
-                    continue
-                if not path.is_file():
-                    hints.append(
-                        "patch_strategy_fallback_required: "
-                        f"step {index} op {operation_index} replace_in_file target missing: {rel_path}; "
-                        "do not retry this replace_in_file operation"
-                    )
-                    continue
-                try:
-                    if path.stat().st_size > 500_000:
-                        continue
-                    content = path.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    hints.append(
-                        "patch_strategy_fallback_required: "
-                        f"step {index} op {operation_index} replace_in_file target unreadable: {rel_path}; "
-                        "do not retry this replace_in_file operation"
-                    )
-                    continue
-                if old_text in content:
-                    continue
-                excerpt = content[:max_excerpt_chars].replace("\n", "\\n")
-                test_preservation = (
-                    " If this is a test file, preserve existing tests and assertion "
-                    "intent; do not replace assertions with pass, stubs, or tautologies."
-                    if "/test" in f"/{rel_path}" or rel_path.endswith("_test.py")
-                    else ""
-                )
-                hints.append(
-                    "patch_strategy_fallback_required: "
-                    f"step {index} op {operation_index} replace_in_file old text not found in "
-                    f"{rel_path}. Exact-text patching is exhausted for this target; "
-                    "do not emit another replace_in_file for the same missing old "
-                    "text or same target. Use ops.write_file with complete preserved "
-                    "file content grounded in the current excerpt. write_file.content "
-                    "must be a JSON string; escape newline characters as \\n; do not "
-                    "use raw triple-quoted Python blocks; do not place bare multiline "
-                    "code outside JSON string quotes; the output must remain a valid "
-                    "JSON array."
-                    f"{test_preservation} Current file excerpt: {excerpt}"
-                )
-        return hints
-
-    @staticmethod
     def describe_planning_contract_violations(
         *,
         output_text: str = "",
@@ -1872,101 +1498,6 @@ class PlannerService:
         return list(dict.fromkeys(violations))
 
     @staticmethod
-    def build_minimal_planning_prompt(
-        task_description: str,
-        project_dir: Path,
-        prompt_profile: str = "default",
-        workflow_profile: str = "default",
-        workflow_phases: Optional[List[str]] = None,
-        workspace_has_existing_files: bool = False,
-        knowledge_context: Any = None,
-        project_structure_capsule: Optional[str] = None,
-        validation_profile: Optional[str] = None,
-        project_context: Optional[str] = None,
-        workspace_identity: PlannerWorkspaceIdentity | None = None,
-        planner_contract: Optional[Dict[str, Any]] = None,
-        source_materialization: Any = None,
-        read_only_observation: Any = None,
-        intent_mode: str = "default",
-    ) -> str:
-        candidate_paths = observed_candidate_paths(read_only_observation)
-        prompt = _build_minimal_planning_prompt(
-            task_description,
-            project_dir,
-            prompt_profile=prompt_profile,
-            workflow_profile=workflow_profile,
-            workflow_phases=workflow_phases,
-            workspace_has_existing_files=workspace_has_existing_files,
-            knowledge_context=knowledge_context,
-            project_structure_capsule=project_structure_capsule,
-            validation_profile=validation_profile,
-            project_context=project_context,
-            workspace_identity=workspace_identity,
-            planner_contract=planner_contract,
-            source_materialization=source_materialization,
-            additional_candidate_paths=candidate_paths,
-            apply_prompt_profile=PlannerService.apply_prompt_profile,
-            intent_mode=intent_mode,
-        )
-        if source_materialization is not None:
-            prompt += "\n\n" + source_materialization.to_prompt_block(
-                provider_safe=True,
-                additional_candidate_paths=candidate_paths,
-            )
-        discovery_block = render_discovery_observation(
-            read_only_observation, source_materialization
-        )
-        if discovery_block:
-            prompt += "\n\n" + discovery_block
-        checklist = render_task_checklist(task_description)
-        return f"{prompt}\n\n{checklist}" if checklist else prompt
-
-    @staticmethod
-    def build_ultra_minimal_planning_prompt(
-        task_description: str,
-        project_dir: Path,
-        prompt_profile: str = "default",
-        workflow_profile: str = "default",
-        workflow_phases: Optional[List[str]] = None,
-        workspace_has_existing_files: bool = False,
-        validation_profile: Optional[str] = None,
-        project_context: Optional[str] = None,
-        workspace_identity: PlannerWorkspaceIdentity | None = None,
-        planner_contract: Optional[Dict[str, Any]] = None,
-        source_materialization: Any = None,
-        read_only_observation: Any = None,
-        intent_mode: str = "default",
-    ) -> str:
-        candidate_paths = observed_candidate_paths(read_only_observation)
-        prompt = _build_ultra_minimal_planning_prompt(
-            task_description,
-            project_dir,
-            prompt_profile=prompt_profile,
-            workflow_profile=workflow_profile,
-            workflow_phases=workflow_phases,
-            workspace_has_existing_files=workspace_has_existing_files,
-            validation_profile=validation_profile,
-            project_context=project_context,
-            workspace_identity=workspace_identity,
-            planner_contract=planner_contract,
-            source_materialization=source_materialization,
-            additional_candidate_paths=candidate_paths,
-            apply_prompt_profile=PlannerService.apply_prompt_profile,
-            intent_mode=intent_mode,
-        )
-        if source_materialization is not None:
-            prompt += "\n\n" + source_materialization.to_prompt_block(
-                provider_safe=True,
-                additional_candidate_paths=candidate_paths,
-            )
-        discovery_block = render_discovery_observation(
-            read_only_observation, source_materialization
-        )
-        if discovery_block:
-            prompt += "\n\n" + discovery_block
-        return prompt
-
-    @staticmethod
     def _looks_like_timeout_error(exc: Exception) -> bool:
         message = str(exc).lower()
         return "timed out" in message or "timeout" in message
@@ -2020,115 +1551,6 @@ class PlannerService:
             plan_path,
         )
         return parsed
-
-    @staticmethod
-    def _build_repair_prompt_budget_error(
-        *,
-        repair_prompt_chars: int,
-        malformed_output_chars: int,
-        validation_error_chars: int,
-        knowledge_context_chars: int,
-    ) -> str:
-        return (
-            "Planning repair prompt exceeded safe budget "
-            f"({repair_prompt_chars} > {_repair_prompt_budget()} chars). "
-            "Repair prompts may include only malformed output, validation error, "
-            "schema guidance, and small knowledge references. "
-            f"Components: malformed_output={malformed_output_chars}, "
-            f"validation_error={validation_error_chars}, "
-            f"knowledge_context={knowledge_context_chars}."
-        )
-
-    @staticmethod
-    def _is_stale_replace_repair_reason(reason: str) -> bool:
-        return str(reason or "").startswith("post_repair_stale_replace_fallback")
-
-    @staticmethod
-    def _is_first_pass_stale_replace_repair_reason(reason: str) -> bool:
-        reason_text = str(reason or "")
-        return (
-            reason_text.startswith("plan_contains_immediate_repair_issues")
-            and "replace_in_file old text not found" in reason_text
-        )
-
-    @classmethod
-    def _planning_repair_timeout_margin_reason(cls, reason: str) -> Optional[str]:
-        if cls._is_stale_replace_repair_reason(reason):
-            return "post_repair_stale_replace_fallback"
-        if cls._is_first_pass_stale_replace_repair_reason(reason):
-            return "first_pass_stale_replace_old_text"
-        return None
-
-    @staticmethod
-    def _stale_replace_repair_diagnostic_path(prompt_hash: str) -> Path:
-        return STALE_REPLACE_REPAIR_DIAGNOSTIC_DIR / prompt_hash
-
-    @classmethod
-    def _capture_stale_replace_repair_prompt(
-        cls,
-        *,
-        repair_prompt: str,
-        reason: str,
-        session_id: Optional[int],
-        task_id: Optional[int],
-        repair_attempt_number: int,
-        repair_prompt_build_seconds: float,
-        malformed_output_chars: int,
-        validation_error_chars: int,
-        knowledge_context_chars: int,
-        includes_project_context: bool,
-        includes_non_project_context: bool,
-    ) -> Dict[str, Any]:
-        prompt_hash = hashlib.sha256(
-            str(repair_prompt or "").encode("utf-8")
-        ).hexdigest()[:12]
-        diagnostic_dir = cls._stale_replace_repair_diagnostic_path(prompt_hash)
-        diagnostic_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(diagnostic_dir, 0o777)
-
-        prompt_path = diagnostic_dir / f"planning_repair_prompt_{prompt_hash}.txt"
-        metadata_path = diagnostic_dir / "prompt_metadata.json"
-        prompt_path.write_text(repair_prompt, encoding="utf-8")
-        metadata = {
-            "kind": "planning_stale_replace_repair_prompt",
-            "prompt_sha256_12": prompt_hash,
-            "prompt_chars": len(repair_prompt or ""),
-            "session_id": session_id,
-            "task_id": task_id,
-            "repair_attempt_number": repair_attempt_number,
-            "repair_reason": str(reason or "")[:1000],
-            "repair_prompt_build_seconds": round(repair_prompt_build_seconds, 3),
-            "malformed_output_chars": malformed_output_chars,
-            "validation_error_chars": validation_error_chars,
-            "knowledge_context_chars": knowledge_context_chars,
-            "includes_project_context": includes_project_context,
-            "includes_non_project_context": includes_non_project_context,
-            "captured_at": datetime.now(UTC).isoformat(),
-            "prompt_path": str(prompt_path),
-        }
-        metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-        os.chmod(prompt_path, 0o666)
-        os.chmod(metadata_path, 0o666)
-        return {
-            "prompt_sha256_12": prompt_hash,
-            "diagnostic_dir": str(diagnostic_dir),
-            "prompt_path": str(prompt_path),
-            "metadata_path": str(metadata_path),
-        }
-
-    @classmethod
-    def _write_stale_replace_repair_gateway_diagnostic(
-        cls,
-        prompt_hash: str,
-        filename: str,
-        payload: Dict[str, Any],
-    ) -> None:
-        diagnostic_dir = cls._stale_replace_repair_diagnostic_path(prompt_hash)
-        diagnostic_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(diagnostic_dir, 0o777)
-        path = diagnostic_dir / filename
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.chmod(path, 0o666)
 
     @staticmethod
     def _normalize_repair_json_array_output(output_text: str) -> Optional[str]:
@@ -2185,35 +1607,6 @@ class PlannerService:
             ):
                 return json.dumps(parsed_document.parsed, ensure_ascii=False)
             return None
-
-    @staticmethod
-    def _record_repair_provider_evidence_contract(
-        evidence_path: Optional[str],
-        *,
-        status: str,
-        input_content: str,
-        normalized_content: Optional[str] = None,
-        reason: Optional[str] = None,
-        fenced: Optional[bool] = None,
-    ) -> None:
-        """Append the Planner boundary verdict without changing its decision."""
-
-        if not evidence_path:
-            return
-        try:
-            evidence = PlanningRepairResponseEvidence.load(evidence_path)
-            evidence.record_planner_contract(
-                status=status,
-                input_content=input_content,
-                normalized_content=normalized_content,
-                reason=reason,
-                fenced=fenced,
-            )
-        except Exception as exc:
-            _logger.debug(
-                "[ORCHESTRATION] Planning repair response evidence verdict unavailable: %s",
-                exc,
-            )
 
     @staticmethod
     async def _invoke_repair_prompt(
@@ -2477,40 +1870,39 @@ class PlannerService:
             )
 
     @classmethod
-    def repair_operations(
-        cls,
-        *,
-        runtime_service: Any,
-        repair_prompt: str,
-        timeout_seconds: int,
+    def request_correction(
+        cls, *, runtime_service: Any, prompt: str, timeout_seconds: int
     ) -> Dict[str, Any]:
-        """Execute one operation-repair request with no retry or fallback call."""
+        """Send one Plan correction request; no retry and no fallback."""
 
-        repair_timeout = cls._effective_planning_repair_timeout(timeout_seconds)
-        started_at = time.monotonic()
-        result = _run_coroutine_from_sync(
-            asyncio.wait_for(
-                cls._invoke_repair_prompt(
-                    runtime_service,
-                    repair_prompt,
-                    repair_timeout,
-                    allow_registry_fallback=False,
-                    # The answer is a repairs object, not a Plan array.
-                    plan_response_schema=False,
-                ),
-                timeout=repair_timeout,
+        limit = cls._effective_planning_repair_timeout(timeout_seconds)
+        evidence = cls.planning_response_evidence_kwargs(runtime_service)
+        return dict(
+            _run_coroutine_from_sync(
+                asyncio.wait_for(
+                    cls._invoke_repair_prompt(
+                        runtime_service,
+                        prompt,
+                        limit,
+                        allow_registry_fallback=False,
+                        response_evidence_path=evidence.get(
+                            "provider_response_evidence_path"
+                        ),
+                        response_evidence_correlation_id=evidence.get(
+                            "provider_response_evidence_correlation_id"
+                        ),
+                        # The answer names changed steps; it is not a Plan.
+                        plan_response_schema=False,
+                    ),
+                    timeout=limit,
+                )
             )
+            or {}
         )
-        result = dict(result or {})
-        result["operation_repair_provider_call_count"] = 1
-        result["operation_repair_prompt_chars"] = len(repair_prompt)
-        result["operation_repair_prompt_estimated_tokens"] = max(
-            0, (len(repair_prompt) + 3) // 4
-        )
-        result["operation_repair_elapsed_seconds"] = round(
-            time.monotonic() - started_at, 3
-        )
-        return result
+
+    @staticmethod
+    def normalize_plan_array_output(output_text: str) -> Optional[str]:
+        return PlannerService._normalize_repair_json_array_output(output_text)
 
     @staticmethod
     def _effective_planning_repair_timeout(timeout_seconds: int) -> float:
@@ -2526,14 +1918,6 @@ class PlannerService:
                 float(PLANNING_REPAIR_TIMEOUT_SECONDS),
             ),
         )
-
-    @classmethod
-    def _effective_planning_repair_timeout_for_reason(
-        cls, timeout_seconds: int, reason: str
-    ) -> float:
-        if cls._planning_repair_timeout_margin_reason(reason):
-            return STALE_REPLACE_REPAIR_TIMEOUT_SECONDS
-        return cls._effective_planning_repair_timeout(timeout_seconds)
 
     @staticmethod
     def _effective_planning_repair_no_output_timeout(repair_timeout: int) -> int:
@@ -2608,181 +1992,8 @@ class PlannerService:
         diagnostics = getattr(exc, "runtime_diagnostics", None)
         return diagnostics if isinstance(diagnostics, dict) else {}
 
-    @staticmethod
-    def _repair_invocation_diagnostics(
-        runtime_service: Any, repair_prompt: str, timeout_seconds: float
-    ) -> Dict[str, Any]:
-        """Return bounded provider metadata safe to retain with timeout evidence."""
-
-        metadata: Dict[str, Any] = {}
-        get_backend_metadata = getattr(runtime_service, "get_backend_metadata", None)
-        if callable(get_backend_metadata):
-            try:
-                metadata = get_backend_metadata() or {}
-            except Exception:
-                metadata = {}
-        backend = str(metadata.get("backend") or "").strip() or None
-        model = str(metadata.get("model_family") or "").strip() or None
-        endpoint = None
-        if backend == "local_openclaw":
-            endpoint = str(getattr(settings, "OPENCLAW_GATEWAY_URL", "") or "")
-        elif backend == "openai_chat_completions":
-            endpoint = str(
-                getattr(settings, "PLANNING_REPAIR_BASE_URL", "")
-                or getattr(settings, "OPENAI_CHAT_COMPLETIONS_BASE_URL", "")
-                or getattr(settings, "OPENAI_BASE_URL", "")
-                or ""
-            ).rstrip("/")
-            if endpoint and not endpoint.endswith("/chat/completions"):
-                endpoint = f"{endpoint}/chat/completions"
-        elif backend == "direct_ollama":
-            endpoint = str(
-                getattr(settings, "PLANNING_REPAIR_BASE_URL", "")
-                or getattr(settings, "OLLAMA_BASE_URL", "")
-                or ""
-            )
-        runtime_configuration = metadata.get("runtime_configuration")
-        if isinstance(runtime_configuration, dict):
-            endpoint = str(
-                runtime_configuration.get("endpoint")
-                or runtime_configuration.get("base_url")
-                or endpoint
-                or ""
-            )
-        prompt_estimate = max(0, (len(repair_prompt or "") + 3) // 4)
-        capabilities = metadata.get("capabilities")
-        context_window = (
-            capabilities.get("max_context_tokens")
-            if isinstance(capabilities, dict)
-            else None
-        )
-        return {
-            "provider_backend": backend,
-            "provider_model": model,
-            "provider_endpoint": endpoint or None,
-            "repair_prompt_chars": len(repair_prompt or ""),
-            "repair_prompt_estimated_tokens": prompt_estimate,
-            "repair_context_estimated_tokens": prompt_estimate,
-            "provider_context_window_tokens": context_window,
-            "repair_timeout_seconds": float(timeout_seconds),
-        }
-
     @classmethod
-    def _is_no_output_repair_timeout(cls, exc: Exception) -> bool:
-        diagnostics = cls._get_runtime_diagnostics(exc)
-        if diagnostics.get("no_output_timeout") is True:
-            return True
-        if diagnostics.get("timeout_boundary") == "repair_no_output":
-            return True
-        message = str(exc).lower()
-        return "no output" in message and "openclaw" in message
-
-    @classmethod
-    def build_planning_repair_prompt(
-        cls,
-        task_description: str,
-        malformed_output: str,
-        project_dir: Path,
-        rejection_reasons: Optional[List[str]] = None,
-        prompt_profile: str = "default",
-        workflow_profile: str = "default",
-        workflow_phases: Optional[List[str]] = None,
-        workspace_has_existing_files: bool = False,
-        knowledge_context: Any = None,
-        workspace_identity: PlannerWorkspaceIdentity | None = None,
-        planner_contract: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        del workflow_profile, workflow_phases, workspace_has_existing_files
-        grounding_block = render_planner_repair_contract_context(planner_contract)
-        effective_guidance_block = "\n\n".join(
-            block for block in (grounding_block, "") if block
-        )
-        return _build_planning_repair_prompt(
-            task_description=task_description,
-            malformed_output=malformed_output,
-            project_dir=project_dir,
-            rejection_reasons=rejection_reasons,
-            prompt_profile=prompt_profile,
-            apply_prompt_profile=PlannerService.apply_prompt_profile,
-            knowledge_context=knowledge_context,
-            workspace_identity=workspace_identity,
-            guidance_block=effective_guidance_block,
-            project_structure_capsule=cls._build_project_structure_capsule(project_dir),
-        )
-
-    @classmethod
-    def build_planning_repair_prompt_with_metadata(
-        cls,
-        task_description: str,
-        malformed_output: str,
-        project_dir: Path,
-        rejection_reasons: Optional[List[str]] = None,
-        prompt_profile: str = "default",
-        workflow_profile: str = "default",
-        workflow_phases: Optional[List[str]] = None,
-        workspace_has_existing_files: bool = False,
-        knowledge_context: Any = None,
-        guidance_block: str = "",
-        workspace_identity: PlannerWorkspaceIdentity | None = None,
-        planner_contract: Optional[Dict[str, Any]] = None,
-        source_materialization: Any = None,
-    ):
-        del workflow_profile, workflow_phases, workspace_has_existing_files
-        grounding_block = render_planner_repair_contract_context(planner_contract)
-        effective_guidance_block = "\n\n".join(
-            block for block in (grounding_block, guidance_block) if block
-        )
-        return _build_planning_repair_prompt_with_metadata(
-            source_materialization=source_materialization,
-            task_description=task_description,
-            malformed_output=malformed_output,
-            project_dir=project_dir,
-            rejection_reasons=rejection_reasons,
-            prompt_profile=prompt_profile,
-            apply_prompt_profile=PlannerService.apply_prompt_profile,
-            knowledge_context=knowledge_context,
-            workspace_identity=workspace_identity,
-            project_structure_capsule=cls._build_project_structure_capsule(project_dir),
-            guidance_block=effective_guidance_block,
-        )
-
-    @staticmethod
-    def build_compact_planning_repair_prompt(
-        malformed_output: str,
-        rejection_reasons: Optional[List[str]] = None,
-        prompt_profile: str = "default",
-        guidance_block: str = "",
-        workspace_identity: PlannerWorkspaceIdentity | None = None,
-        planner_contract: Optional[Dict[str, Any]] = None,
-        task_description: str = "",
-        project_dir: Path | None = None,
-        source_materialization: Any = None,
-    ) -> str:
-        grounding_block = render_planner_repair_contract_context(planner_contract)
-        effective_guidance_block = "\n\n".join(
-            block for block in (grounding_block, guidance_block) if block
-        )
-        return _build_compact_planning_repair_prompt(
-            malformed_output=malformed_output,
-            rejection_reasons=rejection_reasons,
-            prompt_profile=prompt_profile,
-            apply_prompt_profile=PlannerService.apply_prompt_profile,
-            guidance_block=effective_guidance_block,
-            workspace_identity=workspace_identity,
-            project_dir=project_dir,
-            source_materialization=source_materialization,
-            task_description=task_description,
-        )
-
-    @staticmethod
-    def _build_project_structure_capsule(project_dir: Path) -> str:
-        try:
-            return render_project_structure_capsule(build_project_index(project_dir))
-        except Exception:
-            return ""
-
-    @classmethod
-    def retry_with_minimal_prompt(
+    def request_plan(
         cls,
         runtime_service: Any,
         task_description: str,
@@ -2790,181 +2001,91 @@ class PlannerService:
         timeout_seconds: int,
         logger: logging.Logger,
         emit_live: Any,
-        reason: str,
-        rejection_reasons: Optional[List[str]] = None,
-        prompt_profile: str = "default",
-        workflow_profile: str = "default",
-        workflow_phases: Optional[List[str]] = None,
-        workspace_has_existing_files: bool = False,
+        *,
         knowledge_context: Any = None,
         validation_profile: Optional[str] = None,
         project_context: Optional[str] = None,
-        workspace_identity: PlannerWorkspaceIdentity | None = None,
         planner_contract: Optional[Dict[str, Any]] = None,
         source_materialization: Any = None,
         read_only_observation: Any = None,
         intent_mode: str = "default",
     ) -> Dict[str, Any]:
-        can_store_retry_guard = hasattr(runtime_service, "__dict__")
-        if can_store_retry_guard:
-            if getattr(runtime_service, "_minimal_prompt_retry_used", False):
-                raise RuntimeError(
-                    "Minimal planning retry already attempted for this runtime"
-                )
-            setattr(runtime_service, "_minimal_prompt_retry_used", True)
+        """The Planning request; a smaller one follows only a timeout."""
 
-        minimal_first = reason == "dense_planning_context"
-        logger.warning(
-            (
-                "[ORCHESTRATION] Planning context selected minimal prompt first"
-                if minimal_first
-                else "[ORCHESTRATION] Planning output was not machine-parseable; retrying with minimal prompt"
-            )
-            + f" ({reason})"
-        )
-        minimal_timeout_limit = (
-            MINIMAL_PLANNING_TIMEOUT_SECONDS
-            if minimal_first
-            else STRICT_JSON_RETRY_TIMEOUT_SECONDS
-        )
-        minimal_timeout = min(timeout_seconds, minimal_timeout_limit)
-        retry_message = (
-            "[ORCHESTRATION] Planning context is dense; starting minimal prompt attempt"
-            if minimal_first
-            else "[ORCHESTRATION] Planning output needed a strict JSON retry; starting minimal prompt attempt"
-        )
-        advisory = {
-            "project_structure_capsule": PlannerService._build_project_structure_capsule(
-                project_dir
-            ),
-            "read_only_observation": read_only_observation,
-        }
-        minimal_prompt = ""
-        for dropped in ("", *advisory):
-            # Source and Task text are never cut here; what only describes them
-            # gives way before the request is refused for its size.
-            if minimal_prompt and _fits_provider_request(minimal_prompt):
-                break
-            if dropped:
-                # An empty capsule stays empty; None would build it again.
-                advisory[dropped] = (
-                    "" if dropped == "project_structure_capsule" else None
-                )
-            minimal_prompt = cls.include_execution_capability_contract(
-                cls.build_minimal_planning_prompt(
+        def render(knowledge: Any, observation: Any, with_files: bool) -> str:
+            return cls.include_execution_capability_contract(
+                build_change_prompt(
                     task_description,
                     project_dir,
-                    prompt_profile=prompt_profile,
-                    workflow_profile=workflow_profile,
-                    workflow_phases=workflow_phases,
-                    workspace_has_existing_files=workspace_has_existing_files,
-                    knowledge_context=knowledge_context,
-                    validation_profile=validation_profile,
-                    project_context=project_context,
-                    workspace_identity=workspace_identity,
+                    guidance=render_operator_guidance(project_context),
                     planner_contract=planner_contract,
-                    source_materialization=source_materialization,
                     intent_mode=intent_mode,
-                    **advisory,
+                    verification_only=str(validation_profile or "") == "verification",
+                    knowledge_context=knowledge,
+                    source_materialization=source_materialization,
+                    observation=observation,
+                    with_project_files=with_files,
                 ),
                 runtime_service=runtime_service,
                 project_dir=project_dir,
             )
-        minimal_prompt_chars = len(minimal_prompt)
-        minimal_prompt_estimated_tokens = _estimate_prompt_tokens(minimal_prompt)
-        ultra_dense_planning_context = (
-            minimal_prompt_estimated_tokens
-            > MINIMAL_PLANNING_PROMPT_TOKEN_DIAGNOSTIC_THRESHOLD
-        )
-        minimal_prompt_diagnostics = {
-            # Provenance of the prompt actually sent on this path; the
-            # assembled-prompt ref emitted by planning_flow describes a prompt
-            # that is not sent once the minimal path is selected.
-            "planning_prompt_builder": "minimal_planning_prompt",
-            "planning_prompt_profile": prompt_profile,
-            "planning_prompt_sha256": hashlib.sha256(
-                minimal_prompt.encode("utf-8")
-            ).hexdigest(),
-            "minimal_prompt_chars": minimal_prompt_chars,
-            "minimal_prompt_estimated_tokens": minimal_prompt_estimated_tokens,
-            "minimal_prompt_token_threshold": (
-                MINIMAL_PLANNING_PROMPT_TOKEN_DIAGNOSTIC_THRESHOLD
-            ),
-            "ultra_dense_planning_context": ultra_dense_planning_context,
-            "prompt_stage": "P2_SELECTED_PROMPT",
-        }
-        logger.warning(
-            "[ORCHESTRATION] Minimal planning prompt size diagnostics "
-            "(chars=%s estimated_tokens=%s threshold=%s ultra_dense=%s)",
-            minimal_prompt_chars,
-            minimal_prompt_estimated_tokens,
-            MINIMAL_PLANNING_PROMPT_TOKEN_DIAGNOSTIC_THRESHOLD,
-            ultra_dense_planning_context,
-        )
-        emit_live(
-            "WARN",
-            f"{retry_message} (timeout: {minimal_timeout}s)",
-            metadata={
-                "phase": "planning",
-                "retry": "minimal_prompt_first" if minimal_first else "minimal_prompt",
-                "reason": reason[:240],
-                "timeout_seconds": minimal_timeout,
-                "planner_grounding": planner_grounding_evidence(
-                    planner_contract,
-                    runtime_context={
-                        "planning_attempt": "minimal",
-                        "project_dir": str(project_dir),
-                        "workflow_profile": workflow_profile,
-                        "validation_profile": validation_profile,
-                        "project_context_available": bool(project_context),
-                        "workspace_has_existing_files": workspace_has_existing_files,
-                    },
-                    planner_prompt=minimal_prompt,
-                ),
-                **minimal_prompt_diagnostics,
-            },
-        )
-        if ultra_dense_planning_context:
+
+        def send(prompt: str, attempt: str, label: str, limit: int) -> Dict[str, Any]:
+            timeout = min(timeout_seconds, limit)
+            facts = {
+                "planning_attempt": attempt,
+                "planning_prompt_sha256": hashlib.sha256(
+                    prompt.encode("utf-8")
+                ).hexdigest(),
+                "planning_prompt_chars": len(prompt),
+                "planning_prompt_estimated_tokens": _estimate_prompt_tokens(prompt),
+            }
+            logger.info("[ORCHESTRATION] Planning request: %s", facts)
             emit_live(
-                "WARN",
-                "[ORCHESTRATION] Minimal planning prompt is still above the diagnostic token threshold",
+                "INFO",
+                f"[ORCHESTRATION] Planning request sent (timeout: {timeout}s)",
                 metadata={
                     "phase": "planning",
-                    "reason": "ultra_dense_planning_context",
-                    "strategy": "minimal_prompt",
-                    **minimal_prompt_diagnostics,
+                    "timeout_seconds": timeout,
+                    "planner_grounding": planner_grounding_evidence(
+                        planner_contract,
+                        runtime_context={
+                            "planning_attempt": attempt,
+                            "project_dir": str(project_dir),
+                            "validation_profile": validation_profile,
+                        },
+                        planner_prompt=prompt,
+                    ),
+                    **facts,
                 },
             )
-        emit_live(
-            "INFO",
-            (
-                "[ORCHESTRATION] Planning attempt 2 is now running with the minimal "
-                f"prompt (timeout: {minimal_timeout}s)"
-            ),
-            metadata={
-                "phase": "planning",
-                "attempt": 2,
-                "strategy": "minimal_prompt",
-                "timeout_seconds": minimal_timeout,
-                **minimal_prompt_diagnostics,
-            },
-        )
-        planning_attempt_state: Dict[str, Any] = {}
-        try:
             return _run_coroutine_from_sync(
                 cls._execute_task_with_planning_lock(
                     runtime_service,
-                    minimal_prompt,
-                    timeout_seconds=minimal_timeout,
+                    prompt,
+                    timeout_seconds=timeout,
                     reuse_task_session=False,
-                    diagnostic_label="MINIMAL_PLANNING",
-                    diagnostic_metadata={
-                        "planning_attempt": "minimal",
-                        **minimal_prompt_diagnostics,
-                    },
+                    diagnostic_label=label,
+                    diagnostic_metadata=facts,
                     direct_planning_state=planning_attempt_state,
                     **cls.planning_generation_kwargs(runtime_service),
                 )
+            )
+
+        planning_attempt_state: Dict[str, Any] = {}
+        # Source and Task text are never cut here; what only describes them
+        # gives way before the request is refused for its size.
+        for observation, with_files in (
+            (read_only_observation, True),
+            (read_only_observation, False),
+            (None, False),
+        ):
+            prompt = render(knowledge_context, observation, with_files)
+            if fits_provider_request(prompt):
+                break
+        try:
+            return send(
+                prompt, "initial", "MINIMAL_PLANNING", MINIMAL_PLANNING_TIMEOUT_SECONDS
             )
         except Exception as exc:
             if not cls._looks_like_timeout_error(exc):
@@ -2974,10 +2095,8 @@ class PlannerService:
                 diagnostics["planning_failure_class"] = "planner_no_model_output"
                 emit_live(
                     "ERROR",
-                    (
-                        "[ORCHESTRATION] Planning backend timed out without model "
-                        "output; skipping equivalent ultra-minimal retry"
-                    ),
+                    "[ORCHESTRATION] Planning backend timed out without model "
+                    "output; not asking again",
                     metadata={
                         "phase": "planning",
                         "reason": "planner_no_model_output",
@@ -2990,1025 +2109,14 @@ class PlannerService:
                     },
                 )
                 raise
-            ultra_minimal_timeout = min(
-                timeout_seconds, ULTRA_MINIMAL_PLANNING_TIMEOUT_SECONDS
-            )
-            ultra_minimal_prompt = cls.build_ultra_minimal_planning_prompt(
-                task_description,
-                project_dir,
-                prompt_profile=prompt_profile,
-                workflow_profile=workflow_profile,
-                workflow_phases=workflow_phases,
-                workspace_has_existing_files=workspace_has_existing_files,
-                validation_profile=validation_profile,
-                project_context=project_context,
-                workspace_identity=workspace_identity,
-                planner_contract=planner_contract,
-                source_materialization=source_materialization,
-                read_only_observation=read_only_observation,
-                intent_mode=intent_mode,
-            )
-            ultra_minimal_prompt = cls.include_execution_capability_contract(
-                ultra_minimal_prompt,
-                runtime_service=runtime_service,
-                project_dir=project_dir,
-            )
-            ultra_minimal_prompt_diagnostics = {
-                "planning_prompt_builder": "ultra_minimal_planning_prompt",
-                "planning_prompt_profile": prompt_profile,
-                "planning_prompt_sha256": hashlib.sha256(
-                    ultra_minimal_prompt.encode("utf-8")
-                ).hexdigest(),
-                "ultra_minimal_prompt_chars": len(ultra_minimal_prompt),
-                "prompt_stage": "P2_SELECTED_PROMPT",
-            }
             logger.warning(
-                "[ORCHESTRATION] Minimal planning prompt timed out; retrying with ultra-minimal prompt"
+                "[ORCHESTRATION] Planning timed out; asking once more with less "
+                "context: %s",
+                str(exc)[:240],
             )
-            emit_live(
-                "WARN",
-                (
-                    "[ORCHESTRATION] Minimal planning timed out; retrying with "
-                    f"ultra-minimal prompt (timeout: {ultra_minimal_timeout}s)"
-                ),
-                metadata={
-                    "phase": "planning",
-                    "retry": "ultra_minimal_prompt",
-                    "reason": str(exc)[:240],
-                    "timeout_seconds": ultra_minimal_timeout,
-                    **ultra_minimal_prompt_diagnostics,
-                    "planner_grounding": planner_grounding_evidence(
-                        planner_contract,
-                        runtime_context={
-                            "planning_attempt": "ultra_minimal",
-                            "project_dir": str(project_dir),
-                            "workflow_profile": workflow_profile,
-                            "validation_profile": validation_profile,
-                            "project_context_available": bool(project_context),
-                            "workspace_has_existing_files": workspace_has_existing_files,
-                        },
-                        planner_prompt=ultra_minimal_prompt,
-                    ),
-                },
+            return send(
+                render(None, None, False),
+                "after_timeout",
+                "ULTRA_MINIMAL_PLANNING",
+                ULTRA_MINIMAL_PLANNING_TIMEOUT_SECONDS,
             )
-            emit_live(
-                "INFO",
-                (
-                    "[ORCHESTRATION] Planning attempt 3 is now running with the "
-                    f"ultra-minimal prompt (timeout: {ultra_minimal_timeout}s)"
-                ),
-                metadata={
-                    "phase": "planning",
-                    "attempt": 3,
-                    "strategy": "ultra_minimal_prompt",
-                    "timeout_seconds": ultra_minimal_timeout,
-                    **ultra_minimal_prompt_diagnostics,
-                    "planner_grounding": planner_grounding_evidence(
-                        planner_contract,
-                        runtime_context={
-                            "planning_attempt": "ultra_minimal",
-                            "project_dir": str(project_dir),
-                            "workflow_profile": workflow_profile,
-                            "validation_profile": validation_profile,
-                            "project_context_available": bool(project_context),
-                            "workspace_has_existing_files": workspace_has_existing_files,
-                        },
-                        planner_prompt=ultra_minimal_prompt,
-                    ),
-                },
-            )
-            return _run_coroutine_from_sync(
-                cls._execute_task_with_planning_lock(
-                    runtime_service,
-                    ultra_minimal_prompt,
-                    timeout_seconds=ultra_minimal_timeout,
-                    reuse_task_session=False,
-                    diagnostic_label="ULTRA_MINIMAL_PLANNING",
-                    diagnostic_metadata={
-                        "planning_attempt": "ultra_minimal",
-                        "minimal_prompt_timeout_reason": str(exc)[:240],
-                    },
-                    direct_planning_state=planning_attempt_state,
-                    **cls.planning_generation_kwargs(runtime_service),
-                )
-            )
-
-    @classmethod
-    def repair_output(
-        cls,
-        runtime_service: Any,
-        task_description: str,
-        malformed_output: str,
-        project_dir: Path,
-        timeout_seconds: int,
-        logger: logging.Logger,
-        emit_live: Any,
-        reason: str,
-        rejection_reasons: Optional[List[str]] = None,
-        prompt_profile: str = "default",
-        workflow_profile: str = "default",
-        workflow_phases: Optional[List[str]] = None,
-        workspace_has_existing_files: bool = False,
-        knowledge_context: Any = None,
-        session_id: Optional[int] = None,
-        task_id: Optional[int] = None,
-        lock_wait_seconds: Optional[float] = None,
-        _no_output_retry_used: bool = False,
-        _repair_attempt_number: int = 1,
-        _compact_no_output_retry: bool = False,
-        repair_evidence_attempt: Optional[int] = None,
-        guidance_block: str = "",
-        workspace_identity: PlannerWorkspaceIdentity | None = None,
-        planner_contract: Optional[Dict[str, Any]] = None,
-        source_materialization: Any = None,
-        provider_response_evidence_path: Optional[str] = None,
-        provider_response_evidence_correlation_id: Optional[str] = None,
-        read_only_observation: Any = None,
-        repair_source_evidence_sink: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        repair_build_started_at = time.monotonic()
-        logger.warning(
-            "[ORCHESTRATION] Planning output was malformed but salvageable; "
-            f"attempting repair ({reason})"
-        )
-        timeout_margin_reason = cls._planning_repair_timeout_margin_reason(reason)
-        repair_timeout = cls._effective_planning_repair_timeout_for_reason(
-            timeout_seconds, reason
-        )
-        if source_materialization is not None:
-            source_block = source_materialization.to_prompt_block(provider_safe=True)
-            if (
-                source_block
-                and "## CURRENT SOURCE MATERIALIZATION" not in guidance_block
-            ):
-                guidance_block = "\n\n".join(
-                    block for block in (guidance_block, source_block) if block
-                )
-
-        # P50-CORE-10: every Planning repair returns a complete Plan, so every
-        # one needs the resolved command contract, not only the repairs whose
-        # rejection was about a command.
-        execution_contract = cls._execution_capability_contract(
-            runtime_service=runtime_service, project_dir=project_dir
-        )
-
-        def _build_repair_prompt(current_guidance_block: str):
-            # The command contract is never left out. On the tight fail-safe
-            # floor it is first added beside the uncompacted evidence; if that
-            # does not fit, the builder compacts optional text to make room. A
-            # prompt that still does not fit is refused by the budget check.
-            contract_chars = len(execution_contract) + 2 if execution_contract else 0
-            on_floor = _repair_prompt_budget() <= repair_prompts.REPAIR_PROMPT_MAX_CHARS
-            for reserved in dict.fromkeys(
-                (0, contract_chars) if on_floor else (contract_chars,)
-            ):
-                with repair_prompts.reserve_repair_prompt_chars(reserved):
-                    prompt, metadata = _build_plan_repair_prompt(current_guidance_block)
-                if (
-                    prompt
-                    and not isinstance(metadata.get("repair_prompt_failure"), dict)
-                    and len(prompt) + contract_chars <= _repair_prompt_budget()
-                ):
-                    break
-            if prompt:
-                prompt = cls.include_execution_capability_contract(
-                    prompt, runtime_service=runtime_service, project_dir=project_dir
-                )
-            return prompt, metadata
-
-        def _build_plan_repair_prompt(current_guidance_block: str):
-            if _compact_no_output_retry:
-                prompt = cls.build_compact_planning_repair_prompt(
-                    malformed_output,
-                    rejection_reasons=rejection_reasons,
-                    prompt_profile=prompt_profile,
-                    guidance_block=current_guidance_block,
-                    workspace_identity=workspace_identity,
-                    planner_contract=planner_contract,
-                    task_description=task_description,
-                    project_dir=project_dir,
-                    source_materialization=source_materialization,
-                )
-                return prompt, {
-                    "source_api_contract_available": False,
-                    "source_api_contract_included": False,
-                    "source_api_contract_chars": 0,
-                    "source_api_contract_compacted": False,
-                    "source_api_contract_omitted_reason": "compact_no_output_retry",
-                }
-            built = cls.build_planning_repair_prompt_with_metadata(
-                task_description,
-                malformed_output,
-                project_dir,
-                rejection_reasons=rejection_reasons,
-                prompt_profile=prompt_profile,
-                workflow_profile=workflow_profile,
-                workflow_phases=workflow_phases,
-                workspace_has_existing_files=workspace_has_existing_files,
-                knowledge_context=knowledge_context,
-                workspace_identity=workspace_identity,
-                guidance_block=current_guidance_block,
-                planner_contract=planner_contract,
-                source_materialization=source_materialization,
-            )
-            return built.prompt, dict(built.metadata)
-
-        # GR12: the repair continues the Planning attempt whose Plan it repairs,
-        # so it keeps that attempt's read-only observation, rendered with the
-        # same advisory label (never source or mutation authority).  It is
-        # compacted to bounded facts, or dropped, rather than allowed to fail
-        # the repair when it would exceed the existing prompt budget.
-        observation_block = render_discovery_observation(
-            read_only_observation, source_materialization
-        )
-        observation_omitted_reason = None
-        if observation_block and "## READ-ONLY OBSERVATION" not in guidance_block:
-            entering_prompt, entering_prompt_metadata = _build_repair_prompt(
-                guidance_block
-            )
-            observed_guidance_block = "\n\n".join(
-                block for block in (guidance_block, observation_block) if block
-            )
-            repair_prompt, repair_prompt_metadata = _build_repair_prompt(
-                observed_guidance_block
-            )
-            observation_survived_build = "## READ-ONLY OBSERVATION" in repair_prompt
-            observation_compacted_for_builder = len(repair_prompt) < len(
-                entering_prompt
-            )
-            planner_budget_is_stricter_than_builder = (
-                _repair_prompt_budget()
-                < repair_prompts.effective_repair_prompt_max_chars()
-            )
-            if (
-                len(repair_prompt) <= _repair_prompt_budget()
-                and observation_survived_build
-                and not (
-                    observation_compacted_for_builder
-                    and planner_budget_is_stricter_than_builder
-                )
-                and not isinstance(
-                    repair_prompt_metadata.get("repair_prompt_failure"), dict
-                )
-            ):
-                guidance_block = observed_guidance_block
-            else:
-                if len(repair_prompt) > _repair_prompt_budget():
-                    observation_omitted_reason = "over_budget"
-                elif (
-                    observation_compacted_for_builder
-                    and planner_budget_is_stricter_than_builder
-                ):
-                    observation_omitted_reason = (
-                        "prompt_builder_compacted_entering_prompt"
-                    )
-                elif not observation_survived_build:
-                    observation_omitted_reason = "prompt_builder_omitted"
-                else:
-                    observation_omitted_reason = "prompt_builder_rejected"
-                compact_observation_block = (
-                    _compact_repair_observation_block(observation_block)
-                    if source_materialization is not None
-                    and _repair_prompt_budget()
-                    <= repair_prompts.REPAIR_PROMPT_MAX_CHARS
-                    else ""
-                )
-                compact_guidance_block = "\n\n".join(
-                    block
-                    for block in (guidance_block, compact_observation_block)
-                    if block
-                )
-                if compact_observation_block and (
-                    compact_observation_block != observation_block
-                ):
-                    compact_prompt, compact_prompt_metadata = _build_repair_prompt(
-                        compact_guidance_block
-                    )
-                    compact_projection_failure = compact_prompt_metadata.get(
-                        "repair_prompt_failure"
-                    )
-                    if (
-                        len(compact_prompt) <= _repair_prompt_budget()
-                        and "## READ-ONLY OBSERVATION" in compact_prompt
-                        and not isinstance(compact_projection_failure, dict)
-                    ):
-                        guidance_block = compact_guidance_block
-                        repair_prompt = compact_prompt
-                        repair_prompt_metadata = compact_prompt_metadata
-                        observation_omitted_reason = None
-                        repair_prompt_metadata["read_only_observation_compacted"] = True
-                    else:
-                        repair_prompt, repair_prompt_metadata = (
-                            entering_prompt,
-                            entering_prompt_metadata,
-                        )
-                else:
-                    repair_prompt, repair_prompt_metadata = (
-                        entering_prompt,
-                        entering_prompt_metadata,
-                    )
-        else:
-            repair_prompt, repair_prompt_metadata = _build_repair_prompt(guidance_block)
-        repair_prompt_metadata["read_only_observation_included"] = (
-            "## READ-ONLY OBSERVATION" in repair_prompt
-        )
-        if observation_omitted_reason:
-            repair_prompt_metadata["read_only_observation_omitted_reason"] = (
-                observation_omitted_reason
-            )
-        repair_prompt_metadata.setdefault("prompt_stage", "P2_SELECTED_PROMPT")
-        repair_prompt_metadata["repair_source_evidence"] = _repair_source_evidence(
-            repair_prompt,
-            entering_materialization=source_materialization,
-            builder_metadata=repair_prompt_metadata.get(
-                "planner_source_materialization"
-            ),
-            read_only_observation=read_only_observation,
-        )
-        repair_projection_failure = repair_prompt_metadata.get("repair_prompt_failure")
-        if isinstance(repair_projection_failure, dict):
-            emit_live(
-                "ERROR",
-                "[ORCHESTRATION] Required repair source evidence exceeds prompt bound; skipping repair",
-                metadata={
-                    "phase": "planning",
-                    "reason": "required_repair_source_evidence_exceeds_prompt_bound",
-                    "repair_attempts": 0,
-                    **repair_projection_failure,
-                },
-            )
-            raise PlanningRepairBudgetExceeded(
-                "required_repair_source_evidence_exceeds_prompt_bound"
-            )
-        validation_error_chars = sum(
-            len(str(reason_text or "")[:180])
-            for reason_text in (rejection_reasons or [])[:5]
-        )
-        knowledge_context_chars = len(_render_repair_knowledge_block(knowledge_context))
-        compact_malformed_output_chars = len(
-            _compact_invalid_output_excerpt(malformed_output)
-        )
-        repair_prompt_build_seconds = time.monotonic() - repair_build_started_at
-        includes_project_context = str(project_dir) in repair_prompt or bool(
-            re.search(r"\b(project|workspace|baseline)\b", repair_prompt, re.IGNORECASE)
-        )
-        includes_non_project_context = bool(
-            knowledge_context
-            or re.search(
-                r"\b(knowledge|memory|retrieved)\b", repair_prompt, re.IGNORECASE
-            )
-        )
-        stale_replace_diagnostic_context: Optional[Dict[str, Any]] = None
-        if cls._is_stale_replace_repair_reason(reason):
-            stale_replace_diagnostic_context = cls._capture_stale_replace_repair_prompt(
-                repair_prompt=repair_prompt,
-                reason=reason,
-                session_id=session_id,
-                task_id=task_id,
-                repair_attempt_number=_repair_attempt_number,
-                repair_prompt_build_seconds=repair_prompt_build_seconds,
-                malformed_output_chars=compact_malformed_output_chars,
-                validation_error_chars=validation_error_chars,
-                knowledge_context_chars=knowledge_context_chars,
-                includes_project_context=includes_project_context,
-                includes_non_project_context=includes_non_project_context,
-            )
-            stale_replace_diagnostic_context["stale_replace_repair_diagnostic"] = True
-        logger.warning(
-            "[ORCHESTRATION] session_id=%s task_id=%s repair_prompt_chars=%s "
-            "malformed_output_chars=%s validation_error_chars=%s knowledge_context_chars=%s "
-            "includes_project_context=%s includes_non_project_context=%s "
-            "source_api_contract_available=%s source_api_contract_included=%s "
-            "source_api_contract_chars=%s source_api_contract_compacted=%s "
-            "source_api_contract_omitted_reason=%s "
-            "repair_reason=%s repair_prompt_build_seconds=%.3f repair_attempts=%s "
-            "compact_no_output_retry=%s stale_replace_prompt_hash=%s",
-            session_id,
-            task_id,
-            len(repair_prompt),
-            compact_malformed_output_chars,
-            validation_error_chars,
-            knowledge_context_chars,
-            includes_project_context,
-            includes_non_project_context,
-            repair_prompt_metadata.get("source_api_contract_available"),
-            repair_prompt_metadata.get("source_api_contract_included"),
-            repair_prompt_metadata.get("source_api_contract_chars"),
-            repair_prompt_metadata.get("source_api_contract_compacted"),
-            repair_prompt_metadata.get("source_api_contract_omitted_reason"),
-            reason[:120],
-            repair_prompt_build_seconds,
-            _repair_attempt_number,
-            _compact_no_output_retry,
-            (
-                stale_replace_diagnostic_context.get("prompt_sha256_12")
-                if stale_replace_diagnostic_context
-                else None
-            ),
-        )
-        if len(repair_prompt) > _repair_prompt_budget():
-            budget_error = cls._build_repair_prompt_budget_error(
-                repair_prompt_chars=len(repair_prompt),
-                malformed_output_chars=compact_malformed_output_chars,
-                validation_error_chars=validation_error_chars,
-                knowledge_context_chars=knowledge_context_chars,
-            )
-            logger.warning(
-                "[ORCHESTRATION] session_id=%s task_id=%s repair_prompt_exceeds_limit "
-                "repair_prompt_chars=%s limit=%s",
-                session_id,
-                task_id,
-                len(repair_prompt),
-                _repair_prompt_budget(),
-            )
-            emit_live(
-                "ERROR",
-                "[ORCHESTRATION] Planning repair prompt exceeded the safe prompt budget; skipping repair",
-                metadata={
-                    "phase": "planning",
-                    "reason": "planning_repair_prompt_too_large",
-                    "repair_prompt_chars": len(repair_prompt),
-                    "effective_repair_prompt_limit": _repair_prompt_budget(),
-                    "malformed_output_chars": compact_malformed_output_chars,
-                    "validation_error_chars": validation_error_chars,
-                    "knowledge_context_chars": knowledge_context_chars,
-                    "repair_prompt_build_seconds": round(
-                        repair_prompt_build_seconds, 3
-                    ),
-                    "repair_attempts": 0,
-                    **repair_prompt_metadata,
-                    "planner_grounding": planner_grounding_evidence(
-                        planner_contract,
-                        runtime_context={
-                            "planning_attempt": "repair",
-                            "repair_attempt": _repair_attempt_number,
-                            "session_id": session_id,
-                            "task_id": task_id,
-                            "project_dir": str(project_dir),
-                            "workflow_profile": workflow_profile,
-                            "knowledge_context_available": bool(knowledge_context),
-                        },
-                        planner_prompt=repair_prompt,
-                    ),
-                },
-            )
-            raise PlanningRepairBudgetExceeded(budget_error)
-        emit_live(
-            "WARN",
-            (
-                "[ORCHESTRATION] Planning output was malformed; attempting one "
-                f"repair pass (timeout: {repair_timeout}s)"
-            ),
-            metadata={
-                "phase": "planning",
-                "retry": "repair_prompt",
-                "reason": reason[:240],
-                "timeout_seconds": repair_timeout,
-                "stale_replace_timeout_margin": timeout_margin_reason is not None,
-                "repair_timeout_margin_reason": timeout_margin_reason,
-                "repair_prompt_chars": len(repair_prompt),
-                "malformed_output_chars": compact_malformed_output_chars,
-                "repair_prompt_build_seconds": round(repair_prompt_build_seconds, 3),
-                "repair_attempts": _repair_attempt_number,
-                **repair_prompt_metadata,
-                "planner_grounding": planner_grounding_evidence(
-                    planner_contract,
-                    runtime_context={
-                        "planning_attempt": "repair",
-                        "repair_attempt": _repair_attempt_number,
-                        "session_id": session_id,
-                        "task_id": task_id,
-                        "project_dir": str(project_dir),
-                        "workflow_profile": workflow_profile,
-                        "knowledge_context_available": bool(knowledge_context),
-                    },
-                    planner_prompt=repair_prompt,
-                ),
-            },
-        )
-        emit_live(
-            "INFO",
-            (
-                "[ORCHESTRATION] Planning repair attempt is now running "
-                f"(timeout: {repair_timeout}s)"
-            ),
-            metadata={
-                "phase": "planning",
-                "attempt": "repair",
-                "strategy": "repair_prompt",
-                "compact_no_output_retry": _compact_no_output_retry,
-                "timeout_seconds": repair_timeout,
-                "stale_replace_timeout_margin": timeout_margin_reason is not None,
-                "repair_timeout_margin_reason": timeout_margin_reason,
-                "repair_prompt_chars": len(repair_prompt),
-                "malformed_output_chars": compact_malformed_output_chars,
-                "repair_prompt_build_seconds": round(repair_prompt_build_seconds, 3),
-                "repair_attempts": _repair_attempt_number,
-                **repair_prompt_metadata,
-            },
-        )
-        repair_started_at = time.monotonic()
-        invoke_started_at = repair_started_at
-        repair_lock_diagnostics: Dict[str, Any] = {}
-        if lock_wait_seconds is not None:
-            repair_lock_diagnostics["planning_lock_wait_seconds"] = lock_wait_seconds
-        try:
-            result = _run_coroutine_from_sync(
-                asyncio.wait_for(
-                    cls._invoke_repair_prompt(
-                        runtime_service,
-                        repair_prompt,
-                        repair_timeout,
-                        lock_diagnostics_out=repair_lock_diagnostics,
-                        diagnostic_context=stale_replace_diagnostic_context,
-                        response_evidence_path=provider_response_evidence_path,
-                        response_evidence_correlation_id=(
-                            provider_response_evidence_correlation_id
-                        ),
-                    ),
-                    timeout=repair_timeout,
-                )
-            )
-            repair_duration_seconds = time.monotonic() - repair_started_at
-            parser_started_at = time.monotonic()
-            runtime_diagnostics = result.get("diagnostics")
-            if not isinstance(runtime_diagnostics, dict):
-                runtime_diagnostics = {}
-            lock_diagnostics = result.get("_planning_lock_diagnostics")
-            if isinstance(lock_diagnostics, dict):
-                runtime_diagnostics = {**runtime_diagnostics, **lock_diagnostics}
-            planning_lock_wait_seconds = result.get(
-                "planning_lock_wait_seconds",
-                runtime_diagnostics.get("planning_lock_wait_seconds"),
-            )
-            repair_output_text = str(result.get("output") or "")
-            repair_output_chars = len(repair_output_text)
-            repair_output_token_estimate = max(0, (repair_output_chars + 3) // 4)
-            repair_truncated = "...<truncated" in repair_output_text.lower()
-            parser_validation_seconds = time.monotonic() - parser_started_at
-            length_limited = cls.response_was_length_limited(result)
-            normalized_repair_output_text = (
-                None
-                if length_limited
-                else cls._normalize_repair_json_array_output(repair_output_text)
-            )
-            if normalized_repair_output_text is None:
-                is_fenced = repair_output_text.lstrip().startswith("```")
-                contract_reason = (
-                    "repair returned markdown-fenced JSON; expected bare JSON array"
-                    if is_fenced
-                    else "repair returned prose; expected bare JSON array"
-                )
-                if length_limited:
-                    contract_reason = (
-                        "repair response reached the provider output limit; "
-                        "expected a complete JSON array"
-                    )
-                cls._record_repair_provider_evidence_contract(
-                    provider_response_evidence_path,
-                    status="rejected",
-                    input_content=repair_output_text,
-                    reason=contract_reason,
-                    fenced=is_fenced,
-                )
-                diagnostics = {
-                    **runtime_diagnostics,
-                    "output_contract_violated": True,
-                    "repair_output_fenced": is_fenced,
-                    "stdout_chars": repair_output_chars,
-                    "stderr_chars": len(str(result.get("stderr") or "")),
-                    "repair_attempts": _repair_attempt_number,
-                }
-                logger.warning(
-                    "[ORCHESTRATION] Planning repair output contract violation: %s "
-                    "(session_id=%s task_id=%s output_chars=%s repair_attempts=%s)",
-                    contract_reason,
-                    session_id,
-                    task_id,
-                    repair_output_chars,
-                    _repair_attempt_number,
-                )
-                emit_live(
-                    "ERROR",
-                    f"[ORCHESTRATION] Repair output contract violation: {contract_reason}; stopping repair.",
-                    metadata={
-                        "phase": "planning",
-                        "reason": "repair_output_contract_violation",
-                        "contract_reason": contract_reason,
-                        "repair_output_fenced": is_fenced,
-                        "duration_seconds": round(repair_duration_seconds, 3),
-                        "repair_prompt_chars": len(repair_prompt),
-                        "malformed_output_chars": compact_malformed_output_chars,
-                        "repair_reason": reason[:240],
-                        "repair_attempts": _repair_attempt_number,
-                        "repair_output_chars": repair_output_chars,
-                    },
-                )
-                raise PlanningRepairOutputContractViolation(
-                    contract_reason,
-                    diagnostics,
-                )
-            cls._record_repair_provider_evidence_contract(
-                provider_response_evidence_path,
-                status="accepted",
-                input_content=repair_output_text,
-                normalized_content=normalized_repair_output_text,
-                fenced=repair_output_text.lstrip().startswith("```"),
-            )
-            if normalized_repair_output_text != repair_output_text:
-                result["output"] = normalized_repair_output_text
-                emit_live(
-                    "WARN",
-                    "[ORCHESTRATION] Planning repair returned fenced JSON; normalized to a bare JSON array.",
-                    metadata={
-                        "phase": "planning",
-                        "reason": "planning_repair_fenced_json_normalized",
-                        "repair_attempts": _repair_attempt_number,
-                        "repair_output_chars": repair_output_chars,
-                        "normalized_output_chars": len(normalized_repair_output_text),
-                    },
-                )
-            if repair_duration_seconds > repair_timeout:
-                raise TimeoutError(
-                    f"Planning repair timed out after {repair_timeout:g}s "
-                    f"(duration={repair_duration_seconds:.2f}s)"
-                )
-            logger.info(
-                "[ORCHESTRATION] Planning repair completed in %.2fs "
-                "(timeout=%ss session_id=%s task_id=%s output_chars=%s "
-                "output_token_estimate=%s truncated=%s parser_validation_seconds=%.3f)",
-                repair_duration_seconds,
-                repair_timeout,
-                session_id,
-                task_id,
-                repair_output_chars,
-                repair_output_token_estimate,
-                repair_truncated,
-                parser_validation_seconds,
-            )
-            emit_live(
-                "INFO",
-                (
-                    "[ORCHESTRATION] Planning repair completed "
-                    f"in {repair_duration_seconds:.2f}s"
-                ),
-                metadata={
-                    "phase": "planning",
-                    "attempt": "repair",
-                    "strategy": "repair_prompt",
-                    "timeout_seconds": repair_timeout,
-                    "duration_seconds": round(repair_duration_seconds, 3),
-                    "openclaw_request_seconds": round(
-                        repair_duration_seconds - parser_validation_seconds,
-                        3,
-                    ),
-                    "repair_prompt_build_seconds": round(
-                        repair_prompt_build_seconds, 3
-                    ),
-                    "parser_validation_seconds": round(parser_validation_seconds, 3),
-                    "repair_output_chars": repair_output_chars,
-                    "repair_output_token_estimate": repair_output_token_estimate,
-                    "repair_output_truncated": repair_truncated,
-                    "repair_attempts": _repair_attempt_number,
-                    "planning_lock_wait_seconds": planning_lock_wait_seconds,
-                    "repair_backend": result.get("backend"),
-                    "planning_repair_direct": runtime_diagnostics.get(
-                        "planning_repair_direct"
-                    )
-                    is True,
-                    "direct_repair_seconds": (
-                        runtime_diagnostics.get("duration_seconds")
-                        if runtime_diagnostics.get("planning_repair_direct") is True
-                        else None
-                    ),
-                    "direct_repair_timeout_seconds": (
-                        runtime_diagnostics.get("timeout_seconds")
-                        if runtime_diagnostics.get("planning_repair_direct") is True
-                        else None
-                    ),
-                    "openclaw_process_seconds": runtime_diagnostics.get(
-                        "duration_seconds"
-                    ),
-                    "openclaw_first_output_after_seconds": runtime_diagnostics.get(
-                        "first_output_after_seconds"
-                    ),
-                },
-            )
-            record_pending_planning_repair_triplet(
-                project_dir=project_dir,
-                session_id=session_id,
-                task_id=task_id,
-                # PER1: the evidence join uses the one identity the repair
-                # dispatcher minted for this generation, not the Planner-local
-                # no-output retry counter, so the arbitration writer that
-                # persists this triplet looks it up under the same key.
-                evidence_seq=(
-                    repair_evidence_attempt
-                    if repair_evidence_attempt is not None
-                    else _repair_attempt_number
-                ),
-                previous_plan_text=malformed_output,
-                repair_prompt=repair_prompt,
-                repaired_plan_text=str(result.get("output") or ""),
-                metadata={
-                    "repair_reason": reason[:240],
-                    "repair_backend": result.get("backend"),
-                    "repair_prompt_chars": len(repair_prompt),
-                    "malformed_output_chars": compact_malformed_output_chars,
-                    "repair_output_chars": repair_output_chars,
-                    "normalized_output_chars": len(str(result.get("output") or "")),
-                    "repair_duration_seconds": round(repair_duration_seconds, 3),
-                    "repair_attempts": _repair_attempt_number,
-                    "compact_no_output_retry": _compact_no_output_retry,
-                    **repair_prompt_metadata,
-                },
-            )
-            result.pop("_planning_lock_diagnostics", None)
-            if repair_source_evidence_sink is not None:
-                # P50-CORE-15: the funnel judges the repaired Plan by this record.
-                repair_source_evidence_sink["evidence"] = repair_prompt_metadata.get(
-                    "repair_source_evidence"
-                )
-            return result
-        except PlanningRepairOutputContractViolation:
-            raise
-        except PlanningRepairNoOutputTimeout:
-            raise
-        except Exception as exc:
-            repair_duration_seconds = time.monotonic() - repair_started_at
-            openclaw_request_seconds = time.monotonic() - invoke_started_at
-            if cls._is_no_output_repair_timeout(exc):
-                diagnostics = cls._get_runtime_diagnostics(exc)
-                if not _no_output_retry_used:
-                    logger.warning(
-                        "[ORCHESTRATION] Planning repair produced no output before %.2fs; "
-                        "retrying repair once "
-                        "(repair_prompt_chars=%s malformed_output_chars=%s reason=%s)",
-                        repair_duration_seconds,
-                        len(repair_prompt),
-                        compact_malformed_output_chars,
-                        reason[:120],
-                    )
-                    emit_live(
-                        "WARN",
-                        "[ORCHESTRATION] Planning repair produced no output; retrying once.",
-                        metadata={
-                            "phase": "planning",
-                            "reason": "planning_repair_no_output_retry",
-                            "timeout_seconds": PLANNING_REPAIR_NO_OUTPUT_TIMEOUT_SECONDS,
-                            "duration_seconds": round(repair_duration_seconds, 3),
-                            "repair_prompt_chars": len(repair_prompt),
-                            "malformed_output_chars": compact_malformed_output_chars,
-                            "repair_reason": reason[:240],
-                            "repair_attempts": _repair_attempt_number,
-                            "next_repair_attempt": _repair_attempt_number + 1,
-                            "next_strategy": "compact_repair_prompt",
-                            "timeout_boundary": diagnostics.get("timeout_boundary")
-                            or "repair_no_output",
-                            "planning_lock_wait_seconds": diagnostics.get(
-                                "planning_lock_wait_seconds"
-                            ),
-                            "openclaw_process_seconds": diagnostics.get(
-                                "duration_seconds"
-                            ),
-                            "process_pid": diagnostics.get("process_pid"),
-                        },
-                    )
-                    return cls.repair_output(
-                        runtime_service=runtime_service,
-                        task_description=task_description,
-                        malformed_output=malformed_output,
-                        project_dir=project_dir,
-                        timeout_seconds=timeout_seconds,
-                        logger=logger,
-                        emit_live=emit_live,
-                        reason=reason,
-                        rejection_reasons=rejection_reasons,
-                        prompt_profile=prompt_profile,
-                        workflow_profile=workflow_profile,
-                        workflow_phases=workflow_phases,
-                        workspace_has_existing_files=workspace_has_existing_files,
-                        knowledge_context=knowledge_context,
-                        session_id=session_id,
-                        task_id=task_id,
-                        lock_wait_seconds=lock_wait_seconds,
-                        _no_output_retry_used=True,
-                        _repair_attempt_number=_repair_attempt_number + 1,
-                        repair_evidence_attempt=repair_evidence_attempt,
-                        _compact_no_output_retry=True,
-                        guidance_block=guidance_block,
-                        workspace_identity=workspace_identity,
-                        planner_contract=planner_contract,
-                        # Prompt-neutral: guidance_block already carries this
-                        # block; passed so retry evidence can describe it.
-                        source_materialization=source_materialization,
-                        provider_response_evidence_path=provider_response_evidence_path,
-                        provider_response_evidence_correlation_id=(
-                            provider_response_evidence_correlation_id
-                        ),
-                        repair_source_evidence_sink=repair_source_evidence_sink,
-                    )
-                timeout_exc = PlanningRepairNoOutputTimeout(
-                    (
-                        "Planning repair produced no output before "
-                        f"{PLANNING_REPAIR_NO_OUTPUT_TIMEOUT_SECONDS:g}s "
-                        f"(duration={repair_duration_seconds:.2f}s)"
-                    ),
-                    diagnostics,
-                )
-                logger.warning(
-                    "[ORCHESTRATION] Planning repair produced no output before %.2fs; "
-                    "stopping after one retry "
-                    "(first_output_after=%s stdout_chars=%s stderr_chars=%s "
-                    "return_code=%s cancelled=%s timeout_boundary=%s "
-                    "repair_prompt_chars=%s malformed_output_chars=%s reason=%s "
-                    "repair_attempts=%s)",
-                    repair_duration_seconds,
-                    diagnostics.get("first_output_after_seconds"),
-                    diagnostics.get("stdout_chars", 0),
-                    diagnostics.get("stderr_chars", 0),
-                    diagnostics.get("return_code"),
-                    diagnostics.get("cancelled"),
-                    diagnostics.get("timeout_boundary") or "repair_no_output",
-                    len(repair_prompt),
-                    compact_malformed_output_chars,
-                    reason[:120],
-                    _repair_attempt_number,
-                )
-                emit_live(
-                    "ERROR",
-                    (
-                        "[ORCHESTRATION] Repair prompt was built, but OpenClaw "
-                        "produced no output before timeout."
-                    ),
-                    metadata={
-                        "phase": "planning",
-                        "reason": "planning_repair_no_output_timeout",
-                        "timeout_seconds": PLANNING_REPAIR_NO_OUTPUT_TIMEOUT_SECONDS,
-                        "duration_seconds": round(repair_duration_seconds, 3),
-                        "repair_prompt_build_seconds": round(
-                            repair_prompt_build_seconds, 3
-                        ),
-                        "openclaw_request_seconds": round(openclaw_request_seconds, 3),
-                        "repair_prompt_chars": len(repair_prompt),
-                        "malformed_output_chars": compact_malformed_output_chars,
-                        "repair_reason": reason[:240],
-                        "repair_attempts": _repair_attempt_number,
-                        "first_output_delay": diagnostics.get(
-                            "first_output_after_seconds"
-                        ),
-                        "stdout_chars": diagnostics.get("stdout_chars", 0),
-                        "stderr_chars": diagnostics.get("stderr_chars", 0),
-                        "return_code": diagnostics.get("return_code"),
-                        "cancelled": diagnostics.get("cancelled"),
-                        "timeout_boundary": diagnostics.get("timeout_boundary")
-                        or "repair_no_output",
-                        "parser_validation_seconds": None,
-                        "planning_lock_wait_seconds": diagnostics.get(
-                            "planning_lock_wait_seconds"
-                        ),
-                        "openclaw_process_seconds": diagnostics.get("duration_seconds"),
-                        "openclaw_no_output_elapsed_seconds": diagnostics.get(
-                            "no_output_timeout_elapsed_seconds"
-                        ),
-                        "process_pid": diagnostics.get("process_pid"),
-                    },
-                )
-                raise timeout_exc from exc
-            provider_failure_classification = getattr(
-                exc, "provider_failure_classification", None
-            )
-            initial_diagnostics = cls._get_runtime_diagnostics(exc)
-            provider_failure_classification = (
-                provider_failure_classification
-                or initial_diagnostics.get("provider_failure_classification")
-            )
-            if (
-                isinstance(exc, (TimeoutError, asyncio.TimeoutError))
-                or provider_failure_classification == "provider_timeout"
-            ):
-                diagnostics = cls._get_runtime_diagnostics(exc)
-                if diagnostics:
-                    repair_lock_diagnostics.update(diagnostics)
-                timeout_owner = (
-                    "provider_timeout"
-                    if provider_failure_classification == "provider_timeout"
-                    else "planner_wait_for"
-                )
-                inner_timeout_boundary = diagnostics.get("timeout_boundary")
-                diagnostics = {
-                    **cls._repair_invocation_diagnostics(
-                        runtime_service, repair_prompt, repair_timeout
-                    ),
-                    **diagnostics,
-                    "timeout_owner": timeout_owner,
-                    "inner_timeout_boundary": inner_timeout_boundary,
-                    "timeout_boundary": (
-                        inner_timeout_boundary
-                        if timeout_owner == "provider_timeout"
-                        else "planner_wait_for"
-                    ),
-                    "provider_failure_classification": provider_failure_classification,
-                    "failure_category": (
-                        provider_failure_classification or "planning_repair_timeout"
-                    ),
-                    "late_response_discarded": timeout_owner == "planner_wait_for",
-                    "duration_seconds": round(repair_duration_seconds, 3),
-                    "openclaw_request_seconds": round(openclaw_request_seconds, 3),
-                }
-                timeout_exc = PlanningRepairTimeout(
-                    f"Planning repair timed out after {repair_timeout:g}s "
-                    f"(owner={timeout_owner} duration={repair_duration_seconds:.2f}s)",
-                    diagnostics,
-                )
-                logger.warning(
-                    "[ORCHESTRATION] Planning repair prompt timed out after %.2fs; "
-                    "stopping instead of retrying repair "
-                    "(repair_prompt_chars=%s malformed_output_chars=%s reason=%s "
-                    "repair_prompt_build_seconds=%.3f openclaw_request_seconds=%.3f "
-                    "repair_attempts=1 timeout_seconds=%s timeout_owner=%s "
-                    "provider=%s model=%s endpoint=%s late_response_discarded=%s)",
-                    repair_duration_seconds,
-                    len(repair_prompt),
-                    compact_malformed_output_chars,
-                    reason[:120],
-                    repair_prompt_build_seconds,
-                    openclaw_request_seconds,
-                    repair_timeout,
-                    timeout_owner,
-                    diagnostics.get("provider_backend"),
-                    diagnostics.get("provider_model"),
-                    diagnostics.get("provider_endpoint"),
-                    diagnostics.get("late_response_discarded"),
-                )
-                emit_live(
-                    "ERROR",
-                    "[ORCHESTRATION] Planning repair diagnostics captured timeout boundary",
-                    metadata={
-                        "phase": "planning",
-                        "reason": "malformed_planning_output_repair_timeout",
-                        "timeout_seconds": repair_timeout,
-                        "duration_seconds": round(repair_duration_seconds, 3),
-                        "repair_prompt_build_seconds": round(
-                            repair_prompt_build_seconds, 3
-                        ),
-                        "openclaw_request_seconds": round(openclaw_request_seconds, 3),
-                        "repair_prompt_chars": len(repair_prompt),
-                        "malformed_output_chars": compact_malformed_output_chars,
-                        "repair_reason": reason[:240],
-                        "repair_attempts": _repair_attempt_number,
-                        "timeout_owner": timeout_owner,
-                        "timeout_boundary": diagnostics.get("timeout_boundary"),
-                        "provider_failure_classification": provider_failure_classification,
-                        "failure_category": diagnostics.get("failure_category"),
-                        "provider_backend": diagnostics.get("provider_backend"),
-                        "provider_model": diagnostics.get("provider_model"),
-                        "provider_endpoint": diagnostics.get("provider_endpoint"),
-                        "late_response_discarded": diagnostics.get(
-                            "late_response_discarded"
-                        ),
-                        "repair_prompt_estimated_tokens": diagnostics.get(
-                            "repair_prompt_estimated_tokens"
-                        ),
-                        "repair_context_estimated_tokens": diagnostics.get(
-                            "repair_context_estimated_tokens"
-                        ),
-                        "provider_context_window_tokens": diagnostics.get(
-                            "provider_context_window_tokens"
-                        ),
-                        "planning_lock_wait_seconds": repair_lock_diagnostics.get(
-                            "planning_lock_wait_seconds"
-                        ),
-                    },
-                )
-                raise timeout_exc from exc
-            if cls._looks_like_timeout_error(exc):
-                logger.warning(
-                    "[ORCHESTRATION] Planning repair prompt timed out after %.2fs; "
-                    "stopping instead of retrying repair "
-                    "(repair_prompt_chars=%s malformed_output_chars=%s reason=%s "
-                    "repair_prompt_build_seconds=%.3f openclaw_request_seconds=%.3f "
-                    "repair_attempts=1 timeout_seconds=%s)",
-                    repair_duration_seconds,
-                    len(repair_prompt),
-                    compact_malformed_output_chars,
-                    reason[:120],
-                    repair_prompt_build_seconds,
-                    openclaw_request_seconds,
-                    repair_timeout,
-                )
-            else:
-                logger.warning(
-                    "[ORCHESTRATION] Planning repair failed after %.2fs "
-                    "(timeout=%ss session_id=%s task_id=%s "
-                    "repair_prompt_build_seconds=%.3f openclaw_request_seconds=%.3f "
-                    "repair_attempts=1): %s",
-                    repair_duration_seconds,
-                    repair_timeout,
-                    session_id,
-                    task_id,
-                    repair_prompt_build_seconds,
-                    openclaw_request_seconds,
-                    exc,
-                )
-            raise

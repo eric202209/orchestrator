@@ -21,8 +21,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.services.orchestration.planning.change_prompt import (
+    render_observation_for_change,
+)
 from app.services.orchestration.planning import source_materialization as sm
-from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.read_only_discovery import (
     DISCOVERY_ADMISSION_REQUIRED,
     MAX_FILE_BYTES,
@@ -32,7 +34,6 @@ from app.services.orchestration.planning.read_only_discovery import (
     execute_discovery_request,
     materialize_observation_source_context,
     parse_discovery_request,
-    render_discovery_observation,
     run_discovery_stage,
 )
 from app.services.orchestration.planning.source_materialization import (
@@ -198,32 +199,6 @@ def test_r1_read_region_reaches_planning_and_claims_no_target(tmp_path):
     assert "permissions.router" in (record.content or "")
 
 
-def test_g0_read_file_observation_is_planning_visible_advisory_evidence(tmp_path):
-    root = _workspace(tmp_path)
-    observation = _read_observation(root)
-    materialization = _observed(root, observation)
-
-    prompt = PlannerService.build_minimal_planning_prompt(
-        TASK,
-        root,
-        source_materialization=materialization,
-        read_only_observation=observation,
-        workspace_has_existing_files=True,
-    )
-
-    assert observation.truncated is True
-    assert len(observation.content.encode("utf-8")) <= MAX_FILE_BYTES
-    # P47-CORE-14: the read body is rendered once, as materialized source; the
-    # observation keeps the action and points at it.
-    assert "permissions.router" in materialization.to_prompt_block(provider_safe=True)
-    rendered = render_discovery_observation(observation, materialization)
-    assert "permissions.router" not in rendered
-    assert "shown under CURRENT SOURCE MATERIALIZATION" in rendered
-    assert "## READ-ONLY OBSERVATION" in prompt
-    assert "truncated: true" in prompt
-    assert prompt.count(PERMISSION_BLOCK.strip()) == 1
-
-
 def test_g1_legacy_discovery_has_exactly_one_turn():
     ctx = SimpleNamespace(read_only_discovery_completed=True, runtime_service=object())
 
@@ -249,7 +224,7 @@ def test_r3_r8_task_term_search_hits_gain_no_target_authority(tmp_path):
     assert block_line in {hit.line_number for hit in observation.hits}
     assert record.selection_strategy == SELECTION_SELECTED_REGIONS
     assert record.target_hint_authority != HINT_AUTHORITY_TASK_DESCRIPTION
-    assert "permissions.router" in render_discovery_observation(observation)
+    assert "permissions.router" in render_observation_for_change(observation, None)
 
 
 def test_r4_budgets_are_unchanged(tmp_path):
@@ -283,7 +258,7 @@ def test_r5_region_beyond_every_bound_fails_closed(tmp_path):
     observation = _read_observation(root)
     materialization = _observed(root, observation)
 
-    assert "permissions.router" not in render_discovery_observation(observation)
+    assert "permissions.router" not in render_observation_for_change(observation, None)
     assert "permissions.router" not in (_record(materialization).content or "")
     _assert_gr2_rejected(_validate(root, _whole_write(), materialization))
     guessed = _validate(
@@ -336,7 +311,7 @@ def test_r11_partial_head_window_plus_advisory_observation_is_not_full_file(tmp_
 
 
 def test_r9_r11_two_disjoint_spans_are_not_complete_file_evidence(tmp_path):
-    root = _workspace(tmp_path)
+    root = _workspace(tmp_path, ROUTER + "# end\n" * 400)
     task = f"{TASK} Keep the imports; the registration uses `permissions.router` in {TARGET}."
 
     materialization = materialize_planner_source_context(

@@ -26,15 +26,6 @@ from typing import Any
 import pytest
 
 from app.config import Settings
-from app.services.orchestration.phases.completion_repair_capsule import (
-    MAX_SOURCE_CONTENT_PER_FILE_CHARS,
-    _SOURCE_TRUNCATED_MARKER,
-    CompletionRepairCapsule,
-    _read_bounded_source_contents,
-    build_bounded_completion_repair_prompt,
-    build_completion_repair_capsule,
-    source_visibility_label,
-)
 from app.services.orchestration.policy import (
     COMPLETION_REPAIR_TIMEOUT_DEFAULT_SECONDS,
     resolve_completion_repair_timeout_seconds,
@@ -221,38 +212,6 @@ def test_missing_delta_evidence_fails_closed_without_pretending_attribution(
     assert verdict.details["unattributable_placeholder_reasons"]
 
 
-def test_failure_irrelevant_authorized_file_is_not_promoted_by_baseline_debt(
-    tmp_path: Path,
-) -> None:
-    """Required test 3: baseline debt alone must not create a repair objective."""
-
-    snapshot, workspace, plan = _fixture(tmp_path)
-    # A second candidate-authorized file that only carries pre-existing debt.
-    (snapshot / "app" / "unrelated.py").write_text(BASELINE_DEBT, encoding="utf-8")
-    (workspace / "app" / "unrelated.py").write_text(
-        BASELINE_DEBT + "\n\ndef touched():\n    return 3\n", encoding="utf-8"
-    )
-    plan[0]["expected_files"] = ["app/legacy.py", "app/unrelated.py"]
-
-    verdict = _validate(
-        workspace,
-        plan,
-        {
-            "snapshot_path": str(snapshot),
-            "target_path": str(workspace),
-            "added_files": [],
-            "modified_files": ["app/legacy.py", "app/unrelated.py"],
-            "deleted_files": [],
-        },
-    )
-
-    assert not [
-        finding
-        for finding in verdict.repairable_findings
-        if "unrelated.py" in finding.message
-    ]
-
-
 def test_placeholder_delta_baseline_reports_evidence_availability(
     tmp_path: Path,
 ) -> None:
@@ -300,108 +259,6 @@ class _State:
             {"step_number": 1, "description": "step", "expected_files": expected}
         ]
         self.execution_results: list[Any] = []
-
-
-class _Validation:
-    def __init__(self, reasons: list[str], expected: list[str]) -> None:
-        self.reasons = reasons
-        self.details = {"expected_core_files": expected}
-
-
-def _prompt_for(capsule: CompletionRepairCapsule) -> str:
-    return build_bounded_completion_repair_prompt(capsule, 4)
-
-
-def test_complete_and_truncated_source_are_labelled(tmp_path: Path) -> None:
-    """Required test 6: truncation cannot be silent."""
-
-    small = tmp_path / "app" / "small.py"
-    large = tmp_path / "app" / "large.py"
-    small.parent.mkdir(parents=True)
-    small.write_text("def small():\n    return 1\n", encoding="utf-8")
-    large.write_text(
-        "# " + "L" * (MAX_SOURCE_CONTENT_PER_FILE_CHARS * 2), encoding="utf-8"
-    )
-
-    contents = _read_bounded_source_contents(tmp_path, ["app/small.py", "app/large.py"])
-    capsule = CompletionRepairCapsule(
-        validation_reasons=["pytest failed"],
-        relevant_files=["app/small.py", "app/large.py"],
-        last_step_summary="",
-        workspace_path=str(tmp_path),
-        task_prompt_excerpt="",
-        source_file_contents=contents,
-    )
-    prompt = _prompt_for(capsule)
-
-    assert "--- app/small.py --- [COMPLETE]" in prompt
-    assert "--- app/large.py --- [TRUNCATED: only the first" in prompt
-    assert _SOURCE_TRUNCATED_MARKER in prompt
-
-
-def test_every_exact_anchor_file_is_fully_visible(tmp_path: Path) -> None:
-    """Required test 5: an offered exact anchor is always constructible."""
-
-    small = tmp_path / "app" / "small.py"
-    large = tmp_path / "app" / "large.py"
-    small.parent.mkdir(parents=True)
-    small_text = "def small():\n    return 1\n"
-    large_text = "# " + "L" * (MAX_SOURCE_CONTENT_PER_FILE_CHARS * 2)
-    small.write_text(small_text, encoding="utf-8")
-    large.write_text(large_text, encoding="utf-8")
-
-    contents = _read_bounded_source_contents(tmp_path, ["app/small.py", "app/large.py"])
-    for rel_path, content in contents.items():
-        label = source_visibility_label(content)
-        if label == "[COMPLETE]":
-            assert content == (tmp_path / rel_path).read_text(encoding="utf-8")
-        else:
-            assert content.endswith(_SOURCE_TRUNCATED_MARKER)
-
-
-def test_operation_rules_forbid_anchors_on_invisible_source(tmp_path: Path) -> None:
-    capsule = CompletionRepairCapsule(
-        validation_reasons=["pytest failed"],
-        relevant_files=["app/a.py"],
-        last_step_summary="",
-        workspace_path=str(tmp_path),
-        task_prompt_excerpt="",
-        source_file_contents={"app/a.py": "x = 1\n"},
-    )
-    prompt = _prompt_for(capsule)
-
-    assert "copy old character-for-character from a file marked [COMPLETE]" in prompt
-    assert "Never emit replace_in_file or write_file for an existing file" in prompt
-    assert (
-        "Prefer replace_in_file for targeted in-place edits in files marked" in prompt
-    )
-
-
-def test_source_budget_prioritises_finding_implicated_files(tmp_path: Path) -> None:
-    """Required test 6 (companion): truncation is finding-aware."""
-
-    (tmp_path / "app").mkdir()
-    (tmp_path / "app" / "bulky.py").write_text(
-        "# " + "B" * (MAX_SOURCE_CONTENT_PER_FILE_CHARS * 2), encoding="utf-8"
-    )
-    (tmp_path / "app" / "failing.py").write_text(
-        "def failing():\n    return 1\n", encoding="utf-8"
-    )
-
-    capsule = build_completion_repair_capsule(
-        task_prompt="fix it",
-        completion_validation=_Validation(
-            ["Focused candidate pytest failed for app/failing.py"],
-            ["app/bulky.py", "app/failing.py"],
-        ),
-        orchestration_state=_State(tmp_path, ["app/bulky.py", "app/failing.py"]),
-    )
-
-    assert capsule.relevant_files[0] == "app/failing.py"
-    assert (
-        source_visibility_label(capsule.source_file_contents["app/failing.py"])
-        == "[COMPLETE]"
-    )
 
 
 # ---------------------------------------------------------------------------

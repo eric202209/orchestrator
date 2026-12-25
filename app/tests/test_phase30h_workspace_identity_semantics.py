@@ -5,19 +5,8 @@ from pathlib import Path
 from app.services.orchestration.execution.runtime import build_runtime_executor_context
 from app.services.workspace.task_sandbox_allocator import TaskSandbox
 from app.services.workspace.workspace_paths import RUNTIME_METADATA_FILENAME
-from app.services.orchestration.planning.planning_prompts import (
-    build_minimal_planning_prompt,
-)
-from app.services.orchestration.planning.planner import PlannerService
-from app.services.orchestration.planning.repair_prompts import (
-    _build_nested_workspace_repair_guidance,
-)
 from app.services.orchestration.planning.workspace_identity import (
     PlannerWorkspaceIdentity,
-)
-from app.services.orchestration.prompt_templates import PromptTemplates
-from app.services.orchestration.phases.planning_support import (
-    _build_repair_rejection_reasons,
 )
 from app.services.orchestration.validation.rules.core_paths import (
     _plan_nests_task_workspace,
@@ -59,38 +48,6 @@ def test_identity_separates_project_workspace_from_numeric_runtime_root(tmp_path
     assert identity.logical_project_name == "inventory-api"
     assert "42" in identity.forbidden_root_aliases
     assert "inventory-api" in identity.forbidden_root_aliases
-
-
-def test_minimal_prompt_uses_logical_identity_not_numeric_runtime_basename(tmp_path):
-    identity = _identity(tmp_path)
-
-    prompt = build_minimal_planning_prompt(
-        "Build the inventory API",
-        identity.physical_runtime_root,
-        workspace_identity=identity,
-    )
-
-    assert 'Logical project name: "inventory-api"' in prompt
-    assert 'workspace "42"' not in prompt
-    assert "Treat the current directory as the project root" in prompt
-    assert "task-execution ID" in prompt
-    assert "all generated file paths must be relative" in prompt
-
-
-def test_full_prompt_receives_both_identity_roles(tmp_path):
-    identity = _identity(tmp_path)
-
-    prompt = PromptTemplates.build_planning_prompt(
-        "Build the inventory API",
-        project_context="Existing inventory-api backend",
-        project_dir=str(identity.physical_runtime_root),
-        workspace_identity=identity,
-    )
-
-    assert "Project Workspace (baseline authority)" in prompt
-    assert "Current Runtime Workspace (physical execution root)" in prompt
-    assert 'Logical project name: "inventory-api"' in prompt
-    assert 'workspace "42"' not in prompt
 
 
 def test_numeric_runtime_alias_is_rejected_when_it_recreates_the_root(tmp_path):
@@ -190,66 +147,6 @@ def test_absolute_and_traversal_guards_remain_rejected(tmp_path):
     assert ValidatorService._plan_contains_unsafe_command_paths(traversal_plan)
 
 
-def test_repair_reason_and_guidance_name_alias_fragment_and_correction(tmp_path):
-    identity = _identity(tmp_path)
-    details = {
-        "nested_workspace_steps": [1],
-        "nested_workspace_name": "42",
-        "nested_workspace_prefix": "42/",
-        "nested_workspace_offending_fragments": {1: ["mkdir 42", "42/app.py"]},
-        "nested_workspace_corrected_fragments": {1: ["remove mkdir 42", "app.py"]},
-        "physical_runtime_basename": identity.physical_runtime_basename,
-        "logical_project_name": identity.logical_project_name,
-        "display_project_path": identity.display_project_path,
-        "offending_root_alias": "42",
-        "violation_kind": "duplicate_root_alias",
-    }
-
-    reasons = _build_repair_rejection_reasons([], details)
-    combined = "\n".join(reasons)
-    guidance = _build_nested_workspace_repair_guidance(reasons)
-
-    assert 'offending alias "42"' in combined
-    assert "42/app.py" in combined
-    assert "app.py" in combined
-    assert 'Logical project name: "inventory-api"' in guidance
-    assert "remove `mkdir 42`" in guidance
-    assert "physical runtime directory" in guidance
-
-
-def test_repair_prompt_carries_identity_and_exact_correction(tmp_path):
-    identity = _identity(tmp_path)
-    reasons = _build_repair_rejection_reasons(
-        [],
-        {
-            "nested_workspace_steps": [1],
-            "nested_workspace_name": "42",
-            "nested_workspace_prefix": "42/",
-            "nested_workspace_offending_fragments": {1: ["42/app.py"]},
-            "nested_workspace_corrected_fragments": {1: ["app.py"]},
-            "physical_runtime_basename": "42",
-            "logical_project_name": "inventory-api",
-            "display_project_path": identity.display_project_path,
-            "offending_root_alias": "42",
-            "violation_kind": "duplicate_root_alias",
-        },
-    )
-
-    prompt = PlannerService.build_planning_repair_prompt(
-        "Build the inventory API",
-        malformed_output='[{"step_number":1,"expected_files":["42/app.py"]}]',
-        project_dir=identity.physical_runtime_root,
-        rejection_reasons=reasons,
-        workspace_identity=identity,
-    )
-
-    assert 'Logical project name: "inventory-api"' in prompt
-    assert 'physical runtime directory "42"' in prompt
-    assert "42/app.py" in prompt
-    assert "app.py" in prompt
-    assert "remove `mkdir 42`" in prompt
-
-
 def test_execution_context_still_uses_physical_runtime_root(tmp_path):
     project_workspace = tmp_path / "inventory-api"
     runtime_workspace = tmp_path / "runtime" / "tasks" / "17" / "42"
@@ -275,52 +172,3 @@ def test_execution_context_still_uses_physical_runtime_root(tmp_path):
 
     assert context.project_workspace == project_workspace
     assert context.runtime_workspace == runtime_workspace
-
-
-def test_repair_outcome_keeps_identity_and_fragment_evidence(tmp_path):
-    from app.services.orchestration.phases.planning_support import (
-        _PlanningRetryState,
-        _emit_repair_outcome_if_pending,
-        _record_pending_repair_outcome,
-    )
-
-    identity = _identity(tmp_path)
-    retry_state = _PlanningRetryState()
-    _record_pending_repair_outcome(
-        retry_state,
-        attempt_number=1,
-        original_violation_codes=["nested_project_folder_command"],
-        targeted_violation_code="nested_project_folder_command",
-        validator_details={
-            "physical_runtime_basename": identity.physical_runtime_basename,
-            "logical_project_name": identity.logical_project_name,
-            "display_project_path": identity.display_project_path,
-            "offending_root_alias": "42",
-            "offending_fragments": {1: ["42/app.py"]},
-            "corrected_fragments": {1: ["app.py"]},
-            "violation_kind": "duplicate_root_alias",
-        },
-    )
-    events = []
-    ctx = type(
-        "Ctx",
-        (),
-        {
-            "session_id": 1,
-            "task_id": 2,
-            "emit_live": staticmethod(
-                lambda level, message, metadata=None: events.append(metadata)
-            ),
-        },
-    )()
-
-    _emit_repair_outcome_if_pending(ctx, retry_state, type("V", (), {"details": {}})())
-
-    metadata = events[0]
-    assert metadata["physical_runtime_basename"] == "42"
-    assert metadata["logical_project_name"] == "inventory-api"
-    assert metadata["offending_root_alias"] == "42"
-    assert metadata["offending_fragments"] == {1: ["42/app.py"]}
-    assert metadata["repair_guidance_identity"]["corrected_fragments"] == {
-        1: ["app.py"]
-    }

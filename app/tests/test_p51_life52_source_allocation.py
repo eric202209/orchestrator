@@ -7,11 +7,7 @@ import json
 import pytest
 
 from app.config import settings
-from app.services.orchestration.diagnostics.debug_feedback import (
-    build_bounded_debug_repair_changed_file_context,
-    build_debug_feedback_envelope,
-)
-from app.services.orchestration.planning import planner, read_only_discovery as rod
+from app.services.orchestration.planning import read_only_discovery as rod
 from app.services.orchestration.planning import source_materialization as sm
 
 TASK = (
@@ -122,49 +118,6 @@ def test_the_budget_follows_the_request_bound(monkeypatch):
     assert sm.visible_source_budget(TASK) == sm.MIN_SOURCE_CONTENT_TOTAL_CHARS
 
 
-def test_advisory_blocks_give_way_before_source(project, monkeypatch):
-    built = []
-
-    def build(*args, **kwargs):
-        built.append(kwargs)
-        size = 9_000 * bool(kwargs["project_structure_capsule"])
-        return "s" * (15_000 + size + 9_000 * bool(kwargs["read_only_observation"]))
-
-    class Stop(Exception):
-        pass
-
-    def send(cls, *args, **kwargs):
-        raise Stop(len(args[1]))
-
-    service = planner.PlannerService
-    monkeypatch.setattr(service, "build_minimal_planning_prompt", staticmethod(build))
-    monkeypatch.setattr(
-        service, "_build_project_structure_capsule", staticmethod(lambda _: "map")
-    )
-    monkeypatch.setattr(
-        service,
-        "include_execution_capability_contract",
-        classmethod(lambda cls, prompt, **_: prompt),
-    )
-    monkeypatch.setattr(service, "_execute_task_with_planning_lock", classmethod(send))
-    with pytest.raises(Stop) as sent:
-        service.retry_with_minimal_prompt(
-            runtime_service=None,
-            task_description=TASK,
-            project_dir=project,
-            timeout_seconds=5,
-            logger=__import__("logging").getLogger("t"),
-            emit_live=lambda *a, **k: None,
-            reason="dense_planning_context",
-            source_materialization="source",
-            read_only_observation="observation",
-        )
-
-    assert sent.value.args == (24_000,)
-    assert [bool(item["project_structure_capsule"]) for item in built] == [True, False]
-    assert all(item["source_materialization"] == "source" for item in built)
-
-
 def test_the_package_that_exports_a_selected_module_is_shown(project):
     exports = "from .store import dump, set_key, unset_key\n"
     (project / "tool/__init__.py").write_text(
@@ -181,32 +134,3 @@ def test_the_package_that_exports_a_selected_module_is_shown(project):
     assert exports in record.content and "__all__ = " in record.content
     assert "# note\n# note" not in record.content
     assert shown.materialized_source_bytes <= shown.maximum_total_source_bytes
-
-
-@pytest.mark.parametrize(
-    "error",
-    [
-        "AttributeError: module 'tool.filters' has no attribute 'MaskFilter'",
-        "ImportError: cannot import name 'MaskFilter' from 'tool.filters' (x.py)",
-    ],
-)
-def test_repair_sees_the_module_that_lacks_a_name(tmp_path, error):
-    (tmp_path / "tool/filters").mkdir(parents=True)
-    (tmp_path / "tool/filters/__init__.py").write_text("from .case import Case\n")
-    (tmp_path / "tool/formatter.py").write_text("from tool import filters\n")
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=1,
-        failure_phase="execution",
-        failed_command="python -m pytest -q",
-        workspace_path=str(tmp_path),
-        changed_files=["tool/formatter.py"],
-        stdout=f"= FAILURES =\n_ test_mask _\nE   {error}\ntool/formatter.py:1: Error\n",
-    )
-    text, _metadata = build_bounded_debug_repair_changed_file_context(
-        envelope, read_only_unless_in=["tool/formatter.py"]
-    )
-
-    assert "--- tool/filters/__init__.py [READ-ONLY" in text
-    assert "from .case import Case" in text

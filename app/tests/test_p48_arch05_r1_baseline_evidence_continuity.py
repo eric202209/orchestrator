@@ -11,9 +11,7 @@ from __future__ import annotations
 import pytest
 
 from app.services.orchestration.diagnostics.debug_feedback import (
-    ELIGIBLE_DEBUG_FAILURE_CLASSES,
     accepted_baseline_admission,
-    build_bounded_debug_repair_prompt_with_metadata,
     build_debug_feedback_envelope,
     observed_pytest_failures,
 )
@@ -186,19 +184,6 @@ def _envelope(**overrides):
         stdout=SAME,
         **overrides,
     )
-
-
-@pytest.mark.parametrize("comparison", [None, COMPARISON])
-def test_attribution_keeps_class_and_eligibility(comparison):
-    envelope = _envelope(baseline_comparison=comparison)
-    assert envelope.failure_class == "pytest_failure"
-    assert envelope.failure_class in ELIGIBLE_DEBUG_FAILURE_CLASSES
-    assert envelope.to_dict().get("baseline_comparison") == comparison
-    prompt = build_bounded_debug_repair_prompt_with_metadata(
-        envelope, step_owns_verification=True
-    ).prompt
-    assert ("test_demo.py::test_value (AssertionError)" in prompt) is bool(comparison)
-    assert ("it does not make the check optional" in prompt) is bool(comparison)
 
 
 def test_a_refused_verification_gets_no_comparison():

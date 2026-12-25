@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Tuple
 
 from app.services.orchestration.operations.file_ops_contract import (
     strip_current_directory_prefix,
@@ -14,10 +14,6 @@ from app.services.orchestration.operations.file_ops_contract import (
     REPLACE_IN_FILE_OLD_ALIASES,
     ReplaceOperationMode,
     classify_replace_operation,
-)
-from app.services.orchestration.planning.operation_repair_anchors import (
-    DERIVATION_BLANK_LINE_TOLERANT,
-    derive_operation_anchors,
 )
 from app.services.orchestration.planning.source_operation_verification import (
     resolve_version_fenced_source,
@@ -400,48 +396,45 @@ def _legacy_old_key(operation: dict[str, Any]) -> str | None:
     return present[0] if len(present) == 1 else None
 
 
-def _blank_line_realigned_anchor(
-    *,
-    step_number: int,
-    operation_index: int,
-    relative_path: str,
-    version_identity: str,
-    old_text: str,
-    new_text: Any,
-    full_source: str,
-) -> str | None:
-    """Return the exact source region that differs from ``old_text`` only by blank lines.
+def _unique_realignment(full_source: str, wanted: list[str]) -> str | None:
+    """Return the exact source slice whose significant lines equal ``wanted``.
 
-    ``derive_operation_anchors`` is the existing Orchestrator-owned anchor
-    authority, but only its blank-line-tolerant derivation is substitutable
-    here.  The minimal-divergent derivation deliberately returns a *smaller*
-    region than the operation addressed, which is sound only in operation
-    repair, where the model re-authors ``new`` for the chosen anchor.  Injecting
-    it while keeping the model's original ``new`` would replace a trimmed region
-    with the full replacement text and corrupt the file, so it is excluded.
+    Blank lines inside the matched window are preserved verbatim, which is the
+    whole point: the model's whitespace is discarded and the file's own
+    whitespace is restored.  A window that occurs zero times or more than once
+    is rejected, so an ambiguous anchor is never offered.
     """
 
-    anchors = derive_operation_anchors(
-        step_number=step_number,
-        operation_index=operation_index,
-        relative_path=relative_path,
-        version_identity=version_identity,
-        original_old=old_text,
-        original_new=new_text,
-        full_source=full_source,
-    )
-    for anchor in anchors:
-        if anchor.derivation != DERIVATION_BLANK_LINE_TOLERANT:
+    if not wanted:
+        return None
+    source_lines = full_source.splitlines(keepends=True)
+    significant_positions = [
+        index for index, line in enumerate(source_lines) if line.strip()
+    ]
+    significant_text = [
+        source_lines[index].rstrip("\n") for index in significant_positions
+    ]
+    matches: list[str] = []
+    span = len(wanted)
+    for offset in range(len(significant_text) - span + 1):
+        if significant_text[offset : offset + span] != wanted:
             continue
-        # Re-checked here rather than trusted: no non-blank line outside the
-        # model's own ``old`` may enter the anchor, and the anchor must occur
-        # exactly once in the version-fenced source.
-        if _significant_lines(anchor.text) != _significant_lines(old_text):
-            continue
-        if full_source.count(anchor.text) != 1:
-            continue
-        return anchor.text
-    return None
+        start = significant_positions[offset]
+        end = significant_positions[offset + span - 1]
+        slice_text = "".join(source_lines[start : end + 1])
+        if slice_text.endswith("\n"):
+            slice_text = slice_text[:-1]
+        matches.append(slice_text)
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def realign_blank_lines(full_source: str, old_text: str) -> str | None:
+    """The one source region that differs from ``old_text`` only by blank lines."""
+
+    region = _unique_realignment(full_source, _significant_lines(old_text))
+    return region if region is not None and full_source.count(region) == 1 else None
 
 
 def normalize_blank_line_divergent_replace_anchors(
@@ -527,15 +520,7 @@ def normalize_blank_line_divergent_replace_anchors(
                 continue
             if old_text in full_source:
                 continue
-            anchor_text = _blank_line_realigned_anchor(
-                step_number=step_number,
-                operation_index=operation_index,
-                relative_path=path_text,
-                version_identity=resolved.recorded_version_identity or "",
-                old_text=old_text,
-                new_text=rewritten_op.get("new"),
-                full_source=full_source,
-            )
+            anchor_text = realign_blank_lines(full_source, old_text)
             if anchor_text is None:
                 continue
             rewritten_op[old_key] = anchor_text
@@ -545,7 +530,7 @@ def normalize_blank_line_divergent_replace_anchors(
                     "step_number": step_number,
                     "operation_index": operation_index,
                     "path": path_text,
-                    "derivation": DERIVATION_BLANK_LINE_TOLERANT,
+                    "derivation": "blank_line_tolerant_realignment",
                     "source_version_identity": resolved.recorded_version_identity,
                 }
             )

@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -14,16 +12,12 @@ from app.services.orchestration.planning.read_only_discovery import (
     DISCOVERY_ADMISSION_REQUIRED,
     DISCOVERY_ADMISSION_SKIPPED,
     DiscoveryObservation,
-    SearchHit,
     assess_discovery_admission,
     emit_discovery_admission,
     execute_discovery_request,
     materialize_observation_source_context,
     parse_discovery_request,
 )
-from app.services.orchestration.phases import planning_flow
-from app.services.orchestration.types import OrchestrationRunContext
-from app.services.orchestration.validation.parsing import extract_structured_text
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
@@ -168,7 +162,7 @@ def test_unsafe_contract_path_is_not_sufficient_grounding(tmp_path: Path):
 def test_truncated_current_source_requires_discovery(tmp_path: Path):
     target = tmp_path / "app" / "services" / "large.py"
     target.parent.mkdir(parents=True)
-    target.write_text("value = 1\n" * 500, encoding="utf-8")
+    target.write_text("value = 1\n" * 5000, encoding="utf-8")
 
     admission, materialization = _admission(
         tmp_path, "Inspect app/services/large.py before changing it."
@@ -283,86 +277,3 @@ def test_admission_event_distinguishes_skip_without_provider_call():
     )
     assert events[0]["details"]["discovery_turns_used"] == 0
     assert "Running one bounded" not in events[0]["message"]
-
-
-def test_fresh_planning_bypasses_provider_discovery_when_source_is_sufficient(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    import app.services.orchestration.planning.read_only_discovery as discovery_module
-
-    target = tmp_path / "app" / "services" / "worker.py"
-    target.parent.mkdir(parents=True)
-    target.write_text("def run():\n    return 1\n", encoding="utf-8")
-    prompt = "Inspect app/services/worker.py and verify its behavior."
-    state = MagicMock(project_dir=tmp_path, project_context="", plan=None)
-    state.phase_history = []
-    state.validation_history = []
-    state.artifact_supplement = None
-    task = SimpleNamespace(title="Inspect worker", description=prompt, template_id=None)
-    ctx = OrchestrationRunContext(
-        db=MagicMock(),
-        session=SimpleNamespace(instance_id=None),
-        project=MagicMock(),
-        task=task,
-        session_task_link=MagicMock(),
-        session_id=1,
-        task_id=1,
-        prompt=prompt,
-        timeout_seconds=120,
-        execution_profile="implementation",
-        validation_profile="standard",
-        runs_in_canonical_baseline=False,
-        orchestration_state=state,
-        runtime_service=object(),
-        task_service=MagicMock(),
-        logger=logging.getLogger("test.post33_pl2"),
-        emit_live=lambda *args, **kwargs: None,
-        error_handler=MagicMock(),
-        task_execution_id=1,
-    )
-    monkeypatch.setattr(
-        planning_flow,
-        "append_orchestration_event",
-        lambda *args, **kwargs: {},
-    )
-    monkeypatch.setattr(
-        planning_flow,
-        "write_orchestration_state_snapshot",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        planning_flow,
-        "emit_phase_event",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(planning_flow, "_retrieve_knowledge", lambda *a, **k: None)
-    monkeypatch.setattr(
-        discovery_module,
-        "run_discovery_stage",
-        lambda **kwargs: pytest.fail("sufficient grounding must bypass discovery"),
-    )
-    assembled = []
-
-    class _PlanningStopped(Exception):
-        pass
-
-    def _assemble(current_ctx, _workspace_review, **_kwargs):
-        assembled.append(current_ctx.planner_source_materialization)
-        raise _PlanningStopped
-
-    monkeypatch.setattr(planning_flow, "assemble_planning_prompt", _assemble)
-
-    with pytest.raises(_PlanningStopped):
-        planning_flow.execute_planning_phase(
-            ctx=ctx,
-            workspace_review={"has_existing_files": True},
-            extract_structured_text=extract_structured_text,
-            extract_plan_steps=lambda value: value,
-            looks_like_truncated_multistep_plan=lambda text, plan: False,
-            normalize_plan_with_live_logging=lambda *args, **kwargs: args[3],
-            workspace_violation_error_cls=RuntimeError,
-        )
-
-    assert len(assembled) == 1
-    assert assembled[0].file_map()["app/services/worker.py"].content
-    assert ctx.read_only_discovery_completed is False

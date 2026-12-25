@@ -3,25 +3,12 @@
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from app.services.orchestration.planning.planner import PlannerService
-from app.services.orchestration.planning.repair_prompts import (
-    build_compact_planning_repair_prompt,
-    build_planning_repair_prompt_with_metadata,
-)
-from app.services.orchestration.planning.semantic_target_inventory import (
-    SemanticTargetContractError,
-    build_semantic_target_inventory,
-    normalize_provider_semantic_intents,
-)
-from app.services.orchestration.planning.source_materialization import (
-    materialize_planner_source_context,
-)
 from app.services.orchestration.planning.task_bootstrap_contract import (
     validate_task1_bootstrap_contract,
 )
@@ -35,9 +22,6 @@ TASK = (
     "and the doubled /api/v1/permissions/permissions/pending route should not "
     "be exposed."
 )
-SEMANTIC_SHAPE = "{op,path,target_id,new}"
-UNAVAILABLE = "Semantic target mode is unavailable for this task."
-HISTORICAL_TARGET_ID = "tgt_1c2010e9e4e77195896bf7f2"
 
 # REENTRY-10 initial Alternative-B operation (new is 23 characters).
 ALT_B = {
@@ -270,195 +254,6 @@ def test_b8_contract_identity_is_stable_across_initial_and_repaired_plans(tmp_pa
     assert contract == _registered()
 
 
-# ---------------------------------------------------------------------------
-# H2 — generic repair must not advertise an unissued target-ID namespace
-# ---------------------------------------------------------------------------
-
-
-def _repair_prompt(root: Path, guidance_block: str = "") -> str:
-    return build_planning_repair_prompt_with_metadata(
-        task_description=TASK,
-        malformed_output=json.dumps(_plan(ALT_B)),
-        project_dir=root,
-        rejection_reasons=[
-            "Task 1 bootstrap planning contract failed: "
-            "Task 1 bootstrap lacks minimum implementation evidence"
-        ],
-        guidance_block=guidance_block,
-    ).prompt
-
-
-def _zero_handle_ctx_block(root: Path) -> str:
-    materialization = materialize_planner_source_context(
-        root, task_description=TASK, expected_paths=[PERMISSIONS]
-    )
-    assert build_semantic_target_inventory(materialization).handles == ()
-    return materialization.to_prompt_block(provider_safe=True)
-
-
-def _handle_materialization(root: Path):
-    (root / "target.txt").write_text("needle()\n", encoding="utf-8")
-    return materialize_planner_source_context(
-        root,
-        task_description="Replace the exact snippet `needle()` in target.txt.",
-        expected_paths=["target.txt"],
-    )
-
-
-def test_t8_zero_handle_generic_repair_does_not_advertise_target_ids(tmp_path):
-    _seed_product(tmp_path)
-
-    prompt = _repair_prompt(tmp_path, _zero_handle_ctx_block(tmp_path))
-
-    assert SEMANTIC_SHAPE not in prompt
-    assert "use a listed Orchestrator `target_id`" not in prompt
-    assert UNAVAILABLE in prompt
-    assert "{op,path,old,new}" in prompt
-
-
-def test_t8_zero_handle_compact_repair_does_not_advertise_target_ids(tmp_path):
-    _seed_product(tmp_path)
-
-    prompt = build_compact_planning_repair_prompt(
-        json.dumps(_plan(ALT_B)),
-        rejection_reasons=["malformed"],
-        guidance_block=_zero_handle_ctx_block(tmp_path),
-    )
-
-    assert SEMANTIC_SHAPE not in prompt
-    assert UNAVAILABLE in prompt
-
-
-def test_t1_listed_handle_keeps_semantic_repair_contract_and_resolves(tmp_path):
-    materialization = _handle_materialization(tmp_path)
-    inventory = build_semantic_target_inventory(materialization)
-    (handle,) = inventory.handles
-    block = materialization.to_prompt_block(provider_safe=True)
-
-    prompt = build_compact_planning_repair_prompt(
-        "[]", rejection_reasons=["malformed"], guidance_block=block
-    )
-    normalized = normalize_provider_semantic_intents(
-        [{"ops": [{**_semantic(handle.target_id), "path": "target.txt"}]}],
-        inventory=inventory,
-        project_dir=tmp_path,
-        source_materialization=materialization,
-    )
-
-    assert SEMANTIC_SHAPE in prompt
-    assert f"target_id: {handle.target_id}" in prompt
-    assert normalized[0]["ops"][0]["selector"]
-
-
-def _semantic(target_id: str, path: str = "target.txt", op: str = "replace_in_file"):
-    return {"op": op, "path": path, "target_id": target_id, "new": "other()\n"}
-
-
-def _normalize(root: Path, materialization, operation):
-    return normalize_provider_semantic_intents(
-        [{"ops": [operation]}],
-        inventory=build_semantic_target_inventory(materialization),
-        project_dir=root,
-        source_materialization=materialization,
-    )
-
-
-def _rejection_code(root: Path, materialization, operation) -> str:
-    with pytest.raises(SemanticTargetContractError) as error:
-        _normalize(root, materialization, operation)
-    return error.value.code
-
-
-def test_t2_historical_and_unknown_ids_are_rejected(tmp_path):
-    materialization = _handle_materialization(tmp_path)
-
-    assert (
-        _rejection_code(tmp_path, materialization, _semantic(HISTORICAL_TARGET_ID))
-        == "unknown_target_id"
-    )
-
-
-def test_t3_t6_regenerated_inventory_accepts_only_newly_issued_ids(tmp_path):
-    before = _handle_materialization(tmp_path)
-    (stale,) = build_semantic_target_inventory(before).handles
-    (tmp_path / "target.txt").write_text("# v2\nneedle()\n", encoding="utf-8")
-    after = materialize_planner_source_context(
-        tmp_path,
-        task_description="Replace the exact snippet `needle()` in target.txt.",
-        expected_paths=["target.txt"],
-    )
-    (current,) = build_semantic_target_inventory(after).handles
-
-    assert current.target_id != stale.target_id
-    assert (
-        _rejection_code(tmp_path, after, _semantic(stale.target_id))
-        == "unknown_target_id"
-    )
-    assert _normalize(tmp_path, after, _semantic(current.target_id))
-
-
-def test_t4_t5_path_and_operation_bindings_are_enforced(tmp_path):
-    materialization = _handle_materialization(tmp_path)
-    (tmp_path / "other.txt").write_text("needle()\n", encoding="utf-8")
-    (handle,) = build_semantic_target_inventory(materialization).handles
-
-    assert (
-        _rejection_code(
-            tmp_path, materialization, _semantic(handle.target_id, path="other.txt")
-        )
-        == "target_id_path_mismatch"
-    )
-    assert (
-        _rejection_code(
-            tmp_path, materialization, _semantic(handle.target_id, op="write_file")
-        )
-        == "target_id_operation_forbidden"
-    )
-
-
-def test_t7_preserved_inventory_reissues_the_same_id(tmp_path):
-    first = _handle_materialization(tmp_path)
-    second = materialize_planner_source_context(
-        tmp_path,
-        task_description="Replace the exact snippet `needle()` in target.txt.",
-        expected_paths=["target.txt"],
-    )
-
-    assert [h.target_id for h in build_semantic_target_inventory(first).handles] == [
-        h.target_id for h in build_semantic_target_inventory(second).handles
-    ]
-
-
-def test_t9_path_based_operation_is_not_converted_to_target_namespace(tmp_path):
-    _seed_product(tmp_path)
-    materialization = materialize_planner_source_context(
-        tmp_path, task_description=TASK, expected_paths=[PERMISSIONS]
-    )
-
-    normalized = _normalize(tmp_path, materialization, dict(ALT_B))
-
-    assert normalized[0]["ops"][0] == ALT_B
-
-
-def test_t10_target_id_from_another_generation_is_rejected(tmp_path):
-    first_root = tmp_path / "generation-1"
-    second_root = tmp_path / "generation-2"
-    first_root.mkdir()
-    first = _handle_materialization(first_root)
-    shutil.copytree(first_root, second_root)
-    second = materialize_planner_source_context(
-        second_root,
-        task_description="Replace the exact snippet `needle()` in target.txt.",
-        expected_paths=["target.txt"],
-    )
-    (old_handle,) = build_semantic_target_inventory(first).handles
-
-    assert (
-        _rejection_code(second_root, second, _semantic(old_handle.target_id))
-        == "unknown_target_id"
-    )
-
-
 def test_reentry10_reconstruction_moves_boundary_past_bootstrap(tmp_path):
     _seed_product(tmp_path)
     plan = PlannerService.sanitize_common_plan_issues(_plan(ALT_B))
@@ -472,6 +267,6 @@ def test_reentry10_reconstruction_moves_boundary_past_bootstrap(tmp_path):
         is_first_ordered_task=True,
     )
 
-    contract = outcome.details["task1_bootstrap_contract"]
-    assert contract["passed"], contract["violation_codes"]
+    # The project already has an implementation: nothing is bootstrapped.
+    assert "task1_bootstrap_contract" not in outcome.details
     assert not any("bootstrap" in reason.lower() for reason in outcome.reasons)

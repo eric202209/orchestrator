@@ -20,15 +20,12 @@ from app.models import (
 )
 from app.services.orchestration.error_handler import error_handler
 from app.services.orchestration.diagnostics.debug_feedback import (
-    build_bounded_debug_repair_prompt,
     build_bounded_debug_repair_observability,
     build_debug_feedback_envelope,
     classify_debug_failure,
-    normalize_bounded_debug_repair_payload,
     normalize_bounded_debug_repair_payload_detailed,
     persist_debug_feedback_envelope,
 )
-from app.services.orchestration.diagnostics.diff_capsule import build_diff_capsule
 from app.services.orchestration.diagnostics.evidence_capsule import (
     collect_workspace_evidence,
     infer_missing_python_module_target,
@@ -794,151 +791,6 @@ def test_debug_feedback_is_visible_in_decision_timeline(db_session, tmp_path):
     assert debug_events[0]["details"]["task_execution_id"] == execution.id
 
 
-def test_bounded_debug_repair_prompt_requires_json_array(tmp_path):
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=123,
-        task_id=45,
-        step_index=2,
-        failure_phase="execution",
-        failed_command="pytest tests/test_api.py",
-        stderr="ModuleNotFoundError: No module named 'main'",
-        validator_reasons=["completion_validation_failed"],
-        workspace_path=tmp_path,
-    )
-
-    prompt = build_bounded_debug_repair_prompt(envelope)
-
-    assert "bare JSON array" in prompt
-    assert "one minimal debug repair step" in prompt
-    assert "Do not return prose" in prompt
-    assert "No module named" in prompt
-    assert "Commands execute from the workspace root" in prompt
-    assert (
-        "Do not cd into the workspace root or any path containing vault/projects"
-        in prompt
-    )
-    assert "full session history" not in prompt.lower()
-    assert "task_execution_id" not in prompt
-
-
-def test_phase11b_debug_prompt_names_cli_source_target_for_uppercase_failure(
-    tmp_path,
-):
-    source_dir = tmp_path / "src" / "small_cli"
-    source_dir.mkdir(parents=True)
-    (source_dir / "__init__.py").write_text("", encoding="utf-8")
-    (source_dir / "cli.py").write_text(
-        "import argparse\n"
-        "\n"
-        "def build_parser():\n"
-        "    parser = argparse.ArgumentParser(description='Print a message.')\n"
-        "    parser.add_argument('message')\n"
-        "    return parser\n"
-        "\n"
-        "def main(argv=None):\n"
-        "    args = build_parser().parse_args(argv)\n"
-        "    print(args.message)\n"
-        "    return 0\n",
-        encoding="utf-8",
-    )
-    tests_dir = tmp_path / "tests"
-    tests_dir.mkdir()
-    (tests_dir / "test_cli.py").write_text(
-        "from small_cli.cli import build_parser, main\n"
-        "\n"
-        "def test_uppercase_option_prints_uppercase_message(capsys):\n"
-        "    assert main(['--uppercase', 'hello']) == 0\n"
-        "    assert capsys.readouterr().out.strip() == 'HELLO'\n",
-        encoding="utf-8",
-    )
-    failure = (
-        "FAILED tests/test_cli.py::test_uppercase_option_prints_uppercase_message\n"
-        'assert main(["--uppercase", "hello"]) == 0\n'
-        "src/small_cli/cli.py:20: in main\n"
-        "args = parser.parse_args(argv)\n"
-        "SystemExit: 2\n"
-        "usage: __main__.py [-h] message\n"
-        "__main__.py: error: unrecognized arguments: --uppercase\n"
-    )
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=123,
-        task_id=45,
-        step_index=2,
-        failure_phase="execution",
-        failed_command="python -m pytest -q",
-        stdout=failure,
-        workspace_path=tmp_path,
-    )
-    capsule = collect_workspace_evidence(
-        envelope.failure_class,
-        tmp_path,
-        failure_context=failure,
-    )
-
-    prompt = build_bounded_debug_repair_prompt(envelope, capsule)
-
-    assert "Debug source contract:" in prompt
-    assert "Existing tests are the failing contract." in prompt
-    assert "Do not edit tests or verifier commands." in prompt
-    assert "src/small_cli/cli.py" in prompt
-    assert "unrecognized arguments: --uppercase" in prompt
-    assert "No placeholder/pass/TODO/export-only fixes." in prompt
-    # P50-CORE-11: no fixture answer is injected beside the captured failure.
-    for advice in ("argparse wiring", "store_true", "format_message", "prints HELLO"):
-        assert advice not in prompt
-
-
-def test_phase11b_debug_prompt_names_import_repair_target_and_symbol(tmp_path):
-    source_dir = tmp_path / "src" / "import_repair"
-    source_dir.mkdir(parents=True)
-    (source_dir / "__init__.py").write_text(
-        "from import_repair.formatters import normalize_greeting\n",
-        encoding="utf-8",
-    )
-    (source_dir / "formatters.py").write_text("# TODO\n", encoding="utf-8")
-    tests_dir = tmp_path / "tests"
-    tests_dir.mkdir()
-    (tests_dir / "test_formatter.py").write_text(
-        "from import_repair import normalize_greeting\n"
-        "\n"
-        "def test_normalize_greeting_trims_and_title_cases_name():\n"
-        "    assert normalize_greeting('  ada   lovelace ') == 'Hello, Ada Lovelace!'\n",
-        encoding="utf-8",
-    )
-    failure = (
-        "ImportError while importing test module 'tests/test_formatter.py'.\n"
-        "from import_repair import normalize_greeting\n"
-        "src/import_repair/__init__.py:3: in <module>\n"
-        "from import_repair.formatters import normalize_greeting\n"
-        "ImportError: cannot import name 'normalize_greeting' from "
-        f"'import_repair.formatters' ({source_dir / 'formatters.py'})\n"
-    )
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=123,
-        task_id=45,
-        step_index=2,
-        failure_phase="execution",
-        failed_command="python -m pytest -q",
-        stderr=failure,
-        workspace_path=tmp_path,
-    )
-    capsule = collect_workspace_evidence(
-        envelope.failure_class,
-        tmp_path,
-        failure_context=failure,
-    )
-
-    prompt = build_bounded_debug_repair_prompt(envelope, capsule)
-
-    assert "Debug source contract:" in prompt
-    assert "src/import_repair/formatters.py" in prompt
-    assert "normalize_greeting" in prompt
-    assert "Define normalize_greeting" not in prompt
-    assert "Hello, Ada Lovelace!" not in prompt
-    assert "Do not edit tests or verifier commands." in prompt
-    assert "No placeholder/pass/TODO/export-only fixes." in prompt
-
-
 def test_import_error_evidence_infers_missing_submodule_target(tmp_path):
     package_dir = tmp_path / "src" / "math_tools"
     package_dir.mkdir(parents=True)
@@ -1001,60 +853,6 @@ def test_import_error_evidence_does_not_invent_symbol_file_under_module(tmp_path
     assert "src/small_cli/cli/build_parser.py" not in rendered
     assert "./src/small_cli/cli/build_parser.py" not in capsule.files_inspected
     assert "src/small_cli/cli.py" in capsule.files_inspected
-
-
-def test_diff_capsule_skips_changed_init_when_missing_submodule_target_is_elsewhere(
-    tmp_path,
-):
-    package_dir = tmp_path / "src" / "math_tools"
-    package_dir.mkdir(parents=True)
-    init_path = package_dir / "__init__.py"
-    init_path.write_text("__all__ = ['calculator', 'operations']\n", encoding="utf-8")
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=123,
-        task_id=45,
-        step_index=2,
-        failure_phase="execution",
-        failed_command='python -c "from math_tools import operations"',
-        stderr=(
-            "ImportError: cannot import name 'operations' from 'math_tools' "
-            f"({init_path})"
-        ),
-        changed_files=["src/math_tools/__init__.py"],
-        workspace_path=tmp_path,
-    )
-
-    capsule = build_diff_capsule(
-        pre_checksum={"src/math_tools/__init__.py": "__all__ = ['calculator']\n"},
-        project_dir=tmp_path,
-        changed_files=["src/math_tools/__init__.py"],
-        envelope=envelope,
-    )
-
-    assert capsule is None
-
-
-def test_bounded_debug_repair_payload_requires_single_json_array():
-    parsed = [
-        {
-            "title": "Fix missing import",
-            "command": "python3 -c \"print('fixed')\"",
-            "verification_command": "python3 -c \"print('ok')\"",
-        }
-    ]
-
-    normalized = normalize_bounded_debug_repair_payload(parsed)
-
-    assert normalized == {
-        "fix_type": "command_fix",
-        "fix": "python3 -c \"print('fixed')\"",
-        "analysis": "Fix missing import",
-        "confidence": "MEDIUM",
-        "verification": "python3 -c \"print('ok')\"",
-        "expected_files": [],
-    }
-    assert normalize_bounded_debug_repair_payload({"command": "echo bad"}) is None
-    assert normalize_bounded_debug_repair_payload([{"command": "echo bad"}]) is None
 
 
 def test_zero_test_collect_only_rejects_empty_test_file_command(tmp_path):
@@ -1427,7 +1225,7 @@ def test_phase7f_valid_bounded_repair_is_retried_and_succeeds(db_session, tmp_pa
 
     assert result["status"] == "completed", result
     assert len(runtime.prompts) == 2
-    assert "Return a bare JSON array" in runtime.prompts[1]
+    assert "Answer with ONLY a JSON array" in runtime.prompts[1]
     assert runtime.kwargs[1]["diagnostic_label"] == "BOUNDED_EXECUTION_DEBUG_REPAIR"
     assert (
         runtime.kwargs[1]["diagnostic_metadata"]["diagnostic_label_architecture"]
@@ -1673,236 +1471,6 @@ def test_source_step_validation_weak_verification_is_bounded_debug_eligible(tmp_
 
     assert envelope.failure_class == "source_step_validation"
     assert envelope.eligible_for_debug_repair
-
-
-def test_source_step_validation_prompt_includes_medium_test_contract(tmp_path):
-    source_dir = tmp_path / "src" / "medium_cli"
-    source_dir.mkdir(parents=True)
-    (source_dir / "__init__.py").write_text("", encoding="utf-8")
-    (source_dir / "store.py").write_text(
-        "from dataclasses import dataclass\n"
-        "\n"
-        "@dataclass(frozen=True)\n"
-        "class Task:\n"
-        "    title: str\n"
-        "    completed: bool = False\n"
-        "\n"
-        "class TaskStore:\n"
-        "    def __init__(self) -> None:\n"
-        "        self._tasks = []\n"
-        "\n"
-        "    def add(self, title: str, *, completed: bool = False) -> Task:\n"
-        "        task = Task(title, completed)\n"
-        "        self._tasks.append(task)\n"
-        "        return task\n"
-        "\n"
-        "    def summary(self) -> tuple[int, int]:\n"
-        "        raise NotImplementedError('summary counts are not implemented yet')\n",
-        encoding="utf-8",
-    )
-    tests_dir = tmp_path / "tests"
-    tests_dir.mkdir()
-    (tests_dir / "test_summary.py").write_text(
-        "from medium_cli.store import TaskStore\n"
-        "\n"
-        "def test_store_summary_counts_total_and_completed():\n"
-        "    store = TaskStore()\n"
-        "    store.add('write docs', completed=True)\n"
-        "    store.add('ship feature', completed=False)\n"
-        "    store.add('close ticket', completed=True)\n"
-        "\n"
-        "    assert store.summary() == (3, 2)\n",
-        encoding="utf-8",
-    )
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=123,
-        task_id=45,
-        step_index=1,
-        failure_phase="step_validation",
-        failed_command="test -f src/medium_cli/store.py",
-        stdout=(
-            "$ cat src/medium_cli/store.py\n"
-            "raise NotImplementedError('summary counts are not implemented yet')"
-        ),
-        stderr=(
-            "Step failed implementation validation: store.py still contains "
-            "not-implemented markers | Step verification is too weak for "
-            "implementation-heavy work"
-        ),
-        validator_reasons=[
-            "store.py still contains not-implemented markers",
-            "Step verification is too weak for implementation-heavy work",
-        ],
-        workspace_path=tmp_path,
-    )
-
-    prompt = build_bounded_debug_repair_prompt(envelope)
-
-    assert envelope.failure_class == "source_step_validation"
-    assert "Debug source contract:" in prompt
-    assert "Existing tests are the failing contract." in prompt
-    assert "src/medium_cli/store.py" in prompt
-    # No test ran, so no assertion is presented as this failure's contract.
-    assert "(3, 2)" not in prompt
-    assert "Do not edit tests or verifier commands." in prompt
-    assert "Source-context structured repair contract:" in prompt
-    assert "ops_fix" in prompt
-    assert "write_file, append_file, or replace_in_file" in prompt
-    assert (
-        "write_file and append_file operations must include content, not new" in prompt
-    )
-    assert (
-        "write_file/append_file use content; replace_in_file uses old and new" in prompt
-    )
-    assert "prefer write_file with complete grounded file content" in prompt
-    assert "exact current old text is not visible" in prompt
-    assert (
-        "replace_in_file only when old is copied exactly from a visible current source excerpt"
-        in prompt
-    )
-    assert "Never infer replace_in_file.old signatures from tests" in prompt
-    assert "Preserve imports and existing public function/class signatures" in prompt
-    assert "Do not use command_fix for source file changes" in prompt
-    assert "command_fix is only for verifier/command-only repairs" in prompt
-    assert (
-        "Do not use shell commands, heredocs, cat > file, sed, or python -c" in prompt
-    )
-    assert (
-        '{"diagnosis":"...","repair_type":"ops_fix","ops":[{"op":"write_file"' in prompt
-    )
-    assert '"content":"complete file content"' in prompt
-    assert (
-        "step object must include title, command, and verification_command"
-        not in prompt
-    )
-    assert "command-driven" not in prompt
-
-
-def test_source_step_validation_prompt_includes_changed_file_source_excerpts(tmp_path):
-    source_dir = tmp_path / "src" / "medium_cli"
-    source_dir.mkdir(parents=True)
-    (source_dir / "__init__.py").write_text("", encoding="utf-8")
-    (source_dir / "store.py").write_text(
-        "from dataclasses import dataclass\n"
-        "\n"
-        "@dataclass(frozen=True)\n"
-        "class Task:\n"
-        "    title: str\n"
-        "    completed: bool = False\n"
-        "\n"
-        "class TaskStore:\n"
-        "    def summary(self) -> tuple[int, int]:\n"
-        "        raise NotImplementedError('summary counts are not implemented yet')\n",
-        encoding="utf-8",
-    )
-    (source_dir / "formatting.py").write_text(
-        "def format_summary(total: int, completed: int) -> str:\n"
-        "    raise NotImplementedError('summary formatting is not implemented yet')\n",
-        encoding="utf-8",
-    )
-    (source_dir / "cli.py").write_text(
-        "from medium_cli.store import TaskStore\n"
-        "from medium_cli.formatting import format_summary\n",
-        encoding="utf-8",
-    )
-    tests_dir = tmp_path / "tests"
-    tests_dir.mkdir()
-    (tests_dir / "test_summary.py").write_text(
-        "from medium_cli.store import TaskStore\n"
-        "\n"
-        "def test_store_summary_counts_total_and_completed():\n"
-        "    assert TaskStore().summary() == (3, 2)\n",
-        encoding="utf-8",
-    )
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=123,
-        task_id=45,
-        step_index=1,
-        failure_phase="step_validation",
-        failed_command="python3 -m pytest -q",
-        stderr="Step failed implementation validation",
-        validator_reasons=[
-            "formatting.py still contains not-implemented markers",
-            "store.py still contains not-implemented markers",
-        ],
-        changed_files=[
-            "src/medium_cli/formatting.py",
-            "src/medium_cli/store.py",
-            "src/medium_cli/cli.py",
-        ],
-        workspace_path=tmp_path,
-    )
-
-    prompt = build_bounded_debug_repair_prompt(envelope)
-
-    assert "Current source excerpts from changed_files:" in prompt
-    assert "higher priority than inferring source shape from tests alone" in prompt
-    assert "--- src/medium_cli/formatting.py" in prompt
-    assert "--- src/medium_cli/store.py" in prompt
-    assert "--- src/medium_cli/cli.py" in prompt
-    assert "class TaskStore:" in prompt
-    assert "from medium_cli.store import TaskStore" in prompt
-    assert prompt.index("Current source excerpts from changed_files:") < prompt.index(
-        "Debug source contract:"
-    )
-
-
-def test_source_step_validation_source_excerpts_are_bounded(tmp_path):
-    source_dir = tmp_path / "src" / "medium_cli"
-    source_dir.mkdir(parents=True)
-    long_source = "class TaskStore:\n" + "\n".join(
-        f"    def method_{index}(self): return {index}" for index in range(200)
-    )
-    (source_dir / "store.py").write_text(long_source, encoding="utf-8")
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=123,
-        task_id=45,
-        step_index=1,
-        failure_phase="step_validation",
-        failed_command="python3 -m pytest -q",
-        stderr="Step failed implementation validation",
-        validator_reasons=["store.py still contains not-implemented markers"],
-        changed_files=["src/medium_cli/store.py"],
-        workspace_path=tmp_path,
-    )
-
-    prompt = build_bounded_debug_repair_prompt(envelope)
-    section = prompt.split("Current source excerpts from changed_files:", 1)[1].split(
-        "Source-context structured repair contract:",
-        1,
-    )[0]
-
-    assert "--- src/medium_cli/store.py" in section
-    assert "truncated" in section
-    assert "method_199" not in section
-    assert len(section) < 1600
-
-
-def test_phase7f_non_source_prompt_does_not_force_ops_fix(tmp_path):
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=123,
-        task_id=45,
-        step_index=1,
-        failure_phase="execution",
-        failed_command="python3 -m pytest -q",
-        stderr="pytest command failed because --maxfail was missing",
-        validator_reasons=["completion_validation_failed"],
-        workspace_path=tmp_path,
-    )
-
-    prompt = build_bounded_debug_repair_prompt(envelope)
-
-    assert "Source-context structured repair contract:" not in prompt
-    assert "Current source excerpts from changed_files:" not in prompt
-    assert "command_fix is only for verifier/command-only repairs" not in prompt
-    assert "prefer write_file with complete grounded file content" not in prompt
-    assert "Never infer replace_in_file.old signatures from tests" not in prompt
-    assert "command_fix step object" in prompt
-    assert (
-        "step object must include diagnosis, title, command, and verification_command"
-        in prompt
-    )
-    assert "command-driven" in prompt
 
 
 def test_source_context_command_fix_rejected_remains_enforced(tmp_path):
@@ -2782,93 +2350,6 @@ def test_phase7f_ops_fix_stale_replace_failed_correction_is_rejected(
     )
 
 
-def test_phase7g_diff_repair_prompt_is_used_when_capsule_available(
-    db_session, tmp_path
-):
-    holder = {}
-
-    def fail_after_file_change():
-        source = holder["project_dir"] / "src" / "demo.py"
-        source.write_text("VALUE = 2\n", encoding="utf-8")
-        return {
-            "status": "failed",
-            "output": "FAILED tests/test_demo.py::test_value",
-            "error": "AssertionError: expected 1",
-            "files_changed": ["src/demo.py"],
-            "returncode": 1,
-        }
-
-    runtime = _FakeRuntime(
-        [
-            fail_after_file_change,
-            {
-                "output": json.dumps(
-                    [
-                        {
-                            "diagnosis": "Scripted diagnosis.",
-                            "repair_type": "ops_fix",
-                            "ops": [
-                                {
-                                    "op": "replace_in_file",
-                                    "path": "src/demo.py",
-                                    "old": "VALUE = 2\n",
-                                    "new": "VALUE = 1\n",
-                                }
-                            ],
-                            "verification_command": "python3 -m py_compile src/demo.py",
-                        }
-                    ]
-                )
-            },
-            {
-                "status": "success",
-                "output": "fixed",
-                "files_changed": ["src/demo.py"],
-            },
-        ]
-    )
-    ctx, _execution = _make_run_context(
-        db_session,
-        tmp_path,
-        runtime=runtime,
-        expected_files=["src/demo.py"],
-        step_overrides={"commands": ["custom-test-command"], "verification": ""},
-    )
-    holder["project_dir"] = ctx.orchestration_state.project_dir
-    (holder["project_dir"] / "src").mkdir(parents=True)
-    (holder["project_dir"] / "src" / "demo.py").write_text(
-        "VALUE = 1\n", encoding="utf-8"
-    )
-    result = execute_step_loop_with_observed_baselines(
-        ctx=ctx,
-        extract_structured_text=_extract_structured_text,
-        normalize_step=_normalize_step,
-        normalize_plan_with_live_logging=lambda *args, **kwargs: [],
-        workspace_violation_error_cls=RuntimeError,
-        write_project_state_snapshot_fn=lambda *args, **kwargs: None,
-        record_live_log_fn=lambda *args, **kwargs: None,
-    )
-
-    assert result["status"] == "completed"
-    assert "Unified diff capsule" in runtime.prompts[1]
-    assert "Return a bare JSON array" in runtime.prompts[1]
-    events = read_orchestration_events(
-        ctx.orchestration_state.project_dir, ctx.session_id, ctx.task_id
-    )
-    attempted = [
-        event
-        for event in events
-        if event["event_type"] == EventType.DEBUG_REPAIR_ATTEMPTED
-    ]
-    assert attempted[-1]["details"]["debug_prompt_mode"] == "phase7g_diff_repair"
-    assert (
-        attempted[-1]["details"]["debug_prompt_mode_architecture"]
-        == "diff_scoped_debug_repair"
-    )
-    assert attempted[-1]["details"]["diff_capsule_primary_file"] == "src/demo.py"
-    assert attempted[-1]["details"]["diff_capsule_line_count"] > 0
-
-
 def test_diff_scoped_parse_failure_fails_closed_without_second_repair_request(
     db_session, tmp_path
 ):
@@ -2999,9 +2480,10 @@ def test_phase7f_invalid_bounded_repair_terminalizes(db_session, tmp_path):
     assert rejected[-1]["details"][
         "bounded_execution_debug_repair_rejection_reason"
     ] == ("json_parse_failed")
-    assert rejected[-1]["details"]["bounded_execution_debug_repair_parsed_shape"] == {
-        "type": "str",
-    }
+    assert (
+        rejected[-1]["details"]["bounded_execution_debug_repair_parsed_shape"]["type"]
+        == "str"
+    )
     assert (
         rejected[-1]["details"]["bounded_execution_debug_repair_raw_output_excerpt"]
         == "[]"
@@ -3072,7 +2554,11 @@ def test_phase7f_parse_failure_records_diagnostics_without_compliance_retry(
     assert details["bounded_execution_debug_repair_rejection_reason"] == (
         "json_parse_failed"
     )
-    assert details["bounded_execution_debug_repair_parsed_shape"] == {"type": "str"}
+    shape = details["bounded_execution_debug_repair_parsed_shape"]
+    assert shape["type"] == "str"
+    # Why the answer could not be read, and the text at that place.
+    assert shape["parse_failure"]
+    assert "not json first" in shape["parse_failure_text"]
     assert (
         details["bounded_execution_debug_repair_raw_output_excerpt"] == "not json first"
     )
@@ -3186,3 +2672,13 @@ def test_phase7f_second_debug_repair_for_task_execution_is_blocked(
     assert details["terminal_message_architecture"] == (
         "Bounded execution debug repair budget exhausted for this TaskExecution"
     )
+
+
+def test_debug_repair_source_path_does_not_strip_traversal_characters():
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        _normalize_source_excerpt_path,
+    )
+
+    assert _normalize_source_excerpt_path("../src/api.py") == ""
+    assert _normalize_source_excerpt_path("./src/api.py") == "src/api.py"
+    assert _normalize_source_excerpt_path("./.env.py") == ".env.py"

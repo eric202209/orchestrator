@@ -13,7 +13,6 @@ from app.services.orchestration.planning.read_only_discovery import (
 from app.services.orchestration.planning import source_materialization as sm
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
-    render_repair_source_materialization,
 )
 from app.services.orchestration.validation.candidate_checks import (
     independent_acceptance_pytest_commands,
@@ -167,19 +166,9 @@ def test_independent_acceptance_contract_remains_authoritative():
     ]
 
 
-def test_corrected_source_is_available_to_planning_repair(tmp_path):
-    root = _workspace(tmp_path)
-    materialization = _post_discovery_materialization(root)
-
-    repair_context = render_repair_source_materialization(materialization)
-
-    assert "### inventory/service.py" in repair_context
-    assert SERVICE_SOURCE in repair_context
-
-
 def test_source_budget_contract_is_unchanged(tmp_path):
     root = _workspace(tmp_path)
     materialization = _post_discovery_materialization(root)
 
-    assert materialization.maximum_bytes_per_file == sm.MAX_IMPLEMENTATION_SOURCE_CHARS
+    assert materialization.maximum_bytes_per_file == sm.MAX_SOURCE_CONTENT_TOTAL_CHARS
     assert materialization.maximum_total_source_bytes == sm.visible_source_budget()

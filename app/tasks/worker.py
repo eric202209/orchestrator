@@ -3301,7 +3301,6 @@ def execute_orchestration_task(
             error_handler=error_handler,
             policy_profile_name=active_policy.name,
             validation_severity=active_policy.validation_severity,
-            completion_repair_budget=active_policy.completion_repair_budget,
             workflow_stage=getattr(task, "workflow_stage", None),
             task_execution_id=task_execution_id,
             claimed_session_instance_id=_claimed_session_instance_id,
@@ -3515,19 +3514,6 @@ def execute_orchestration_task(
                 )
 
                 _inject_project_state_summary_into_context(
-                    orchestration_state=orchestration_state,
-                    db=db,
-                    project_id=project.id,
-                    logger=logger,
-                    task_position=getattr(task, "plan_position", None),
-                    include_artifacts=not settings.ARTIFACT_CONTINUATION_ENABLED,
-                )
-            if settings.ARTIFACT_CONTINUATION_ENABLED and project:
-                from app.services.project.state_summary import (
-                    _inject_project_artifacts_into_context,
-                )
-
-                _inject_project_artifacts_into_context(
                     orchestration_state=orchestration_state,
                     db=db,
                     project_id=project.id,
@@ -4215,11 +4201,6 @@ def execute_orchestration_task(
                             active_policy.validation_severity
                             if active_policy is not None
                             else "standard"
-                        ),
-                        completion_repair_budget=(
-                            active_policy.completion_repair_budget
-                            if active_policy is not None
-                            else 1
                         ),
                         workflow_stage=getattr(task, "workflow_stage", None),
                         task_execution_id=task_execution_id,

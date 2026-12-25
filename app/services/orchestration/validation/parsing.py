@@ -6,7 +6,6 @@ import json
 import hashlib
 import re
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 _VISIBLE_TEXT_KEYS = (
@@ -45,12 +44,53 @@ def _planning_json_failure_category(error: json.JSONDecodeError) -> str:
     return "invalid_json_structure"
 
 
+_KEY_AFTER_END = re.compile(r'\}(?=\s*,\s*"\w+"\s*\Z)')
+_OPERATION_AFTER_END = re.compile(r'\]\s*\}(?=\s*,\s*\{\s*"op"\s*:)')
+
+
+def _without_early_step_end(text: str, error: json.JSONDecodeError) -> str:
+    """``text`` without the bracket that ended a step before its last keys.
+
+    ``}, "expected_files": [...]`` in an array continues the object that was
+    just closed, and ``]}, {"op": ...`` its operations: a key is no element of
+    an array and an operation is no step.
+    """
+
+    changed = text
+    if error.msg.startswith("Expecting ',' delimiter") and text.startswith(
+        ":", error.pos
+    ):
+        ends = list(_KEY_AFTER_END.finditer(text, 0, error.pos))
+        if ends:
+            changed = text[: ends[-1].start()] + text[ends[-1].start() + 1 :]
+    elif error.msg == "Extra data":
+        ends = [
+            match
+            for match in _OPERATION_AFTER_END.finditer(text, 0, error.pos + 1)
+            if not _inside_string(text, match.start())
+        ]
+        if len(ends) == 1:
+            changed = text[: ends[0].start()] + text[ends[0].end() :]
+    try:
+        json.loads(changed)
+    except json.JSONDecodeError:
+        return text
+    return changed
+
+
+def _inside_string(text: str, position: int) -> bool:
+    """Whether ``position`` is inside a JSON string."""
+
+    return re.sub(r"\\.", "", text[:position], flags=re.DOTALL).count('"') % 2 == 1
+
+
 def parse_planning_json_document(text: str) -> PlanningJSONDocumentParse:
     """Parse one complete Planning JSON document with bounded tolerance.
 
     Strict JSON remains the first and default path. ``strict=False`` is tried
     only after the decoder identifies an unescaped control character inside a
-    string; it does not extract fragments, repair syntax, or complete input.
+    string. A bracket that ends a step too early is taken out where the text
+    after it leaves no other reading. Nothing is extracted or completed.
     """
 
     candidate = str(text or "")
@@ -60,7 +100,11 @@ def parse_planning_json_document(text: str) -> PlanningJSONDocumentParse:
         normalized = False
     except json.JSONDecodeError as strict_error:
         failure_category = _planning_json_failure_category(strict_error)
-        if failure_category != "invalid_control_character":
+        reopened = _without_early_step_end(candidate, strict_error)
+        if reopened != candidate:
+            failure_category = "early_step_end"
+            candidate = reopened
+        elif failure_category != "invalid_control_character":
             return PlanningJSONDocumentParse(
                 parsed=None,
                 success=False,
@@ -275,105 +319,6 @@ def _extract_visible_text_from_json_like_fragment(text: str) -> Optional[str]:
         if value and value.strip():
             return value
     return None
-
-
-def _extract_backticked_paths(text: str) -> List[str]:
-    return [
-        match.strip()
-        for match in re.findall(r"`([^`]+)`", text or "")
-        if match.strip() and ("/" in match or "." in Path(match.strip()).name)
-    ]
-
-
-def extract_plan_steps_from_summary_text(text: str) -> Optional[List[Dict[str, Any]]]:
-    """Recover a rough machine plan from concise prose/table summaries.
-
-    Intended for local-model outputs like:
-    - "5-step plan:"
-    - markdown tables with columns # / Step / Files
-    - short numbered plan summaries
-    """
-
-    stripped = str(text or "").strip()
-    if not stripped:
-        return None
-    lowered = stripped.lower()
-    if (
-        "step plan" not in lowered
-        and "5-step plan" not in lowered
-        and "| # |" not in lowered
-    ):
-        return None
-
-    lines = [line.rstrip() for line in stripped.splitlines()]
-    plan: List[Dict[str, Any]] = []
-    row_pattern = re.compile(r"^\|\s*(\d+)\s*\|\s*(.+?)\s*\|\s*(.*?)\s*\|$")
-
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line or line.startswith("|---"):
-            continue
-        match = row_pattern.match(line)
-        if not match:
-            continue
-        step_number = int(match.group(1))
-        step_text = match.group(2).strip()
-        files_text = match.group(3).strip()
-        expected_files = [
-            path
-            for path in _extract_backticked_paths(files_text)
-            if path not in {"—", "-"}
-        ]
-        command_candidates = _extract_backticked_paths(step_text)
-        description = re.sub(r"`([^`]+)`", r"\1", step_text).strip()
-
-        commands: List[str] = []
-        verification: Optional[str] = None
-        rollback: Optional[str] = None
-
-        if "create" in step_text.lower() and "dir" in step_text.lower():
-            dir_paths = _extract_backticked_paths(step_text)
-            if dir_paths:
-                commands = [f"mkdir -p {' '.join(dir_paths)}"]
-                verification = " && ".join(f"test -d {path}" for path in dir_paths)
-                expected_files = dir_paths
-        elif step_text.lower().startswith("generate ") or step_text.lower().startswith(
-            "write "
-        ):
-            target_path = (command_candidates or expected_files[:1] or [""])[0]
-            if target_path:
-                summary = description
-                summary = re.sub(
-                    r"^(generate|write)\s+", "", summary, flags=re.IGNORECASE
-                )
-                summary = summary.replace(target_path, "").strip(" :,-")
-                summary = summary or f"implement {target_path}"
-                commands = [f"write {target_path}: {summary}"]
-                verification = f"test -s {target_path}"
-                rollback = f"rm -f {target_path}"
-                expected_files = [target_path]
-        elif step_text.lower().startswith("verify "):
-            targets = expected_files[:]
-            if targets:
-                commands = [" && ".join(f"test -s {path}" for path in targets)]
-                verification = commands[0]
-            else:
-                commands = ["rg --files . | sort"]
-                verification = "test -d ."
-
-        if commands:
-            plan.append(
-                {
-                    "step_number": step_number,
-                    "description": description,
-                    "commands": commands,
-                    "verification": verification,
-                    "rollback": rollback,
-                    "expected_files": expected_files,
-                }
-            )
-
-    return plan or None
 
 
 def looks_like_truncated_multistep_plan(

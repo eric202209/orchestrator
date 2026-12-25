@@ -1268,3 +1268,21 @@ def test_whole_file_weakness_is_attributed_when_a_test_changes(tmp_path):
     assert codes("import os  # unrelated\n\n\n" + baseline) == []
     added = baseline + "\n\ndef test_more():\n    print('y')\n"
     assert codes(added) == ["import_only_verification"]
+
+
+def test_comparing_equal_calls_or_an_unseen_name_does_not_refuse_the_work():
+    """``before = set(t)`` ... ``assert set(t) == before`` shows nothing changed."""
+
+    findings = scan_python_test_text(
+        "def test_unchanged(tree):\n"
+        "    other = list(tree)\n"
+        "    before = set(tree)\n"
+        "    tree.gaps()\n"
+        "    assert set(tree) == before\n"
+        "    assert injected\n",
+        "test/query_test.py",
+    )
+    assert {(item.code, item.severity) for item in findings} == {
+        ("self_derived_expected_value", "warning"),
+        ("undefined_test_name", "warning"),
+    }

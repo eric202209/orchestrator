@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -15,10 +15,6 @@ from typing_extensions import Protocol, runtime_checkable
 from app.services.model_adaptation import render_prompt_for_profile
 from app.services.model_adaptation.schemas import PromptEnvelope
 from app.models import LogEntry
-from app.services.project.index_service import (
-    build_project_index,
-    render_project_structure_capsule,
-)
 from app.services.project.source_imports import (
     python_test_source_context_from_tests,
     render_source_stub_block,
@@ -26,20 +22,8 @@ from app.services.project.source_imports import (
 from app.services.orchestration.context.hitl_sentinel import (
     render as render_hitl_sentinel,
 )
-from app.services.orchestration.workflow_profiles import get_workflow_phases
 from app.services.orchestration.prompt_templates import PromptTemplates, StepResult
 from app.services.workspace.path_display import render_workspace_path_for_prompt
-from app.services.orchestration.planning.workspace_identity import (
-    planner_workspace_identity_for_context,
-)
-from app.services.orchestration.planning.source_materialization import (
-    PlannerSourceMaterialization,
-    materialize_planner_source_context,
-    observed_candidate_paths,
-)
-from app.services.orchestration.planning.read_only_discovery import (
-    render_discovery_observation,
-)
 from app.services.workspace.system_settings import get_effective_adaptation_profile
 
 logger = logging.getLogger(__name__)
@@ -815,10 +799,6 @@ def render_knowledge_references_block(knowledge_context: Any) -> str:
     return "\n".join(lines)
 
 
-def _render_knowledge_block(knowledge_context: Any) -> str:
-    return render_knowledge_references_block(knowledge_context)
-
-
 def render_adapted_runtime_prompt(
     db: Any,
     *,
@@ -844,136 +824,6 @@ def render_adapted_runtime_prompt(
         prompt_body=prompt_body,
     )
     return render_prompt_for_profile(profile_name, envelope)
-
-
-def assemble_planning_prompt(
-    ctx: OrchestrationContext,
-    workspace_review: Dict[str, Any],
-    *,
-    knowledge_context=None,
-) -> str:
-    prompt_project_dir = render_workspace_path_for_prompt(
-        ctx.orchestration_state.project_dir, db=ctx.db
-    )
-    planner_workspace_identity = planner_workspace_identity_for_context(ctx)
-    planner_source_materialization = getattr(
-        ctx, "planner_source_materialization", None
-    )
-    if not isinstance(planner_source_materialization, PlannerSourceMaterialization):
-        planner_source_materialization = materialize_planner_source_context(
-            Path(ctx.orchestration_state.project_dir),
-            task_description=ctx.prompt,
-            planner_contract=getattr(ctx, "planner_contract", None),
-            workspace_identity=planner_workspace_identity,
-        )
-        try:
-            ctx.planner_source_materialization = planner_source_materialization
-        except Exception:
-            pass
-    workspace_summary = build_workspace_inventory_summary(
-        Path(ctx.orchestration_state.project_dir),
-        workspace_review=workspace_review,
-        max_files=10,
-    )
-    project_context = _shape_project_context(
-        ctx.orchestration_state.project_context,
-        workspace_summary=workspace_summary,
-        operator_guidance=_recent_operator_guidance(
-            ctx.db,
-            session_id=_state_session_id(ctx.orchestration_state),
-            task_id=getattr(ctx.orchestration_state, "task_id", None),
-            max_entries=3,
-            max_chars=350,
-        ),
-        recent_history=_condense_dict_events(
-            ctx.orchestration_state.phase_history, max_entries=4
-        ),
-        validation_history=_condense_dict_events(
-            ctx.orchestration_state.validation_history, max_entries=3
-        ),
-        max_chars=800,
-    )
-    observation = getattr(ctx, "read_only_observation", None)
-    candidate_paths = observed_candidate_paths(observation)
-    raw_prompt = PromptTemplates.build_planning_prompt(
-        task_description=ctx.prompt,
-        project_context=project_context,
-        project_dir=prompt_project_dir,
-        execution_profile=ctx.execution_profile,
-        workflow_profile=ctx.workflow_profile,
-        workflow_phases=get_workflow_phases(ctx.workflow_profile),
-        project_structure_capsule=_build_project_structure_capsule(
-            Path(ctx.orchestration_state.project_dir)
-        ),
-        workspace_identity=planner_workspace_identity,
-        planner_contract=getattr(ctx, "planner_contract", None),
-        source_materialization=planner_source_materialization,
-        additional_candidate_paths=candidate_paths,
-        intent_mode=getattr(ctx, "intent_mode", "default"),
-    )
-    artifact_supplement = getattr(ctx.orchestration_state, "artifact_supplement", None)
-    if artifact_supplement:
-        raw_prompt = artifact_supplement + "\n\n" + raw_prompt
-    python_source_context = python_test_source_context_from_tests(
-        Path(ctx.orchestration_state.project_dir)
-    )
-    if python_source_context:
-        raw_prompt = raw_prompt + "\n\n" + python_source_context
-    source_stub_context = render_source_stub_block(
-        Path(ctx.orchestration_state.project_dir)
-    )
-    if source_stub_context:
-        raw_prompt = raw_prompt + "\n\n" + source_stub_context
-    read_only_observation_context = render_discovery_observation(
-        getattr(ctx, "read_only_observation", None), planner_source_materialization
-    )
-    if read_only_observation_context:
-        raw_prompt = raw_prompt + "\n\n" + read_only_observation_context
-    source_materialization_context = planner_source_materialization.to_prompt_block(
-        provider_safe=True,
-        additional_candidate_paths=candidate_paths,
-    )
-    if source_materialization_context:
-        raw_prompt = raw_prompt + "\n\n" + source_materialization_context
-    knowledge_block = _render_knowledge_block(knowledge_context)
-    if knowledge_block:
-        raw_prompt = knowledge_block + "\n" + raw_prompt
-    result = render_adapted_runtime_prompt(
-        ctx.db,
-        objective="Generate a machine-runnable JSON execution plan for the requested task.",
-        execution_mode="planning",
-        prompt_body=raw_prompt,
-        instructions=[
-            "Do not implement anything yet.",
-            "Return a sequential JSON plan only.",
-        ],
-        # Phase 32N-1: the structured materialization dictionary is deliberately
-        # absent here.  Every profile renderer serializes `context` into the
-        # model-visible prompt, so it duplicated — in JSON, without excerpts —
-        # the same records the readable source block above already carries
-        # (path, status, expected/creation authority, version identity, hash,
-        # visible line range, spans, target hint, excerpt).  Complete provenance
-        # is retained for telemetry, persistence and diagnostics via
-        # `to_metadata()` and per-file `to_dict()`.
-        context={
-            "Project Directory": prompt_project_dir,
-            "Execution Profile": ctx.execution_profile,
-            "Workflow Profile": getattr(ctx, "workflow_profile", "default"),
-        },
-        expected_output="JSON array of orchestration step objects.",
-        adaptation_profile=getattr(ctx, "planning_adaptation_profile", None),
-    )
-    from app.services.orchestration.context.provenance import _maybe_emit_provenance
-
-    _maybe_emit_provenance(ctx, workspace_review, knowledge_context, result)
-    return result
-
-
-def _build_project_structure_capsule(project_dir: Path) -> str:
-    try:
-        return render_project_structure_capsule(build_project_index(project_dir))
-    except Exception:
-        return ""
 
 
 def assemble_execution_prompt(
@@ -1236,46 +1086,3 @@ def assemble_task_summary_prompt(
         },
         expected_output="A concise completion summary for operators.",
     )
-
-
-def assemble_completion_repair_inputs(
-    ctx: OrchestrationContext,
-    completion_validation: Any,
-    *,
-    max_inventory_files: int = 80,
-) -> Dict[str, str]:
-    expected_files = (
-        list((completion_validation.details or {}).get("expected_core_files", []) or [])
-        if completion_validation
-        else []
-    )
-    workspace_summary = build_workspace_inventory_summary(
-        Path(ctx.orchestration_state.project_dir),
-        expected_files=expected_files,
-        max_files=max_inventory_files,
-    )
-    project_context = _shape_project_context(
-        ctx.orchestration_state.project_context,
-        workspace_summary=workspace_summary,
-        operator_guidance=_recent_operator_guidance(
-            ctx.db,
-            session_id=_state_session_id(ctx.orchestration_state),
-            task_id=getattr(ctx.orchestration_state, "task_id", None),
-            max_entries=4,
-            max_chars=700,
-        ),
-        recent_history=_condense_dict_events(
-            ctx.orchestration_state.phase_history, max_entries=4, max_chars=700
-        ),
-        validation_history=_condense_dict_events(
-            ctx.orchestration_state.validation_history, max_entries=3, max_chars=600
-        ),
-        max_chars=1900,
-    )
-    return {
-        "prior_results_summary": _condense_step_results(
-            ctx.orchestration_state.execution_results, max_entries=5, max_chars=1100
-        ),
-        "project_context": project_context,
-        "workspace_inventory": workspace_summary,
-    }

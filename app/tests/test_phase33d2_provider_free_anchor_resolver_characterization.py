@@ -15,10 +15,6 @@ from dataclasses import dataclass
 
 import pytest
 
-from app.services.orchestration.planning.operation_repair_anchors import (
-    derive_operation_anchors,
-)
-
 
 RESOLVED_UNIQUE = "RESOLVED_UNIQUE"
 NOT_FOUND = "NOT_FOUND"
@@ -200,26 +196,6 @@ def test_region_identity_is_deterministic_and_version_bound():
 
     assert identity("v1") == identity("v1")
     assert identity("v1") != identity("v2")
-
-
-def test_existing_orchestrator_anchor_ids_are_provider_free_and_version_bound():
-    source = "def run():\n\n    return 1\n"
-    anchors = derive_operation_anchors(
-        step_number=2,
-        operation_index=1,
-        relative_path="app/run.py",
-        version_identity="dev:ino:size:mtime",
-        original_old="def run():\n    return 1",
-        original_new="def run():\n    return 2",
-        full_source=source,
-    )
-    assert anchors
-    assert [anchor.anchor_id for anchor in anchors] == [
-        "anchor-2-1-1",
-        "anchor-2-1-2",
-    ]
-    assert all(anchor.version_identity == "dev:ino:size:mtime" for anchor in anchors)
-    assert all(source.count(anchor.text) == 1 for anchor in anchors)
 
 
 def test_semantic_description_alone_is_not_a_deterministic_selector():

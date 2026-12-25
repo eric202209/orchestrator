@@ -13,13 +13,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from app.services.orchestration.planning.planner import PlannerService
-from app.services.orchestration.planning.prompt_contracts import (
-    render_existing_file_mutation_contract,
-)
-from app.services.orchestration.planning.repair_prompts import (
-    build_planning_repair_prompt,
-)
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
@@ -84,53 +77,6 @@ def _validate(project_dir: Path, plan, *, expected=("greeter.py",), create=()):
             project_dir, expected=expected, create=create
         ),
     )
-
-
-def test_contract_names_both_legal_existing_file_shapes():
-    text = render_existing_file_mutation_contract()
-    assert "replace_in_file" in text
-    assert "write_file" in text
-    for word in ("replace", "rewrite", "overwrite", "rebuild", "preserve"):
-        assert word in text
-    assert "expected_files" in text
-
-
-def test_contract_is_omitted_without_grounded_existing_source():
-    assert render_existing_file_mutation_contract(legacy_replace_available=False) == ""
-
-
-def test_planning_prompt_exposes_contract_when_existing_source_is_supplied(tmp_path):
-    project_dir = _project(tmp_path)
-    prompt = PlannerService.build_minimal_planning_prompt(
-        TASK,
-        project_dir,
-        workspace_has_existing_files=True,
-        source_materialization=_materialization(project_dir),
-    )
-    assert any(line.startswith("13b.") for line in prompt.splitlines())
-    assert "no bare `write_file`" in prompt
-
-
-def test_planning_prompt_omits_contract_without_source_materialization(tmp_path):
-    prompt = PlannerService.build_minimal_planning_prompt(
-        TASK, _project(tmp_path), workspace_has_existing_files=True
-    )
-    assert not any(line.startswith("13b.") for line in prompt.splitlines())
-
-
-def test_repair_prompt_explains_the_authorization_code_it_reports(tmp_path):
-    prompt = build_planning_repair_prompt(
-        TASK, "[]", _project(tmp_path), rejection_reasons=[AUTHORIZATION_CODE]
-    )
-    assert any(line.startswith("2y.") for line in prompt.splitlines())
-    assert "no bare `write_file`" in prompt
-
-
-def test_repair_prompt_omits_contract_for_unrelated_rejections(tmp_path):
-    prompt = build_planning_repair_prompt(
-        TASK, "[]", _project(tmp_path), rejection_reasons=["malformed planning output"]
-    )
-    assert not any(line.startswith("2y.") for line in prompt.splitlines())
 
 
 # ---- validator authority semantics remain bounded -------------------------

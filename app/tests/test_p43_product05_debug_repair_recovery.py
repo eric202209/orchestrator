@@ -4,7 +4,6 @@ from pathlib import Path
 
 from app.services.orchestration.diagnostics.debug_feedback import (
     DebugFeedbackEnvelope,
-    build_bounded_debug_repair_prompt_with_metadata,
     normalize_bounded_debug_repair_payload_detailed,
 )
 
@@ -58,24 +57,6 @@ def _envelope(project_dir: Path) -> DebugFeedbackEnvelope:
         workspace_path=str(project_dir),
         failure_class="pytest_failure",
     )
-
-
-def test_debug_prompt_prefers_prior_repaired_source_over_package_root_target(
-    tmp_path,
-):
-    _write_pagekit_fixture(tmp_path)
-    result = build_bounded_debug_repair_prompt_with_metadata(
-        _envelope(tmp_path),
-        prior_source_paths=["pagekit/paging.py"],
-    )
-
-    contract_start = result.prompt.index("Debug source contract:")
-    contract_end = result.prompt.index(
-        "Source-context structured repair contract:", contract_start
-    )
-    contract = result.prompt[contract_start:contract_end]
-    assert "- pagekit/paging.py" in contract
-    assert "- pagekit/__init__.py" not in contract
 
 
 def test_source_correction_is_admissible_but_test_correction_is_not(

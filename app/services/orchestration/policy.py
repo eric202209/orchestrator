@@ -10,7 +10,6 @@ from app.config import settings
 PLANNING_TIMEOUT_MIN_SECONDS = 180
 PLANNING_TIMEOUT_MAX_SECONDS = 300
 MINIMAL_PLANNING_TIMEOUT_SECONDS = 300
-STRICT_JSON_RETRY_TIMEOUT_SECONDS = 120
 PLANNING_REPAIR_TIMEOUT_SECONDS = 240
 PLANNING_REPAIR_NO_OUTPUT_TIMEOUT_SECONDS = 200
 ULTRA_MINIMAL_PLANNING_TIMEOUT_SECONDS = 240
@@ -95,6 +94,7 @@ class PolicyProfile:
     display_name: str
     description: str
     validation_severity: str
+    # Policy simulation only: Completion itself asks no model for a repair.
     completion_repair_budget: int
     workspace_restore_mode: str
     planning_mode: str

@@ -12,9 +12,6 @@ from app.services.orchestration.phases.planning_verification import (
     _strengthen_weak_expected_file_verifications,
 )
 from app.services.orchestration.execution.execution_flow import assess_step_execution
-from app.services.orchestration.phases.planning_plan_shape import (
-    split_repaired_single_step_full_lifecycle_plan,
-)
 from app.services.orchestration.validation.rules.core_execution_capability import (
     c2_sandbox_route_admits_verification,
 )
@@ -83,31 +80,6 @@ def test_execution_consumer_checks_expected_file_without_verification(
     )
     assert result.step_status == ("success" if present else "failed")
     assert result.missing_files == ([] if present else ["target.py"])
-
-
-def test_split_keeps_explicit_pytest_and_avoids_inline_existence(monkeypatch, tmp_path):
-    monkeypatch.delenv("WORKER_ISOLATION_MODE", raising=False)
-    monkeypatch.setenv("WORKER_BRIDGE_MODE", "c2b-sandbox")
-    monkeypatch.setenv(
-        "C2_NORMAL_PRODUCT_EXECUTION_ADMISSION", "normal-product-gateway-v1"
-    )
-    monkeypatch.setenv("EXECUTION_ENABLED", "true")
-    (tmp_path / "tests").mkdir()
-    split = split_repaired_single_step_full_lifecycle_plan(
-        [
-            {
-                "description": "Implement and test",
-                "ops": [{"op": "write_file", "path": "target.py", "content": "x=1"}],
-                "expected_files": ["target.py"],
-                "verification": "python -m pytest tests -q",
-            }
-        ]
-    )
-    # P46D-05: no inspection step on the contained route.
-    implement, verify = split
-    assert implement["verification"] is None
-    assert verify["verification"] == "python -m pytest tests -q"
-    assert c2_sandbox_route_admits_verification(verify["verification"], tmp_path)
 
 
 def test_faithful_synthetic_whole_plan_passes_contained_validator(

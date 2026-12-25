@@ -427,7 +427,7 @@ class OllamaRuntime:
         return AgentInterfaceDescriptor(
             backend=self.backend_descriptor.name,
             model_family=self._model,
-            planning_prompt_template="assemble_planning_prompt",
+            planning_prompt_template="build_change_prompt",
             execution_prompt_template="assemble_execution_prompt",
             prompt_dialect=profile.prompt_dialect if profile else "ollama_chat",
             tool_capability_map={

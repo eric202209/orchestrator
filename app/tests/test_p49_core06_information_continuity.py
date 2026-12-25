@@ -13,24 +13,12 @@ C. Verification output keeps its exception lines inside the same 4,000
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 import json
-import re
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from app.services.agents.providers import openai_chat_adapter
-from app.services.agents.providers.openai_chat_adapter import (
-    OpenAIChatCompletionsRuntime,
-)
-from app.services.orchestration.phases import plan_target_refinement as ptr
-from app.services.orchestration.planning import planner as planner_module
-from app.services.orchestration.planning.read_only_discovery import (
-    DISCOVERY_MAX_OUTPUT_TOKENS,
-)
 
 TARGET = "pkg/mod.py"
 SELECTION = json.dumps({"regions": [{"path": TARGET, "symbol": "Thing.run"}]})
@@ -82,152 +70,6 @@ class _AsyncClient:
                 "usage": {"prompt_tokens": 9, "completion_tokens": 5},
             }
         )
-
-
-@pytest.fixture
-def selection_env(tmp_path, monkeypatch):
-    _AsyncClient.calls = []
-    # Pin a local endpoint: without .env (CI) the base URL defaults to the
-    # official OpenAI host, whose payload uses max_completion_tokens.
-    monkeypatch.setattr(
-        openai_chat_adapter.settings,
-        "OPENAI_CHAT_COMPLETIONS_BASE_URL",
-        "http://127.0.0.1:9/v1",
-    )
-    monkeypatch.setattr(
-        openai_chat_adapter.httpx, "AsyncClient", lambda **kw: _AsyncClient(**kw)
-    )
-    monkeypatch.setattr(
-        planner_module, "OPENCLAW_PLANNING_LOCK_PATH", tmp_path / "planning.lock"
-    )
-    evidence_path = tmp_path / "planning-evidence" / "sel" / "provider-response.json"
-    monkeypatch.setattr(
-        planner_module,
-        "planning_response_evidence_target_from_runtime",
-        lambda _runtime: (str(evidence_path), "planning-response-sel"),
-    )
-    discovery_path = tmp_path / "discovery" / "session_1_task_2_execution_3.json"
-    monkeypatch.setattr(
-        ptr, "_default_discovery_capture_path", lambda _ctx: discovery_path
-    )
-    runtime = OpenAIChatCompletionsRuntime(None, session_id=None)
-    ctx = SimpleNamespace(
-        runtime_service=runtime, session_id=1, task_id=2, task_execution_id=3
-    )
-    return SimpleNamespace(
-        ctx=ctx,
-        evidence_path=evidence_path,
-        discovery_selection_path=discovery_path.with_name(
-            discovery_path.stem + f"_{ptr.SELECTION_STAGE}.json"
-        ),
-    )
-
-
-def _select(env):
-    text, failure, path = ptr._request_selection(env.ctx, "synthetic prompt", 30)
-    selected, parse_failure = ptr.parse_selection_response(text, {TARGET})
-    ptr._record_selection_parse_evidence(
-        path,
-        status="accepted" if parse_failure is None else "rejected",
-        reason=parse_failure,
-        selected=selected,
-        output=text,
-    )
-    return text, failure, path, selected
-
-
-def test_capture_on_retains_correlated_selection_request_response_and_outcome(
-    selection_env, monkeypatch
-):
-    monkeypatch.setattr(
-        ptr.settings, "PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE", True
-    )
-    text, failure, path, selected = _select(selection_env)
-
-    assert failure is None and selected == ((TARGET, "Thing.run"),)
-    assert path == str(selection_env.evidence_path)
-    artifact = json.loads(selection_env.evidence_path.read_text(encoding="utf-8"))
-    assert artifact["correlation"]["provider_call_id"] == "planning-response-sel"
-    wire = artifact["request"]["wire_payload"]["value"]
-    assert wire == _AsyncClient.calls[0]["json"]
-    assert artifact["representations"]["assistant_content"]["value"] == SELECTION
-    assert artifact["stage_outcomes"]["target_selection_parse"]["status"] == "accepted"
-    assert artifact["identity"]["task_execution_id"] == 3
-    # The collector counts it as Target Selection, not as Planning.
-    assert artifact["identity"]["stage"] == ptr.SELECTION_STAGE
-    # No duplicate raw Discovery-style capture.
-    assert not selection_env.discovery_selection_path.exists()
-
-
-def test_capture_off_keeps_discovery_capture_and_identical_provider_request(
-    selection_env, monkeypatch
-):
-    # Target Selection must keep its own token budget when Planning has no
-    # optional generation contract to contribute.
-    monkeypatch.setattr(
-        planner_module.PlannerService,
-        "planning_generation_invocation_options",
-        staticmethod(lambda _runtime: None),
-    )
-    monkeypatch.setattr(
-        selection_env.ctx.runtime_service,
-        "backend_descriptor",
-        replace(
-            selection_env.ctx.runtime_service.backend_descriptor, name="provider-alias"
-        ),
-    )
-    monkeypatch.setattr(
-        ptr.settings, "PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE", False
-    )
-    off = _select(selection_env)
-    off_request = _AsyncClient.calls[-1]["json"]
-    assert off[2] is None
-    assert selection_env.discovery_selection_path.exists()
-    assert not selection_env.evidence_path.exists()
-
-    monkeypatch.setattr(
-        ptr.settings, "PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE", True
-    )
-    on = _select(selection_env)
-    on_request = _AsyncClient.calls[-1]["json"]
-
-    # Provider-visible request, parse and selection are capture-neutral.
-    assert on_request == off_request
-    assert on[0] == off[0] and on[1] == off[1] and on[3] == off[3]
-    assert off_request["max_tokens"] == DISCOVERY_MAX_OUTPUT_TOKENS
-
-
-def test_selection_keeps_its_own_contract_not_planning_schema(
-    selection_env, monkeypatch
-):
-    monkeypatch.setattr(
-        ptr.settings, "PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE", True
-    )
-    monkeypatch.setattr(
-        planner_module.settings, "PLANNING_JSON_SCHEMA_MODE_ENABLED", True
-    )
-    seen = {}
-    real = planner_module.PlannerService._execute_task_with_planning_lock
-
-    async def spy(cls, runtime_service, prompt, **kwargs):
-        seen.update(kwargs)
-        return await real.__func__(cls, runtime_service, prompt, **kwargs)
-
-    monkeypatch.setattr(
-        planner_module.PlannerService,
-        "_execute_task_with_planning_lock",
-        classmethod(spy),
-    )
-    _select(selection_env)
-    options = seen["invocation_options"]
-    contract = planner_module.PlannerService.planning_generation_invocation_options(
-        selection_env.ctx.runtime_service
-    )
-    assert contract.response_schema is not None
-    assert options.response_schema is None
-    assert options.max_output_tokens == DISCOVERY_MAX_OUTPUT_TOKENS
-    assert options.reasoning_enabled is contract.reasoning_enabled
-    assert options.provider_response_evidence_path == str(selection_env.evidence_path)
 
 
 # --- B. Collector identity reconciliation -----------------------------------
@@ -390,11 +232,6 @@ def test_path_identity_is_not_recognized_outside_the_journal_control_root(tmp_pa
 
 # --- C. Verification output projection ---------------------------------------
 
-from app.services.orchestration.diagnostics.debug_feedback import (  # noqa: E402
-    _BOUNDED_DEBUG_REPAIR_FAILURE_EXCERPT_MAX_CHARS,
-    _render_bounded_failure_excerpts,
-    build_debug_feedback_envelope,
-)
 from app.services.orchestration.execution.execution_flow import (  # noqa: E402
     VERIFICATION_OUTPUT_MAX_CHARS,
     project_verification_output,
@@ -454,23 +291,6 @@ def _long_traceback_output(failures=6, echoed_lines=70, totals=True):
     return "\n".join(blocks)
 
 
-def _rendered_excerpts(output):
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=1,
-        failure_phase="execution",
-        failed_command=PYTEST,
-        stdout=output,
-        stderr=output,
-    )
-    excerpts = {
-        key: getattr(envelope, key)
-        for key in ("stdout_excerpt", "stderr_excerpt", "pytest_excerpt")
-    }
-    return envelope, _render_bounded_failure_excerpts(excerpts)
-
-
 def test_short_ordinary_pytest_output_is_unchanged():
     output = (
         "F                                                    [100%]\n"
@@ -481,66 +301,6 @@ def test_short_ordinary_pytest_output_is_unchanged():
 
     assert project_verification_output(output) == output
     assert project_verification_output("") == ""
-
-
-def test_long_traceback_keeps_exception_lines_within_the_same_budget():
-    output = _long_traceback_output()
-    assert output.index(EXCEPTION) > VERIFICATION_OUTPUT_MAX_CHARS
-    head_only = output[:VERIFICATION_OUTPUT_MAX_CHARS]
-
-    projected = project_verification_output(output)
-
-    assert len(projected) <= VERIFICATION_OUTPUT_MAX_CHARS
-    assert EXCEPTION not in head_only and EXCEPTION in projected
-    assert "pkg/store.py:212: TypeError" in projected
-    assert "6 failed in 0.42s" in projected
-    # The head is verbatim; echoed source after it is marked, not copied.
-    assert projected.startswith(output[:1200])
-    assert "lines omitted ...]" in projected
-    assert projected.count("# deliberation") < output.count("# deliberation")
-    assert projected.endswith(f"{len(output)} characters in the captured output]")
-    # Every projected line exists in the output, apart from the markers.
-    head_chars = int(re.search(r"first (\d+) characters verbatim", projected)[1])
-    assert projected.startswith(output[:head_chars] + "\n")
-    source_lines = set(output.splitlines())
-    for line in projected[head_chars:].splitlines():
-        # pytest's closing list is reduced to the test names.
-        named = line.startswith("FAILED ") and f"\n{line} - " in output
-        assert named or line in source_lines or line.startswith("["), line
-
-    _, before = _rendered_excerpts(head_only)
-    envelope, after = _rendered_excerpts(projected)
-    assert EXCEPTION.strip() not in before
-    assert EXCEPTION.strip() in envelope.pytest_excerpt
-    assert EXCEPTION.strip() in after
-    assert len(after) <= _BOUNDED_DEBUG_REPAIR_FAILURE_EXCERPT_MAX_CHARS
-    assert envelope.failure_class == _rendered_excerpts(head_only)[0].failure_class
-
-
-def test_absent_exception_information_is_not_invented():
-    output = "\n".join(
-        [f"log line {i}: building cache index entry" for i in range(300)] + ["Killed"]
-    )
-
-    projected = project_verification_output(output)
-
-    assert len(projected) <= VERIFICATION_OUTPUT_MAX_CHARS
-    assert projected.startswith(output[:1200])
-    assert "Error" not in projected and "\nE " not in projected
-    assert "then 0 of" in projected
-    envelope, _ = _rendered_excerpts(projected)
-    assert "Error" not in envelope.pytest_excerpt
-
-
-def test_truncated_output_keeps_its_incompleteness_visible():
-    output = _long_traceback_output(totals=False)
-
-    projected = project_verification_output(output)
-
-    assert EXCEPTION in projected
-    assert " failed in " not in projected
-    envelope, _ = _rendered_excerpts(projected)
-    assert "captured output ends before the pytest totals" in (envelope.pytest_excerpt)
 
 
 def test_overlong_single_line_is_cut_and_marked():

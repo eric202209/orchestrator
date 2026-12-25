@@ -193,15 +193,15 @@ def _seed_auto_publish(
     )
     (workspace_dir / "README.md").write_text("after\n", encoding="utf-8")
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.get_effective_workspace_review_policy",
+        "app.services.orchestration.coordinators.completion_coordinator.get_effective_workspace_review_policy",
         lambda default_policy, db=None: "auto_publish_all",
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: verdict,
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_baseline_publish",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_baseline_publish",
         lambda **kwargs: ValidationVerdict(
             stage="baseline_publish",
             status="accepted",

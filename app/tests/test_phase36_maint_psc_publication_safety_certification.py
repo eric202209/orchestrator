@@ -110,6 +110,7 @@ def _run_worker(
 ):
     """Drive the real worker entry point end to end on isolated state."""
 
+    import app.services.orchestration.coordinators.completion_coordinator as completion_coordinator
     import app.services.orchestration.phases.completion_flow as completion_flow
     import app.tasks.worker as worker
     from app.services.agents.agent_runtime import BackendRole
@@ -259,7 +260,7 @@ def _run_worker(
     }.items():
         monkeypatch.setattr(worker, name, value)
     monkeypatch.setattr(
-        completion_flow,
+        completion_coordinator,
         "get_effective_workspace_review_policy",
         lambda default_policy, db=None: "auto_publish_all",
     )

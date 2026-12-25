@@ -1,25 +1,15 @@
 """Phase 32C planner source-grounding and eager-materialization contract tests."""
 
+import functools
 import hashlib
 import json
-import logging
 from pathlib import Path
 
 import pytest
 
 from app.config import settings
-from app.services.orchestration.planning.planner import (
-    PlanningRepairBudgetExceeded,
-    PlannerService,
-)
-from app.services.orchestration.planning.repair_arbitration import (
-    classify_planning_repair_candidate,
-)
-from app.services.orchestration.planning.repair_prompts import (
-    RequiredRepairSourceEvidenceExceeded,
-    build_compact_stale_replace_repair_prompt,
-    build_planning_repair_prompt,
-)
+from app.services.orchestration.planning import source_materialization
+from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.source_materialization import (
     SELECTION_HEAD_FALLBACK,
     SELECTION_NEW_FILE,
@@ -32,13 +22,14 @@ from app.services.orchestration.planning.source_materialization import (
     TARGET_HINT_MATCHED,
     TARGET_HINT_NOT_FOUND,
     current_source_version_identity,
-    materialize_planner_source_context,
-    repair_projection_required_records,
-    render_repair_source_materialization,
 )
 from app.services.orchestration.validation.validator import ValidatorService
 
 pytestmark = pytest.mark.usefixtures("small_source_budget")
+materialize_planner_source_context = functools.partial(
+    source_materialization.materialize_planner_source_context,
+    maximum_bytes_per_file=2000,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -139,40 +130,6 @@ def test_future_read_step_cannot_ground_later_static_replace(tmp_path):
     issues = PlannerService.find_immediate_repair_step_issues(plan, tmp_path)
 
     assert issues["stale_replace_ops_steps"] == [2]
-
-
-def test_missing_source_repair_receives_exact_current_source(tmp_path):
-    target = tmp_path / "existing.py"
-    target.write_text("def current_source():\n    return 1\n", encoding="utf-8")
-    malformed = json.dumps(
-        _plan(operation="replace_in_file", path="existing.py", commands=[])
-    )
-
-    prompt = build_planning_repair_prompt(
-        task_description="Update existing.py",
-        malformed_output=malformed,
-        project_dir=tmp_path,
-        rejection_reasons=["missing_source_materialization"],
-    )
-
-    assert "def current_source():" in prompt
-
-
-def test_repair_without_progressing_evidence_is_not_improvement(tmp_path):
-    (tmp_path / "existing.py").write_text(
-        "def existing():\n    return 1\n", encoding="utf-8"
-    )
-    stale_plan = _plan(operation="replace_in_file", path="existing.py", commands=[])
-
-    arbitration = classify_planning_repair_candidate(
-        previous_plan=stale_plan,
-        repaired_plan=stale_plan,
-        project_dir=tmp_path,
-        immediate_repair_issues={"stale_replace_ops_steps": [1]},
-    )
-
-    assert arbitration["outcome"] != "improved_or_preserved"
-    assert "stale_replace" in arbitration["regression_labels"]
 
 
 def test_existing_file_write_uses_structured_operation_intent(tmp_path):
@@ -484,26 +441,6 @@ def test_unrelated_repository_files_are_not_loaded(tmp_path):
     assert "unrelated.py" not in materialization.to_prompt_block()
 
 
-def test_repair_prompt_reuses_exact_source_and_provenance(tmp_path):
-    target = tmp_path / "existing.py"
-    source = "def current_source():\n    return 1\n"
-    target.write_text(source, encoding="utf-8")
-    malformed = json.dumps(_plan(operation="replace_in_file", path="existing.py"))
-
-    prompt = build_planning_repair_prompt(
-        task_description="Update existing.py",
-        malformed_output=malformed,
-        project_dir=tmp_path,
-        rejection_reasons=["stale_replace", "missing_source_materialization"],
-    )
-
-    assert "CURRENT SOURCE MATERIALIZATION" in prompt
-    assert source in prompt
-    assert hashlib.sha256(source.encode()).hexdigest() not in prompt
-    assert "content_hash:" not in prompt
-    assert "future read_file" in prompt
-
-
 def test_retained_contract_a_materializes_projects_pagination_targets():
     task = (
         "Remove legacy pagination from app/api/v1/endpoints/projects.py and "
@@ -525,7 +462,6 @@ def test_retained_contract_a_materializes_projects_pagination_targets():
         "app/tests/test_pagination_infrastructure.py",
     ]
     assert all(item.status == SOURCE_STATUS_EXISTING for item in materialization.files)
-    assert "replace_in_file.old_text" in materialization.to_prompt_block()
 
 
 def test_retained_contract_b_distinguishes_existing_and_authorized_new_targets():
@@ -867,43 +803,6 @@ def test_target_region_grounds_exact_replacement_and_rejects_stale_text(tmp_path
     assert stale_issues["stale_replace_ops_steps"] == [1]
 
 
-def test_repair_prompt_receives_the_same_target_region(tmp_path):
-    package = tmp_path / "pkg"
-    package.mkdir()
-    filler = "".join(f"# filler line {index}\n" for index in range(300))
-    source = filler + "    stamp = datetime.utcnow().isoformat()\n" + filler
-    (package / "deep.py").write_text(source, encoding="utf-8")
-    task = (
-        "Replace the deprecated datetime.utcnow() call in pkg/deep.py with "
-        "the shared utc_now() helper."
-    )
-    materialization = materialize_planner_source_context(
-        tmp_path,
-        task_description=task,
-        expected_paths=["pkg/deep.py"],
-        supporting_paths=[],
-    )
-    record = materialization.file_map()["pkg/deep.py"]
-    malformed = json.dumps(
-        _plan(operation="replace_in_file", path="pkg/deep.py", commands=[])
-    )
-
-    prompt = build_planning_repair_prompt(
-        task_description=task,
-        malformed_output=malformed,
-        project_dir=tmp_path,
-        rejection_reasons=["stale_replace"],
-    )
-
-    assert "datetime.utcnow()" in prompt
-    assert f"visible_lines: {record.start_line}-{record.end_line}" not in prompt
-    assert "selection_strategy: target_centered_exact_match" not in prompt
-    assert "target_hint: datetime.utcnow()" not in prompt
-    assert "target_included: true" not in prompt
-    assert "target_id: tgt_" in prompt
-    assert "Never reconstruct a whole file from a partial excerpt." in prompt
-
-
 # Phase 32D-2R1 — compact model-visible source-provenance rendering.
 #
 # Internal provenance keeps the complete D-2 evidence set; the model-visible
@@ -996,17 +895,9 @@ def test_compact_prompt_rendering_retains_required_source_evidence():
     # P0 — the target-containing excerpt itself.
     assert "datetime.utcnow()" in block
     assert _visible_body(record) in block
-    # P1 — path and stable source identity.
-    assert "### app/services/workspace/context_service.py" in block
-    assert f"version_identity: {record.version_identity}" in block
-    assert f"content_hash: {record.content_hash}" in block
-    # P2 — target hint and visible line range.
-    assert "target_hint: datetime.utcnow()" in block
-    assert f"visible_lines: {record.start_line}-{record.end_line}" in block
-    assert "target_included: true" in block
-    # P4/P5 — truncation state and selection strategy.
-    assert "truncated: true" in block
-    assert f"selection_strategy: {SELECTION_TARGET_EXACT}" in block
+    # P1 — path, and that this is not the whole file.
+    path = "### app/services/workspace/context_service.py"
+    assert f"{path}\nstatus: {record.status}\n(parts of the file)\n" in block
 
 
 def test_compact_prompt_rendering_keeps_new_file_creation_authorization():
@@ -1015,55 +906,7 @@ def test_compact_prompt_rendering_keeps_new_file_creation_authorization():
     assert "### app/time_utils.py" in block
     assert "### app/tests/test_utc_now_helper.py" in block
     assert block.count(f"status: {SOURCE_STATUS_NEW}") == 2
-    assert block.count("creation_authorized: true") == 2
-
-
-def test_first_pass_and_repair_prompts_share_one_compact_renderer(tmp_path):
-    package = tmp_path / "pkg"
-    package.mkdir()
-    filler = "".join(f"# filler line {index}\n" for index in range(300))
-    (package / "deep.py").write_text(
-        filler + "    stamp = datetime.utcnow().isoformat()\n" + filler,
-        encoding="utf-8",
-    )
-    task = (
-        "Replace the deprecated datetime.utcnow() call in pkg/deep.py with "
-        "the shared utc_now() helper."
-    )
-    materialization = materialize_planner_source_context(
-        tmp_path,
-        task_description=task,
-        expected_paths=["pkg/deep.py"],
-        supporting_paths=[],
-    )
-    first_pass_block = materialization.to_prompt_block(provider_safe=True)
-
-    repair_prompt = build_planning_repair_prompt(
-        task_description=task,
-        malformed_output=json.dumps(
-            _plan(operation="replace_in_file", path="pkg/deep.py", commands=[])
-        ),
-        project_dir=tmp_path,
-        rejection_reasons=["stale_replace"],
-    )
-
-    # The repair prompt embeds the identical rendering, not a divergent one.
-    assert first_pass_block in repair_prompt
-    for label in _PROMPT_OMITTED_METADATA_LABELS:
-        assert label not in repair_prompt
-
-
-def test_grounding_invariants_are_stated_once_not_repeated_per_file():
-    block = _attempt5_materialization().to_prompt_block()
-
-    invariants = (
-        "A future read_file command is not planning-time evidence.",
-        "Never reconstruct a whole file from a partial excerpt.",
-        "Omitted or truncated source does not authorize fabricated exact replacement.",
-        "Each visible region was deliberately selected around the task target; use the visible text.",
-    )
-    for invariant in invariants:
-        assert block.count(invariant) == 1, f"duplicated invariant: {invariant}"
+    assert block.count("the Task has it created") == 2
 
 
 def test_compact_rendering_spends_its_budget_on_source_not_metadata():
@@ -1081,295 +924,3 @@ def test_compact_rendering_spends_its_budget_on_source_not_metadata():
         ].included_source_bytes
         <= 2000
     )
-
-
-def test_repair_projection_compacts_support_before_target_evidence():
-    task = (
-        "Remove legacy pagination `query.offset(skip).limit(limit)` in "
-        "app/api/v1/endpoints/projects.py."
-    )
-    materialization = materialize_planner_source_context(
-        ".",
-        task_description=task,
-        expected_paths=[
-            "app/api/v1/endpoints/projects.py",
-            "app/tests/test_pagination_infrastructure.py",
-        ],
-        supporting_paths=["app/api/v1/router.py", "app/config.py"],
-    )
-    provenance_before = materialization.to_metadata()
-    full = render_repair_source_materialization(
-        materialization,
-        rejected_paths=["app/api/v1/endpoints/projects.py"],
-    )
-    compact = render_repair_source_materialization(
-        materialization,
-        rejected_paths=["app/api/v1/endpoints/projects.py"],
-        compaction_level=1,
-    )
-
-    assert full == materialization.to_prompt_block()
-    assert "query.offset(skip).limit(limit)" in compact
-    assert "if page is None:" in compact
-    assert "repair_projection: metadata_only" in compact
-    assert "version_identity:" in compact
-    assert "omission_reason: lower_priority_support_R5" in compact
-    assert materialization.to_metadata() == provenance_before
-
-
-def test_attempt1_repair_projection_fits_without_dropping_target_branch():
-    task = (
-        "Remove legacy pagination `query.offset(skip).limit(limit)` in "
-        "app/api/v1/endpoints/projects.py."
-    )
-    expected = [
-        "app/api/v1/endpoints/projects.py",
-        "app/tests/test_pagination_infrastructure.py",
-    ]
-    materialization = materialize_planner_source_context(
-        ".",
-        task_description=task,
-        expected_paths=expected,
-        supporting_paths=["app/api/v1/router.py", "app/config.py"],
-    )
-    malformed = json.dumps(
-        _plan(
-            operation="replace_in_file",
-            path="app/api/v1/endpoints/projects.py",
-            expected_files=expected,
-            commands=[],
-        )
-    )
-
-    prompt = build_compact_stale_replace_repair_prompt(
-        task_description=task,
-        malformed_output=malformed,
-        project_dir=Path("."),
-        rejection_reasons=["stale_replace_ops_steps: [1]"],
-        source_materialization=materialization,
-    )
-
-    assert len(prompt) <= 8000
-    assert "query.offset(skip).limit(limit)" in prompt
-    assert "if page is None:" in prompt
-    assert "version_identity:" not in prompt
-    assert "visible_lines:" not in prompt
-    assert "target_included: true" not in prompt
-    assert "target_id: tgt_" in prompt
-
-
-def test_rejected_operation_is_r0_without_a_task_hint(tmp_path):
-    (tmp_path / "existing.py").write_text(
-        "def existing():\n    return 'visible evidence'\n", encoding="utf-8"
-    )
-    materialization = materialize_planner_source_context(
-        tmp_path, task_description="Make a safe change.", expected_paths=["existing.py"]
-    )
-
-    projected = render_repair_source_materialization(
-        materialization, rejected_paths=["existing.py"], compaction_level=1
-    )
-
-    assert "### existing.py" in projected
-    assert "repair_projection: full_excerpt" in projected
-    assert materialization.file_map()["existing.py"].target_included is False
-
-
-def test_r2_without_structured_evidence_is_metadata_only_not_head_excerpt(tmp_path):
-    (tmp_path / "test_example.py").write_text(
-        "# generic heading\n" + "assert useful_symbol()\n" * 120,
-        encoding="utf-8",
-    )
-    materialization = materialize_planner_source_context(
-        tmp_path,
-        task_description="Update behavior.",
-        expected_paths=["test_example.py"],
-    )
-
-    projected = render_repair_source_materialization(
-        materialization, compaction_level=2
-    )
-
-    assert "repair_projection: metadata_only" in projected
-    assert "metadata_only_no_repair_evidence" in projected
-    assert "# generic heading" not in projected
-
-
-def test_required_repair_source_overflow_fails_closed_with_diagnostics(tmp_path):
-    (tmp_path / "existing.py").write_text(
-        "def existing():\n    return 'visible evidence'\n", encoding="utf-8"
-    )
-    materialization = materialize_planner_source_context(
-        tmp_path, task_description="Safe change.", expected_paths=["existing.py"]
-    )
-    malformed = json.dumps(_plan(operation="replace_in_file", path="existing.py"))
-
-    result = build_compact_stale_replace_repair_prompt(
-        task_description="Safe change.",
-        malformed_output=malformed,
-        project_dir=tmp_path,
-        rejection_reasons=["stale_replace_ops_steps: [1]"],
-        source_materialization=materialization,
-        apply_prompt_profile=lambda prompt, _profile: prompt + ("x" * 8000),
-    )
-
-    assert isinstance(result, RequiredRepairSourceEvidenceExceeded)
-    assert (
-        result.diagnostics["reason"]
-        == "required_repair_source_evidence_exceeds_prompt_bound"
-    )
-    assert result.diagnostics["failure_owner"] == "repair_prompt_projection"
-    assert result.diagnostics["required_record_paths"] == ["existing.py"]
-    assert result.diagnostics["required_record_priorities"] == ["R0"]
-
-
-def test_rejected_write_paths_are_r0_in_operation_order_without_hints(tmp_path):
-    for name in ("first.py", "second.py", "support.py"):
-        (tmp_path / name).write_text(
-            "# UTF-8: caf\u00e9\n" + ("value = 1\n" * 300), encoding="utf-8"
-        )
-    materialization = materialize_planner_source_context(
-        tmp_path,
-        task_description="Make a safe change with no source target hint.",
-        expected_paths=["first.py", "second.py", "support.py"],
-    )
-    required = repair_projection_required_records(
-        materialization, ["second.py", "first.py"]
-    )
-
-    assert [(item.relative_path, priority) for item, priority in required[:2]] == [
-        ("first.py", "R0"),
-        ("second.py", "R0"),
-    ]
-    assert all(item.target_included is False for item, _ in required[:2])
-    projected = render_repair_source_materialization(
-        materialization,
-        rejected_paths=["second.py", "first.py"],
-        compaction_level=3,
-    )
-    assert projected.index("### first.py") < projected.index("### second.py")
-    assert "caf\u00e9" in projected
-
-
-def test_fail_closed_diagnostics_preserve_every_required_dimension(tmp_path):
-    (tmp_path / "existing.py").write_text(
-        "def existing():\n    return 'visible evidence'\n", encoding="utf-8"
-    )
-    materialization = materialize_planner_source_context(
-        tmp_path, task_description="Safe change.", expected_paths=["existing.py"]
-    )
-    malformed = json.dumps(_plan(operation="write_file", path="existing.py"))
-
-    result = build_compact_stale_replace_repair_prompt(
-        task_description="Safe change.",
-        malformed_output=malformed,
-        project_dir=tmp_path,
-        rejection_reasons=["stale_replace_ops_steps: [1]"],
-        source_materialization=materialization,
-        apply_prompt_profile=lambda prompt, _profile: prompt + ("x" * 8000),
-    )
-
-    assert isinstance(result, RequiredRepairSourceEvidenceExceeded)
-    diagnostics = result.diagnostics
-    assert (
-        diagnostics["reason"] == "required_repair_source_evidence_exceeds_prompt_bound"
-    )
-    assert diagnostics["failure_owner"] == "repair_prompt_projection"
-    assert diagnostics["prompt_limit"] == 8000
-    assert diagnostics["minimum_required_chars"] > 0
-    assert diagnostics["required_record_paths"] == ["existing.py"]
-    assert diagnostics["required_record_priorities"] == ["R0"]
-    assert diagnostics["required_excerpt_chars"] > 0
-    assert diagnostics["required_metadata_chars"] > 0
-    assert diagnostics["compaction_levels_attempted"] == [0, 1, 2, 3, 4]
-    assert diagnostics["lowest_optional_records_removed"] is True
-
-
-def test_fail_closed_reaches_real_planner_boundary_without_provider_call(
-    tmp_path, monkeypatch
-):
-    from app.services.orchestration.planning import planner as planner_module
-    from app.services.orchestration.planning import repair_prompts
-
-    (tmp_path / "existing.py").write_text(
-        "def existing():\n    return 'visible evidence'\n", encoding="utf-8"
-    )
-    provider_calls = []
-    events = []
-    runtime = type(
-        "Runtime",
-        (),
-        {"execute_task": lambda *args, **kwargs: provider_calls.append((args, kwargs))},
-    )()
-    original_profile = PlannerService.apply_prompt_profile
-    monkeypatch.setattr(
-        PlannerService,
-        "apply_prompt_profile",
-        staticmethod(
-            lambda prompt, profile: original_profile(prompt, profile) + ("x" * 8000)
-        ),
-    )
-
-    with pytest.raises(PlanningRepairBudgetExceeded) as exc_info:
-        PlannerService.repair_output(
-            runtime_service=runtime,
-            task_description="Update existing.py.",
-            malformed_output=json.dumps(
-                _plan(operation="write_file", path="existing.py")
-            ),
-            project_dir=tmp_path,
-            timeout_seconds=300,
-            logger=logging.getLogger("test"),
-            emit_live=lambda *args, **kwargs: events.append((args, kwargs)),
-            reason="stale_replace",
-            rejection_reasons=["stale_replace_ops_steps: [1]"],
-        )
-
-    assert str(exc_info.value) == "required_repair_source_evidence_exceeds_prompt_bound"
-    assert provider_calls == []
-    assert any(
-        kwargs.get("metadata", {}).get("failure_owner") == "repair_prompt_projection"
-        for _args, kwargs in events
-    )
-    assert not any("provider_timeout" in str(event) for event in events)
-    assert not any("malformed" in str(event).lower() for event in events)
-
-
-def test_r2_structured_evidence_is_centered_and_no_evidence_is_metadata_only(tmp_path):
-    content = (
-        "# generic head must not be used as evidence\n"
-        + ("value = 'caf\u00e9'\n" * 240)
-        + "def test_contract():\n    assert useful_symbol()\n"
-    )
-    (tmp_path / "test_example.py").write_text(content, encoding="utf-8")
-
-    centred = materialize_planner_source_context(
-        tmp_path,
-        task_description="Update assert useful_symbol() in test_example.py.",
-        expected_paths=["test_example.py"],
-    )
-    centred_projection = render_repair_source_materialization(
-        centred, compaction_level=2
-    )
-    assert "repair_projection: repair_evidence_centered" in centred_projection
-    assert "assert useful_symbol()" in centred_projection
-    assert centred_projection.encode("utf-8").decode("utf-8") == centred_projection
-
-    no_evidence = materialize_planner_source_context(
-        tmp_path,
-        task_description="Update test_contract in test_example.py.",
-        expected_paths=["test_example.py"],
-    )
-    first = render_repair_source_materialization(no_evidence, compaction_level=2)
-    second = render_repair_source_materialization(no_evidence, compaction_level=2)
-    assert first == second
-    assert "repair_projection: metadata_only" in first
-    assert "metadata_only_no_repair_evidence" in first
-    assert "# generic head must not be used as evidence" not in first
-    for field in (
-        "### test_example.py",
-        "status:",
-        "version_identity:",
-        "content_hash:",
-    ):
-        assert field in first

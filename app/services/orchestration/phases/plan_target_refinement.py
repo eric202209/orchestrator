@@ -1,79 +1,41 @@
-"""P47-CORE-14: Plan-target evidence for the existing single Planning repair.
+"""Show a rejected Plan's targets to the correction of that Plan.
 
 A candidate Plan is also a selection: it names the files it will change.  When
-post-Plan grounding rejects it (class ``plan_target_ungroundable``) because
-the author never saw those targets, this module puts the target's actual
-source, from the shared projection, into the Planning-visible materialization
-before the existing repair runs.  It grants no authority: the repaired Plan is
-re-grounded and validated exactly as before.
-
-* A ``replace_in_file`` whose ``old`` text occurs exactly once is located
-  deterministically (zero requests).
-* A target within the per-file source bound is shown whole (zero requests).
-* Otherwise, for at most two named Python targets, one bounded, non-renewable
-  read-only selection request asks the model to pick symbols from a
-  ``symbol_regions`` outline.  The response contract is ``{"regions":
-  [{"path", "symbol"}]}`` and nothing else; resolution is deterministic.
-* Every outcome (resolved, truncated, unsupported, unresolved, omitted) is
-  reported truthfully and bounded.
+post-Plan grounding rejects it because the author never saw those targets, the
+actual source of each target, from the shared projection, becomes part of the
+Planning-visible materialization before the correction is asked for.  It grants
+no authority: the corrected Plan is grounded and validated exactly as before.
 
 P50-CORE-15: a hidden post-Plan record (``planning_visible=False``) that the
-final repair request rendered complete becomes Planning-visible for the
-repaired Plan's validation; nothing else changes visibility.
+correction request rendered complete becomes Planning-visible for the corrected
+Plan's validation; nothing else changes visibility.
 """
 
 from __future__ import annotations
 
-import asyncio
+import ast
 import hashlib
-import json
+import keyword
+import re
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from app.config import settings
-from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+from app.services.orchestration.events.telemetry import emit_phase_event
 from app.services.orchestration.phases.post_plan_source_grounding import (
     _plan_mutation_targets,
 )
-from app.services.orchestration.planning.discovery_contract_capture import (
-    DiscoveryContractCapture,
-)
-from app.services.orchestration.planning.read_only_discovery import (
-    DISCOVERY_MAX_OUTPUT_TOKENS,
-    DISCOVERY_PROVIDER_TIMEOUT_SECONDS,
-    _default_discovery_capture_path,
-)
 from app.services.orchestration.planning.source_materialization import (
-    MAX_SELECTED_REGIONS,
     REGION_ORIGIN_PLAN_OLD_TEXT,
     REGION_ORIGIN_OUTLINE,
     REGION_ORIGIN_PLAN_TARGET,
     SOURCE_STATUS_EXISTING,
     PlannerSourceMaterialization,
     SourceRegionPick,
-    build_structural_selection_outline,
+    _parsed_python,
     project_source_regions,
     python_symbol_definitions,
-    resolve_python_symbol,
 )
-
-MAX_SELECTION_TARGETS = 2
-MAX_SELECTED_SYMBOLS = 4
-MAX_OUTLINE_BYTES = 4096
-MAX_SELECTION_TASK_BYTES = 1000
-MAX_SELECTION_RESPONSE_BYTES = 2048
-SELECTION_STAGE = "plan_target_selection"
-# The selection turn reuses the bounded Discovery transport, including its
-# native-tool suppression, which is keyed on this label.
-SELECTION_DIAGNOSTIC_LABEL = "PLANNING_DISCOVERY"
-
-
-def _bounded(text: str, maximum: int) -> str:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= maximum:
-        return text
-    return encoded[:maximum].decode("utf-8", errors="ignore") + "\n[truncated]"
 
 
 def _read_target(root: Path, relative_path: str) -> bytes | None:
@@ -154,224 +116,78 @@ def _old_text_picks(
     return picks
 
 
-def build_selection_outline(
-    targets: dict[str, bytes],
-) -> tuple[str, dict[str, Any]]:
-    """Bounded shared structural outline; omitted symbols are counted."""
+def _mentions_pick(
+    relative_path: str, raw: bytes, old_texts: tuple[str, ...], room: int
+) -> SourceRegionPick | None:
+    """A large file whose edit is nowhere in it: where it says what ``old`` says.
 
-    return build_structural_selection_outline(
-        targets,
-        maximum_bytes=MAX_OUTLINE_BYTES,
-    )
+    The Plan guessed at a file it was not shown.  The lines that use the names
+    of its ``old`` texts, then the signatures, let the correction copy instead.
+    """
 
-
-def build_selection_prompt(task: str, outline: str) -> str:
-    return "\n".join(
-        [
-            "## PLAN TARGET SELECTION",
-            "Your Plan's replace_in_file old text does not match exactly one "
-            "place in the current source of the files below, which you have "
-            "not seen.",
-            "Choose the functions or classes whose current source you need "
-            "to write a correct change. This turn is read-only.",
-            "## TASK",
-            _bounded(task, MAX_SELECTION_TASK_BYTES),
-            "## OUTLINE",
-            outline,
-            "## RESPONSE CONTRACT",
-            'Return exactly one JSON object: {"regions": [{"path": "<path>", '
-            '"symbol": "<name>"}]}',
-            f"At most {MAX_SELECTED_SYMBOLS} regions. Use only paths and symbol "
-            "names from the outline. No other keys, prose or commands.",
-        ]
-    )
-
-
-def parse_selection_response(
-    text: Any, offered_paths: set[str]
-) -> tuple[tuple[tuple[str, str], ...], str | None]:
-    """Strict ``{"regions": [{"path", "symbol"}]}`` parse; no extraction."""
-
-    if not isinstance(text, str) or not text.strip():
-        return (), "selection_response_empty"
-    if len(text.encode("utf-8")) > MAX_SELECTION_RESPONSE_BYTES:
-        return (), "selection_response_oversized"
-    try:
-        payload = json.loads(text.strip())
-    except (TypeError, ValueError):
-        return (), "selection_response_malformed"
-    if not isinstance(payload, dict) or set(payload) != {"regions"}:
-        return (), "selection_response_malformed"
-    regions = payload["regions"]
-    if not isinstance(regions, list) or not regions:
-        return (), "selection_response_malformed"
-    if len(regions) > MAX_SELECTED_SYMBOLS:
-        return (), "selection_too_many_regions"
-    selected: list[tuple[str, str]] = []
-    for item in regions:
-        if (
-            not isinstance(item, dict)
-            or set(item) != {"path", "symbol"}
-            or not isinstance(item["path"], str)
-            or not isinstance(item["symbol"], str)
-        ):
-            return (), "selection_response_malformed"
-        if item["path"] not in offered_paths:
-            return (), "selection_path_not_offered"
-        selected.append((item["path"], item["symbol"].strip()))
-    return tuple(dict.fromkeys(selected)), None
-
-
-def _request_selection(
-    ctx: Any, prompt: str, planning_timeout_seconds: int
-) -> tuple[str | None, str | None, str | None]:
-    """One bounded request over the existing Discovery transport and capture."""
-
-    from app.services.orchestration.planning.planner import PlannerService
-
-    capture = None
-    contract = PlannerService.planning_generation_invocation_options(
-        ctx.runtime_service
-    )
-    adapter_evidence_path = (
-        contract.provider_response_evidence_path if contract is not None else None
-    )
-    # When the normal adapter's private evidence is enabled, it owns the exact
-    # request/response. Avoid a duplicate raw-body Discovery capture.
-    capture_path = (
-        None if adapter_evidence_path else _default_discovery_capture_path(ctx)
-    )
-    if capture_path is not None:
-        capture_path = capture_path.with_name(
-            capture_path.stem + f"_{SELECTION_STAGE}.json"
+    table = raw.splitlines(keepends=True)
+    tree = _parsed_python(relative_path, raw)
+    nodes = list(ast.walk(tree)) if tree is not None else []
+    prose = {
+        number
+        for node in nodes
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+        for number in range(node.lineno, (node.end_lineno or node.lineno) + 1)
+    }
+    code = {
+        number: set(re.findall(r"[A-Za-z_]\w{2,}", line.decode("utf-8", "replace")))
+        for number, line in enumerate(table, 1)
+        if number not in prose
+    }
+    names = {
+        name
+        for old in old_texts
+        for name in re.findall(r"[A-Za-z_]\w{2,}", old)
+        if not keyword.iskeyword(name) and name != "self"
+    }
+    uses = {
+        name: [number for number, words in code.items() if name in words]
+        for name in names
+    }
+    # A name the file uses everywhere does not say which place was meant.
+    regions = [
+        range(max(1, number - 3), min(len(table), number + 3) + 1)
+        for _, _, numbers in sorted(
+            (len(numbers), name, numbers) for name, numbers in uses.items()
         )
-        try:
-            capture = DiscoveryContractCapture(capture_path, action_sequence=1)
-            capture.record_discovery_request(
-                user_prompt=prompt,
-                diagnostic_label=SELECTION_DIAGNOSTIC_LABEL,
-                session_id=ctx.session_id,
-                task_id=ctx.task_id,
-                task_execution_id=ctx.task_execution_id,
-            )
-        except (OSError, TypeError, ValueError):
-            capture = None
-    options: RuntimeInvocationOptions | None = None
-    if bool(getattr(settings, "LOW_RESOURCE_SINGLE_MODEL", False)):
-        options = RuntimeInvocationOptions(
-            extra_provider_options={"response_format": {"type": "json_object"}}
+        if 0 < len(numbers) <= 4
+        for number in numbers
+    ]
+    regions += [
+        range(node.lineno, max(node.lineno, node.body[0].lineno - 1) + 1)
+        for node in sorted(
+            (
+                node
+                for node in nodes
+                if isinstance(
+                    node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+                )
+            ),
+            key=lambda node: (node.col_offset, node.lineno),
         )
-    # Target Selection owns its output budget. Planning contributes only the
-    # reasoning and evidence controls available for this request.
-    options = replace(
-        options or RuntimeInvocationOptions(),
-        reasoning_enabled=(
-            contract.reasoning_enabled if contract is not None else False
-        ),
-        max_output_tokens=DISCOVERY_MAX_OUTPUT_TOKENS,
-        provider_response_evidence_path=adapter_evidence_path,
-        provider_response_evidence_correlation_id=(
-            contract.provider_response_evidence_correlation_id
-            if contract is not None
-            else None
-        ),
+    ]
+    shown: set[int] = set()
+    for region in regions:
+        added = set(region) - shown
+        # Each separate region also costs the marker of the lines left out.
+        size = sum(len(table[number - 1]) for number in added) + 20
+        if added and size <= room:
+            room -= size
+            shown |= added
+    if not shown:
+        return None
+    return SourceRegionPick(
+        path=relative_path,
+        label="where the names of the edit are used, and signatures",
+        origin=REGION_ORIGIN_OUTLINE,
+        lines=tuple(sorted(shown)),
+        outline=True,
     )
-    extra = {"invocation_options": options} if options is not None else {}
-    try:
-        result = asyncio.run(
-            PlannerService._execute_task_with_planning_lock(
-                ctx.runtime_service,
-                prompt,
-                timeout_seconds=min(
-                    planning_timeout_seconds, DISCOVERY_PROVIDER_TIMEOUT_SECONDS
-                ),
-                reuse_task_session=False,
-                direct_planning_state={"direct_unavailable": True},
-                diagnostic_label=SELECTION_DIAGNOSTIC_LABEL,
-                diagnostic_metadata={
-                    "session_id": ctx.session_id,
-                    "task_id": ctx.task_id,
-                    "task_execution_id": ctx.task_execution_id,
-                    "stage": SELECTION_STAGE,
-                    "response_mode": "structured_json",
-                },
-                **extra,
-            )
-        )
-    except Exception as exc:  # provider failure keeps the existing repair path
-        if capture is not None:
-            capture.record_error(layer="provider", reason=str(exc))
-        return None, "selection_provider_failed", None
-    output = result.get("output") if isinstance(result, dict) else None
-    diagnostics = (
-        result.get("runtime_diagnostics") or result.get("diagnostics")
-        if isinstance(result, dict)
-        else None
-    )
-    response_evidence = (
-        diagnostics.get("provider_response_evidence")
-        if isinstance(diagnostics, dict)
-        else None
-    )
-    evidence_path = (
-        str(response_evidence.get("path"))
-        if isinstance(response_evidence, dict) and response_evidence.get("path")
-        else None
-    )
-    if capture is not None:
-        try:
-            capture.record_runtime_output(output)
-        except (OSError, TypeError, ValueError):
-            capture = None
-    if not isinstance(result, dict) or result.get("status") != "completed":
-        return None, "selection_provider_failed", evidence_path
-    text = output if isinstance(output, str) else None
-    if isinstance(output, dict):
-        # A structured transport may already have decoded the JSON object.
-        text = (
-            json.dumps(output, separators=(",", ":"))
-            if "regions" in output
-            else output.get("content") or output.get("text")
-        )
-    if capture is not None:
-        try:
-            capture.record_parser_input(str(text or ""))
-        except (OSError, TypeError, ValueError):
-            pass
-    return text, None, evidence_path
-
-
-def _record_selection_parse_evidence(
-    evidence_path: str | None,
-    *,
-    status: str,
-    reason: str | None,
-    selected: tuple[tuple[str, str], ...] = (),
-    output: str | None = None,
-) -> None:
-    if not evidence_path:
-        return
-    try:
-        from app.services.observability.planning_provider_evidence import (
-            PlanningRepairResponseEvidence,
-        )
-
-        evidence = PlanningRepairResponseEvidence.load(evidence_path)
-        evidence.record_stage_outcome(
-            "target_selection_parse",
-            {
-                "status": status,
-                "reason": reason,
-                "selected_count": len(selected),
-                "output_chars": len(output or ""),
-                "output_sha256": hashlib.sha256(
-                    (output or "").encode("utf-8")
-                ).hexdigest(),
-            },
-        )
-    except Exception:
-        # Capture is best-effort; selection decisions retain their existing path.
-        return
 
 
 def _refit_visible_materialization(
@@ -474,18 +290,17 @@ def _refit_visible_materialization(
     return refit, list(report)
 
 
-def refine_plan_target_evidence(
-    *,
-    ctx: Any,
-    retry_state: Any,
-    planning_timeout_seconds: int,
-    emit_phase_event: Callable[..., Any],
-) -> dict[str, Any]:
-    """Make the rejected Plan's targets visible to the one existing repair."""
+def show_plan_targets(ctx: Any) -> dict[str, Any]:
+    """Make the places a rejected Plan meant to change visible to its correction.
+
+    Deterministic: the place is where most of an edit's ``old`` lines are, or
+    the whole file when it is small.  A large file that the edit does not match
+    anywhere is shown where it uses the same names, with its signatures.
+    """
 
     materialization = getattr(ctx, "planner_source_materialization", None)
     if not isinstance(materialization, PlannerSourceMaterialization):
-        return {"outcome": "no_source_materialization", "requests": 0}
+        return {"outcome": "no_source_materialization"}
     root = Path(ctx.orchestration_state.project_dir).resolve()
     targets, _ = _plan_mutation_targets(ctx.orchestration_state.plan)
     visible = {
@@ -495,30 +310,18 @@ def refine_plan_target_evidence(
         and item.status == SOURCE_STATUS_EXISTING
         and not item.truncated
     }
-    candidates: dict[str, tuple[bytes, tuple[str, ...]]] = {}
+    unseen: dict[str, tuple[bytes, tuple[str, ...]]] = {}
     for target in targets:
-        if (
-            "replace_in_file" not in target.operation_names
-            or target.path.value in visible
-        ):
-            continue
-        raw = _read_target(root, target.path.value)
-        if raw is not None:
-            candidates[target.path.value] = (raw, target.replace_old_texts)
-    report: dict[str, Any] = {"requests": 0, "targets": sorted(candidates)}
-    if not candidates:
-        report["outcome"] = "no_unseen_replace_target"
-        return report
-    if len(candidates) > MAX_SELECTION_TARGETS:
-        report["outcome"] = "too_many_targets"
-        return report
-
-    picks: list[SourceRegionPick] = []
-    unresolved: dict[str, bytes] = {}
+        path = target.path.value
+        if "replace_in_file" in target.operation_names and path not in visible:
+            raw = _read_target(root, path)
+            if raw is not None:
+                unseen[path] = (raw, target.replace_old_texts)
     # Each edit of the rejected Plan gets a fair part of the visible source.
-    edits = sum(len(old_texts) for _, old_texts in candidates.values())
+    edits = sum(len(old_texts) for _, old_texts in unseen.values())
     room = materialization.maximum_total_source_bytes // max(2, edits)
-    for path, (raw, old_texts) in candidates.items():
+    picks: list[SourceRegionPick] = []
+    for path, (raw, old_texts) in unseen.items():
         located = _old_text_picks(path, raw, old_texts, room)
         if not located and 0 < len(raw) <= materialization.maximum_bytes_per_file:
             located = [
@@ -529,109 +332,25 @@ def refine_plan_target_evidence(
                     lines=tuple(range(1, len(raw.splitlines()) + 1)),
                 )
             ]
-        if located:
-            picks.extend(located)
-        else:
-            unresolved[path] = raw
-    outcomes: list[dict[str, Any]] = []
-    if unresolved:
-        selectable = {
-            path: raw
-            for path, raw in unresolved.items()
-            if python_symbol_definitions(path, raw)
-        }
-        for path in sorted(set(unresolved) - set(selectable)):
-            outcomes.append(
-                {"path": path, "status": "structural_selection_unsupported"}
-            )
-        if selectable and getattr(retry_state, "plan_target_selection_used", False):
-            report["selection"] = "selection_already_used"
-        elif selectable:
-            outline, outline_meta = build_selection_outline(selectable)
-            prompt = build_selection_prompt(str(ctx.prompt or ""), outline)
-            report.update(outline_meta, selection_prompt_bytes=len(prompt.encode()))
-            retry_state.plan_target_selection_used = True
-            report["requests"] = 1
-            text, failure, evidence_path = _request_selection(
-                ctx, prompt, planning_timeout_seconds
-            )
-            selected: tuple[tuple[str, str], ...] = ()
-            if failure is None:
-                selected, failure = parse_selection_response(text, set(selectable))
-            _record_selection_parse_evidence(
-                evidence_path,
-                status=(
-                    "accepted"
-                    if failure is None
-                    else "provider_failed" if text is None else "rejected"
-                ),
-                reason=failure,
-                selected=selected,
-                output=text,
-            )
-            report["selection"] = failure or "selection_parsed"
-            report["selected"] = [list(item) for item in selected]
-            for path, symbol in selected:
-                try:
-                    qualified, lines = resolve_python_symbol(
-                        path, selectable[path], symbol
-                    )
-                except ValueError as exc:
-                    outcomes.append(
-                        {"path": path, "symbol": symbol, "status": str(exc)}
-                    )
-                    continue
-                picks.append(
-                    SourceRegionPick(
-                        path=path,
-                        label=qualified,
-                        origin=REGION_ORIGIN_PLAN_TARGET,
-                        lines=lines,
-                    )
-                )
-                outcomes.append(
-                    {"path": path, "symbol": qualified, "status": "resolved"}
-                )
-    report["resolution"] = outcomes
+        elif not located:
+            guess = _mentions_pick(path, raw, old_texts, room)
+            located = [guess] if guess else []
+        picks.extend(located)
+    report: dict[str, Any] = {"targets": sorted(unseen)}
     if not picks:
-        report["outcome"] = "no_target_region_resolved"
-    else:
-        refit, regions = _refit_visible_materialization(
-            materialization, root, tuple(picks)
-        )
-        ctx.planner_source_materialization = refit
-        report["regions"] = regions
-        target_regions = [
-            entry
-            for entry in regions
-            if entry.get("origin") == REGION_ORIGIN_PLAN_TARGET
-        ]
-        report["target_regions"] = target_regions
-        report["resolution_regions"] = [
-            {
-                "path": entry.get("path"),
-                "label": entry.get("label"),
-                "status": entry.get("status"),
-                "region_lines": entry.get("region_lines"),
-                "region_bytes": entry.get("region_bytes"),
-                "shown_bytes": entry.get("shown_bytes"),
-                "reason": entry.get("reason"),
-            }
-            for entry in target_regions
-        ]
-        report["outcome"] = (
-            "target_evidence_region_incomplete"
-            if any(entry.get("status") != "complete" for entry in target_regions)
-            else "target_evidence_visible"
-        )
-        report["visible_source_bytes"] = refit.materialized_source_bytes
+        report["outcome"] = "nothing_to_show"
+        return report
+    refit, regions = _refit_visible_materialization(materialization, root, tuple(picks))
+    ctx.planner_source_materialization = refit
+    report["outcome"] = "target_evidence_visible"
+    report["regions"] = regions
     emit_phase_event(
         ctx.orchestration_state,
         ctx.emit_live,
         level="INFO",
         phase="planning",
-        message="[ORCHESTRATION] Plan-target evidence prepared for bounded repair",
-        details={"stage": SELECTION_STAGE, **report},
+        message="[ORCHESTRATION] Showing the Plan's targets for its correction",
+        details=report,
     )
     return report
 

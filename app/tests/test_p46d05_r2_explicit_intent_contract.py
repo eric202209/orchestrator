@@ -19,7 +19,6 @@ import pytest
 from app.config import settings
 from app.models import LogEntry, Project, Task, TaskExecutionChangeSet, TaskStatus
 from app.services.orchestration.planning.repair_faithfulness import (
-    check_plan_faithfulness,
     extract_required_symbols,
 )
 from app.services.orchestration.planning.source_materialization import (
@@ -110,15 +109,6 @@ def test_explicit_symbol_requests_stay_required(tmp_path, text, expected):
     target.write_text("".join(f"class {name}:\n    pass\n" for name in expected))
     present = observe_requested_symbols(text, ["module.py"], tmp_path)
     assert present["observed"] == expected
-
-
-def test_repair_faithfulness_uses_the_same_requirement():
-    plan = [{"ops": [{"op": "write_file", "path": "a.py", "content": "x = 1\n"}]}]
-    assert check_plan_faithfulness("As the class description says.", plan) == (True, [])
-    assert check_plan_faithfulness("Add class ShiftPlan.", plan) == (
-        False,
-        ["ShiftPlan"],
-    )
 
 
 # --- Report creation authority ---------------------------------------------------

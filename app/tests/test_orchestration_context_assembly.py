@@ -5,10 +5,8 @@ from unittest.mock import patch
 
 from app.services.orchestration.context.assembly import (
     DebugPromptInputs,
-    assemble_completion_repair_inputs,
     assemble_debugging_prompt,
     assemble_execution_prompt,
-    assemble_planning_prompt,
     build_workspace_inventory_summary,
     collect_workspace_inventory_paths,
     sanitize_progress_notes_for_workspace,
@@ -150,42 +148,6 @@ def test_workspace_inventory_summary_prefers_current_workspace_truth(tmp_path):
     assert "Expected file delta:" in summary
 
 
-def test_assembled_prompts_trim_dense_context_but_keep_workspace_inventory(tmp_path):
-    ctx = _make_ctx(tmp_path)
-    ctx.workflow_profile = "fullstack_scaffold"
-
-    planning_prompt = assemble_planning_prompt(
-        ctx,
-        {"file_count": 2, "source_file_count": 2, "placeholder_issue_count": 0},
-    )
-    execution_prompt = assemble_execution_prompt(
-        ctx,
-        {
-            "description": "Run tests",
-            "commands": ["npm test"],
-            "verification": "npm test",
-            "rollback": None,
-            "expected_files": ["tests/main.test.ts"],
-        },
-    )
-
-    assert "Current workspace inventory:" in planning_prompt
-    assert "src/main.ts" in planning_prompt
-    assert "Workflow profile: fullstack_scaffold" in planning_prompt
-    assert "1. create_frontend_skeleton" in planning_prompt
-    assert "2. create_backend_skeleton" in planning_prompt
-    assert "3. wire_api_config" in planning_prompt
-    assert "4. verify_dev_startup" in planning_prompt
-    # Slice H raised the project_context budget from 280 → 800 chars.
-    # The prompt is now larger but must stay well under DIRECT_PLANNING_PROMPT_CHAR_CAP=12000.
-    # P44-CORE-02: this Task says "with tests", so the prompt also carries the
-    # one-line required-test rule (~300 chars); the entering prompt was 8954.
-    assert len(planning_prompt) < 9500
-    assert "Current workspace inventory:" in execution_prompt
-    assert "tests/main.test.ts" in execution_prompt
-    assert len(execution_prompt) < 7600
-
-
 def test_compact_execution_prompt_is_smaller_but_keeps_workspace_truth(tmp_path):
     ctx = _make_ctx(tmp_path)
 
@@ -216,21 +178,6 @@ def test_compact_execution_prompt_is_smaller_but_keeps_workspace_truth(tmp_path)
     assert "<<<HITL_REQUEST:" in compact_prompt
     assert "authorization, destructive/risky actions" in compact_prompt
     assert len(compact_prompt) < len(regular_prompt)
-
-
-def test_completion_repair_inputs_are_summary_only_and_workspace_driven(tmp_path):
-    ctx = _make_ctx(tmp_path)
-    completion_validation = SimpleNamespace(
-        details={"expected_core_files": ["src/main.ts", "tests/main.test.ts"]},
-        reasons=["Missing expected tests"],
-    )
-
-    assembled = assemble_completion_repair_inputs(ctx, completion_validation)
-
-    assert "Current workspace inventory:" in assembled["workspace_inventory"]
-    assert "src/main.ts" in assembled["workspace_inventory"]
-    assert "step=1 verdict=success" in assembled["prior_results_summary"]
-    assert len(assembled["project_context"]) < 3000
 
 
 def test_operator_guidance_reaches_next_runtime_boundaries(tmp_path, db_session):
@@ -266,14 +213,8 @@ def test_operator_guidance_reaches_next_runtime_boundaries(tmp_path, db_session)
             max_attempts=2,
         ),
     )
-    completion_inputs = assemble_completion_repair_inputs(
-        ctx,
-        SimpleNamespace(details={"expected_core_files": ["tests/main.test.ts"]}),
-    )
-
     assert "Prefer the smaller fix." in execution_prompt
     assert "Prefer the smaller fix." in debugging_prompt
-    assert "Prefer the smaller fix." in completion_inputs["project_context"]
 
 
 def test_debugging_prompt_includes_injected_knowledge_context(tmp_path):
@@ -459,23 +400,3 @@ def test_render_workspace_path_for_prompt_uses_configured_workspace_root(monkeyp
     )
 
     assert rendered == "/root/.openclaw/workspace/vault/projects/skillsync"
-
-
-def test_assembled_prompts_do_not_leak_host_workspace_paths(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        "app.services.workspace.path_display.get_effective_workspace_root",
-        lambda db=None: __import__("pathlib").Path(
-            "/root/.openclaw/workspace/vault/projects"
-        ),
-    )
-
-    host_prefix = "/home/ci-runner/host-workspace/vault/projects"
-    ctx = _make_ctx(tmp_path)
-    ctx.orchestration_state._project_dir_override = f"{host_prefix}/skillsync"
-
-    planning_prompt = assemble_planning_prompt(
-        ctx,
-        {"file_count": 2, "source_file_count": 2, "placeholder_issue_count": 0},
-    )
-
-    assert host_prefix not in planning_prompt

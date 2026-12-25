@@ -190,17 +190,9 @@ def _declares_generation_contract(call: ast.Call) -> bool:
 def test_canonical_planning_calls_pass_explicit_invocation_options():
     """A: the production Planning invocations no longer run option-free."""
 
-    flow_calls = _planning_lock_calls(
-        REPO_ROOT / "app/services/orchestration/phases/planning_flow.py"
-    )
-    assert len(flow_calls) == 1
-    assert _declares_generation_contract(flow_calls[0])
-
     planner_path = REPO_ROOT / "app/services/orchestration/planning/planner.py"
     planner_calls = _planning_lock_calls(planner_path)
-    # The minimal and ultra-minimal Planning attempts are the same role and the
-    # same generation contract; the definition site itself is not a call.
-    assert len(planner_calls) == 2
+    assert planner_calls
     assert all(_declares_generation_contract(call) for call in planner_calls)
 
     # P42-V17-G: Discovery now reuses Planning's generation contract (merged

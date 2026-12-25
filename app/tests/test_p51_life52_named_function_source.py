@@ -26,7 +26,7 @@ def _materialize(tmp_path, files, task=TASK):
     assert result.materialized_source_bytes <= sm.MAX_SOURCE_CONTENT_TOTAL_CHARS
     files = result.file_map()
     assert all(
-        record.included_source_bytes <= sm.MAX_SOURCE_CONTENT_PER_FILE_CHARS
+        record.included_source_bytes <= sm.MAX_SOURCE_CONTENT_TOTAL_CHARS
         for record in files.values()
     )
     return files

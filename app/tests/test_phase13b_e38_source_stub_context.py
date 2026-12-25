@@ -8,7 +8,6 @@ from types import SimpleNamespace
 from app.services.orchestration.context.assembly import (
     DebugPromptInputs,
     assemble_debugging_prompt,
-    assemble_planning_prompt,
 )
 from app.services.project.source_imports import render_source_stub_block
 from app.services.orchestration.prompt_templates import OrchestrationState
@@ -81,15 +80,6 @@ def test_extracts_top_level_signature(tmp_path: Path):
     assert "format_summary(total: int, completed: int) -> str" in block
 
 
-def test_planning_prompt_includes_stub_block(tmp_path: Path):
-    _write(tmp_path / "src/pkg/api.py", "def pending():\n    pass\n")
-
-    prompt = assemble_planning_prompt(_make_context(tmp_path), {})
-
-    assert "## SOURCE PLACEHOLDER FUNCTIONS" in prompt
-    assert "src/pkg/api.py :: pending()" in prompt
-
-
 def test_debugging_prompt_includes_stub_block(tmp_path: Path):
     _write(tmp_path / "src/pkg/api.py", "def pending():\n    pass\n")
 
@@ -113,15 +103,6 @@ def test_returns_empty_for_projects_with_no_stubs(tmp_path: Path):
     _write(tmp_path / "src/pkg/api.py", "def ready() -> bool:\n    return True\n")
 
     assert render_source_stub_block(tmp_path) == ""
-
-
-def test_returns_empty_for_non_python_projects(tmp_path: Path):
-    _write(tmp_path / "src/main.ts", "export const ready = true;\n")
-
-    assert render_source_stub_block(tmp_path) == ""
-    assert "SOURCE PLACEHOLDER" not in assemble_planning_prompt(
-        _make_context(tmp_path), {}
-    )
 
 
 def test_enforces_max_chars(tmp_path: Path):

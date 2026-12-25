@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import hashlib
 import io
-import json
 import re
 import tokenize
 from dataclasses import asdict, dataclass, field, replace
@@ -14,9 +13,6 @@ from pathlib import Path
 from typing import Any, Collection, Iterable, Mapping
 
 from app.config import settings
-from app.services.orchestration.operations.file_ops_contract import (
-    strip_current_directory_prefix,
-)
 from app.services.orchestration.planning.orientation_import_facts import is_test_path
 from app.services.orchestration.planning.planner_contract_registry import (
     planner_contract_source_paths,
@@ -31,10 +27,8 @@ from app.services.orchestration.planning.repair_faithfulness import (
 # the minimum, never more than the maximum.  See ``visible_source_budget``.
 MAX_RELEVANT_FILES = 25
 MIN_SOURCE_CONTENT_TOTAL_CHARS = 5000
-MAX_SOURCE_CONTENT_TOTAL_CHARS = 10_240
-# One implementation file may take the whole budget: it is what gets edited.
-MAX_IMPLEMENTATION_SOURCE_CHARS = MAX_SOURCE_CONTENT_TOTAL_CHARS
-_REQUEST_BYTES_BESIDE_SOURCE = 18_000
+MAX_SOURCE_CONTENT_TOTAL_CHARS = 14_336
+_REQUEST_BYTES_BESIDE_SOURCE = 14_000
 # Tests and supporting files are context, not the edited implementation: one of
 # them never takes more than this.
 MAX_SOURCE_CONTENT_PER_FILE_CHARS = 2000
@@ -81,23 +75,7 @@ def _read_source_text(
     return text
 
 
-SOURCE_MATERIALIZATION_EXTENSIONS = ".py .js .jsx .ts .tsx .css .html .md".split()
 IMPLEMENTATION_SOURCE_EXTENSIONS = ".py .js .jsx .ts .tsx .css .html".split()
-SOURCE_MATERIALIZATION_REPAIR_MARKERS = (
-    "missing_source_materialization",
-    "does not materialize any source changes",
-    "no source materialization",
-    "plan does not materialize source changes",
-    "contextual python control-flow fragments",
-    "unsafe_python_append",
-    "framework_mismatch",
-    "decorators whose root name is undefined",
-    "undefined decorator root",
-    "undefined_python_test_names",
-    "obvious undefined names",
-    "placeholder_only_implementation",
-    "placeholder or stub implementations",
-)
 
 SOURCE_STATUS_EXISTING = "existing_file_with_materialized_source"
 SOURCE_STATUS_NEW = "new_file_authorized_for_creation"
@@ -321,28 +299,8 @@ class PlannerSourceMaterialization:
             ],
         }
 
-    def to_prompt_block(
-        self,
-        *,
-        provider_safe: bool = False,
-        additional_candidate_paths: Iterable[Any] = (),
-    ) -> str:
-        return render_planner_source_materialization(
-            self,
-            provider_safe=provider_safe,
-            additional_candidate_paths=additional_candidate_paths,
-        )
-
-
-def observed_candidate_paths(observation: Any) -> tuple[str, ...]:
-    """Return only paths from one completed discovery observation."""
-
-    if observation is None or getattr(observation, "status", None) != "completed":
-        return ()
-    materialization_paths = getattr(observation, "materialization_paths", None)
-    if not callable(materialization_paths):
-        return ()
-    return tuple(dict.fromkeys(str(path) for path in materialization_paths() if path))
+    def to_prompt_block(self) -> str:
+        return render_planner_source_materialization(self)
 
 
 def _safe_relative_path(value: Any) -> str:
@@ -839,22 +797,6 @@ def implementation_source_paths(
         and Path(item.relative_path).suffix.lower() in IMPLEMENTATION_SOURCE_EXTENSIONS
         and not is_test_path(item.relative_path)
     ]
-
-
-def is_missing_module_the_tests_import(root: Path, relative_path: str) -> bool:
-    """Whether an absent file is a module the project's own tests require."""
-
-    if (root / relative_path).exists():
-        return False
-    from app.services.project.source_imports import extract_python_test_contract
-
-    contract = extract_python_test_contract(root)
-    if contract is None:
-        return False
-    if relative_path in {path for path, _reason in contract.missing_source_targets}:
-        return True
-    # The contract reads five test files; a fuller suite cannot clear the path.
-    return contract.truncated or len(contract.test_files) >= 5
 
 
 def extract_source_target_hints(
@@ -1493,7 +1435,7 @@ def _named_definition(
 # lines only; lines two picks share are paid once.
 # ---------------------------------------------------------------------------
 
-MAX_SELECTED_REGIONS = MAX_SOURCE_CONTENT_TOTAL_CHARS // _STRUCTURAL_HEAD_BUDGET_BYTES
+MAX_SELECTED_REGIONS = 17
 # Less than this of an incomplete region is noise rather than evidence.
 _MIN_FRAGMENT_BYTES = 400
 _MAX_EXPORT_BYTES = 1000
@@ -1608,6 +1550,131 @@ def _outline_pick(
 _MAX_TEST_DEFINITION_BYTES = 900
 
 
+_CLOSEST_TESTS = 3
+
+
+def _task_identifiers(task_text: str) -> set[str]:
+    """Words of the Task that are code: snake_case, CamelCase, calls, `quoted`."""
+
+    found = re.findall(r"\b\w+_\w+\b|\b[A-Za-z]+[a-z][A-Z]\w*|\b\w+(?=\()", task_text)
+    for quoted in re.findall(r"`([^`\n]+)`", task_text):
+        found.extend(re.findall(r"[A-Za-z_]\w+", quoted))
+    return {word.lower() for word in found if len(word) > 2}
+
+
+def _named_definitions(
+    tree: ast.Module, names: Collection[str]
+) -> list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]:
+    """Definitions with one of ``names``: top level, then in classes."""
+
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    top = [node for node in tree.body if isinstance(node, kinds)]
+    members = [
+        item
+        for node in top
+        if isinstance(node, ast.ClassDef)
+        for item in node.body
+        if isinstance(item, kinds)
+    ]
+    return [node for node in (*top, *members) if node.name.lower() in names]
+
+
+def _task_subjects(
+    root: Path, task_text: str, paths: Iterable[str], cache: dict[str, str]
+) -> frozenset[str]:
+    """What the Task is about: its code words, and plain words that are names
+    defined in the files it changes (``locate`` in "add an argument to locate")."""
+
+    words = {word.lower() for word in re.findall(r"[A-Za-z_]\w{3,}", task_text)}
+    subjects = _task_identifiers(task_text)
+    for path in paths:
+        if not path.endswith(".py") or is_test_path(path):
+            continue
+        text = (
+            _read_source_text(root / path, path, cache)
+            if (root / path).is_file()
+            else None
+        )
+        tree = _parsed_python(path, text.encode("utf-8")) if text else None
+        if tree is not None:
+            subjects |= {node.name.lower() for node in _named_definitions(tree, words)}
+    return frozenset(subjects)
+
+
+def _definitions_pick(
+    relative_path: str, raw: bytes, *, subjects: Collection[str], room: int
+) -> SourceRegionPick | None:
+    """An oversized edited module: its imports and what the Task names in it.
+
+    Overloads are included, so a stub shows every signature to change.
+    """
+
+    tree = _parsed_python(relative_path, raw)
+    named = _named_definitions(tree, subjects) if tree is not None else []
+    if not named:
+        return None
+    table = _source_line_table(raw.decode("utf-8", errors="replace"))
+    lines = set(_import_lines(relative_path, raw))
+    for node in named:
+        trial = lines | set(_definition_lines(node))
+        if _projection_cost({relative_path: trial}, {relative_path: table}) <= room:
+            lines = trial
+    return SourceRegionPick(
+        path=relative_path,
+        label="definitions the Task names",
+        origin=REGION_ORIGIN_OUTLINE,
+        lines=tuple(sorted(lines)),
+        outline=True,
+    )
+
+
+def _related_regions(
+    path: str, raw: bytes, shown: Collection[int]
+) -> list[tuple[int, ...]]:
+    """What the shown definitions of a module are used by and build on.
+
+    Module-level statements that mention them (a registry, ``UUID = UUIDType()``),
+    then the base classes and functions of the same module they refer to.
+    """
+
+    tree = _parsed_python(path, raw)
+    if tree is None:
+        return []
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    top = {node.name: node for node in tree.body if isinstance(node, kinds)}
+    chosen = [
+        node for node in top.values() if set(_definition_lines(node)) & set(shown)
+    ]
+    names = {node.name for node in chosen}
+
+    def mentions(node: ast.AST) -> set[str]:
+        return {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
+
+    regions = [
+        tuple(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+        for node in tree.body
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and mentions(node) & names
+    ]
+    bases = [
+        name
+        for node in chosen
+        for base in getattr(node, "bases", ())
+        for name in mentions(base)
+    ]
+    referred = [
+        item.id
+        for node in chosen
+        for item in ast.walk(node)
+        if isinstance(item, ast.Name) and item.lineno in shown
+    ]
+    regions.extend(
+        _definition_lines(top[name])
+        for name in dict.fromkeys([*bases, *referred])
+        if name in top and name not in names
+    )
+    return regions
+
+
 def _is_test_definition(node: ast.stmt) -> bool:
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return node.name.lstrip("_").startswith("test")
@@ -1653,6 +1720,7 @@ def _test_outline_pick(
     task_text: str,
     names: Collection[str] | None,
     room: int,
+    subjects: Collection[str] = (),
 ) -> SourceRegionPick | None:
     """The parts of an oversized test module that a new test builds on.
 
@@ -1685,10 +1753,17 @@ def _test_outline_pick(
                 and item.id in classes
                 and classes[item.id] not in helpers
             )
-    for node in helpers:
-        regions.extend(_helper_regions(node, table))
-    if names is None:
+    if names is not None:
+        for node in helpers:
+            regions.extend(_helper_regions(node, table))
+    else:
         words = set(re.findall(r"[A-Za-z]{3,}", task_text.lower()))
+        owners = {
+            id(item): owner
+            for owner in tree.body
+            if isinstance(owner, ast.ClassDef)
+            for item in owner.body
+        }
         examples = [
             node
             for owner in tree.body
@@ -1697,17 +1772,48 @@ def _test_outline_pick(
             and _is_test_definition(node)
         ]
 
-        def closeness(node: Any) -> tuple[int, int]:
+        def source_of(node: Any) -> str:
             lines = _definition_lines(node)
-            text = b"".join(table[n - 1] for n in lines).decode("utf-8", "replace")
-            shared = words & set(re.findall(r"[A-Za-z]{3,}", text.lower()))
-            return -len(shared), len(text)
+            return b"".join(table[n - 1] for n in lines).decode("utf-8", "replace")
 
-        regions.extend(
-            lines
-            for lines in map(_definition_lines, sorted(examples, key=closeness))
-            if sum(len(table[n - 1]) for n in lines) <= _MAX_TEST_DEFINITION_BYTES
-        )
+        def closeness(node: Any) -> tuple[int, int, int]:
+            text = source_of(node)
+            owner = getattr(owners.get(id(node)), "name", "")
+            named = f"{owner} {text}".lower()
+            shared = words & set(re.findall(r"[A-Za-z]{3,}", text.lower()))
+            return -sum(name in named for name in subjects), -len(shared), len(text)
+
+        examples = [
+            node
+            for node in sorted(examples, key=closeness)
+            if len(source_of(node).encode("utf-8")) <= _MAX_TEST_DEFINITION_BYTES
+        ]
+        # The closest tests with what they build on, before any other helper.
+        closest = examples[:_CLOSEST_TESTS]
+        used = {
+            word for node in closest for word in re.findall(r"\w+", source_of(node))
+        }
+        headers = [owners[id(node)] for node in closest if id(node) in owners]
+        needed = [
+            node
+            for node in helpers
+            if getattr(node, "name", "") in used and not _is_test_definition(node)
+        ]
+        for node in dict.fromkeys(headers):
+            start = _definition_lines(node)[0]
+            regions.append(tuple(range(start, node.lineno + 1)))
+        for node in (*needed, *closest):
+            regions.extend(
+                [_definition_lines(node)]
+                if node in closest
+                else _helper_regions(node, table)
+            )
+        for node in helpers:
+            offered = _helper_regions(node, table) if node not in needed else []
+            # The bare name of an unrelated test class says nothing.
+            if not (len(offered) == 1 and _is_test_definition(node)):
+                regions.extend(offered)
+        regions.extend(map(_definition_lines, examples[_CLOSEST_TESTS:]))
     shown: set[int] = set()
     for region in regions:
         trial = shown | set(region)
@@ -2512,6 +2618,15 @@ def project_source_regions(
             if left >= _MIN_FRAGMENT_BYTES or not shown[pick.path]:
                 grow(index, budget)
         reasons.append("maximum_total_source_bytes")
+    # Room that is left shows what the selected definitions belong to.
+    for path in shown:
+        if any(
+            pick.path == path and (not pick.outline or not is_test_path(path))
+            for pick in active
+        ):
+            raw = b"".join(tables[path])
+            for region in _related_regions(path, raw, shown[path]):
+                add_if_it_fits(path, region)
     if _projection_cost(shown, tables) > budget:  # pragma: no cover - invariant
         raise ValueError("source_projection_exceeded_visible_budget")
 
@@ -2679,28 +2794,6 @@ def planner_expected_source_paths(
     )
 
 
-def plan_target_paths(plan: Any) -> tuple[str, ...]:
-    """Extract only declared plan file targets for validation/repair fallback."""
-
-    value = plan
-    if isinstance(plan, str):
-        try:
-            value = json.loads(plan)
-        except (TypeError, ValueError):
-            return ()
-    if not isinstance(value, list):
-        return ()
-    paths: list[str] = []
-    for step in value:
-        if not isinstance(step, Mapping):
-            continue
-        paths.extend(step.get("expected_files") or [])
-        for operation in step.get("ops") or []:
-            if isinstance(operation, Mapping):
-                paths.append(operation.get("path"))
-    return tuple(_ordered_unique_paths(paths))
-
-
 def materialize_planner_source_context(
     project_dir: Path,
     *,
@@ -2733,7 +2826,7 @@ def materialize_planner_source_context(
     if maximum_total_source_bytes is None:
         maximum_total_source_bytes = visible_source_budget(task_description)
     if maximum_bytes_per_file is None:
-        maximum_bytes_per_file = MAX_IMPLEMENTATION_SOURCE_CHARS
+        maximum_bytes_per_file = maximum_total_source_bytes
     root = Path(project_dir).resolve()
     identity = _workspace_identity_text(root, workspace_identity)
     region_picks = tuple(region_picks or ())
@@ -2800,6 +2893,7 @@ def materialize_planner_source_context(
         for path in priorities
         if path in expected_set and is_test_path(path) and (root / path).is_file()
     ]
+    subjects = _task_subjects(root, task_text, expected, source_cache)
     test_support = {
         path: names
         for path, names in _test_support_names(root, named_tests, source_cache).items()
@@ -2870,6 +2964,8 @@ def materialize_planner_source_context(
                 # Shown once, used by every named test.
                 floor = min(remaining, MAX_SOURCE_CONTENT_PER_FILE_CHARS // 2)
             ceiling = MAX_SOURCE_CONTENT_PER_FILE_CHARS
+            if relative_path in named_tests:
+                ceiling = max(ceiling, maximum_total_source_bytes // 4)
         share = remaining // max(1, sum(path not in recorded for path in waiting))
         return min(ceiling, max(floor, share))
 
@@ -3095,6 +3191,16 @@ def materialize_planner_source_context(
                     task_text=task_text,
                     names=test_support.get(relative_path),
                     room=cap,
+                    subjects=subjects,
+                )
+            if (
+                outline is None
+                and is_expected
+                and not is_test_path(relative_path)
+                and full_bytes > cap
+            ):
+                outline = _definitions_pick(
+                    relative_path, text.encode("utf-8"), subjects=subjects, room=cap
                 )
             if outline is not None:
                 projected, report = project_source_regions(
@@ -3367,342 +3473,39 @@ def materialized_source_file(
     return None
 
 
-def materialized_source_content(
-    materialization: Any, relative_path: str, project_dir: Path
-) -> str | None:
-    record = materialized_source_file(materialization, relative_path)
-    if record is None or record.status != SOURCE_STATUS_EXISTING:
-        return None
-    root = Path(project_dir).resolve()
-    if record.workspace_identity != str(root):
-        return None
-    path = (root / record.relative_path).resolve()
-    if current_source_version_identity(path) != record.version_identity:
-        return None
-    return record.content
-
-
-def _selected_region_lines(item: MaterializedSourceFile) -> list[str]:
-    """Name each selected region and its exact visible lines (P47-CORE-14)."""
-
-    if item.selection_strategy != SELECTION_SELECTED_REGIONS:
-        return []
-    regions = list(item.spans)
-    if not regions:
-        return []
-    if all(span.origin == REGION_ORIGIN_OUTLINE for span in regions):
-        return ["visible_regions: selected definitions; other code is not shown."]
-    return [
-        "visible_regions: "
-        + "; ".join(
-            f"{span.label or 'region'} lines {span.start_line}-{span.end_line}"
-            + (f" ({span.origin})" if span.origin else "")
-            for span in regions
-        ),
-        "Elision markers between regions are not source text.",
-    ]
-
-
-def _selected_regions_bound_note(materialization: PlannerSourceMaterialization) -> str:
-    if any(
-        item.selection_strategy == SELECTION_SELECTED_REGIONS
-        for item in materialization.files
-    ):
-        return " (selected regions share the total instead)"
-    return ""
-
-
-def _region_report_lines(materialization: PlannerSourceMaterialization) -> list[str]:
-    """Truthfully list selected regions that were cut, omitted or displaced."""
-
-    lines = []
-    for entry in materialization.region_report:
-        status = entry.get("status")
-        if status == "complete":
-            continue
-        span = entry.get("region_lines") or []
-        where = f" lines {span[0]}-{span[1]}" if len(span) == 2 else ""
-        label = entry.get("label") or "region"
-        lines.append(
-            f"- {entry.get('path')}: {label}{where}: {status}"
-            + (f" ({entry.get('reason')})" if entry.get("reason") else "")
-        )
-    if not lines:
-        return []
-    return ["selected_regions_not_fully_shown:", *lines[:16]]
-
-
-def _visible_span_lines(item: MaterializedSourceFile) -> list[str]:
-    """Identify every visible range when more than one span is supplied."""
-
-    if item.selection_strategy == SELECTION_SELECTED_REGIONS:
-        return _selected_region_lines(item)
-    if len(item.spans) < 2:
-        return []
-    return [
-        "visible_spans: "
-        + "; ".join(
-            f"{span.kind} lines {span.start_line}-{span.end_line}"
-            for span in item.spans
-        ),
-        "Each visible span is a separate exact region of the same file version;"
-        " the elision markers between them are not source text.",
-    ]
+_SOURCE_STATUS_NOTES = {
+    SOURCE_STATUS_NEW: "this file does not exist yet; the Task has it created",
+    SOURCE_STATUS_MISSING: "this file does not exist",
+}
 
 
 def render_planner_source_materialization(
     materialization: PlannerSourceMaterialization | None,
-    *,
-    provider_safe: bool = False,
-    additional_candidate_paths: Iterable[Any] = (),
 ) -> str:
-    if provider_safe:
-        return _render_provider_planner_source_materialization(
-            materialization,
-            additional_candidate_paths=additional_candidate_paths,
-        )
-    if materialization is None or not materialization.files:
-        return ""
-    lines = [
-        "## CURRENT SOURCE MATERIALIZATION",
-        "The following current workspace source was read before planning and is authoritative evidence.",
-        "Exact edits may rely only on the supplied current source and its provenance.",
-        "A future read_file command is not planning-time evidence.",
-        "replace_in_file.old_text must occur in the materialized version for the exact path and version.",
-        "New files may use write_file only when their status is new_file_authorized_for_creation.",
-        "Omitted or truncated source does not authorize fabricated exact replacement.",
-        "Each visible region was deliberately selected around the task target; use the visible text.",
-        "Never reconstruct a whole file from a partial excerpt.",
-        (
-            "Bounds: "
-            f"maximum files={materialization.maximum_files}, "
-            f"maximum bytes per file={materialization.maximum_bytes_per_file}"
-            + _selected_regions_bound_note(materialization)
-            + ", "
-            f"maximum total source bytes={materialization.maximum_total_source_bytes}."
-        ),
-        "workspace_identity: current isolated task workspace",
-    ]
-    for item in materialization.files:
-        lines.extend(
-            [
-                f"### {item.relative_path}",
-                f"status: {item.status}",
-                f"expected: {str(item.expected).lower()}",
-                f"creation_authorized: {str(item.creation_authorized).lower()}",
-                f"version_identity: {item.version_identity or '(none)'}",
-                f"content_hash: {item.content_hash or '(none)'}",
-                f"selection_strategy: {item.selection_strategy or '(none)'}",
-                (
-                    "visible_lines: "
-                    + (
-                        f"{item.start_line}-{item.end_line}"
-                        if item.start_line is not None
-                        else "(none)"
-                    )
-                ),
-                f"target_hint: {item.target_hint or '(none)'}",
-                f"target_included: {str(item.target_included).lower()}",
-                f"truncated: {str(item.truncated).lower()}",
-                f"omission_reason: {item.omission_reason or '(none)'}",
-            ]
-        )
-        lines.extend(_visible_span_lines(item))
-        if item.content is not None:
-            lines.extend(["content:", item.content])
-        else:
-            lines.append("content: (not supplied)")
-    lines.extend(_region_report_lines(materialization))
-    if materialization.unavailable_reasons:
-        lines.append(
-            "planning_source_materialization_unavailable: "
-            + ", ".join(materialization.unavailable_reasons)
-        )
-    return "\n".join(lines)
-
-
-def _legacy_replace_source_available(
-    materialization: PlannerSourceMaterialization,
-    additional_candidate_paths: Iterable[Any] = (),
-) -> bool:
-    """Whether Planning was given current source it may copy an exact ``old`` from.
-
-    The scope is the semantic inventory's: an ``expected`` record, or a path
-    the completed read-only observation selected.  A truncated record still
-    qualifies: validation verifies ``old`` against the version-fenced full file
-    (Phase 32H-1, GR5), so a missing, stale or non-unique ``old`` fails closed.
-    Truncation never grants whole-file rewrite (GR2); see
-    ``provider_complete_existing_source_available``.  New-file and
-    omitted-source records still cannot invite fabricated ``old`` text.
-    """
-
-    from app.services.orchestration.validation.path_authority import (
-        PathAuthorityError,
-        declare,
-    )
-
-    observed: set[str] = set()
-    for value in additional_candidate_paths or ():
-        try:
-            observed.add(declare(value).value)
-        except (PathAuthorityError, TypeError, ValueError):
-            continue
-    return any(
-        item.status == SOURCE_STATUS_EXISTING
-        and (
-            item.expected
-            or item.relative_path in observed
-            or item.selection_strategy == SELECTION_SELECTED_REGIONS
-        )
-        and item.content is not None
-        and int(item.included_source_bytes or 0) > 0
-        for item in materialization.files
-    )
-
-
-def provider_complete_existing_source_available(
-    materialization: PlannerSourceMaterialization | None,
-) -> bool:
-    """Whether an expected existing file's complete source was materialized.
-
-    Only this makes the whole-file ``write_file`` route of the existing-file
-    mutation contract truthful (GR2 rejects partial-source rewrites).
-    """
-
-    if not isinstance(materialization, PlannerSourceMaterialization):
-        return False
-    return any(
-        item.status == SOURCE_STATUS_EXISTING
-        and item.expected
-        and item.content is not None
-        and not item.truncated
-        and int(item.included_source_bytes or 0) > 0
-        for item in materialization.files
-    )
-
-
-def provider_planning_contract_capabilities(
-    materialization: PlannerSourceMaterialization | None,
-    *,
-    additional_candidate_paths: Iterable[Any] = (),
-) -> tuple[bool, bool]:
-    """Return ``(semantic_available, grounded_legacy_available)``.
-
-    Semantic availability is derived from the same filtered inventory that
-    renders provider-visible target handles.  Legacy replacement availability
-    follows ``_legacy_replace_source_available``.
-    """
-
-    if not isinstance(materialization, PlannerSourceMaterialization):
-        return False, False
-    from app.services.orchestration.planning.semantic_target_inventory import (
-        build_semantic_target_inventory,
-    )
-
-    inventory = build_semantic_target_inventory(
-        materialization,
-        additional_candidate_paths=additional_candidate_paths,
-    )
-    return bool(inventory.handles), _legacy_replace_source_available(
-        materialization, additional_candidate_paths
-    )
-
-
-def _render_provider_planner_source_materialization(
-    materialization: PlannerSourceMaterialization | None,
-    *,
-    additional_candidate_paths: Iterable[Any] = (),
-) -> str:
-    """Render only provider-safe source facts and opaque target handles."""
+    """The current source, and for each file how much of it is shown."""
 
     if materialization is None or not materialization.files:
         return ""
-    from app.services.orchestration.planning.semantic_target_inventory import (
-        build_semantic_target_inventory,
-    )
 
-    inventory = build_semantic_target_inventory(
-        materialization,
-        additional_candidate_paths=additional_candidate_paths,
-    )
-    grounded_legacy = _legacy_replace_source_available(
-        materialization, additional_candidate_paths
-    )
-    handles = {handle.path: handle for handle in inventory.handles}
     lines = [
-        "## CURRENT SOURCE MATERIALIZATION",
-        "The following bounded current workspace source is planning evidence.",
-        "Use only the supplied visible source and the Orchestrator-issued target handles.",
-        "A future read_file command is not planning-time evidence.",
-        "Omitted or truncated source does not authorize fabricated exact replacement.",
-        "Never reconstruct a whole file from a partial excerpt.",
-        (
-            "Bounds: "
-            f"maximum files={materialization.maximum_files}, "
-            f"maximum bytes per file={materialization.maximum_bytes_per_file}"
-            + _selected_regions_bound_note(materialization)
-            + ", "
-            f"maximum total source bytes={materialization.maximum_total_source_bytes}."
-        ),
+        "## CURRENT SOURCE",
+        f"The project's files as they are now. `{_SOURCE_TRUNCATED_MARKER}` stands "
+        "for lines that are left out; it is not part of the file.",
     ]
-    if inventory.handles:
-        lines[4:4] = [
-            "A listed target_id may be used for replace_in_file; its `new` replaces only "
-            "target_region_text (JSON string), not the file or function; for changes "
-            "outside it, use another grounded operation.",
-            "Do not invent target IDs or emit selector internals, offsets, versions, or hashes.",
-            "When no target_id is listed, legacy replace_in_file uses exact old/new source evidence.",
-        ]
-    elif grounded_legacy:
-        lines[4:4] = [
-            "Semantic target mode is unavailable for this task. Do not emit target_id.",
-            "Legacy replace_in_file may use exact old/new from the supplied current source evidence.",
-            "Copy old verbatim from text supplied for that path, including read-only observation text; "
-            "it is verified against the current full file and a missing, stale or non-unique old is rejected.",
-        ]
-    else:
-        lines[4:4] = [
-            "Semantic target mode is unavailable for this task. Do not emit target_id.",
-            "Legacy replace_in_file is unavailable because no exact current source evidence is supplied.",
-            "Use only non-replace operations that do not require fabricated existing-file content.",
-        ]
-    displaced = {
-        entry.get("path")
-        for entry in materialization.region_report[:16]
-        if entry.get("status") == "displaced"
-    }
     not_shown = []
     for item in materialization.files:
-        # The region report below already states an unexpected file's displacement.
-        if item.content is None and not item.expected:
-            if item.relative_path not in displaced:
-                not_shown.append(item.relative_path)
+        if item.content is None and item.status not in _SOURCE_STATUS_NOTES:
+            not_shown.append(item.relative_path)
             continue
-        handle = handles.get(item.relative_path)
-        record_lines = [
-            f"### {item.relative_path}",
-            f"status: {item.status}",
-            f"expected: {str(item.expected).lower()}",
-            f"creation_authorized: {str(item.creation_authorized).lower()}",
-            f"truncated: {str(item.truncated).lower()}",
-            f"omission_reason: {item.omission_reason or '(none)'}",
-        ]
-        if handle is not None:
-            record_lines.extend(handle.provider_disclosure_lines())
-        record_lines.extend(_selected_region_lines(item))
-        lines.extend(record_lines)
-        if item.content is not None:
-            lines.extend(["content:", item.content])
-        else:
-            lines.append("content: (not supplied)")
+        lines.extend([f"### {item.relative_path}", f"status: {item.status}"])
+        if item.content is None:
+            lines.append(f"({_SOURCE_STATUS_NOTES[item.status]})")
+            continue
+        partial = item.truncated or len(item.spans) > 1
+        lines.append("(parts of the file)" if partial else "(the complete file)")
+        lines.extend(["content:", item.content])
     if not_shown:
-        lines.append("Related files whose source is not shown: " + ", ".join(not_shown))
-    lines.extend(_region_report_lines(materialization))
-    if materialization.unavailable_reasons:
-        lines.append(
-            "planning_source_materialization_unavailable: "
-            + ", ".join(materialization.unavailable_reasons)
-        )
+        lines.append("Files whose source is not shown: " + ", ".join(not_shown))
     return "\n".join(lines)
 
 
@@ -3807,405 +3610,3 @@ def describe_provider_visible_source(
             }
         )
     return records
-
-
-def render_repair_source_materialization(
-    materialization: PlannerSourceMaterialization | None,
-    *,
-    rejected_paths: Collection[str] = (),
-    compaction_level: int = 0,
-    provider_safe: bool = False,
-) -> str:
-    """Render a repair-only bounded projection of existing source evidence.
-
-    First-pass planning always uses ``render_planner_source_materialization``.
-    Repair may shed lower-priority support only after its complete prompt has
-    exceeded the fixed bound; internal materialization and provenance remain
-    untouched.
-    """
-
-    if materialization is None or not materialization.files:
-        return ""
-    if provider_safe:
-        return _render_provider_repair_source_materialization(
-            materialization,
-            rejected_paths=rejected_paths,
-            compaction_level=compaction_level,
-        )
-    if compaction_level == 0:
-        return render_planner_source_materialization(materialization)
-    rejected = set(_ordered_unique_paths(rejected_paths))
-    omitted = 0
-    lines = [
-        "## CURRENT SOURCE MATERIALIZATION",
-        "Current workspace source below is authoritative evidence.",
-        "Exact edits may rely only on supplied source for its exact path and version.",
-        "New files may use write_file only when status is new_file_authorized_for_creation.",
-    ]
-    for item in materialization.files:
-        priority = _repair_projection_priority(item, rejected)
-        # Level 4 is the required-only fail-closed boundary.  R0/R1 retain
-        # their complete evidence; every support class is omitted rather than
-        # being misreported as part of the minimum required projection.
-        if compaction_level >= 4 and priority not in {"R0", "R1"}:
-            continue
-        if compaction_level >= 3 and priority == "R5":
-            omitted += 1
-            continue
-        # R2 test/read-only evidence is useful only when an already-recorded
-        # structured target can anchor it.  A head excerpt is not grounding.
-        metadata_only = compaction_level >= 1 and priority in {"R4", "R5"}
-        if compaction_level >= 2 and priority == "R2" and not item.target_hint:
-            metadata_only = True
-        content = item.content
-        reduced = False
-        if compaction_level >= 2 and priority in {"R2", "R4"} and content:
-            content = _repair_projection_excerpt(content, item.target_hint, 560)
-            reduced = content != item.content
-        lines.extend(
-            [
-                f"### {item.relative_path}",
-                f"status: {item.status}",
-                f"version_identity: {item.version_identity or '(none)'}",
-                f"content_hash: {item.content_hash or '(none)'}",
-            ]
-        )
-        if metadata_only:
-            lines.extend(
-                [
-                    "repair_projection: metadata_only",
-                    (
-                        "omission_reason: metadata_only_no_repair_evidence"
-                        if priority == "R2" and not item.target_hint
-                        else f"omission_reason: lower_priority_support_{priority}"
-                    ),
-                ]
-            )
-            continue
-        lines.extend(
-            [
-                "visible_lines: "
-                + (
-                    f"{item.start_line}-{item.end_line}"
-                    if item.start_line is not None
-                    else "(none)"
-                ),
-                *_visible_span_lines(item),
-                f"target_hint: {item.target_hint or '(none)'}",
-                f"target_included: {str(item.target_included).lower()}",
-                f"selection_strategy: {item.selection_strategy or '(none)'}",
-                f"truncated: {str(item.truncated).lower()}",
-                (
-                    "repair_projection: repair_evidence_centered"
-                    if reduced and priority == "R2"
-                    else (
-                        "repair_projection: reduced_excerpt"
-                        if reduced
-                        else "repair_projection: full_excerpt"
-                    )
-                ),
-            ]
-        )
-        lines.extend(["content:", content or "(not supplied)"])
-    if omitted and compaction_level < 4:
-        lines.append(
-            f"{omitted} lower-priority supporting source records omitted to preserve bounded target evidence."
-        )
-    return "\n".join(lines)
-
-
-def _render_provider_repair_source_materialization(
-    materialization: PlannerSourceMaterialization,
-    *,
-    rejected_paths: Collection[str],
-    compaction_level: int,
-) -> str:
-    """Compact repair projection with the same provider-safe field boundary."""
-
-    from app.services.orchestration.planning.semantic_target_inventory import (
-        build_semantic_target_inventory,
-    )
-
-    inventory = build_semantic_target_inventory(materialization)
-    handles = {handle.path: handle for handle in inventory.handles}
-    rejected = set(_ordered_unique_paths(rejected_paths))
-    omitted = 0
-    lines = [
-        "## CURRENT SOURCE MATERIALIZATION",
-        "Current bounded workspace source below is authoritative planning evidence.",
-        "Use listed Orchestrator-issued target IDs only; selector internals are not provider data.",
-        "Legacy old/new remains available when no target ID is listed.",
-    ]
-    if inventory.handles:
-        lines.insert(
-            3,
-            "A target_id's `new` replaces only its target_region_text (JSON string), not "
-            "the file or function; for changes outside it, use another grounded operation.",
-        )
-    for item in materialization.files:
-        priority = _repair_projection_priority(item, rejected)
-        if compaction_level >= 4 and priority not in {"R0", "R1"}:
-            continue
-        if compaction_level >= 3 and priority == "R5":
-            omitted += 1
-            continue
-        metadata_only = compaction_level >= 1 and priority in {"R4", "R5"}
-        if compaction_level >= 2 and priority == "R2" and not item.target_hint:
-            metadata_only = True
-        content = item.content
-        reduced = False
-        if compaction_level >= 2 and priority in {"R2", "R4"} and content:
-            content = _repair_projection_excerpt(content, item.target_hint, 560)
-            reduced = content != item.content
-        handle = handles.get(item.relative_path)
-        record_lines = [
-            f"### {item.relative_path}",
-            f"status: {item.status}",
-            f"expected: {str(item.expected).lower()}",
-            f"truncated: {str(item.truncated).lower()}",
-        ]
-        if handle is not None:
-            record_lines.extend(handle.provider_disclosure_lines())
-        lines.extend(record_lines)
-        if metadata_only:
-            lines.append("repair_projection: metadata_only")
-            continue
-        lines.extend(
-            [
-                (
-                    "repair_projection: repair_evidence_centered"
-                    if reduced and priority == "R2"
-                    else (
-                        "repair_projection: reduced_excerpt"
-                        if reduced
-                        else "repair_projection: full_excerpt"
-                    )
-                ),
-                "content:",
-                content or "(not supplied)",
-            ]
-        )
-    if omitted and compaction_level < 4:
-        lines.append(
-            f"{omitted} lower-priority supporting source records omitted to preserve bounded target evidence."
-        )
-    return "\n".join(lines)
-
-
-def _repair_projection_priority(
-    item: MaterializedSourceFile, rejected_paths: set[str]
-) -> str:
-    # A rejected mutating operation is runtime authority.  It must outrank
-    # task-derived hint materialization, including when no target was found.
-    if item.relative_path in rejected_paths:
-        return "R0"
-    if item.expected and item.priority == "P0":
-        return "R1"
-    if item.expected and item.status != SOURCE_STATUS_NEW:
-        return "R2"
-    if item.status == SOURCE_STATUS_NEW and item.creation_authorized:
-        return "R3"
-    if not item.expected and item.target_included:
-        return "R4"
-    return "R5"
-
-
-def repair_projection_required_records(
-    materialization: PlannerSourceMaterialization | None,
-    rejected_paths: Collection[str] = (),
-) -> list[tuple[MaterializedSourceFile, str]]:
-    """Return deterministic R0/R1 records required by a repair projection."""
-
-    if materialization is None:
-        return []
-    rejected = set(_ordered_unique_paths(rejected_paths))
-    return [
-        (item, priority)
-        for item in materialization.files
-        if (priority := _repair_projection_priority(item, rejected)) in {"R0", "R1"}
-    ]
-
-
-def _repair_projection_excerpt(
-    content: str, hint: str | None, maximum_bytes: int
-) -> str:
-    """Shorten support evidence on UTF-8 boundaries, centred on its target hint."""
-
-    encoded = content.encode("utf-8")
-    if len(encoded) <= maximum_bytes:
-        return content
-    hint_bytes = (hint or "").encode("utf-8")
-    match = encoded.find(hint_bytes) if hint_bytes else -1
-    if match < 0:
-        # Callers must turn no-evidence R2 records into metadata-only.  Keep
-        # this defensive branch honest for R4 callers too: no generic head
-        # excerpt may be represented as repair evidence.
-        return ""
-    start = max(0, match - maximum_bytes // 2)
-    end = min(len(encoded), start + maximum_bytes)
-    start = _utf8_start(encoded, start)
-    end = _utf8_end(encoded, end)
-    body = encoded[start:end].decode("utf-8")
-    return (
-        ("... [truncated]\n" if start else "")
-        + body
-        + ("\n... [truncated]" if end < len(encoded) else "")
-    )
-
-
-def _utf8_start(encoded: bytes, position: int) -> int:
-    while position < len(encoded) and position > 0 and encoded[position] & 0xC0 == 0x80:
-        position += 1
-    return position
-
-
-def _utf8_end(encoded: bytes, position: int) -> int:
-    position = min(position, len(encoded))
-    while position > 0 and position < len(encoded) and encoded[position] & 0xC0 == 0x80:
-        position -= 1
-    return position
-
-
-def plan_source_materialization_paths(plan: Any) -> set[str]:
-    """Return concrete source-like file write targets from a plan."""
-
-    if not isinstance(plan, list):
-        return set()
-
-    paths: set[str] = set()
-    for step in plan:
-        if not isinstance(step, dict):
-            continue
-        for operation in step.get("ops") or []:
-            if not isinstance(operation, dict):
-                continue
-            if str(operation.get("op") or "") not in {
-                "write_file",
-                "append_file",
-                "replace_in_file",
-            }:
-                continue
-            path_text = strip_current_directory_prefix(
-                str(operation.get("path") or "").strip().rstrip("/")
-            )
-            if not path_text:
-                continue
-            path = Path(path_text)
-            if path.suffix.lower() not in SOURCE_MATERIALIZATION_EXTENSIONS:
-                continue
-            paths.add(path.as_posix())
-    return paths
-
-
-def repair_removed_source_materialization(
-    previous_plan: Any, repaired_plan: Any
-) -> list[str]:
-    previous_source_paths = plan_source_materialization_paths(previous_plan)
-    if not previous_source_paths:
-        return []
-    repaired_source_paths = plan_source_materialization_paths(repaired_plan)
-    if repaired_source_paths:
-        return []
-    return sorted(previous_source_paths)
-
-
-def top_level_package_roots(project_dir: Path) -> set[str]:
-    roots: set[str] = set()
-    try:
-        for child in project_dir.iterdir():
-            if (
-                child.is_dir()
-                and child.name not in {"tests", "test", "__pycache__"}
-                and (child / "__init__.py").exists()
-            ):
-                roots.add(child.name)
-    except OSError:
-        return roots
-    return roots
-
-
-def is_concrete_source_materialization_path(path_text: str, project_dir: Path) -> bool:
-    normalized = strip_current_directory_prefix(
-        str(path_text or "").strip().rstrip("/")
-    )
-    if not normalized:
-        return False
-    path = Path(normalized)
-    parts = path.parts
-    if not parts or parts[0] in {"tests", "test"}:
-        return False
-    if path.suffix.lower() not in IMPLEMENTATION_SOURCE_EXTENSIONS:
-        return False
-    if parts[0] == "src" and len(parts) > 1:
-        return True
-    return parts[0] in top_level_package_roots(project_dir)
-
-
-def plan_has_concrete_source_materialization(
-    plan: Any,
-    project_dir: Path,
-    *,
-    authoritative_source_paths: Collection[str] | None = None,
-) -> bool:
-    """Return whether a plan writes a concrete implementation source file.
-
-    A registered planner contract may name a source file that is intentionally
-    absent from a fresh runtime workspace. Such a path is accepted only when a
-    structured file operation targets that exact relative contract path; the
-    ordinary project/package-root guard remains the default for legacy plans.
-    """
-
-    if not isinstance(plan, list):
-        return False
-
-    def safe_relative_path(path_text: Any) -> str:
-        raw_path = str(path_text or "").strip().replace("\\", "/")
-        parsed_path = Path(raw_path)
-        if not raw_path or parsed_path.is_absolute() or ".." in parsed_path.parts:
-            return ""
-        return strip_current_directory_prefix(raw_path.rstrip("/"))
-
-    contract_paths = {
-        normalized
-        for raw_path in (authoritative_source_paths or ())
-        for normalized in [safe_relative_path(raw_path)]
-        if normalized
-        and Path(normalized).suffix.lower() in IMPLEMENTATION_SOURCE_EXTENSIONS
-        and Path(normalized).parts[0] not in {"test", "tests"}
-    }
-    for step in plan:
-        if not isinstance(step, dict):
-            continue
-        for operation in step.get("ops") or []:
-            if not isinstance(operation, dict):
-                continue
-            if str(operation.get("op") or "") not in {
-                "write_file",
-                "append_file",
-                "replace_in_file",
-            }:
-                continue
-            operation_path = str(operation.get("path") or "")
-            normalized_operation_path = safe_relative_path(operation_path)
-            if normalized_operation_path in contract_paths or (
-                is_concrete_source_materialization_path(
-                    operation_path,
-                    project_dir,
-                )
-            ):
-                return True
-    return False
-
-
-def repair_context_requires_source_materialization(
-    *,
-    execution_profile: str | None,
-    reason: str = "",
-    rejection_reasons: list[str] | None = None,
-) -> bool:
-    if str(execution_profile or "") not in {"implementation", "full_lifecycle"}:
-        return False
-    text = "\n".join(
-        [str(reason or "")] + [str(item or "") for item in (rejection_reasons or [])]
-    ).lower()
-    return any(marker in text for marker in SOURCE_MATERIALIZATION_REPAIR_MARKERS)

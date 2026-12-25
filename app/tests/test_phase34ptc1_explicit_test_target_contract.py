@@ -7,10 +7,6 @@ from pathlib import Path
 from app.services.orchestration.operations.source_region_identity import (
     SourceRegionIdentity,
 )
-from app.services.orchestration.planning.planner import PlannerService
-from app.services.orchestration.planning.prompt_contracts import (
-    render_test_scaffold_contract,
-)
 from app.services.orchestration.planning.source_materialization import (
     current_source_version_identity,
 )
@@ -102,46 +98,6 @@ def _validate(root: Path, plan: list[dict], task: str = TASK):
     )
 
 
-def test_shared_test_contract_defines_executable_target_and_non_authority_sources():
-    contract = render_test_scaffold_contract().lower()
-
-    assert "explicit new/regression intent" in contract
-    assert "supported test mutation" in contract
-    assert "inspection" in contract
-    assert "verification" in contract
-    assert "expected_files" in contract
-    assert "never invent paths" in contract
-
-
-def test_initial_planning_prompt_carries_explicit_test_target_obligation(tmp_path):
-    prompt = PlannerService.build_minimal_planning_prompt(
-        TASK,
-        Path(tmp_path),
-        workspace_has_existing_files=True,
-    ).lower()
-
-    assert "supported test mutation" in prompt
-    assert "inspection" in prompt
-    assert "expected_files" in prompt
-
-
-def test_repair_prompt_carries_explicit_test_target_obligation(tmp_path):
-    prompt = PlannerService.build_planning_repair_prompt(
-        TASK,
-        '[{"description":"inspect tests","commands":["cat tests/test_formatting.py"],'
-        '"verification":"python -m pytest tests/test_formatting.py -v",'
-        '"rollback":null,"expected_files":["tests/test_formatting.py"],"ops":[]}]',
-        Path(tmp_path),
-        rejection_reasons=[
-            "Task 1 bootstrap prompt asks for tests but no test files are materialized"
-        ],
-    ).lower()
-
-    assert "supported test mutation" in prompt
-    assert "inspection" in prompt
-    assert "expected_files" in prompt
-
-
 def test_non_mutating_test_representations_remain_invalid(tmp_path):
     from app.tests.test_phase34pca1_plan_contract_admission import _seed_b_workspace
 
@@ -186,14 +142,3 @@ def test_tasks_without_explicit_test_intent_do_not_require_test_mutation(tmp_pat
         task="Update the formatter implementation to normalize whitespace.",
     )
     assert outcome.accepted, outcome.reasons
-
-
-def test_unknown_test_path_is_not_invented_by_prompt_projection(tmp_path):
-    prompt = PlannerService.build_minimal_planning_prompt(
-        "Add regression coverage for the formatter.",
-        Path(tmp_path),
-        workspace_has_existing_files=True,
-    )
-
-    assert "tests/test_formatting.py" not in prompt
-    assert "Never invent paths" in prompt

@@ -29,8 +29,6 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     bounded_debug_repair_effect_rejection,
     bounded_debug_repair_ops_authority_rejection,
     bounded_debug_repair_route_rejection,
-    build_bounded_debug_repair_prompt_with_metadata,
-    build_bounded_debug_repair_changed_file_context,
     build_bounded_debug_repair_observability,
     build_debug_feedback_envelope,
     debug_repair_editable_source_paths,
@@ -41,10 +39,11 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     parse_bounded_debug_repair_output_strict,
     persist_debug_feedback_envelope,
 )
-from app.services.orchestration.diagnostics.diff_capsule import (
-    build_bounded_diff_repair_prompt,
-    build_diff_capsule,
-    snapshot_file_contents,
+from app.services.orchestration.diagnostics.change_repair import (
+    build_change_repair_prompt,
+)
+from app.services.orchestration.diagnostics.evidence_capsule import (
+    render_evidence_section,
 )
 from app.services.orchestration.diagnostics.evidence_capsule import (
     collect_workspace_evidence,
@@ -108,12 +107,10 @@ from app.runtime_naming import (
     BOUNDED_DEBUG_REPAIR_OUTPUT_INVALID_REASON,
     BOUNDED_DEBUG_REPAIR_PROMPT_MODE,
     BOUNDED_DEBUG_REPAIR_STALE_REPLACE_CORRECTION_CONTEXT,
-    DIFF_SCOPED_DEBUG_REPAIR_PROMPT_MODE,
     bounded_debug_repair_timeout_alias_details,
     diagnostic_label_alias_details,
     debug_prompt_mode_alias_details,
     is_bounded_debug_repair_mode,
-    is_diff_scoped_debug_repair_mode,
 )
 from app.services.orchestration.run_state import (
     mark_task_attempt_cancelled,
@@ -1052,7 +1049,6 @@ def execute_step_loop(
         scope_violations: list = []
         post_structured_op_mutations: list = []
         pre_step_checksum: dict = {}
-        pre_step_file_snapshot: dict = {}
 
         logger.info(
             "[ORCHESTRATION] Executing step %s/%s: %s...",
@@ -1117,9 +1113,6 @@ def execute_step_loop(
                 runtime_provenance_context,
             )
         pre_step_checksum = compute_workspace_checksum(orchestration_state.project_dir)
-        pre_step_file_snapshot = snapshot_file_contents(
-            orchestration_state.project_dir, expected_files
-        )
 
         generated_test_paths_for_execution = (
             debug_repair_generated_test_paths_by_step.get(step_index, ())
@@ -2763,131 +2756,26 @@ def execute_step_loop(
                         "commands_run": _evidence_capsule.commands_run,
                     },
                 )
-            diff_repair_fallback_reason = None
-            diff_capsule = build_diff_capsule(
-                pre_checksum=pre_step_file_snapshot,
-                project_dir=orchestration_state.project_dir,
-                changed_files=debug_feedback_envelope.changed_files,
-                envelope=debug_feedback_envelope,
+            repair_operations = _bounded_debug_repair_accepted_operations(
+                orchestration_state, step_index
             )
-            if diff_capsule is not None:
-                project_dir = Path(orchestration_state.project_dir)
-                prior_source_paths = _bounded_debug_repair_prior_source_paths(
-                    orchestration_state,
-                    step_index,
-                )
-                authorized_source_paths = list(debug_editable_source_paths)
-
-                accepted_operations = _bounded_debug_repair_accepted_operations(
-                    orchestration_state, step_index
-                )
-                source_context, source_context_metadata = (
-                    build_bounded_debug_repair_changed_file_context(
-                        debug_feedback_envelope,
-                        prior_source_paths=authorized_source_paths,
-                        allowed_source_paths=authorized_source_paths,
-                        allowed_generated_test_paths=repairable_test_paths,
-                        appended_test_paths=appended_tests,
-                        accepted_operations=accepted_operations,
-                    )
-                )
-                context_paths = list(
-                    source_context_metadata.get(
-                        "bounded_execution_debug_repair_changed_file_context_paths"
-                    )
-                    or []
-                )
-                repair_target_paths = [
-                    path
-                    for path in context_paths
-                    if path in authorized_source_paths or path in repairable_test_paths
-                ]
-                complete_source_paths = [
-                    path
-                    for path in source_context_metadata.get(
-                        "bounded_execution_debug_repair_changed_file_context_complete_paths"
-                    )
-                    or []
-                    if path in repair_target_paths
-                ]
-                if repair_target_paths:
-                    debug_prompt = build_bounded_diff_repair_prompt(
-                        diff_capsule,
-                        _evidence_capsule,
-                        envelope=debug_feedback_envelope,
-                        source_context=source_context,
-                        repair_target_paths=repair_target_paths,
-                        complete_source_paths=complete_source_paths,
-                        authorized_generated_test_paths=repairable_test_paths,
-                        appended_tests=appended_tests,
-                        prior_source_paths=prior_source_paths,
-                        accepted_operations=accepted_operations,
-                        source_context_metadata=source_context_metadata,
-                        step_owns_verification=accepted_verification is not None,
-                        retirable_tests=retirable_tests,
-                        task_description=prompt,
-                    )
-                    debug_source_api_contract_metadata.update(
-                        {
-                            **source_context_metadata,
-                            "bounded_execution_debug_repair_changed_file_context_complete_paths": complete_source_paths,
-                        }
-                    )
-                    debug_prompt_mode = DIFF_SCOPED_DEBUG_REPAIR_PROMPT_MODE
-                    diff_repair_fallback_reason = None
-                else:
-                    diff_capsule = None
-                    diff_repair_fallback_reason = (
-                        "diff_repair_source_context_unavailable"
-                    )
-            if diff_capsule is None:
-                source_edit_context_for_prompt = (
-                    _bounded_debug_repair_source_edit_context(
-                        step,
-                        debug_feedback_envelope,
-                    )
-                )
-                debug_prompt_result = build_bounded_debug_repair_prompt_with_metadata(
-                    debug_feedback_envelope,
-                    _evidence_capsule,
-                    source_edit_context=source_edit_context_for_prompt,
-                    prior_source_paths=_bounded_debug_repair_prior_source_paths(
-                        orchestration_state,
-                        step_index,
-                    ),
-                    authorized_generated_test_paths=repairable_test_paths,
-                    appended_tests=appended_tests,
-                    task_description=prompt,
-                    accepted_operations=_bounded_debug_repair_accepted_operations(
-                        orchestration_state, step_index
-                    ),
-                    step_owns_verification=accepted_verification is not None,
-                    editable_source_paths=(
-                        debug_editable_source_paths
-                        if accepted_path_authority is not None
-                        else None
-                    ),
-                    deleted_source_paths=debug_deleted_source_paths,
-                    retirable_tests=retirable_tests,
-                )
-                debug_prompt = debug_prompt_result.prompt
-                debug_source_api_contract_metadata = dict(
-                    debug_prompt_result.metadata or {}
-                )
-                debug_prompt_mode = BOUNDED_DEBUG_REPAIR_PROMPT_MODE
-                if not debug_feedback_envelope.changed_files:
-                    diff_repair_fallback_reason = (
-                        diff_repair_fallback_reason or "no_changed_files"
-                    )
-                elif debug_feedback_envelope.failure_class not in {
-                    "pytest_failure",
-                    "runtime_assertion_failure",
-                    "syntax_error",
-                    "import_error",
-                }:
-                    diff_repair_fallback_reason = "ineligible_failure_class"
-                elif diff_repair_fallback_reason is None:
-                    diff_repair_fallback_reason = "diff_capsule_unavailable"
+            debug_prompt_result = build_change_repair_prompt(
+                debug_feedback_envelope,
+                task_description=prompt,
+                accepted_operations=repair_operations,
+                editable_source_paths=debug_editable_source_paths,
+                authorized_generated_test_paths=repairable_test_paths,
+                appended_tests=appended_tests,
+                deleted_source_paths=debug_deleted_source_paths,
+                retirable_tests=retirable_tests,
+                step_owns_verification=accepted_verification is not None,
+                evidence=render_evidence_section(_evidence_capsule),
+            )
+            debug_prompt = debug_prompt_result.prompt
+            debug_source_api_contract_metadata = dict(
+                debug_prompt_result.metadata or {}
+            )
+            debug_prompt_mode = BOUNDED_DEBUG_REPAIR_PROMPT_MODE
             debug_prompt = _prepend_debug_knowledge_block(
                 debug_prompt, debug_knowledge_ctx
             )
@@ -2897,8 +2785,6 @@ def execute_step_loop(
             )
             db.commit()
         else:
-            diff_capsule = None
-            diff_repair_fallback_reason = None
             debug_inputs.knowledge_context = debug_knowledge_ctx
             debug_prompt = assemble_debugging_prompt(ctx, debug_inputs)
             _log_debug_repair_knowledge_usage(ctx, debug_knowledge_ctx, logger)
@@ -2946,21 +2832,11 @@ def execute_step_loop(
                     **debug_prompt_mode_alias_details(debug_prompt_mode),
                     "envelope_mode": (
                         "direct_capsule"
-                        if (
-                            is_diff_scoped_debug_repair_mode(debug_prompt_mode)
-                            or is_bounded_debug_repair_mode(debug_prompt_mode)
-                        )
+                        if is_bounded_debug_repair_mode(debug_prompt_mode)
                         else "legacy_envelope"
                     ),
                     "compliance_retry_attempted": False,
                     "compliance_retry_succeeded": False,
-                    "diff_capsule_primary_file": (
-                        diff_capsule.primary_file if diff_capsule else None
-                    ),
-                    "diff_capsule_line_count": (
-                        diff_capsule.diff_line_count if diff_capsule else 0
-                    ),
-                    "diff_repair_fallback_reason": diff_repair_fallback_reason,
                     "prompt_manifest": _bounded_debug_repair_prompt_manifest(
                         debug_source_api_contract_metadata
                     ),
@@ -3066,11 +2942,6 @@ def execute_step_loop(
                     )
                 )
 
-            _ensure_role_owned_debug_repair_runtime()
-        elif is_diff_scoped_debug_repair_mode(debug_prompt_mode):
-            # P43-PRODUCT-07-T1: diff-scoped repair is parsed by the same strict
-            # bounded parser, so it uses the same role-owned, tool-less lane and
-            # bounded invocation options instead of the Execution agent first.
             _ensure_role_owned_debug_repair_runtime()
 
         def _invoke_debug_repair(prompt_text: str) -> dict[str, Any]:

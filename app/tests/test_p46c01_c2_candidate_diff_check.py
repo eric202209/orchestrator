@@ -218,11 +218,10 @@ def test_te412_clean_git_candidate_is_not_rejected_by_unsupported_command(
     assert observed["status"] == "passes_on_baseline"  # the double always passes
     assert observed["generated_tests"] == ["tests/test_tally.py::test_skips_eliminated"]
     focused = [args for tool, args in seen if tool == "pytest"]
-    assert len(focused) == 2 and focused[1] == [
-        *focused[0],
-        "-vv",
-        "--tb=no",
+    own = [
+        [arg for arg in args if "faulthandler_timeout" not in arg] for args in focused
     ]
+    assert len(own) == 2 and own[1] == [*own[0], "-vv", "--tb=no"]
 
 
 def test_contained_checks_are_reused_only_for_an_identical_candidate(

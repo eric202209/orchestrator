@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict
 
 from app.services.orchestration.phases.planning_verification import (
+    PYTEST_STOPPED,
     SANDBOX_MODULE_UNAVAILABLE,
     tests_that_cannot_start,
 )
@@ -26,12 +27,18 @@ def _stop_before_provider_use(
     finalize_failure: Callable[..., Any],
 ) -> Dict[str, Any]:
     reason = "verification_unsupported_operation"
-    remedy = (
-        "The Sandbox uses the packages in the project's .venv, each file up to 1 MiB."
-        if unavailable.startswith(SANDBOX_MODULE_UNAVAILABLE)
-        else "The Sandbox accepts a project of up to 1,024 files, 4 MB in total and "
-        "1 MiB per file, without credential files or links that lead outside it."
-    )
+    if unavailable.startswith(SANDBOX_MODULE_UNAVAILABLE):
+        remedy = (
+            "The Sandbox uses the packages in the project's .venv, each file up to "
+            "1 MiB."
+        )
+    elif unavailable.startswith(PYTEST_STOPPED):
+        remedy = "The Sandbox runs pytest without the plugins of the project's .venv."
+    else:
+        remedy = (
+            "The Sandbox accepts a project of up to 1,024 files, 4 MB in total and "
+            "1 MiB per file, without credential files or links that lead outside it."
+        )
     detail = (
         "Verification environment unsupported: the project's own tests cannot "
         f"start in the Sandbox ({unavailable}), so no change for this Task could "

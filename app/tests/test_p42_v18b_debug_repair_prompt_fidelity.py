@@ -17,7 +17,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from pathlib import Path
 from types import SimpleNamespace
 
 from app.services.orchestration.events.event_types import EventType
@@ -93,7 +92,7 @@ def _function_slice(text: str) -> str:
 
 def _copy_from_primary(prompt: str) -> dict:
     """Copy ``old`` exactly from the changed-file context the model received."""
-    context = prompt[prompt.index("## CURRENT CONTENT OF IMPLICATED SOURCE FILES") :]
+    context = prompt[prompt.index("## CURRENT SOURCE") :]
     return _ops_fix(_function_slice(context))
 
 
@@ -163,7 +162,7 @@ def test_primary_prompt_keeps_exact_source_so_a_faithful_copy_applies(
     result = _run(sc.ctx)
 
     primary = sc.debug.prompts[0]
-    assert "[COMPLETE: all" in primary
+    assert "### src/demo.py (the complete file)" in primary
     assert SOURCE.strip() in primary  # newlines and indentation intact
     assert result["status"] == "completed", result
     assert len(sc.debug.prompts) == 1  # no correction was needed

@@ -396,20 +396,25 @@ def test_stop_during_baseline_verification_admission_is_final(world, monkeypatch
     assert "return 1" in (world.workspace / "calculator.py").read_text()
 
 
-def test_stop_during_completion_repair_is_final(world, monkeypatch):
+def test_stop_after_a_refused_completion_is_final(world, monkeypatch):
     """No Sandbox result is late here: the failure writer itself is fenced."""
 
-    from app.services.orchestration.phases import completion_flow
+    from app.services.orchestration.validation.validator import ValidatorService
 
     launcher = _launcher(monkeypatch)
     launcher.fail_from = 4  # the first candidate check
     stops = []
 
-    def repair(**_kwargs):
-        stops.append(world.stop().status_code)
-        return {"status": "failed", "reason": "scripted"}
+    validate = ValidatorService.validate_task_completion
 
-    monkeypatch.setattr(completion_flow, "_attempt_completion_repair", repair)
+    def validate_then_stop(**kwargs):
+        verdict = validate(**kwargs)
+        stops.append(world.stop().status_code)
+        return verdict
+
+    monkeypatch.setattr(
+        ValidatorService, "validate_task_completion", validate_then_stop
+    )
     world.run()
 
     assert stops == [200]
@@ -418,14 +423,7 @@ def test_stop_during_completion_repair_is_final(world, monkeypatch):
 
 
 def test_candidate_failure_without_a_stop_still_fails(world, monkeypatch):
-    from app.services.orchestration.phases import completion_flow
-
     _launcher(monkeypatch).fail_from = 5
-    monkeypatch.setattr(
-        completion_flow,
-        "_attempt_completion_repair",
-        lambda **_kwargs: {"status": "failed", "reason": "scripted"},
-    )
     world.run()
 
     state = world.state()

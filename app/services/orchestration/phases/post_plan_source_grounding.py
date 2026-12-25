@@ -615,7 +615,6 @@ def ground_post_plan_source_materialization(
             supporting_paths=(),
             workspace_identity=runtime_identity,
             maximum_files=source_materialization.maximum_files,
-            maximum_bytes_per_file=source_materialization.maximum_bytes_per_file,
             maximum_total_source_bytes=(
                 source_materialization.maximum_hidden_verification_source_bytes
             ),
@@ -653,7 +652,11 @@ def ground_post_plan_source_materialization(
                     source_materialization,
                     POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE,
                     path=target.path.value,
-                    detail="deterministic source builder did not return complete evidence",
+                    detail=(
+                        "its `old` text is not in the file, or not exactly once"
+                        if target.replace_old_texts
+                        else "its current source cannot be shown completely"
+                    ),
                     failure_class=FAILURE_CLASS_PLAN_TARGET_UNGROUNDABLE,
                 )
             additions.append(record)
@@ -667,6 +670,8 @@ def ground_post_plan_source_materialization(
     for item in merged.files:
         # Selected regions (P47-CORE-14) share the total instead of the
         # per-file bound; every other record keeps its declared per-file cap.
+        if not item.planning_visible:
+            continue  # bounded together below
         per_record_bound = (
             merged.maximum_total_source_bytes
             if item.selection_strategy == SELECTION_SELECTED_REGIONS

@@ -30,10 +30,6 @@ import pytest
 
 from app.config import settings
 from app.services.orchestration.error_handler import EnhancedErrorHandler
-from app.services.orchestration.phases.planning_support import (
-    _build_repair_rejection_reasons,
-)
-from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.execution.executor import ExecutorService
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
@@ -528,91 +524,8 @@ def repair_budget(request, monkeypatch):
     return request.param
 
 
-def _repair_prompt(root: Path, task: str, plan, reasons: list[str]) -> str:
-    return " ".join(
-        PlannerService.build_planning_repair_prompt_with_metadata(
-            task, json.dumps(plan), root, rejection_reasons=reasons
-        ).prompt.split()
-    )
-
-
-def _funnel_reasons(root: Path, plan, task: str, *, first_ordered: bool):
-    """The rejection reasons the live funnel hands to Planning Repair."""
-
-    verdict = _validate(root, plan, task, first_ordered=first_ordered)
-    assert verdict.status != "accepted"
-    return _build_repair_rejection_reasons(verdict.reasons, verdict.details)
-
-
 def _block(prompt: str) -> str:
     return prompt.split(BLOCK, 1)[1].split("Strict output schema", 1)[0]
-
-
-def test_a_v17w_repair_context_names_requirement_and_test_target(
-    tmp_path, repair_budget
-):
-    root = _workspace(tmp_path)
-    plan = _source_only_plan()
-    reasons = _funnel_reasons(root, plan, V17W_TASK, first_ordered=False)
-    prompt = _repair_prompt(root, V17W_TASK, plan, reasons)
-
-    if repair_budget is None:
-        # The 8000-char floor renders the over-budget compact prompt; the
-        # correction is scoped to the full prompt the runtime (32768) renders.
-        assert BLOCK not in prompt
-        return
-    assert "Task objective (preserve): " in prompt
-    block = _block(prompt)
-    assert "add focused regression tests" in block
-    assert "tests/test_inventory.py (existing; not editable" in block
-    assert "tests/test_inventory_acceptance.py (protected acceptance" in block
-    assert "tests/test_<topic>.py" in block
-    assert CREATION_RULE in block
-    # The block names a convention, never a fabricated concrete filename.
-    assert V17W_NEW_TEST not in block
-
-
-@pytest.mark.parametrize("attempt", ["first-repair", "bootstrap-second-pass"])
-def test_b_bootstrap_repair_context_keeps_objective_and_test_target(
-    tmp_path, repair_budget, attempt
-):
-    root = _pagekit_workspace(tmp_path)
-    plan = _pagekit_source_only_plan()
-    reasons = _funnel_reasons(root, plan, PAGEKIT_TASK, first_ordered=True)
-    assert any(BOOTSTRAP_TEST_FINDING in reason for reason in reasons)
-    assert not any(REQUESTED_TEST_FINDING in reason for reason in reasons)
-    if attempt == "bootstrap-second-pass":
-        reasons = [BOOTSTRAP_SECOND_PASS_REASON]
-    prompt = _repair_prompt(root, PAGEKIT_TASK, plan, reasons)
-
-    if repair_budget is None:
-        assert BLOCK not in prompt
-        return
-    objective = prompt.split("Task objective (preserve): ", 1)[1]
-    assert objective.startswith("Fix a pagination defect in the pagekit library.")
-    block = _block(prompt)
-    # The 420-char objective cuts the Task before "regression tests"; the
-    # block carries the test requirement sentences verbatim.
-    assert "Fix the defect and add focused regression tests." in block
-    assert (
-        "The new regression tests must fail on the current code and pass after "
-        "the fix." in block
-    )
-    assert "tests/test_paging.py (existing; not editable" in block
-    assert "tests/test_pagekit_acceptance.py (protected acceptance" in block
-    assert "tests/test_<topic>.py" in block
-    assert CREATION_RULE in block
-    assert PAGEKIT_NEW_TEST not in block
-
-
-def test_d_unrelated_rejection_gets_no_test_creation_context(tmp_path):
-    root = _workspace(tmp_path)
-    for task in (V17W_TASK, FUNCTIONAL_ONLY_TASK):
-        prompt = _repair_prompt(
-            root, task, _source_only_plan(), ["Step 3: verification command is weak"]
-        )
-        assert BLOCK not in prompt
-        assert "Task objective (preserve)" not in prompt
 
 
 def test_d_functional_only_tasks_raise_no_test_finding(tmp_path):

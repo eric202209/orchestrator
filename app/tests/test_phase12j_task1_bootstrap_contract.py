@@ -9,11 +9,6 @@ from sqlalchemy.pool import StaticPool
 from app.models import Base, LogEntry, Project, Task, TaskStatus
 from app.services.agents.agent_backends import ExecutionTopology
 from app.services.observability.metrics_collector import MetricsCollector
-from app.services.orchestration.phases.planning_support import (
-    _PlanningRetryState,
-    _build_repair_rejection_reasons,
-    _get_targeted_second_repair_reason,
-)
 from app.services.orchestration.phases.planning_task1_bootstrap import (
     normalize_task1_bootstrap_plan_for_json_stability,
     normalize_task1_brittle_inline_python_verification,
@@ -32,9 +27,6 @@ from app.services.orchestration.validation.integrity import is_python_test_path
 from app.services.orchestration.validation.workspace_checks import (
     extract_inline_python_dash_c_script,
     uses_brittle_python_inline_command,
-)
-from app.services.orchestration.planning.repair_arbitration import (
-    classify_planning_repair_candidate,
 )
 from app.services.orchestration.validation.validator import ValidatorService
 
@@ -299,67 +291,6 @@ def test_task1_mixed_code_component_does_not_require_tests(tmp_path):
     assert contract["expected_test_reason"] is None
 
 
-def test_task1_repair_source_preservation_is_not_enough_when_tests_disappear(tmp_path):
-    previous_plan = [
-        _step(
-            ops=[
-                {
-                    "op": "write_file",
-                    "path": "src/notes_app/greetings.py",
-                    "content": "def greeting(name):\n    return f'Hello, {name}!'\n",
-                },
-                {
-                    "op": "write_file",
-                    "path": "tests/test_greetings.py",
-                    "content": (
-                        "from notes_app.greetings import greeting\n\n"
-                        "def test_greeting():\n"
-                        "    assert greeting('Ada') == 'Hello, Ada!'\n"
-                    ),
-                },
-            ],
-            expected_files=[
-                "src/notes_app/greetings.py",
-                "tests/test_greetings.py",
-            ],
-        )
-    ]
-    repaired_plan = [
-        _step(
-            ops=[
-                {
-                    "op": "write_file",
-                    "path": "src/notes_app/greetings.py",
-                    "content": "def greeting(name):\n    return f'Hello, {name}!'\n",
-                }
-            ],
-            expected_files=["src/notes_app/greetings.py"],
-            verification="python -m pytest -q",
-        )
-    ]
-
-    arbitration = classify_planning_repair_candidate(
-        previous_plan=previous_plan,
-        repaired_plan=repaired_plan,
-        project_dir=tmp_path,
-    )
-    verdict = ValidatorService.validate_plan(
-        repaired_plan,
-        output_text=json.dumps(repaired_plan),
-        task_prompt="Extend the existing notes app with greeting support and tests",
-        execution_profile="implementation",
-        project_dir=tmp_path,
-        is_first_ordered_task=True,
-        planner_contract=_planner_contract(tests="EXPECTED_TEST_PRESENT"),
-    )
-
-    assert arbitration["source_materialization"]["status"] == "preserved"
-    assert "removed_materialization" not in arbitration["regression_labels"]
-    contract = verdict.details["task1_bootstrap_contract"]
-    assert not verdict.accepted
-    assert "task1_bootstrap_missing_expected_test_files" in contract["violation_codes"]
-
-
 def test_task1_bootstrap_contract_reports_required_artifacts_for_repair(tmp_path):
     verdict = ValidatorService.validate_plan(
         [
@@ -396,91 +327,6 @@ def test_task1_bootstrap_contract_reports_required_artifacts_for_repair(tmp_path
     assert "src/notes_app/parser.py" in contract["required_source_files"]
     assert "src/notes_app/__init__.py" in contract["required_source_files"]
     assert contract["required_test_files"] == ["tests/test_parser.py"]
-
-
-def test_task1_repair_rejection_reasons_include_same_contract_payload(tmp_path):
-    verdict = ValidatorService.validate_plan(
-        [
-            _step(
-                ops=[
-                    {
-                        "op": "write_file",
-                        "path": "src/notes_app/parser.py",
-                        "content": "def parse_note(raw):\n    return {'title': raw}\n",
-                    },
-                    {
-                        "op": "write_file",
-                        "path": "tests/test_parser.py",
-                        "content": (
-                            "from notes_app.parser import parse_note\n\n"
-                            "def test_parse_note():\n"
-                            "    assert parse_note('Title')['title'] == 'Title'\n"
-                        ),
-                    },
-                ],
-                expected_files=["src/notes_app/parser.py", "tests/test_parser.py"],
-            )
-        ],
-        output_text="[]",
-        task_prompt="Extend the existing notes app with parser tests",
-        execution_profile="implementation",
-        project_dir=tmp_path,
-        is_first_ordered_task=True,
-        planner_contract=_planner_contract(tests="EXPECTED_TEST_PRESENT"),
-    )
-
-    reasons = _build_repair_rejection_reasons(verdict.reasons, verdict.details)
-    rendered = "\n".join(reasons)
-
-    assert "task1_bootstrap_contract" in rendered
-    assert "required_artifacts" in rendered
-    assert "src/notes_app/__init__.py" in rendered
-    assert "tests/test_parser.py" in rendered
-    assert "import the package namespace, not `src.*`" in rendered
-
-
-def test_post_repair_task1_bootstrap_failure_gets_targeted_second_pass(tmp_path):
-    verdict = ValidatorService.validate_plan(
-        [
-            _step(
-                ops=[
-                    {
-                        "op": "write_file",
-                        "path": "src/notes_app/__init__.py",
-                        "content": "",
-                    },
-                    {
-                        "op": "write_file",
-                        "path": "src/notes_app/parser.py",
-                        "content": "def parse_note(raw):\n    return {'title': raw}\n",
-                    },
-                ],
-                expected_files=[
-                    "src/notes_app/__init__.py",
-                    "src/notes_app/parser.py",
-                ],
-            )
-        ],
-        output_text="[]",
-        task_prompt="Extend the existing notes app with parser tests",
-        execution_profile="implementation",
-        project_dir=tmp_path,
-        is_first_ordered_task=True,
-        planner_contract=_planner_contract(tests="EXPECTED_TEST_PRESENT"),
-    )
-    retry_state = _PlanningRetryState()
-    retry_state.repair_prompt_used = True
-
-    reason = _get_targeted_second_repair_reason(
-        retry_state=retry_state,
-        plan_verdict=verdict,
-        project_dir=tmp_path,
-    )
-
-    assert reason is not None
-    assert reason.issue_key == "task1_bootstrap_contract"
-    assert reason.event_reason == "post_repair_task1_bootstrap_contract_second_pass"
-    assert reason.cap_used is False
 
 
 def test_task1_bootstrap_accepts_source_test_and_verification(tmp_path):

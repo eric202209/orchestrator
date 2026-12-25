@@ -452,11 +452,7 @@ def test_d_unsupported_verification_command_remains_rejected(
     plan = _bootstrap_plan(RETIRED_REWRITE)
     run = _run_planning(tmp_path, monkeypatch, initial=plan)
 
-    assert not run.validations[0].accepted
-    assert any(
-        "unsupported_verification_command" in reason
-        for reason in run.validations[0].verdict.reasons
-    )
     assert len(run.calls.repair_prompts) == 1
+    assert "python -m pytest -q <test file>" in run.calls.repair_prompts[0]
     assert run.result["status"] == "failed"
     assert all(not verdict.accepted for verdict in run.recorded)

@@ -18,7 +18,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from app.database import SessionLocal
 from app.services.agents.openclaw_service import OpenClawSessionService
-from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.validation.parsing import (
     extract_plan_steps,
     extract_structured_text,
@@ -26,9 +25,8 @@ from app.services.orchestration.validation.parsing import (
 from app.services.orchestration.validation.validator import ValidatorService
 
 
-def _build_floor_prompt(task: str, project_dir: Path, prompt_profile: str) -> str:
-    del project_dir
-    prompt = f"""Return JSON array only. No markdown. No prose.
+def _build_floor_prompt(task: str) -> str:
+    return f"""Return JSON array only. No markdown. No prose.
 
 Task: {task}
 Working directory: the current directory.
@@ -47,10 +45,11 @@ Rules:
 Example shape:
 [{{"step_number":1,"description":"Run the minimal command","commands":["echo hello world"],"verification":"python -c \\"print('hello world')\\"","rollback":null,"expected_files":[]}}]
 """
-    return PlannerService.apply_prompt_profile(prompt, prompt_profile)
 
 
-async def _run_command(cmd: list[str], *, cwd: Path | None) -> tuple[dict[str, Any], str, str]:
+async def _run_command(
+    cmd: list[str], *, cwd: Path | None
+) -> tuple[dict[str, Any], str, str]:
     started_at = time.monotonic()
     first_output_at: float | None = None
     last_output_at: float | None = None
@@ -79,7 +78,9 @@ async def _run_command(cmd: list[str], *, cwd: Path | None) -> tuple[dict[str, A
                 first_output_at = now
             if previous_output_at is not None:
                 gap = now - previous_output_at
-                max_silent_gap = gap if max_silent_gap is None else max(max_silent_gap, gap)
+                max_silent_gap = (
+                    gap if max_silent_gap is None else max(max_silent_gap, gap)
+                )
             previous_output_at = now
             last_output_at = now
             chunks.append(line.decode("utf-8", errors="replace").rstrip("\n"))
@@ -110,7 +111,9 @@ async def _run_command(cmd: list[str], *, cwd: Path | None) -> tuple[dict[str, A
         "stdout_lines": len([line for line in stdout_chunks if line]),
         "stderr_lines": len([line for line in stderr_chunks if line]),
     }
-    diagnostics.update(OpenClawSessionService._channel_metadata(stdout_text, stderr_text))
+    diagnostics.update(
+        OpenClawSessionService._channel_metadata(stdout_text, stderr_text)
+    )
     diagnostics["output_token_estimate"] = OpenClawSessionService._estimate_token_count(
         f"{stdout_text}\n{stderr_text}".strip()
     )
@@ -130,10 +133,15 @@ def _load_candidate_json(text: str) -> Any:
     return None
 
 
-def _parse_plan(stdout_text: str, stderr_text: str) -> tuple[list[dict[str, Any]] | None, str]:
+def _parse_plan(
+    stdout_text: str, stderr_text: str
+) -> tuple[list[dict[str, Any]] | None, str]:
     candidates = [
         ("stdout", stdout_text),
-        ("stderr_recovered", OpenClawSessionService._recover_json_like_output_from_stderr(stderr_text)),
+        (
+            "stderr_recovered",
+            OpenClawSessionService._recover_json_like_output_from_stderr(stderr_text),
+        ),
         ("stderr", stderr_text),
         ("combined", f"{stdout_text}\n{stderr_text}".strip()),
     ]
@@ -155,21 +163,15 @@ def main() -> int:
     parser.add_argument("--source-brain", default="local")
     parser.add_argument("--session-prefix", default="planning-floor")
     parser.add_argument("--execution-profile", default="review_only")
-    parser.add_argument("--prompt-profile", default="auto")
     args = parser.parse_args()
 
     project_dir = Path(args.project_dir).resolve()
     db = SessionLocal()
     try:
-        runtime = OpenClawSessionService(db, session_id=None, task_id=None, use_demo_mode=False)
-        metadata = runtime.get_backend_metadata()
-        prompt_profile = args.prompt_profile
-        if prompt_profile == "auto":
-            prompt_profile = PlannerService.select_prompt_profile(
-                metadata.get("backend"),
-                metadata.get("model_family"),
-            )
-        prompt = _build_floor_prompt(args.task, project_dir, prompt_profile)
+        runtime = OpenClawSessionService(
+            db, session_id=None, task_id=None, use_demo_mode=False
+        )
+        prompt = _build_floor_prompt(args.task)
         command = runtime.build_cli_agent_command(
             prompt,
             source_brain=args.source_brain,
@@ -179,7 +181,9 @@ def main() -> int:
     finally:
         db.close()
 
-    diagnostics, stdout_text, stderr_text = asyncio.run(_run_command(command, cwd=project_dir))
+    diagnostics, stdout_text, stderr_text = asyncio.run(
+        _run_command(command, cwd=project_dir)
+    )
     plan, parse_source = _parse_plan(stdout_text, stderr_text)
     validation_payload: dict[str, Any]
     accepted = False
@@ -188,7 +192,9 @@ def main() -> int:
             "accepted": False,
             "status": "parse_failed",
             "profile": None,
-            "reasons": ["No valid runnable plan JSON could be parsed from stdout or stderr"],
+            "reasons": [
+                "No valid runnable plan JSON could be parsed from stdout or stderr"
+            ],
             "details": {},
         }
     else:
@@ -212,7 +218,6 @@ def main() -> int:
         "check": "planning_floor",
         "task": args.task,
         "project_dir": str(project_dir),
-        "prompt_profile": prompt_profile,
         "backend_command": command[:2] + ["..."],
         "diagnostics": diagnostics,
         "parse_source": parse_source,

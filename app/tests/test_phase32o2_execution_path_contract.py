@@ -11,8 +11,6 @@ from unittest.mock import MagicMock
 from app.services.agents.agent_backends import get_backend_descriptor
 from app.services.orchestration.context import assembly
 from app.services.orchestration.diagnostics.debug_feedback import (
-    build_bounded_debug_repair_prompt,
-    build_debug_feedback_envelope,
     normalize_bounded_debug_repair_payload_detailed,
     parse_bounded_debug_repair_output_strict,
 )
@@ -291,31 +289,6 @@ def test_attempt10_path_diagnostic_separates_relative_internal_and_raw_paths(
         "provider_reported_path": malformed,
         "path_resolution_failure_code": "duplicated_task_execution_segment",
     }
-
-
-def test_correction_prompt_keeps_raw_malformed_path_diagnostic_only(tmp_path):
-    runtime_workspace = tmp_path / "runtime" / "tasks" / "12" / "256"
-    runtime_workspace.mkdir(parents=True)
-    malformed = str(runtime_workspace / "256" / ATTEMPT10_RELATIVE_PATH)
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=256,
-        task_id=177,
-        step_index=2,
-        failure_phase="execution",
-        failed_command="python -m py_compile app/services/workspace/context_service.py",
-        return_code=None,
-        stdout=f"provider reported {malformed}",
-        stderr=_attempt10_tool_failure(runtime_workspace),
-        changed_files=[ATTEMPT10_RELATIVE_PATH],
-        expected_files=[ATTEMPT10_RELATIVE_PATH],
-        workspace_path=runtime_workspace,
-    )
-
-    prompt = build_bounded_debug_repair_prompt(envelope)
-
-    assert ATTEMPT10_RELATIVE_PATH in prompt
-    assert malformed not in prompt
-    assert str(runtime_workspace) not in prompt
 
 
 def test_strict_debug_repair_accepts_canonical_command_shape():

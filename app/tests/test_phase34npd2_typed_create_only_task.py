@@ -7,10 +7,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from app.models import Project, Task
-from app.schemas import TaskCreate, TaskResponse, TaskUpdate
-from app.services.orchestration.planning.planning_prompts import (
-    build_minimal_planning_prompt,
-)
 from app.services.orchestration.planning.read_only_discovery import (
     DISCOVERY_ADMISSION_REQUIRED,
     DISCOVERY_ADMISSION_SKIPPED,
@@ -328,27 +324,6 @@ def test_t18_c8_repeated_absent_path_mutation_remains_rejected_or_repairable(
         "incompatible_same_path_mutation_sequence" in reason
         for reason in verdict.reasons
     )
-
-
-def test_t20_t21_t22_intent_defaults_prompt_and_authority_are_bounded(tmp_path: Path):
-    task = TaskCreate(project_id=1, title="new task", description=TASK_229_TEXT)
-    assert task.intent_mode is TaskIntentMode.DEFAULT
-    update = TaskUpdate(intent_mode=TaskIntentMode.CREATE_ONLY)
-    assert update.intent_mode is TaskIntentMode.CREATE_ONLY
-    assert TaskResponse.model_fields["intent_mode"].default is TaskIntentMode.DEFAULT
-
-    prompt = build_minimal_planning_prompt(
-        TASK_229_TEXT,
-        tmp_path,
-        intent_mode=TaskIntentMode.CREATE_ONLY.value,
-    )
-    assert "This task is creation-only" in prompt
-    assert "new project-relative files" in prompt
-    default_prompt = build_minimal_planning_prompt(TASK_229_TEXT, tmp_path)
-    assert "This task is creation-only" not in default_prompt
-
-    admission = _admission(tmp_path, TASK_229_TEXT, TaskIntentMode.CREATE_ONLY.value)
-    assert admission.status == DISCOVERY_ADMISSION_SKIPPED
 
 
 def test_public_task_api_persists_optional_intent_and_freezes_it_after_start(

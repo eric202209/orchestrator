@@ -1,7 +1,6 @@
 import json
 from unittest.mock import MagicMock
 
-import pytest
 from app.services.orchestration.phases.planning_flow import (
     _emit_planning_diagnostics_contract_violation,
 )
@@ -161,36 +160,6 @@ def test_planner_still_flags_scaffold_only_normal_files():
     )
 
     assert issues["placeholder_only_steps"] == [1]
-
-
-def test_minimal_planning_prompt_requires_real_content_and_strong_verification():
-    prompt = PlannerService.build_minimal_planning_prompt(
-        "Build a one-page site",
-        project_dir=__import__("pathlib").Path("/tmp/project"),
-        workspace_has_existing_files=True,
-    )
-
-    assert "must write real file content" in prompt
-    assert "workspace-content assertion with a failure signal" in prompt
-    assert "resolved execution capability contract" in prompt
-    assert "pseudo-commands" in prompt
-    assert "Do not create or cd into a nested project folder" in prompt
-    assert "Use one to four small sequential steps" in prompt
-    assert "keep under 900 chars" in prompt
-    assert "Include exactly one final meaningful verification/build step" in prompt
-    assert "inspect -> edit -> verify" in prompt
-    assert "Use `ops` for file writes" in prompt
-    assert '"op": "write_file"' in prompt
-    assert "fallback limits" in prompt
-    assert "If content needs quoting, move that content into `ops`" in prompt
-    assert "A non-null value must be a project test" in prompt
-    assert "No heredocs, background processes, absolute helpers" in prompt
-    assert "admitted by the resolved execution capability contract" in prompt
-    assert "workspace-content assertion with a failure signal" in prompt
-    assert "description, verification, expected_files" in prompt
-    assert "structured ops" in prompt
-    assert "step_number/rollback optional" in prompt
-    assert "Array order is authoritative" in prompt
 
 
 def test_weak_verification_is_treated_as_blocking_immediate_repair_issue():
@@ -456,8 +425,8 @@ def test_validator_stack_conflict_still_detects_real_js_file(tmp_path):
     )
 
     assert verdict.details["stack_conflict"] is True
-    assert (
-        "Plan mixes inconsistent implementation stacks for one task" in verdict.reasons
+    assert "Plan mixes inconsistent implementation stacks for one task" in (
+        verdict.details["observations"]
     )
 
 
@@ -817,7 +786,7 @@ def test_schema_valid_planner_output_passes_validator_without_repair(tmp_path):
     assert verdict.details["command_total_chars"] > 0
 
 
-def test_validator_rejects_too_many_initial_plan_steps(tmp_path):
+def test_many_plan_steps_are_no_defect(tmp_path):
     plan = [
         {
             "step_number": index,
@@ -838,10 +807,8 @@ def test_validator_rejects_too_many_initial_plan_steps(tmp_path):
         project_dir=tmp_path,
     )
 
-    assert verdict.repairable is True
+    assert "too many steps" not in " ".join(verdict.reasons).lower()
     assert verdict.details["step_count"] == 5
-    assert verdict.details["max_steps"] == 4
-    assert "too many steps" in " ".join(verdict.reasons).lower()
 
 
 def test_validator_rejects_huge_heredoc_command_with_budget_diagnostics(tmp_path):

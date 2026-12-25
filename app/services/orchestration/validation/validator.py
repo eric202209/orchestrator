@@ -26,18 +26,13 @@ from app.services.orchestration.operations.file_ops_contract import (
     SemanticReplaceProjectionError,
     classify_replace_operation,
     normalize_file_op_shape,
-    operation_has_file_op_path,
     strip_current_directory_prefix,
-    validate_file_op_shape,
 )
 from app.services.orchestration.workflow_profiles import (
     get_implementation_intent_markers,
     get_mutation_build_intent_markers,
-    get_workflow_markers,
-    get_workflow_phases,
 )
 from .workspace_checks import (
-    NESTED_PROJECT_STRUCTURAL_DIRS,
     SOURCE_EXTENSIONS,
     assess_plan_workspace_compatibility as _assess_plan_workspace_compatibility,
     candidate_introduced_lines,
@@ -137,12 +132,9 @@ from .rules.contract_placeholders import (
 )
 from .rules.contract_python import (
     _expected_source_files_not_materialized,
-    _plan_appends_contextual_python_fragments,
     _plan_physical_src_python_import_details,
-    _plan_python_source_syntax_issues,
-    _plan_write_file_drops_referenced_python_definitions,
+    _plan_python_result_issues,
     _plan_writes_import_time_python_parse_args,
-    _plan_undefined_python_names,
     _plan_writes_physical_src_python_imports,
     _plan_verification_internal_contradiction,
     _python_package_root_contract_violation,
@@ -219,8 +211,6 @@ from .rules.core_paths import (
     _source_path_mentions,
     _strip_heredoc_bodies_for_command_scanning,
 )
-
-MAX_INITIAL_PLAN_STEPS = 4
 
 
 def _apa_mutation_scope(accepted_path_authority: Any) -> tuple[str, ...]:
@@ -1593,6 +1583,52 @@ def _task_behavior_verification_continuity(
     }
 
 
+def _plan_runs_project_tests(
+    plan: List[Dict[str, Any]], project_dir: Optional[Path]
+) -> bool:
+    """Whether a step runs pytest through the contained route."""
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        sandbox_c2_mode_enabled,
+        sandbox_pytest_arguments,
+    )
+
+    if project_dir is None or not sandbox_c2_mode_enabled():
+        return False
+    return any(
+        sandbox_pytest_arguments(str(command), Path(project_dir)) is not None
+        for step in plan
+        if isinstance(step, dict)
+        for command in [*(step.get("commands") or []), step.get("verification")]
+        if command
+    )
+
+
+def _has_implementation_source(project_dir: Path, existing_files: set[str]) -> bool:
+    """Whether the project already contains code beyond package markers."""
+
+    from app.services.orchestration.planning.orientation_import_facts import (
+        is_test_path,
+    )
+
+    return any(
+        Path(path).suffix in {".py", ".js", ".jsx", ".ts", ".tsx"}
+        and not is_test_path(path)
+        and Path(path).name not in {"conftest.py", "setup.py"}
+        and (
+            Path(path).name != "__init__.py"
+            or re.search(
+                r"^\s*(?:def|class) ",
+                (project_dir / path).read_text(encoding="utf-8", errors="replace"),
+                re.MULTILINE,
+            )
+        )
+        and not set(Path(path).parts)
+        & {".venv", "venv", "node_modules", ".git", "site-packages"}
+        for path in existing_files
+    )
+
+
 class ValidatorService:
     """Deterministic plan and completion validation."""
 
@@ -1693,20 +1729,13 @@ class ValidatorService:
     _expected_source_files_not_materialized = staticmethod(
         _expected_source_files_not_materialized
     )
-    _plan_appends_contextual_python_fragments = staticmethod(
-        _plan_appends_contextual_python_fragments
-    )
     _plan_physical_src_python_import_details = staticmethod(
         _plan_physical_src_python_import_details
     )
-    _plan_python_source_syntax_issues = staticmethod(_plan_python_source_syntax_issues)
-    _plan_write_file_drops_referenced_python_definitions = staticmethod(
-        _plan_write_file_drops_referenced_python_definitions
-    )
+    _plan_python_result_issues = staticmethod(_plan_python_result_issues)
     _plan_writes_import_time_python_parse_args = staticmethod(
         _plan_writes_import_time_python_parse_args
     )
-    _plan_undefined_python_names = staticmethod(_plan_undefined_python_names)
     _plan_writes_physical_src_python_imports = staticmethod(
         _plan_writes_physical_src_python_imports
     )
@@ -1850,14 +1879,7 @@ class ValidatorService:
             "placeholder_only_implementation": "placeholder_implementation",
             "frontend_wrong_stack_materializations": "frontend_wrong_stack",
             "undefined_js_identifier_materializations": "undefined_js_identifier",
-            "undefined_python_test_name_materializations": (
-                "undefined_python_test_name"
-            ),
-            "undefined_python_decorator_materializations": (
-                "undefined_python_decorator"
-            ),
-            "import_time_parse_args_materializations": "import_time_parse_args",
-            "unsafe_python_append_fragments": "unsafe_python_append_fragment",
+            "undefined_python_names": "undefined_python_names",
             "physical_src_import_materializations": "physical_src_import",
             "verification_profile_mutated_source_assets": (
                 "verification_mutates_source_assets"
@@ -2486,9 +2508,7 @@ class ValidatorService:
         intent_mode: str = TaskIntentMode.DEFAULT.value,
     ) -> PlanOutcome:
         # The Accepted Path Authority binds the plan the caller holds, which is
-        # also what ``_completion_plan_identity`` hashes downstream.  The local
-        # deep copy below may be reordered by the step-order correction, and
-        # that correction deliberately never escapes this function.
+        # also what ``_completion_plan_identity`` hashes downstream.
         accepted_plan = plan
         plan = copy.deepcopy(plan)
         profile = cls.infer_validation_profile(
@@ -2503,6 +2523,11 @@ class ValidatorService:
         repairable: List[str] = []
         rejected: List[str] = []
         details: Dict[str, Any] = {"plan_length": len(plan)}
+        # Opinions about how a Plan is written.  They are recorded, not
+        # enforced: only what a Plan may not do, cannot do, or leaves out of
+        # the Task sends it back.
+        observations: List[str] = []
+        verification_enforced = False
         accepted_creation_paths: set[str] = set()
         accepted_existing_mutation_paths: set[str] = set()
         if source_materialization is None and project_dir is not None:
@@ -2618,10 +2643,11 @@ class ValidatorService:
                 )
                 details["empty_replace_old_text_steps"] = empty_replace_old_text_steps
 
-            python_source_syntax_issues = cls._plan_python_source_syntax_issues(
-                plan,
-                Path(project_dir),
-            )
+            (
+                python_source_syntax_issues,
+                undefined_python_names,
+                unresolved_python_names,
+            ) = cls._plan_python_result_issues(plan, Path(project_dir))
             if python_source_syntax_issues:
                 files = [
                     str(issue.get("path") or "(missing path)")
@@ -2637,30 +2663,31 @@ class ValidatorService:
                     "Plan writes Python source with invalid syntax "
                     "(python_source_syntax_invalid; "
                     f"{files[0]}{location}: {first_issue.get('message')}; "
-                    f"files: {files[:5]})"
+                    f"files: {files[:5]}). After the Plan the file reads there:\n"
+                    f"{first_issue.get('lines') or ''}"
                 )
                 details["python_source_syntax_invalid"] = python_source_syntax_issues[
                     :20
                 ]
 
-            dropped_python_definitions = (
-                cls._plan_write_file_drops_referenced_python_definitions(
-                    plan, Path(project_dir)
+            if undefined_python_names:
+                named = "; ".join(
+                    f"{item['path']}: {', '.join(item['names'])}"
+                    for item in undefined_python_names[:5]
                 )
-            )
-            if dropped_python_definitions:
-                first = dropped_python_definitions[0]
                 repairable.append(
-                    "write_file replaces the entire existing Python module but its "
-                    "content drops module definitions it still uses "
-                    "(python_write_file_drops_referenced_definitions; "
-                    f"{first['path']}: {', '.join(first['dropped_referenced_names'])}). "
-                    "Use replace_in_file with exact current text for a localized "
-                    "edit, or write_file with the complete grounded file content "
-                    "preserving existing imports and definitions"
+                    "The Plan removes definitions or imports that these files still "
+                    f"use ({named}). Keep them, or change every use"
                 )
-                details["python_write_file_drops_referenced_definitions"] = (
-                    dropped_python_definitions[:20]
+                details["undefined_python_names"] = undefined_python_names[:20]
+            if unresolved_python_names:
+                observations.append(
+                    "After this Plan these files use names that are not visibly "
+                    "defined or imported in them: "
+                    + "; ".join(
+                        f"{item['path']}: {', '.join(item['names'])}"
+                        for item in unresolved_python_names[:5]
+                    )
                 )
 
             static_site_off_root_mutations = cls._plan_static_site_off_root_mutations(
@@ -3085,13 +3112,6 @@ class ValidatorService:
         if malformed_shell_quoting_steps:
             details["malformed_shell_quoting_steps"] = malformed_shell_quoting_steps
 
-        if len(plan) > MAX_INITIAL_PLAN_STEPS:
-            repairable.append(
-                f"Plan contains too many steps for the initial planning budget "
-                f"(max: {MAX_INITIAL_PLAN_STEPS}, actual: {len(plan)})"
-            )
-            details["max_steps"] = MAX_INITIAL_PLAN_STEPS
-
         if command_budget.get("has_brittle_commands"):
             repairable.append(
                 "Plan contains brittle heredoc-heavy or malformed commands"
@@ -3263,6 +3283,15 @@ class ValidatorService:
             is_first_ordered_task
             and profile == "implementation"
             and stage_allows_materialization
+            # Nothing is bootstrapped where an implementation already exists;
+            # the rules below ask for the change and the tests of the Task.
+            and (
+                planner_contract is not None
+                or project_dir is None
+                or not _has_implementation_source(
+                    Path(project_dir), existing_project_files
+                )
+            )
         ):
             task1_bootstrap_contract = validate_task1_bootstrap_contract(
                 plan=plan,
@@ -3361,7 +3390,7 @@ class ValidatorService:
         )
         if negative_existing_checks:
             bad_steps = sorted(negative_existing_checks.keys())
-            repairable.append(
+            observations.append(
                 "Plan checks that expected output files do not exist even though "
                 "they are already present in the workspace "
                 f"(steps: {bad_steps[:5]})"
@@ -3374,7 +3403,7 @@ class ValidatorService:
         if workflow_phase_check:
             details["workflow_phase_sequence"] = workflow_phase_check["phase_sequence"]
             if workflow_phase_check["violating_steps"]:
-                repairable.append(
+                observations.append(
                     "Plan violates required workflow phase order "
                     f"for {workflow_profile} (steps: {workflow_phase_check['violating_steps'][:5]})"
                 )
@@ -3382,7 +3411,7 @@ class ValidatorService:
                     "violating_steps"
                 ]
             if workflow_phase_check["missing_phases"]:
-                warnings.append(
+                observations.append(
                     "Plan does not clearly cover every required workflow phase "
                     f"for {workflow_profile} (missing: {workflow_phase_check['missing_phases'][:4]})"
                 )
@@ -3434,9 +3463,15 @@ class ValidatorService:
                     verification_contradiction
                 )
 
+            # A Plan that runs project tests is verified by them, whatever its
+            # other steps check; without any, each gap is a defect.
+            verification_enforced = not _plan_runs_project_tests(plan, project_dir)
+            verification_findings = (
+                repairable if verification_enforced else observations
+            )
             missing_verification_steps = cls._plan_missing_verification_steps(plan)
             if missing_verification_steps:
-                repairable.append(
+                verification_findings.append(
                     "Plan is missing verification commands for implementation-heavy work "
                     f"(steps: {missing_verification_steps[:5]})"
                 )
@@ -3451,7 +3486,7 @@ class ValidatorService:
                 and cls._verification_is_weak(step.get("verification"))
             ]
             if weak_verification_steps:
-                repairable.append(
+                verification_findings.append(
                     "Plan uses weak verification for implementation-heavy work "
                     f"(steps: {weak_verification_steps[:5]})"
                 )
@@ -3482,7 +3517,7 @@ class ValidatorService:
                 workflow_profile,
             )
             if frontend_wrong_stack_files:
-                repairable.append(
+                observations.append(
                     "Frontend-only plan materializes non-frontend or extensionless source files "
                     f"(files: {frontend_wrong_stack_files[:5]})"
                 )
@@ -3501,52 +3536,17 @@ class ValidatorService:
                 details["undefined_js_identifier_materializations"] = (
                     undefined_js_identifier_files[:20]
                 )
-            undefined_python_test_name_files, undefined_python_decorator_files = (
-                cls._plan_undefined_python_names(
-                    plan, project_dir, source_materialization
-                )
-            )
-            if undefined_python_test_name_files:
-                repairable.append(
-                    "Plan writes Python tests with obvious undefined names "
-                    f"(files: {undefined_python_test_name_files[:5]})"
-                )
-                details["undefined_python_test_name_materializations"] = (
-                    undefined_python_test_name_files[:20]
-                )
-            if undefined_python_decorator_files:
-                repairable.append(
-                    "Plan writes Python decorators whose root name is undefined "
-                    f"(files: {undefined_python_decorator_files[:5]})"
-                )
-                details["undefined_python_decorator_materializations"] = (
-                    undefined_python_decorator_files[:20]
-                )
             import_time_parse_args_files = (
                 cls._plan_writes_import_time_python_parse_args(plan, project_dir)
             )
             if import_time_parse_args_files:
-                repairable.append(
+                observations.append(
                     "Plan writes Python CLI argument parsing that runs at import time "
                     f"(files: {import_time_parse_args_files[:5]})"
                 )
                 details["import_time_parse_args_materializations"] = (
                     import_time_parse_args_files[:20]
                 )
-            unsafe_python_append_files = cls._plan_appends_contextual_python_fragments(
-                plan
-            )
-            if unsafe_python_append_files:
-                repairable.append(
-                    "Plan uses append_file to add contextual Python control-flow "
-                    "fragments that only make sense inside an existing block; use "
-                    "context-aware replace_in_file or write_file with complete "
-                    "valid file content instead "
-                    f"(files: {unsafe_python_append_files[:5]})"
-                )
-                details["unsafe_python_append_fragments"] = unsafe_python_append_files[
-                    :20
-                ]
             physical_src_import_files = cls._plan_writes_physical_src_python_imports(
                 plan, project_dir
             )
@@ -3604,58 +3604,22 @@ class ValidatorService:
                     created_source_assets[:20]
                 )
 
-        if len(plan) > 1 and not schema_validation.get("errors"):
-            _first = plan[0]
-            _first_ops = _first.get("ops") or []
-            _first_cmds = _first.get("commands") or []
-            _has_first_write = any(
-                (op.get("op") or "")
-                in ("write_file", "create_file", "append_file", "mkdir")
-                for op in _first_ops
-            )
-            if not _has_first_write and _first_cmds:
-                _existence_re = re.compile(r"test\s+-[fds]\s+(\S+)")
-                _checked = {
-                    Path(m.group(1)).name
-                    for cmd in _first_cmds
-                    for m in _existence_re.finditer(cmd)
-                }
-                if _checked:
-                    for _j in range(1, len(plan)):
-                        _later_ops = plan[_j].get("ops") or []
-                        _created = {
-                            Path(op.get("path") or "").name
-                            for op in _later_ops
-                            if (op.get("op") or "") in ("write_file", "create_file")
-                        }
-                        if _created & _checked:
-                            plan[0], plan[_j] = plan[_j], plan[0]
-                            for _k, _s in enumerate(plan):
-                                _s["step_number"] = _k + 1
-                            warnings.append(
-                                f"Plan step order corrected: moved file creation "
-                                f"before existence check for "
-                                f"{sorted(_created & _checked)}"
-                            )
-                            details["step_order_corrected"] = sorted(
-                                _created & _checked
-                            )
-                            break
-
         if cls._plan_contains_stack_conflict(plan, task_prompt):
-            repairable.append(
+            observations.append(
                 "Plan mixes inconsistent implementation stacks for one task"
             )
             details["stack_conflict"] = True
 
+        if observations:
+            details["observations"] = observations
         semantic_violation_codes: List[str] = []
         if non_runnable_steps:
             semantic_violation_codes.append("non_runnable_command")
         if nested_workspace_steps or nested_project_root_steps:
             semantic_violation_codes.append("nested_project_folder_command")
-        if details.get("missing_verification_steps"):
+        if verification_enforced and details.get("missing_verification_steps"):
             semantic_violation_codes.append("missing_verification_command")
-        if details.get("weak_verification_steps"):
+        if verification_enforced and details.get("weak_verification_steps"):
             semantic_violation_codes.append("weak_verification")
             weak_quality_values = {
                 str(entry.get("command_quality") or "")
@@ -3681,8 +3645,8 @@ class ValidatorService:
             semantic_violation_codes.append("empty_replace_old_text")
         if details.get("incompatible_same_path_mutation_sequence"):
             semantic_violation_codes.append("incompatible_same_path_mutation_sequence")
-        if details.get("unsafe_python_append_fragments"):
-            semantic_violation_codes.append("unsafe_python_append_fragment")
+        if details.get("undefined_python_names"):
+            semantic_violation_codes.append("undefined_python_names")
         if details.get("python_source_syntax_invalid"):
             semantic_violation_codes.append("python_source_syntax_invalid")
         if task1_bootstrap_contract and task1_bootstrap_contract.violation_codes:

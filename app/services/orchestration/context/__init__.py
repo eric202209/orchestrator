@@ -3,9 +3,7 @@
 from .assembly import (
     DebugPromptInputs,
     OrchestrationContext,
-    assemble_completion_repair_inputs,
     assemble_execution_prompt,
-    assemble_planning_prompt,
     build_workspace_inventory_summary,
     collect_workspace_inventory_paths,
     compress_orchestration_context,
@@ -15,9 +13,7 @@ from .assembly import (
 __all__ = [
     "DebugPromptInputs",
     "OrchestrationContext",
-    "assemble_completion_repair_inputs",
     "assemble_execution_prompt",
-    "assemble_planning_prompt",
     "build_workspace_inventory_summary",
     "collect_workspace_inventory_paths",
     "compress_orchestration_context",

@@ -17,7 +17,6 @@ from app.config import settings
 from app.models import Task, TaskExecution
 from app.services.orchestration.planning.workspace_identity import (
     PlannerWorkspaceIdentity,
-    render_planner_workspace_identity,
 )
 from app.tests.test_phase30h_workspace_identity_recertification import (
     _hash_tree,
@@ -364,7 +363,7 @@ def _run_scenario(harness, monkeypatch, scenario: Scenario) -> dict[str, Any]:
         "planner_identity_present": True,
         "planner_identity_evidence": {
             "precondition_pack": PRECONDITION_PACK,
-            "identity_excerpt": render_planner_workspace_identity(identity),
+            "identity_excerpt": repr(identity),
             "live_validator_identity": identity_metadata,
         },
         "provider_backend": PROVIDER_BACKEND,

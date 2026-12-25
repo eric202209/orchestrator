@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,11 +10,6 @@ from app.services.human_guidance.plan_validator import (
     _REPAIR_GUIDANCE_AUTHORITY,
     _REPAIR_GUIDANCE_HEADER,
     render_active_guidance_for_repair,
-)
-from app.services.orchestration.planning.repair_prompts import (
-    build_compact_planning_repair_prompt,
-    build_compact_stale_replace_repair_prompt,
-    build_planning_repair_prompt_with_metadata,
 )
 
 # ---------------------------------------------------------------------------
@@ -159,156 +153,14 @@ class TestRenderActiveGuidanceForRepair:
 # ---------------------------------------------------------------------------
 
 
-class TestRepairPromptWithMetadataGuidanceBlock:
-    def _build(self, guidance_block: str = "", rejection_reasons=None, tmp_path=None):
-        project_dir = tmp_path or Path("/tmp")
-        result = build_planning_repair_prompt_with_metadata(
-            task_description="Add report_label using print.",
-            malformed_output=_BAD_PLAN,
-            project_dir=project_dir,
-            rejection_reasons=rejection_reasons or ["bootstrap violation"],
-            guidance_block=guidance_block,
-        )
-        return result.prompt
-
-    def test_no_guidance_block_absent_from_prompt(self, tmp_path):
-        prompt = self._build(guidance_block="", tmp_path=tmp_path)
-        assert _REPAIR_GUIDANCE_HEADER not in prompt
-
-    def test_guidance_block_present_in_prompt(self, tmp_path):
-        prompt = self._build(guidance_block=_STDOUT_GUIDANCE, tmp_path=tmp_path)
-        assert _REPAIR_GUIDANCE_HEADER in prompt
-
-    def test_guidance_block_appears_before_bad_plan(self, tmp_path):
-        prompt = self._build(guidance_block=_STDOUT_GUIDANCE, tmp_path=tmp_path)
-        guidance_pos = prompt.index(_REPAIR_GUIDANCE_HEADER)
-        bad_pos = prompt.index("Bad:")
-        assert guidance_pos < bad_pos
-
-    def test_stdout_guidance_in_bootstrap_repair_prompt(self, tmp_path):
-        prompt = self._build(
-            guidance_block=_STDOUT_GUIDANCE,
-            rejection_reasons=["bootstrap contract failed: src.validtools.core"],
-            tmp_path=tmp_path,
-        )
-        assert "All runtime output must go to stdout" in prompt
-        assert _REPAIR_GUIDANCE_AUTHORITY in prompt
-
-    def test_mutable_default_guidance_in_repair_prompt(self, tmp_path):
-        prompt = self._build(
-            guidance_block=_MUTABLE_DEFAULT_GUIDANCE,
-            rejection_reasons=["guidance_violation: mutable_default"],
-            tmp_path=tmp_path,
-        )
-        assert "Never use mutable default arguments" in prompt
-
-    def test_both_guidance_rules_present(self, tmp_path):
-        prompt = self._build(guidance_block=_BOTH_GUIDANCE, tmp_path=tmp_path)
-        assert "Never use mutable default arguments" in prompt
-        assert "All runtime output must go to stdout" in prompt
-
-    def test_empty_guidance_matches_no_guidance_prompt(self, tmp_path):
-        p1 = self._build(guidance_block="", tmp_path=tmp_path)
-        p2 = self._build(guidance_block="", tmp_path=tmp_path)
-        assert p1 == p2
-
-
 # ---------------------------------------------------------------------------
 # build_compact_planning_repair_prompt — guidance_block injection
 # ---------------------------------------------------------------------------
 
 
-class TestCompactRepairPromptGuidanceBlock:
-    def test_no_guidance_block_absent(self):
-        prompt = build_compact_planning_repair_prompt(
-            _BAD_PLAN,
-            rejection_reasons=["malformed"],
-            guidance_block="",
-        )
-        assert _REPAIR_GUIDANCE_HEADER not in prompt
-
-    def test_guidance_block_present(self):
-        prompt = build_compact_planning_repair_prompt(
-            _BAD_PLAN,
-            rejection_reasons=["malformed"],
-            guidance_block=_STDOUT_GUIDANCE,
-        )
-        assert _REPAIR_GUIDANCE_HEADER in prompt
-
-    def test_guidance_appears_before_validation_errors(self):
-        prompt = build_compact_planning_repair_prompt(
-            _BAD_PLAN,
-            rejection_reasons=["some error"],
-            guidance_block=_STDOUT_GUIDANCE,
-        )
-        guidance_pos = prompt.index(_REPAIR_GUIDANCE_HEADER)
-        error_pos = prompt.index("Validation errors:")
-        assert guidance_pos < error_pos
-
-    def test_stdout_guidance_content_included(self):
-        prompt = build_compact_planning_repair_prompt(
-            _BAD_PLAN,
-            rejection_reasons=["bootstrap violation"],
-            guidance_block=_STDOUT_GUIDANCE,
-        )
-        assert "All runtime output must go to stdout" in prompt
-
-    def test_mutable_default_guidance_content_included(self):
-        prompt = build_compact_planning_repair_prompt(
-            _BAD_PLAN,
-            rejection_reasons=["guidance_violation"],
-            guidance_block=_MUTABLE_DEFAULT_GUIDANCE,
-        )
-        assert "Never use mutable default arguments" in prompt
-
-
 # ---------------------------------------------------------------------------
 # build_compact_stale_replace_repair_prompt — guidance_block injection
 # ---------------------------------------------------------------------------
-
-
-class TestStaleReplaceRepairPromptGuidanceBlock:
-    def test_no_guidance_block_absent(self, tmp_path):
-        prompt = build_compact_stale_replace_repair_prompt(
-            task_description="Add report_label.",
-            malformed_output=_BAD_PLAN,
-            project_dir=tmp_path,
-            rejection_reasons=_STALE_REASON,
-            guidance_block="",
-        )
-        assert _REPAIR_GUIDANCE_HEADER not in prompt
-
-    def test_guidance_block_present(self, tmp_path):
-        prompt = build_compact_stale_replace_repair_prompt(
-            task_description="Add report_label.",
-            malformed_output=_BAD_PLAN,
-            project_dir=tmp_path,
-            rejection_reasons=_STALE_REASON,
-            guidance_block=_STDOUT_GUIDANCE,
-        )
-        assert _REPAIR_GUIDANCE_HEADER in prompt
-
-    def test_guidance_appears_before_validation_errors(self, tmp_path):
-        prompt = build_compact_stale_replace_repair_prompt(
-            task_description="Add report_label.",
-            malformed_output=_BAD_PLAN,
-            project_dir=tmp_path,
-            rejection_reasons=_STALE_REASON,
-            guidance_block=_STDOUT_GUIDANCE,
-        )
-        guidance_pos = prompt.index(_REPAIR_GUIDANCE_HEADER)
-        error_pos = prompt.index("Validation errors:")
-        assert guidance_pos < error_pos
-
-    def test_stdout_guidance_content_included(self, tmp_path):
-        prompt = build_compact_stale_replace_repair_prompt(
-            task_description="Fix report_label.",
-            malformed_output=_BAD_PLAN,
-            project_dir=tmp_path,
-            rejection_reasons=_STALE_REASON,
-            guidance_block=_STDOUT_GUIDANCE,
-        )
-        assert "All runtime output must go to stdout" in prompt
 
 
 # ---------------------------------------------------------------------------

@@ -6,14 +6,10 @@ from pathlib import Path
 
 from app.services.orchestration.phases.planning_support import (
     _extract_stale_old_text_from_plan,
-    _model_lane_limitation_for_invalid_planning_commands,
 )
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.normalization import (
     normalize_stale_replace_ops_to_small_file_writes,
-)
-from app.services.orchestration.planning.repair_prompts import (
-    PLANNING_REPAIR_PROMPT_MAX_CHARS,
 )
 from app.services.session.session_inspection_service import (
     _RECOVERY_ACTION_MAP,
@@ -75,22 +71,6 @@ def test_extract_model_lane_limitation_handles_empty():
 
 
 # --- V2: Capability lane labeling ---
-
-
-def test_model_lane_limitation_marker_produced_for_stale_replace_issue():
-    result = _model_lane_limitation_for_invalid_planning_commands(
-        {"stale_replace_ops_steps": [2]}
-    )
-    assert result is not None
-    assert result["model_lane_limitation"] == "repeated_stale_exact_patch_after_capsule"
-    assert result["failure_cause_bucket"] == "model_lane_repeated_stale_exact_patch"
-
-
-def test_model_lane_limitation_marker_not_produced_for_non_stale_issues():
-    result = _model_lane_limitation_for_invalid_planning_commands(
-        {"non_runnable_steps": [1]}
-    )
-    assert result is None
 
 
 def test_stronger_lane_available_returns_false_when_unconfigured(monkeypatch):
@@ -270,41 +250,6 @@ def test_stale_replace_normalization_does_not_mutate_when_old_text_absent_from_l
 
 
 # --- V4: Prompt size budget ---
-
-
-def test_repair_prompt_with_capsule_stays_within_budget(tmp_path: Path):
-    """Repair prompt for a large stale-replace project must stay below 6000 chars.
-
-    Before E18 the default path included a PROJECT STRUCTURE CAPSULE for this
-    50-file project shape and stayed under budget. After E18 the additional
-    always-on rules in _compose_prompt push the default prompt over budget for
-    this large-project shape, so the compact stale-replace fallback is used.
-    The 6000-char budget invariant holds either way; the compact path includes
-    the E18 heredoc/no-file-bodies rule via build_compact_stale_replace_repair_prompt.
-    """
-    (tmp_path / "src" / "ledger_app").mkdir(parents=True)
-    for i in range(50):
-        (tmp_path / "src" / "ledger_app" / f"m{i}.py").write_text("")
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "tests" / "test_calc.py").write_text("")
-    (tmp_path / "pyproject.toml").write_text("[project]\nname='ledger'\n")
-
-    prompt = PlannerService.build_planning_repair_prompt(
-        task_description="Fix the ledger calculator to handle refunds correctly.",
-        malformed_output=(
-            '[{"step_number":2,"ops":[{"op":"replace_in_file","path":"src/ledger_app/calculator.py",'
-            '"old":"reimbursable_total -= refund_amount",'
-            '"new":"reimbursable_total = max(0, reimbursable_total - refund_amount)"}]}]'
-        ),
-        project_dir=tmp_path,
-        rejection_reasons=[
-            "replace_in_file old text not found in src/ledger_app/calculator.py",
-            "stale_replace_ops_steps: use identifiers from current file excerpt",
-        ],
-    )
-
-    assert len(prompt) <= PLANNING_REPAIR_PROMPT_MAX_CHARS
-    assert "No heredocs, multiline shell file bodies" in prompt
 
 
 # --- V3: Rerun payload evidence ---

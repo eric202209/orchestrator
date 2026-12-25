@@ -510,4 +510,3 @@ def small_source_budget(monkeypatch):
     from app.services.orchestration.planning import source_materialization
 
     monkeypatch.setattr(source_materialization, "MAX_SOURCE_CONTENT_TOTAL_CHARS", 5000)
-    monkeypatch.setattr(source_materialization, "MAX_IMPLEMENTATION_SOURCE_CHARS", 2000)

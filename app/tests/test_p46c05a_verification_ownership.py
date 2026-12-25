@@ -38,7 +38,6 @@ from app.services.orchestration.validation.accepted_path_authority import (
 )
 from app.services.orchestration.validation.validator import ValidatorService
 from app.tests import test_p46c01_c4_attempt_owned_test_repair as c4
-from app.tests import test_p46c02_diagnosis_first_debug_repair as p46c02
 from app.tests.test_p46c01_c2_candidate_diff_check import (
     ADDED_TEST,
     FIXED_TALLY,
@@ -270,7 +269,7 @@ def test_step_without_an_executable_check_needs_none_from_the_model(
 
     assert facts.status is TaskStatus.DONE, (facts.rejections, facts.error)
     assert len(facts.prompts) == 1
-    assert "do not include a verification command" in facts.prompts[0]
+    assert "verification_command" not in facts.prompts[0]
     # The step's expected file is checked again; a later step runs the tests.
     assert [c for c in checked if c[0] == "tally.py"][:2] == [
         ("tally.py", True),
@@ -329,30 +328,6 @@ def test_missing_or_unsupported_check_fails_closed(tmp_path, c2_env):
 
 
 # --- Rendered contracts -------------------------------------------------------
-
-
-@pytest.mark.parametrize("variant", ["bounded", "diff"])
-def test_both_prompts_state_the_same_ownership(tmp_path, variant):
-    state = p46c02._rebuild(tmp_path, "416")
-
-    def render(**kwargs):
-        if variant == "diff":
-            return p46c02._diff(state, **kwargs)
-        return p46c02._bounded(state, **kwargs).prompt
-
-    owned, supplied = render(step_owns_verification=True), render()
-
-    assert "verification_command" not in owned
-    assert (
-        "The accepted step's own checks are rerun after the repair; do not include "
-        "a verification command." in owned
-    )
-    assert "set to ops_fix, and an ops array.\n" in owned
-    assert "ops array, and verification_command.\n" in supplied
-    assert (
-        "verification_command must be a runnable verification shell string, not a "
-        "mutation command." in supplied
-    )
 
 
 def test_correction_prompt_follows_the_same_ownership():

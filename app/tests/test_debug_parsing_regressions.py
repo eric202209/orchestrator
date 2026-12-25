@@ -4,7 +4,6 @@ import json
 
 from app.services.orchestration.execution.step_support import coerce_debug_step_result
 from app.services.orchestration.validation.parsing import (
-    extract_plan_steps_from_summary_text,
     extract_plan_steps,
     extract_structured_text,
 )
@@ -300,27 +299,3 @@ def test_extract_structured_text_recovers_visible_text_from_partial_fragment():
     assert plan[0]["description"] == "Inspect planning parser"
     assert direct_plan is not None
     assert direct_plan[0]["description"] == "Inspect planning parser"
-
-
-def test_extract_plan_steps_from_summary_text_recovers_markdown_table_plan():
-    text = """
-Plan written -> `vault/projects/static-page/plan.json`
-
-**5-step plan:**
-
-| # | Step | Files |
-|---|------|-------|
-| 1 | Create `css/` + `images/` dirs | — |
-| 2 | Generate `images/page-art.svg` (decorative SVG) | `images/page-art.svg` |
-| 3 | Write `css/style.css` (asset bg, centered overlay, CTA styles) | `css/style.css` |
-| 4 | Write `index.html` (title + intro + CTA section) | `index.html` |
-| 5 | Verify all files exist, non-empty, cross-references intact | — |
-"""
-
-    plan = extract_plan_steps_from_summary_text(text)
-
-    assert plan is not None
-    assert len(plan) == 5
-    assert plan[0]["commands"] == ["mkdir -p css/ images/"]
-    assert plan[1]["commands"][0].startswith("write images/page-art.svg:")
-    assert plan[3]["expected_files"] == ["index.html"]

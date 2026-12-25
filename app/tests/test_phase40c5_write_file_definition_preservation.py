@@ -12,10 +12,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from app.services.orchestration.validation.rules.contract_python import (
-    _plan_python_source_syntax_issues,
-    _plan_write_file_drops_referenced_python_definitions,
-)
 from app.services.orchestration.validation.validator import ValidatorService
 
 CHECKOUT_SEED = '''"""Checkout totals."""
@@ -145,32 +141,6 @@ def _validate(plan: list[dict], root: Path, prompt: str):
     return getattr(result, "verdict", result)
 
 
-def test_workflow_a_fragment_dropping_imports_is_flagged(tmp_path):
-    _seed_orders(tmp_path)
-    plan = _plan(_write("order_service/checkout.py", CHECKOUT_A2_CONTENT))
-
-    findings = _plan_write_file_drops_referenced_python_definitions(plan, tmp_path)
-
-    assert findings == [
-        {
-            "path": "order_service/checkout.py",
-            "step_number": 1,
-            "dropped_referenced_names": ["Order", "discount_for", "tax_for"],
-        }
-    ]
-
-
-def test_workflow_b_fragment_dropping_helpers_is_flagged(tmp_path):
-    _seed_config(tmp_path)
-    plan = _plan(_write("configlib/loader.py", LOADER_B1_CONTENT))
-
-    findings = _plan_write_file_drops_referenced_python_definitions(plan, tmp_path)
-
-    assert [finding["dropped_referenced_names"] for finding in findings] == [
-        ["ConfigError", "Mapping", "_coerce", "parse_config"]
-    ]
-
-
 def test_validate_plan_requires_repair_for_dropped_definitions(tmp_path):
     _seed_orders(tmp_path)
     plan = _plan(_write("order_service/checkout.py", CHECKOUT_A2_CONTENT))
@@ -180,114 +150,13 @@ def test_validate_plan_requires_repair_for_dropped_definitions(tmp_path):
     )
 
     assert verdict.status == "repair_required"
-    reason = next(
-        reason
-        for reason in verdict.reasons
-        if "python_write_file_drops_referenced_definitions" in reason
-    )
-    assert "order_service/checkout.py: Order, discount_for, tax_for" in reason
-    assert "replace_in_file" in reason
-    assert verdict.details["python_write_file_drops_referenced_definitions"][0][
-        "dropped_referenced_names"
-    ] == ["Order", "discount_for", "tax_for"]
-
-
-def test_complete_whole_file_rewrite_is_not_flagged(tmp_path):
-    _seed_orders(tmp_path)
-    corrected = CHECKOUT_SEED.replace(
-        "discounted = discount_for(",
-        "discounted = order.subtotal_cents - discount_for(",
-    )
-    plan = _plan(_write("order_service/checkout.py", corrected))
-
-    assert _plan_write_file_drops_referenced_python_definitions(plan, tmp_path) == []
-
-
-def test_rewrite_that_removes_unused_definitions_is_not_flagged(tmp_path):
-    _seed_config(tmp_path)
-    rewritten = (
-        "def load_config(text, schema, env=None, prefix='APP_'):\n    return {}\n"
-    )
-    plan = _plan(_write("configlib/loader.py", rewritten))
-
-    assert _plan_write_file_drops_referenced_python_definitions(plan, tmp_path) == []
-
-
-def test_localized_replace_in_file_is_not_flagged(tmp_path):
-    _seed_orders(tmp_path)
-    plan = _plan(
+    assert verdict.details["undefined_python_names"] == [
         {
-            "op": "replace_in_file",
             "path": "order_service/checkout.py",
-            "old": "discounted = discount_for(",
-            "new": "discounted = order.subtotal_cents - discount_for(",
+            "names": ["Order", "discount_for", "tax_for"],
         }
-    )
-
-    assert _plan_write_file_drops_referenced_python_definitions(plan, tmp_path) == []
-    verdict = _validate(
-        plan, tmp_path, "Fix checkout_total in order_service/checkout.py"
-    )
-    assert not verdict.details.get("python_write_file_drops_referenced_definitions")
-
-
-def test_new_module_creation_is_not_flagged(tmp_path):
-    _seed_orders(tmp_path)
-    plan = _plan(_write("order_service/refunds.py", CHECKOUT_A2_CONTENT))
-
-    assert _plan_write_file_drops_referenced_python_definitions(plan, tmp_path) == []
-
-
-def test_locally_rebound_and_builtin_names_are_not_flagged(tmp_path):
-    _seed_orders(tmp_path)
-    content = (
-        "def checkout_total(order, tax_rate_bps):\n"
-        "    from order_service.pricing import discount_for, tax_for\n"
-        "    discounted = order.subtotal_cents - discount_for(order.subtotal_cents, None)\n"
-        "    return int(discounted + tax_for(discounted, tax_rate_bps))\n"
-    )
-    plan = _plan(_write("order_service/checkout.py", content))
-
-    assert _plan_write_file_drops_referenced_python_definitions(plan, tmp_path) == []
-
-
-def test_star_import_and_postponed_annotations_are_not_flagged(tmp_path):
-    _seed_orders(tmp_path)
-    star = "from order_service.pricing import *\n\n\ndef total(order: Order):\n    return tax_for(1, 2)\n"
-    postponed = (
-        "from __future__ import annotations\n\n"
-        "from order_service.pricing import discount_for, tax_for\n\n\n"
-        "def checkout_total(order: Order, tax_rate_bps: int) -> int:\n"
-        "    return tax_for(discount_for(1, None), tax_rate_bps)\n"
-    )
-
-    for content in (star, postponed):
-        plan = _plan(_write("order_service/checkout.py", content))
-        assert (
-            _plan_write_file_drops_referenced_python_definitions(plan, tmp_path) == []
-        )
-
-
-def test_invalid_syntax_is_left_to_the_syntax_gate(tmp_path):
-    _seed_orders(tmp_path)
-    plan = _plan(_write("order_service/checkout.py", "def checkout_total(:\n"))
-
-    assert _plan_write_file_drops_referenced_python_definitions(plan, tmp_path) == []
-    assert _plan_python_source_syntax_issues(plan, tmp_path)[0]["path"] == (
-        "order_service/checkout.py"
-    )
-
-
-def test_second_write_is_compared_with_the_simulated_first_write(tmp_path):
-    _seed_orders(tmp_path)
-    plan = _plan(
-        _write("order_service/checkout.py", "def helper():\n    return 1\n"),
-        _write("order_service/checkout.py", "def total():\n    return helper()\n"),
-    )
-
-    findings = _plan_write_file_drops_referenced_python_definitions(plan, tmp_path)
-
-    assert [finding["dropped_referenced_names"] for finding in findings] == [["helper"]]
+    ]
+    assert "removes definitions or imports" in verdict.reasons[0]
 
 
 def test_stale_replace_in_file_still_rejected_by_existing_gate(tmp_path):

@@ -6,15 +6,11 @@ and repair prompts passed to their adapter. No inference provider is used.
 
 from __future__ import annotations
 
-import asyncio
 import json
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.services.orchestration.context.assembly import assemble_planning_prompt
 from app.services.orchestration.execution.executor import ExecutorService
-from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
@@ -91,40 +87,6 @@ def _planning_context(root: Path, task: str, materialization):
         orchestration_state=state,
         planner_source_materialization=materialization,
     )
-
-
-def test_assembled_source_edit_contract_reaches_planning_adapter(tmp_path: Path):
-    path = "sample.py"
-    source = "def value():\n    return 1\n"
-    (tmp_path / path).write_text(source, encoding="utf-8")
-    task = "Change value() in sample.py to return 2."
-    materialization = _materialize(tmp_path, task, [path])
-    prompt = assemble_planning_prompt(
-        _planning_context(tmp_path, task, materialization),
-        {"file_count": 1, "source_file_count": 1},
-    )
-    captured: list[str] = []
-
-    class Runtime:
-        _disable_direct_planning = True
-
-        async def execute_task(self, adapter_prompt: str, **_kwargs):
-            captured.append(adapter_prompt)
-            return {"output": "[]", "diagnostics": {}}
-
-    asyncio.run(
-        PlannerService._execute_task_with_planning_lock(
-            Runtime(), prompt, timeout_seconds=10
-        )
-    )
-
-    assert captured == [prompt]
-    assert "`write_file` replaces the whole file" in captured[0]
-    assert "prefer an available precise `replace_in_file`" in captured[0]
-    assert "exact `old` must be unique in supplied same-path source" in captured[0]
-    assert "complete GR2-grounded source" in captured[0]
-    assert "## CURRENT SOURCE MATERIALIZATION" in captured[0]
-    assert source.strip() in captured[0]
 
 
 def test_localized_edit_preserves_imports_helpers_and_other_public_functions(
@@ -208,81 +170,6 @@ def test_authorized_new_file_uses_complete_write_and_existing_complete_rewrite_i
         tmp_path, rewrite_task, rewrite_plan, rewrite_materialization
     )
     assert rewrite_verdict.accepted, rewrite_verdict.reasons
-
-
-def test_dropped_definition_rejection_reaches_repair_adapter_with_source_guidance(
-    tmp_path: Path, monkeypatch
-):
-    path = "sample.py"
-    source = (
-        "from typing import Iterable\n\n"
-        "def _clean(value):\n    return value.strip()\n\n"
-        "def values(items: Iterable[str]):\n"
-        "    return [_clean(item) for item in items]\n"
-    )
-    (tmp_path / path).write_text(source, encoding="utf-8")
-    task = "Update values() in sample.py to normalize each item."
-    materialization = _materialize(tmp_path, task, [path])
-    rejected_plan = _plan(
-        {
-            "op": "write_file",
-            "path": path,
-            "content": (
-                "def values(items: Iterable[str]):\n"
-                "    return [_clean(item).lower() for item in items]\n"
-            ),
-        },
-        path,
-    )
-    verdict = _validate(tmp_path, task, rejected_plan, materialization)
-    assert verdict.status == "repair_required"
-    reason = next(
-        reason
-        for reason in verdict.reasons
-        if "python_write_file_drops_referenced_definitions" in reason
-    )
-    captured: list[str] = []
-
-    async def capture(_runtime, adapter_prompt, _timeout, **_kwargs):
-        captured.append(adapter_prompt)
-        return {"output": "[]", "diagnostics": {}}
-
-    monkeypatch.setattr(PlannerService, "_invoke_repair_prompt", staticmethod(capture))
-    PlannerService.repair_output(
-        runtime_service=SimpleNamespace(),
-        task_description=task,
-        malformed_output=json.dumps(rejected_plan),
-        project_dir=tmp_path,
-        timeout_seconds=20,
-        logger=logging.getLogger("phase40e1-test"),
-        emit_live=lambda *_args, **_kwargs: None,
-        reason="Plan validation rejected dropped Python definitions.",
-        rejection_reasons=[reason],
-        workspace_has_existing_files=True,
-        source_materialization=materialization,
-    )
-
-    assert len(captured) == 1
-    repair = captured[0]
-    assert task in repair
-    assert "python_write_file_drops_referenced_definitions" in repair
-    assert "replace that rejected operation with one `replace_in_file`" in repair
-    assert "Do not repeat the rejected fragment as `write_file`" in repair
-    assert "## CURRENT SOURCE MATERIALIZATION" in repair
-    assert source.strip() in repair
-
-    compact_repair = PlannerService.build_compact_planning_repair_prompt(
-        malformed_output=json.dumps(rejected_plan),
-        rejection_reasons=[reason],
-        guidance_block=materialization.to_prompt_block(provider_safe=True),
-        task_description=task,
-    )
-    assert task in compact_repair
-    assert "rejected `write_file` replaces the whole module" in compact_repair
-    assert (
-        "replace that rejected operation with one `replace_in_file`" in compact_repair
-    )
-    assert source.strip() in compact_repair
 
 
 def test_exact_match_edits_still_fail_closed_for_stale_and_ambiguous_source(

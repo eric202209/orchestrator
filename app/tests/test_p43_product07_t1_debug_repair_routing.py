@@ -65,7 +65,7 @@ class _RoleOwnedDebugRuntime(_FakeDebugRepairRuntime):
         return dict(DIFF_FIX)
 
 
-def test_diff_scoped_debug_repair_uses_role_owned_runtime_first(
+def test_debug_repair_after_a_change_uses_role_owned_runtime_first(
     db_session, tmp_path, monkeypatch
 ):
     holder = {}
@@ -125,15 +125,14 @@ def test_diff_scoped_debug_repair_uses_role_owned_runtime_first(
     ]
     assert (
         attempted[-1]["details"]["debug_prompt_mode_architecture"]
-        == "diff_scoped_debug_repair"
+        == "bounded_execution_debug_repair"
     )
     assert set(roles) == {BackendRole.DEBUG_REPAIR}
     # The Execution runtime saw only the step, never the repair prompt.
     assert len(runtime.prompts) == 1
-    assert not any("Unified diff capsule" in prompt for prompt in runtime.prompts)
     # One role-owned invocation with bounded options; no legacy fallback.
     assert len(debug_runtime.prompts) == 1
-    assert "Unified diff capsule" in debug_runtime.prompts[0]
+    assert "src/demo.py" in debug_runtime.prompts[0]
     assert debug_runtime.execute_task_calls == []
     options = debug_runtime.options[0]
     assert options is not None

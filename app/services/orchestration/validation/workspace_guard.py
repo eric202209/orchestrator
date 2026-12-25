@@ -798,6 +798,19 @@ _CHECKSUM_IGNORED = frozenset(
 )
 
 
+def link_to_project_file(path: Path, project_dir: Path) -> str | None:
+    """The project file a symlink stands for, relative to the project.
+
+    Such a link has no content of its own: a change to the file is one change.
+    """
+
+    if not path.is_symlink():
+        return None
+    target = Path(os.path.realpath(path))
+    root = Path(os.path.realpath(project_dir))
+    return target.relative_to(root).as_posix() if target.is_relative_to(root) else None
+
+
 def compute_workspace_checksum(project_dir: Path) -> Dict[str, str]:
     """SHA-256 checksum of every tracked file; used for pre-task audit."""
     checksums: Dict[str, str] = {}
@@ -810,6 +823,11 @@ def compute_workspace_checksum(project_dir: Path) -> Dict[str, str]:
         if any(part in _CHECKSUM_IGNORED for part in relative.parts):
             continue
         try:
+            target = link_to_project_file(path, project_dir)
+            if target and not _CHECKSUM_IGNORED.intersection(Path(target).parts):
+                # The file is observed under its own path; here only the link is.
+                checksums[relative.as_posix()] = f"link:{os.readlink(path)}"
+                continue
             checksums[relative.as_posix()] = hashlib.sha256(
                 path.read_bytes()
             ).hexdigest()

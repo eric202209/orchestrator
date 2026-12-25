@@ -1,4 +1,4 @@
-"""Phase 37 Pre-B F2A: strict-controls guard and retained-evidence decoupling.
+"""Phase 37 Pre-B F2A: strict-controls guard.
 
 Provider-free. Every OpenClaw config and state directory is a temp copy under
 an isolated HOME; the operator's persistent installation is never touched.
@@ -6,15 +6,12 @@ an isolated HOME; the operator's persistent installation is never touched.
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
 
-from app.config import settings
 from app.services.agents.openclaw_service import (
     OpenClawProviderControlError,
     OpenClawSessionService,
@@ -29,10 +26,6 @@ from app.services.orchestration.execution.executor_workspace_binding import (
 from app.services.orchestration.execution.runtime_context import (
     RuntimeExecutorContext,
 )
-from app.services.orchestration.planning.repair_prompts import (
-    effective_repair_prompt_max_chars,
-)
-from app.tests import test_phase32n1_repair_budget_authority as n1
 
 # Committed bytes of the Phase 32N-1 retained shape fixture. It must never be
 # rewritten to follow current source (Phase 37 Pre-B F2A).
@@ -233,105 +226,7 @@ def test_c_dedicated_planning_binding_writes_only_its_temp_config(
 # D: historical fixture --------------------------------------------------------
 
 
-def test_d_historical_fixture_is_unchanged_and_matches_retained_excerpts():
-    raw = n1.RETAINED_SHAPES_FIXTURE.read_bytes()
-    assert _sha256_bytes(raw) == RETAINED_SHAPES_SHA256
-    shapes = json.loads(raw)
-    excerpts = json.loads(n1.RETAINED_EXCERPTS_FIXTURE.read_text(encoding="utf-8"))[
-        "excerpts"
-    ]
-    materialized = [
-        entry
-        for shape in shapes.values()
-        for entry in shape["source_materialization"]["files"]
-        if entry["status"] == "existing_file_with_materialized_source"
-    ]
-    assert len(materialized) == 7
-    assert {e["content_hash"] for e in materialized} == set(excerpts)
-    for entry in materialized:
-        retained = excerpts[entry["content_hash"]]
-        assert retained["relative_path"] == entry["relative_path"]
-        assert len(retained["text"]) == entry["included_prompt_length"]
-        # The openclaw_service.py offset/size fields were re-based to later
-        # source revisions (last at f991620); the runtime-authentic values
-        # are the content hash and length above, and the excerpt's own
-        # original_spans/full_source_bytes from the first fixture revision.
-        if entry["relative_path"] != "app/services/agents/openclaw_service.py":
-            assert retained["full_source_bytes"] == entry["full_source_bytes"]
-    for content_hash, retained in excerpts.items():
-        assert n1._sha256(retained["text"]) == content_hash
-        assert retained["source_commit"] == HISTORICAL_SOURCE_COMMIT
-
-
-def _git_blob(blob: str) -> bytes | None:
-    completed = subprocess.run(
-        ["git", "-C", str(n1.REPOSITORY_ROOT), "cat-file", "blob", blob],
-        capture_output=True,
-        check=False,
-    )
-    return completed.stdout if completed.returncode == 0 else None
-
-
-def test_d_retained_excerpts_rederive_from_the_historical_source_commit():
-    excerpts = json.loads(n1.RETAINED_EXCERPTS_FIXTURE.read_text(encoding="utf-8"))[
-        "excerpts"
-    ]
-    for content_hash, retained in excerpts.items():
-        source = _git_blob(retained["source_blob"])
-        if source is None:
-            pytest.skip("historical source blob unavailable (shallow clone)")
-        assert len(source) == retained["full_source_bytes"]
-        spans = [tuple(span) for span in retained["original_spans"]]
-        assert n1._compose_excerpt(source, spans) == retained["text"]
-
-
 # E: source insertion resilience ----------------------------------------------
 
 
-def test_e_reconstruction_does_not_read_current_source(tmp_path, monkeypatch):
-    # Point the module's source root at a copy whose openclaw_service.py has an
-    # unrelated insertion at the top; the reconstruction must not care.
-    root = tmp_path / "repo"
-    target = root / "app/services/agents/openclaw_service.py"
-    target.parent.mkdir(parents=True)
-    current = (
-        n1.REPOSITORY_ROOT / "app/services/agents/openclaw_service.py"
-    ).read_bytes()
-    target.write_bytes(b"# unrelated insertion\n" * 50 + current)
-    monkeypatch.setattr(n1, "REPOSITORY_ROOT", root)
-
-    shapes = json.loads(n1.RETAINED_SHAPES_FIXTURE.read_text(encoding="utf-8"))
-    for name in ("attempt7", "attempt9"):
-        materialization = n1.build_retained_materialization(
-            shapes[name]["source_materialization"]
-        )
-        hashes = {f.content_hash for f in materialization.files if f.content}
-        assert hashes
-
-
 # F: behavioural regression detection -----------------------------------------
-
-
-def test_f_tampered_excerpt_is_rejected(tmp_path, monkeypatch):
-    excerpts = json.loads(n1.RETAINED_EXCERPTS_FIXTURE.read_text(encoding="utf-8"))
-    tampered = copy.deepcopy(excerpts)
-    first = next(iter(tampered["excerpts"].values()))
-    first["text"] = first["text"].replace("def ", "def  ", 1)
-    path = tmp_path / "excerpts.json"
-    path.write_text(json.dumps(tampered), encoding="utf-8")
-    monkeypatch.setattr(n1, "RETAINED_EXCERPTS_FIXTURE", path)
-
-    shapes = json.loads(n1.RETAINED_SHAPES_FIXTURE.read_text(encoding="utf-8"))
-    with pytest.raises(AssertionError, match="not byte-identical"):
-        for name in ("attempt7", "attempt9"):
-            n1.build_retained_materialization(shapes[name]["source_materialization"])
-
-
-def test_f_retained_envelopes_still_detect_a_budget_regression(monkeypatch):
-    # Reverting the Phase 32N-1 budget authority to the old fixed floor must
-    # make the retained envelopes overflow again, so the 32N-1 fit
-    # assertions keep their detection power.
-    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", None)
-    for name in ("attempt7", "attempt9"):
-        prompt = n1._envelope(n1._retained_shape(name))
-        assert len(prompt) > effective_repair_prompt_max_chars()

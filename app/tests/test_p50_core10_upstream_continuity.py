@@ -7,7 +7,6 @@ prompt. Replays use them unchanged: the historical repaired Plan stays refused.
 from __future__ import annotations
 
 import json
-import logging
 import re
 import shutil
 from pathlib import Path
@@ -19,18 +18,8 @@ from app.config import settings
 from app.models import LogEntry, Task, TaskStatus
 from app.services.orchestration.phases.planning_plan_shape import (
     malformed_verification_reasons,
-    split_repaired_single_step_full_lifecycle_plan,
 )
 from app.services.orchestration.planning import read_only_discovery as rod
-from app.services.orchestration.planning import repair_prompts
-from app.services.orchestration.planning.operation_repair import (
-    build_operation_repair_prompt,
-)
-from app.services.orchestration.planning.planner import PlannerService
-from app.services.orchestration.planning.prompt_contracts import (
-    VERIFICATION_SHAPE_RULE,
-    render_verification_contract,
-)
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
@@ -74,35 +63,6 @@ def project(tmp_path):
 
 class _Captured(BaseException):
     pass
-
-
-def _rendered_repair(
-    monkeypatch, project_dir, *, plan, reasons, task=TASK, context=200_000, **options
-):
-    """The exact prompt ``repair_output`` hands to the provider boundary."""
-
-    sent = []
-
-    async def capture(prompt, **_kwargs):
-        sent.append(prompt)
-        raise _Captured
-
-    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", context)
-    with pytest.raises(_Captured):
-        PlannerService.repair_output(
-            SimpleNamespace(invoke_prompt=capture),
-            task,
-            plan if isinstance(plan, str) else json.dumps(plan),
-            project_dir,
-            120,
-            logging.getLogger(__name__),
-            lambda *a, **k: None,
-            reason=reasons[0],
-            rejection_reasons=reasons,
-            workspace_has_existing_files=True,
-            **options,
-        )
-    return sent[0]
 
 
 def _inventory_source(project_dir):
@@ -150,177 +110,7 @@ VARIANTS = {
 }
 
 
-@pytest.mark.parametrize("variant", VARIANTS)
-def test_every_plan_producing_repair_carries_both_contracts_once(
-    monkeypatch, project, variant
-):
-    reasons, options, marker = VARIANTS[variant]
-    prompt = _rendered_repair(
-        monkeypatch, project, plan=_response(1), reasons=reasons, **options
-    )
-
-    assert marker in prompt
-    assert prompt.startswith(CAPABILITY)
-    assert prompt.count(CAPABILITY) == 1
-    assert prompt.count(render_verification_contract()) == 1
-    assert prompt.count(VERIFICATION_SHAPE_RULE) == 1
-    assert "project-importing inline Python are not available" in prompt
-
-
-@pytest.mark.parametrize("variant", ["stale", "general", "compact_retry"])
-def test_artifact_only_repairs_keep_their_own_contract(monkeypatch, project, variant):
-    reasons, options, _marker = VARIANTS[variant]
-    prompt = _rendered_repair(
-        monkeypatch,
-        project,
-        plan=_response(1),
-        reasons=reasons,
-        task=ARTIFACT_TASK,
-        **options,
-    )
-
-    assert prompt.count("ARTIFACT-ONLY VERIFICATION CONTRACT") == 1
-    assert prompt.count(VERIFICATION_SHAPE_RULE) == 1
-    assert render_verification_contract() not in prompt
-
-
-def test_compaction_fallbacks_carry_the_verification_contract(project):
-    source = _inventory_source(project)
-    plan = json.dumps(_response(1))
-    envelope = repair_prompts.build_minimum_safe_stale_replace_repair_envelope(
-        task_description=TASK,
-        malformed_output=plan,
-        rejection_reasons=[STALE_STEP],
-        prompt_profile="default",
-        apply_prompt_profile=None,
-        source_materialization=source,
-    )
-    protected = repair_prompts._compose_source_api_protected_compact_repair_prompt(
-        malformed_output=plan,
-        rejection_reasons=["bad"],
-        source_api_contract_block="API",
-        verification_contract=repair_prompts.render_repair_verification_contract(),
-    )
-    for prompt in (envelope.prompt, protected):
-        assert prompt.count(render_verification_contract()) == 1
-        assert prompt.count(VERIFICATION_SHAPE_RULE) == 1
-
-
-@pytest.mark.parametrize("contained", [True, False])
-def test_repair_capability_text_follows_the_route(monkeypatch, project, contained):
-    from app.services.orchestration.validation.rules import core_execution_capability
-
-    monkeypatch.setattr(
-        core_execution_capability,
-        "c2_sandbox_route_admits_step_commands",
-        lambda *_a, **_k: not contained,
-    )
-    prompt = _rendered_repair(
-        monkeypatch, project, plan=_response(1), reasons=[STALE_STEP]
-    )
-    assert ("admits no inspection or shell commands" in prompt) is contained
-    assert ("Local inspection forms admitted" in prompt) is not contained
-
-
-def test_operation_only_repair_keeps_its_narrow_contract(monkeypatch):
-    """Its answer is a list of operations, so it must not ask for a Plan."""
-
-    import inspect
-
-    source = inspect.getsource(build_operation_repair_prompt)
-    assert "verification_contract" not in source
-    assert "execution_capability_contract" not in source
-
-
-def test_contract_is_kept_on_the_tight_floor_by_dropping_optional_text(
-    monkeypatch, project
-):
-    """P50-CORE-11: optional guidance yields; contract and source do not."""
-
-    bulk = "".join(f"# note {index}\n" for index in range(2000))
-    options = dict(
-        plan=_response(1),
-        reasons=[STALE_STEP, STALE],
-        source_materialization=_inventory_source(project),
-        guidance_block=bulk,
-    )
-    for context in (32768, None):
-        prompt = _rendered_repair(monkeypatch, project, context=context, **options)
-        assert prompt.startswith(CAPABILITY)
-        assert repair_prompts.render_repair_verification_contract() in prompt
-        assert RETAINED["files"]["inventory/service.py"].strip() in prompt
-        assert len(prompt) <= repair_prompts.effective_repair_prompt_max_chars()
-
-
 # --- Source materialization ------------------------------------------------------
-
-
-def _eval09_stale_repair(monkeypatch, project_dir):
-    plan = _response(1)
-    return _rendered_repair(
-        monkeypatch,
-        project_dir,
-        plan=plan,
-        reasons=[
-            STALE_STEP,
-            *PlannerService.stale_replace_repair_hints(plan, project_dir),
-        ],
-        source_materialization=_inventory_source(project_dir),
-    )
-
-
-def test_stale_repair_shows_each_source_once(monkeypatch, project):
-    historical = RETAINED["historical_repair_prompt"]
-    body = RETAINED["files"]["inventory/service.py"].strip()
-    assert historical.count(body) == 2
-    assert "Current file excerpt for inventory/service.py" in historical
-
-    prompt = _eval09_stale_repair(monkeypatch, project)
-
-    assert prompt.count(body) == 1
-    assert prompt.count(RETAINED["files"]["inventory/models.py"].strip()) == 1
-    assert prompt.count("## CURRENT SOURCE MATERIALIZATION") == 1
-    assert "Current file excerpt for" not in prompt
-    # Nothing unique is lost: provenance, rules, failure and grounded shapes.
-    for kept in (
-        "### inventory/service.py",
-        "### inventory/models.py",
-        "creation_authorized: false",
-        "Copy old verbatim from text supplied for that path",
-        STALE_STEP,
-        "Available replace shape: `{op,path,old,new}` with exact current source.",
-    ):
-        assert kept in prompt
-
-
-def test_incomplete_source_keeps_the_projection_and_the_excerpt(monkeypatch, tmp_path):
-    source = "".join(f"def item_{i}():\n    return {i}\n\n\n" for i in range(200))
-    root = _write(tmp_path / "large", {"pkg/__init__.py": "", "pkg/large.py": source})
-    plan = [
-        {
-            "step_number": 1,
-            "description": "Change item_150",
-            "ops": [
-                {
-                    "op": "replace_in_file",
-                    "path": "pkg/large.py",
-                    "old": "absent",
-                    "new": "x",
-                }
-            ],
-            "commands": [],
-            "verification": None,
-            "expected_files": ["pkg/large.py"],
-        }
-    ]
-    prompt = _rendered_repair(
-        monkeypatch,
-        root,
-        plan=plan,
-        task="Change item_150 in pkg/large.py.",
-        reasons=[STALE_STEP, *PlannerService.stale_replace_repair_hints(plan, root)],
-    )
-    assert "Current file excerpt for pkg/large.py" in prompt
 
 
 # --- B. Representation -----------------------------------------------------------
@@ -345,33 +135,9 @@ def _step(verification):
     }
 
 
-@pytest.mark.parametrize(
-    ("value", "kind"),
-    [
-        ([{"command": "python -m pytest -q"}], "list"),
-        (["python -m pytest -q"], "list"),
-        ({"command": "python -m pytest -q"}, "dict"),
-        (7, "int"),
-        (True, "bool"),
-    ],
-)
-def test_non_string_verification_is_named_and_never_becomes_a_command(value, kind):
-    plan = [_step(value)]
-    (reason,) = malformed_verification_reasons(plan)
-    assert reason == f"step 1 verification is a JSON {kind}; {VERIFICATION_SHAPE_RULE}"
-    assert split_repaired_single_step_full_lifecycle_plan(plan) is None
-
-
 @pytest.mark.parametrize("value", ["python -m pytest -q", None, "", [], {}])
 def test_string_null_and_empty_values_are_not_malformed(value):
     assert malformed_verification_reasons([_step(value)]) == []
-
-
-def test_valid_single_step_still_expands():
-    steps = split_repaired_single_step_full_lifecycle_plan(
-        [_step("python -m pytest -q")]
-    )
-    assert steps[-1]["commands"] == ["python -m pytest -q"]
 
 
 def _run_world(world, plan, repair=None):  # noqa: F811
@@ -634,12 +400,15 @@ def test_historical_answers_are_still_refused_for_their_actual_cause(
     """Historical: workspace escape. Corrected: the malformed field itself."""
 
     launcher, prompts, error = _replay(
-        inventory_world, monkeypatch, *RETAINED["responses"][1:]
+        inventory_world,
+        monkeypatch,
+        *RETAINED["responses"][1:],
+        RETAINED["responses"][-1],
     )
-    assert len(prompts) == 2
+    assert len(prompts) == 3
     service = RETAINED["files"]["inventory/service.py"].strip()
     assert service in prompts[0]
-    assert "Stale replace repair mode." in prompts[1]
+    assert service in prompts[1]
     assert launcher.requests == []
     assert inventory_world.state()["task"] == TaskStatus.FAILED
     assert "step 1 verification is a JSON list" in error
@@ -686,17 +455,3 @@ def test_scripted_valid_plan_reaches_contained_verification(
     assert inventory_world.evaluator_calls == []
     published = (inventory_world.workspace / "inventory/service.py").read_text()
     assert published == RETAINED["files"]["inventory/service.py"]
-
-
-def test_tight_stale_floor_keeps_the_whole_verification_contract(monkeypatch):
-    """Repeated instructions were removed so source and contract both fit."""
-
-    from app.tests import test_phase32e2_repair_envelope as envelope
-
-    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", None)
-    prompt = envelope._build_attempt6(Path(__file__).resolve().parents[2])
-
-    assert isinstance(prompt, str) and len(prompt) <= 8000
-    assert repair_prompts.render_repair_verification_contract() in prompt
-    assert 'MUST include a non-empty "verification" field' in prompt
-    assert "Preserve explicitly requested verification" in prompt

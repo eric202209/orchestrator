@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from app.services.orchestration.phases.plan_target_refinement import _old_text_picks
+from app.services.orchestration.phases.plan_target_refinement import (
+    _mentions_pick,
+    _old_text_picks,
+)
 
 
 def _function(name: str, size: int) -> str:
@@ -47,3 +50,26 @@ def test_text_that_is_nowhere_or_a_small_file_decides_nothing():
     assert _shown(["    invented = 1\n"]) == []
     # The complete file is shown instead.
     assert _shown(["    first_3 = 3 \n"], source=_function("first", 5)) == []
+
+
+def test_an_edit_guessed_in_an_unseen_file_shows_what_the_file_really_says():
+    """The Plan assumed ``def irange`` where the file only assigns it."""
+
+    source = (
+        "class Sorted:\n"
+        '    """Offers irange like the list does."""\n\n'
+        "    def __init__(self, values):\n"
+        + "".join(f"        self.a{i} = {i}\n" for i in range(300))
+        + "        self.irange = values.irange\n"
+        + "".join(f"        self.b{i} = {i}\n" for i in range(300))
+        + "\n    def add(self, value):\n        return value\n"
+    )
+    old = "    def irange(self, minimum=None):"
+    assert _shown([old], source=source) == []
+
+    pick = _mentions_pick("tool.py", source.encode(), (old,), 600)
+    shown = [source.splitlines()[number - 1] for number in pick.lines]
+    assert "        self.irange = values.irange" in shown
+    assert "    def add(self, value):" in shown
+    assert not any("Offers irange" in line for line in shown)
+    assert sum(map(len, shown)) <= 600

@@ -26,7 +26,6 @@ from app.services.orchestration.phases.planning_support import (
 )
 from app.services.orchestration.phases.planning_flow import (
     _count_prior_failed_planning_executions,
-    _last_plan_output_snippet,
 )
 from scripts.session_and_replay.failure_taxonomy import outcome_class
 
@@ -228,30 +227,3 @@ def test_planning_circuit_breaker_opened_persisted_maps_to_failed_but_actionable
 
 
 # ── 10H-B: last-output snippet helper ────────────────────────────────────────
-
-
-def test_last_plan_output_snippet_string_output():
-    result = _last_plan_output_snippet({"output": "some plan text"})
-    assert result == "some plan text"
-
-
-def test_last_plan_output_snippet_dict_output_text_key():
-    result = _last_plan_output_snippet({"output": {"text": "plan from dict"}})
-    assert result == "plan from dict"
-
-
-def test_last_plan_output_snippet_truncates_long_output():
-    long_text = "x" * 600
-    result = _last_plan_output_snippet({"output": long_text}, max_chars=400)
-    assert len(result) <= 401  # 400 chars + ellipsis character
-    assert result.endswith("…")
-
-
-def test_last_plan_output_snippet_empty_output():
-    result = _last_plan_output_snippet({})
-    assert result == ""
-
-
-def test_last_plan_output_snippet_none_output():
-    result = _last_plan_output_snippet({"output": None})
-    assert result == ""

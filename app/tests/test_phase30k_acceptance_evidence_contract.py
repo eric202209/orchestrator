@@ -482,35 +482,3 @@ def test_done_held_for_review_never_automatically_success_published():
 
 
 # 30
-def test_phase30j_evidence_shape_interpreted_without_ad_hoc_text_parsing():
-    # Shape mirrors app/tests/test_phase30j_package_root_intent_and_repair_outcome.py:
-    # compute_final_repair_outcome's summary dict carries
-    # repair_outcome_consistent/target_final_status directly — no text
-    # scraping of log lines is required to feed the classifier.
-    from app.services.orchestration.phases.planning_support import (
-        compute_final_repair_outcome,
-    )
-
-    attempts = [
-        {
-            "targeted_violation_code": "nested_project_folder_command",
-            "target_violation_resolved": True,
-            "same_violation_repeated": False,
-        },
-    ]
-    final_codes = ["nested_project_folder_command"]
-    summary = compute_final_repair_outcome(attempts, final_codes)
-    entry = summary["nested_project_folder_command"]
-    assert entry["target_final_status"] == "OUTCOME_INCONSISTENT"
-
-    result = classify_acceptance(
-        AUTONOMOUS,
-        facts(
-            task_status="failed",
-            baseline_published=False,
-            workspace_restored=True,
-            repair_outcome_consistent=entry["repair_outcome_consistent"],
-        ),
-    )
-    assert result.outcome_class == OutcomeClass.INVALID_EVIDENCE
-    assert result.requires_phase31_corrective_action is True

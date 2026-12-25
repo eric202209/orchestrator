@@ -1,10 +1,4 @@
-"""Tests for 10H-C: context assembly stays within declared token budgets.
-
-Validates that _shape_project_context, _condense_dict_events, and the
-assemble_planning_prompt path all respect their max_chars caps so that
-the final planning prompt stays below MINIMAL_PROMPT_TOKEN_THRESHOLD (8000
-tokens) regardless of how dense the validation history is.
-"""
+"""Context assembly stays within its declared character budgets."""
 
 from __future__ import annotations
 
@@ -13,14 +7,16 @@ from types import SimpleNamespace
 from app.services.orchestration.context.assembly import (
     _condense_dict_events,
     _shape_project_context,
-    assemble_planning_prompt,
 )
 from app.services.orchestration.prompt_templates import (
     OrchestrationState,
-    estimate_token_count,
 )
 
 MINIMAL_PROMPT_TOKEN_THRESHOLD = 8000
+
+
+def estimate_token_count(text: str) -> int:
+    return len(text) // 4
 
 
 # ── _condense_dict_events ────────────────────────────────────────────────────
@@ -101,9 +97,6 @@ def test_shape_project_context_empty_sections_omitted():
     assert len(result) <= 500
 
 
-# ── assemble_planning_prompt token budget ────────────────────────────────────
-
-
 def _make_ctx(
     *, project_context: str = "", phase_history=None, validation_history=None
 ):
@@ -126,61 +119,6 @@ def _make_ctx(
         session_id=99,
         task_id=1,
     )
-
-
-def test_assemble_planning_prompt_small_context_under_threshold():
-    ctx = _make_ctx(project_context="A small project with no history.")
-    prompt = assemble_planning_prompt(ctx, {})
-    tokens = estimate_token_count(prompt)
-    assert tokens < MINIMAL_PROMPT_TOKEN_THRESHOLD
-
-
-def test_assemble_planning_prompt_dense_context_under_threshold():
-    """Large project_context + 3 consecutive validation failures stay under threshold."""
-    large_context = "module description with many details " * 200
-    validation_failures = [
-        {
-            "phase": "validation",
-            "status": "failed",
-            "message": f"pytest failure #{i}: assertion error in test_module.py line {i * 5}",
-        }
-        for i in range(3)
-    ]
-    ctx = _make_ctx(
-        project_context=large_context,
-        phase_history=[
-            {"phase": "planning", "status": "completed", "message": "initial plan"},
-            {"phase": "execution", "status": "failed", "message": "step 1 error"},
-            {"phase": "execution", "status": "failed", "message": "step 2 error"},
-            {"phase": "debug", "status": "failed", "message": "repair failed"},
-        ],
-        validation_history=validation_failures,
-    )
-    prompt = assemble_planning_prompt(ctx, {})
-    tokens = estimate_token_count(prompt)
-    assert tokens < MINIMAL_PROMPT_TOKEN_THRESHOLD, (
-        f"Planning prompt with dense history produced {tokens} tokens, "
-        f"expected < {MINIMAL_PROMPT_TOKEN_THRESHOLD}"
-    )
-
-
-def test_assemble_planning_prompt_ten_validation_failures_under_threshold():
-    """Even 10 validation failures in history must not blow the token budget."""
-    validation_failures = [
-        {
-            "phase": "validation",
-            "status": "failed",
-            "message": f"pytest failure #{i}: module not found or import error in test_{i}.py",
-        }
-        for i in range(10)
-    ]
-    ctx = _make_ctx(
-        project_context="large project context " * 300,
-        validation_history=validation_failures,
-    )
-    prompt = assemble_planning_prompt(ctx, {})
-    tokens = estimate_token_count(prompt)
-    assert tokens < MINIMAL_PROMPT_TOKEN_THRESHOLD
 
 
 def test_estimate_token_count_basic():
@@ -224,48 +162,3 @@ def test_shape_project_context_800_char_budget_respected():
         max_chars=800,
     )
     assert len(result) <= 800
-
-
-def test_assemble_planning_prompt_task2_continuation_context_survives():
-    """A Task 2+ project_context of ~600 chars must not be truncated to 280 chars."""
-    continuation_context = (
-        "=== WORKING MEMORY ===\n\n"
-        "Known Good Commands\n"
-        "  Task: Setup project\n"
-        "  $ npm install\n"
-        "  $ npm test\n"
-        "  $ node -e \"require('./app')\"\n\n"
-        "Recent Files\n"
-        "  Task: Setup project\n"
-        "  - src/app.js\n"
-        "  - tests/app.test.js\n\n"
-        "Constraints\n"
-        "  - use node -e for all verification\n"
-        "  - heredoc syntax not allowed\n\n"
-        "=== END WORKING MEMORY ==="
-    )
-    assert len(continuation_context) > 280, "fixture must exceed the old 280-char cap"
-
-    ctx = _make_ctx(project_context=continuation_context)
-    prompt = assemble_planning_prompt(ctx, {})
-
-    # The planning prompt must contain continuation content from beyond char 280
-    assert "WORKING MEMORY" in prompt, "continuation block header not present in prompt"
-    assert "node -e" in prompt, "known_good_commands content missing from prompt"
-    # Prompt must stay well under the hard cap
-    assert (
-        len(prompt) < 12000
-    ), f"prompt is {len(prompt)} chars, exceeds DIRECT_PLANNING_PROMPT_CHAR_CAP"
-
-
-def test_assemble_planning_prompt_task2_under_token_threshold():
-    """Task 2+ prompt with 600-char continuation context stays under token threshold."""
-    continuation_context = (
-        "=== WORKING MEMORY ===\n"
-        + ("known_good_command: npm install\n" * 20)
-        + "=== END WORKING MEMORY ==="
-    )
-    ctx = _make_ctx(project_context=continuation_context)
-    prompt = assemble_planning_prompt(ctx, {})
-    tokens = estimate_token_count(prompt)
-    assert tokens < MINIMAL_PROMPT_TOKEN_THRESHOLD

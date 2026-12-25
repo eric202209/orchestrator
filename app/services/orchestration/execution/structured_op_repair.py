@@ -85,7 +85,8 @@ def replace_in_attempt_appended_test(
     """Resulting file bytes of one repair op, or why it may not be applied.
 
     Only an exact ``replace_in_file`` whose target occurs once in the whole
-    file and lies entirely in the appended bytes is allowed.  The result must
+    file and lies entirely in the appended bytes is allowed.  One that only adds
+    imports to the original part is carried out in the added part.  The result must
     keep every baseline byte and baseline top-level statement, bind no name the
     baseline uses, and keep every added test with at least as many assertions.
     Methods added to the last baseline class may change in place only.
@@ -112,8 +113,12 @@ def replace_in_attempt_appended_test(
     if start != current.rfind(target):
         return current, "appended_test_target_ambiguous"
     if start < len(owned.baseline):
-        return current, "protected_baseline_content"
-    updated = current[:start] + replacement + current[start + len(target) :]
+        imports = _only_adds_imports(old, new)
+        if not imports:
+            return current, "protected_baseline_content"
+        updated = _with_imports(owned, current, imports)
+    else:
+        updated = current[:start] + replacement + current[start + len(target) :]
     try:
         baseline_body = ast.parse(owned.baseline).body
         after = ast.parse(updated).body
@@ -141,6 +146,38 @@ def replace_in_attempt_appended_test(
     ):
         return current, "appended_test_structure_changed"
     return updated, None
+
+
+def _only_adds_imports(old: str, new: str) -> str:
+    """The import lines ``new`` puts between the otherwise unchanged ``old``."""
+
+    kept, added = old.splitlines(), []
+    for line in new.splitlines():
+        if kept and line == kept[0]:
+            kept.pop(0)
+        elif line.strip():
+            added.append(line)
+    text = "\n".join(added)
+    try:
+        body = ast.parse(text).body
+    except SyntaxError:
+        return ""
+    if kept or not all(isinstance(node, (ast.Import, ast.ImportFrom)) for node in body):
+        return ""
+    return text
+
+
+def _with_imports(owned: AttemptAppendedTest, current: bytes, imports: str) -> bytes:
+    """What an added test imports belongs to the added text, not to the original."""
+
+    at = len(owned.baseline)
+    added = current[at:]
+    line = imports.encode("utf-8") + b"\n"
+    if added.lstrip(b"\r\n")[:1].isspace():
+        # The added text continues the last class; an import cannot precede it.
+        return current.rstrip(b"\r\n") + b"\n\n\n" + line
+    lead = b"" if owned.baseline.endswith(b"\n") else b"\n"
+    return current[:at] + lead + b"\n\n" + line + added
 
 
 def _added_statements(

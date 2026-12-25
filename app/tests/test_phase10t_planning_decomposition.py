@@ -102,36 +102,6 @@ def test_planning_knowledge_exports_retrieve_and_log():
         assert hasattr(planning_knowledge, name), f"missing: {name}"
 
 
-def test_looks_like_verification_only_task_positive():
-    from app.services.orchestration.phases.planning_knowledge import (
-        _looks_like_verification_only_task,
-    )
-
-    assert _looks_like_verification_only_task(
-        "Improve task verification", "add content-aware checks to prove the output"
-    )
-
-
-def test_looks_like_verification_only_task_negative_has_implementation():
-    from app.services.orchestration.phases.planning_knowledge import (
-        _looks_like_verification_only_task,
-    )
-
-    assert not _looks_like_verification_only_task(
-        "Create new feature", "add new functionality and verification"
-    )
-
-
-def test_looks_like_verification_only_task_negative_no_markers():
-    from app.services.orchestration.phases.planning_knowledge import (
-        _looks_like_verification_only_task,
-    )
-
-    assert not _looks_like_verification_only_task(
-        "Build API endpoint", "implement REST API"
-    )
-
-
 # ---------------------------------------------------------------------------
 # D1/D2/D3 — ownership (P48-ARCH-05 replaces the planning_flow.py line gate)
 # ---------------------------------------------------------------------------
@@ -154,10 +124,7 @@ def test_looks_like_verification_only_task_negative_no_markers():
         ),
         ("phases.planning_knowledge", "_retrieve_knowledge"),
         ("phases.planning_knowledge", "_log_knowledge_usage"),
-        ("phases.planning_knowledge", "_retrieve_validation_repair_knowledge"),
-        ("phases.planning_knowledge", "_looks_like_verification_only_task"),
         ("phases.planning_support", "_finalize_planning_terminal_failure"),
-        ("phases.planning_support", "_finalize_planning_timeout_failure"),
         ("phases.planning_support", "_last_plan_output_snippet"),
         ("phases.planning_support", "_count_prior_failed_planning_executions"),
     ],

@@ -870,7 +870,6 @@ def test_24_debug_runs_on_execution_identity_and_wiring_is_explicit():
             "DEBUG_REPAIR",
         ),
         (APP_ROOT / "services/orchestration/planning/planner.py", "REPAIR"),
-        (APP_ROOT / "services/orchestration/phases/completion_flow.py", None),
     )
     for path, _role in sites:
         source = path.read_text()
@@ -891,25 +890,6 @@ def test_25_debug_repair_identity(r3b, enforced):
     # A runtime reused as its own repair runtime keeps its own role.
     wl.propagate_workflow_identity(parent, parent, BackendRole.DEBUG_REPAIR)
     assert parent.workflow_identity.role == "execution"
-
-
-def test_26_completion_repair_keeps_parent_attempt(r3b, enforced):
-    _, _, db = r3b
-    identity, execution, _ = _dispatch_identity(db)
-    parent, fast = SimpleNamespace(), SimpleNamespace()
-    wl.attach_workflow_identity(parent, identity, BackendRole.EXECUTION)
-    wl.propagate_workflow_identity(parent, fast, BackendRole.COMPLETION_REPAIR)
-    assert fast.workflow_identity.task_execution_id == execution.id
-    assert fast.workflow_identity.workflow_uuid == identity.workflow_uuid
-    assert fast.workflow_identity.role == "completion_repair"
-    calls = _calls_in_order(
-        APP_ROOT / "services/orchestration/phases/completion_flow.py",
-        "_attempt_completion_repair",
-        ("_create_completion_repair_runtime", "propagate_workflow_identity"),
-    )
-    assert calls["_create_completion_repair_runtime"][0] < (
-        calls["propagate_workflow_identity"][0]
-    )
 
 
 def test_27_completion_summary_uses_owner_attempt_identity(r3b, enforced, monkeypatch):

@@ -2,9 +2,6 @@ from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.phases.execution_loop import (
     _execute_local_shell_commands_step,
 )
-from app.services.orchestration.phases.planning_flow import (
-    _prune_unmaterialized_expected_files,
-)
 from app.services.orchestration.validation.validator import ValidatorService
 
 
@@ -196,60 +193,6 @@ def test_w25_accepts_write_file_review_report(tmp_path):
     )
 
     assert verdict.accepted
-
-
-def test_w25_prune_preserves_expected_files_used_by_pytest_verification():
-    plan = [
-        {
-            "step_number": 1,
-            "description": "Implement module",
-            "commands": [],
-            "ops": [
-                {
-                    "op": "write_file",
-                    "path": "backend/module.py",
-                    "content": "def create_item(): return True\n",
-                }
-            ],
-            "verification": "python -m pytest tests/test_module.py -q",
-            "rollback": None,
-            "expected_files": ["backend/module.py", "tests/test_module.py"],
-        }
-    ]
-
-    pruned, details = _prune_unmaterialized_expected_files(
-        plan, ["tests/test_module.py"]
-    )
-
-    assert not details["changed"]
-    assert pruned[0]["expected_files"] == ["backend/module.py", "tests/test_module.py"]
-    assert details["preserved_referenced_expected_files"] == ["tests/test_module.py"]
-
-
-def test_w25_prune_removes_unreferenced_speculative_expected_file():
-    plan = [
-        {
-            "step_number": 1,
-            "description": "Implement module",
-            "commands": [],
-            "ops": [
-                {
-                    "op": "write_file",
-                    "path": "backend/module.py",
-                    "content": "def create_item(): return True\n",
-                }
-            ],
-            "verification": "python -m py_compile backend/module.py",
-            "rollback": None,
-            "expected_files": ["backend/module.py", "docs/notes.md"],
-        }
-    ]
-
-    pruned, details = _prune_unmaterialized_expected_files(plan, ["docs/notes.md"])
-
-    assert details["changed"]
-    assert pruned[0]["expected_files"] == ["backend/module.py"]
-    assert details["removed_expected_files"] == ["docs/notes.md"]
 
 
 def test_w25_review_stage_allows_own_report_artifact(tmp_path):

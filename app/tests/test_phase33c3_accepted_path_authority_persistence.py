@@ -16,9 +16,6 @@ from typing import Any
 import pytest
 
 from app.models import Project, Session as SessionModel, Task
-from app.services.orchestration.coordinators.completion_coordinator import (
-    _completion_plan_identity,
-)
 from app.services.orchestration.planning.source_materialization import (
     MaterializedSourceFile,
     PlannerSourceMaterialization,
@@ -382,69 +379,6 @@ def test_rejected_plan_never_carries_an_authority(tmp_path):
     assert "accepted_path_authority" not in outcome.details
 
 
-def test_high_severity_warning_plan_is_rejected_and_mints_no_authority(tmp_path):
-    """A plan that cannot enter Execution must not mint authority.
-
-    Under ``severity="high"`` the policy escalates ``warning`` to ``rejected``,
-    so the authority must be gated on the *final* status, not on the raw finding
-    lists.
-    """
-
-    (tmp_path / "app").mkdir()
-    (tmp_path / "app" / "helpers.py").write_text("VALUE = 1\n", encoding="utf-8")
-
-    plan = [
-        {
-            "step_number": 1,
-            "description": (
-                "Confirm the new feature module is present before running the suite"
-            ),
-            "commands": ["test -f app/feature.py", VERIFY],
-            "verification": VERIFY,
-            "rollback": None,
-            "expected_files": [],
-        },
-        {
-            "step_number": 2,
-            "description": "Create app/feature.py exposing feature() from app/helpers.py",
-            "commands": [VERIFY],
-            "verification": VERIFY,
-            "rollback": "rm -f app/feature.py",
-            "expected_files": ["app/feature.py"],
-            "ops": [
-                {
-                    "op": "write_file",
-                    "path": "app/feature.py",
-                    "content": (
-                        "from app.helpers import VALUE\n\n\n"
-                        "def feature() -> int:\n    return VALUE\n"
-                    ),
-                }
-            ],
-        },
-    ]
-    task_prompt = (
-        "Create a new module app/feature.py that reads VALUE from app/helpers.py. "
-        "Verify with python3 -m pytest -q."
-    )
-
-    warned = _validate(plan, project_dir=tmp_path, task_prompt=task_prompt)
-    assert isinstance(warned, PlanAccepted)
-    assert warned.status == "warning"
-    # A warning plan still enters Execution, so it is authoritative and mints.
-    assert "accepted_path_authority" in warned.details
-
-    escalated = _validate(
-        plan,
-        project_dir=tmp_path,
-        task_prompt=task_prompt,
-        validation_severity="high",
-    )
-    assert isinstance(escalated, PlanRejected)
-    assert escalated.status == "rejected"
-    assert "accepted_path_authority" not in escalated.details
-
-
 def test_no_deletion_grants_are_constructed(tmp_path):
     """Deletion authority is not derivable from accepted-plan facts today."""
 
@@ -683,7 +617,6 @@ def test_maximum_scope_digest_is_deterministic_and_excluded_from_identity(tmp_pa
 
 def test_plan_identity_has_exactly_one_canonical_authority():
     plan = [{"step_number": 1, "description": "one", "ops": []}]
-    assert _completion_plan_identity(plan) == plan_identity_text(plan)
     assert (
         accepted_plan_identity(plan)
         == hashlib.sha256(plan_identity_text(plan).encode("utf-8")).hexdigest()
@@ -888,7 +821,6 @@ DOWNSTREAM_MODULES = (
     "orchestration/phases/execution_loop.py",
     "orchestration/validation/workspace_guard.py",
     "orchestration/validation/candidate_checks.py",
-    "orchestration/phases/completion_repair.py",
     "orchestration/phases/completion_flow.py",
     "orchestration/coordinators/completion_coordinator.py",
     "workspace/changeset_service.py",
@@ -922,10 +854,6 @@ def test_no_downstream_stage_reads_the_authority():
             "orchestration/execution/executor.py",
             "orchestration/phases/execution_loop.py",
             "orchestration/validation/workspace_guard.py",
-            # Phase 33C-6A intentionally makes Candidate Repair an explicit
-            # APA consumer; its immutable repair scope is derived from the
-            # same authority and is not a new authority abstraction.
-            "orchestration/phases/completion_repair.py",
         }:
             continue
         text = sources[relative]
@@ -936,16 +864,13 @@ def test_no_downstream_stage_reads_the_authority():
 
 
 def test_completion_coordinator_only_reuses_the_plan_identity_helper():
-    sources = dict(_production_sources())
-    text = sources["orchestration/coordinators/completion_coordinator.py"]
-    assert "plan_identity_text" in text
-    # P50-CORE-20: the baseline admission lookup also needs the accepted Plan
-    # digest, from the same single identity authority.
-    assert (
-        "accepted_path_authority import (\n"
-        "    accepted_plan_identity as accepted_plan_digest,\n"
-        "    plan_identity_text,\n)"
-    ) in text
+    # P50-CORE-20: the baseline admission lookup needs the accepted Plan
+    # digest, from the single identity authority.
+    text = dict(_production_sources())[
+        "orchestration/coordinators/completion_coordinator.py"
+    ]
+    assert "accepted_plan_identity as accepted_plan_digest" in text
+    assert "hashlib" not in text
 
 
 def test_reader_helper_has_no_production_callers():

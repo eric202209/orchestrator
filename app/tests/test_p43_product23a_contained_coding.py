@@ -948,7 +948,7 @@ def test_pytest_step_reaches_strict_launcher_as_bound_v3_request(
     assert request.version == 3 and request.execution_profile == PYTEST_PROFILE
     assert decode_tool_invocation(request.code) == (
         "pytest",
-        ["tests/test_pkg.py", "-q"],
+        ["tests/test_pkg.py", "-q", "--override-ini=faulthandler_timeout=30"],
     )
     _files, digest = decode_workspace_snapshot(request.workspace_snapshot)
     assert request.authorization["operation_sha256"] == operation_sha256(
@@ -1063,9 +1063,43 @@ def test_candidate_validation_routes_pytest_and_compileall_only(
             project_dir=root, command="python -m pytest tests", timeout_seconds=10
         )
     assert seen == [
-        ("pytest", ["tests/test_pkg.py"]),
+        ("pytest", ["tests/test_pkg.py", "--override-ini=faulthandler_timeout=5"]),
         ("compileall", ["pkg/__init__.py"]),
     ]
+
+
+@pytest.mark.parametrize(
+    "first, runs",
+    [
+        ("INTERNALERROR> RuntimeError: unable to start watchdog thread", 2),
+        ("INTERNALERROR> RuntimeError: something else", 1),
+        ("E   RuntimeError: unable to start watchdog thread", 1),
+    ],
+)
+def test_a_run_that_only_the_hang_report_broke_is_repeated_without_it(
+    claimed, host, no_local_step_execution, first, runs
+):
+    """A project's test can use up the threads; its own result still counts."""
+
+    db, context, root = claimed
+    seen = []
+
+    def executor(request, _cancel):
+        seen.append(decode_tool_invocation(request.code)[1])
+        output, code = (first, 3) if len(seen) == 1 else ("1 failed, 9 passed", 1)
+        return ExecutionResult(
+            request.request_id, "EXECUTION_FAILED", code, output, "", duration=0.1
+        )
+
+    host(executor)
+    result = _pytest_step(root, context, "python -m pytest tests/test_pkg.py -q")
+
+    assert len(seen) == runs
+    assert "faulthandler_timeout" in seen[0][-1]
+    if runs == 2:
+        assert seen[1] == ["tests/test_pkg.py", "-q"]
+    assert result["status"] != "completed"
+    assert ("1 failed, 9 passed" in str(result)) is (runs == 2)
 
 
 def test_sandbox_writes_never_reach_the_worker_workspace(

@@ -34,7 +34,6 @@ from app.config import settings
 from app.models import Task, TaskExecution
 from app.services.orchestration.planning.workspace_identity import (
     PlannerWorkspaceIdentity,
-    render_planner_workspace_identity,
 )
 from app.tests.test_phase30h_workspace_identity_recertification import (
     _hash_tree,
@@ -423,7 +422,7 @@ def _run_scenario(harness, monkeypatch, scenario: Scenario) -> dict[str, Any]:
         "physical_runtime_basename": (
             Path(probe["runtime_path"]).name if probe["runtime_path"] else None
         ),
-        "planner_identity_evidence": render_planner_workspace_identity(identity),
+        "planner_identity_evidence": repr(identity),
         "provider_backend": identity_provider["provider_backend"],
         "provider_model": identity_provider["provider_model"],
         "provider_model_note": (

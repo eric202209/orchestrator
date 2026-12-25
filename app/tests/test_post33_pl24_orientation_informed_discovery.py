@@ -19,7 +19,6 @@ from app.services.orchestration.planning.read_only_discovery import (
     DiscoveryContractError,
     build_discovery_prompt,
     execute_discovery_request,
-    materialize_observation_source_context,
     parse_discovery_request,
 )
 from app.services.orchestration.planning.repository_orientation import (
@@ -31,15 +30,6 @@ from app.services.orchestration.planning.repository_orientation import (
     derive_repository_orientation,
     orientation_task_literals,
     render_repository_orientation,
-)
-from app.services.orchestration.planning.semantic_target_inventory import (
-    build_semantic_target_inventory,
-)
-from app.services.orchestration.planning.source_materialization import (
-    SOURCE_STATUS_NEW,
-    materialize_planner_source_context,
-    observed_candidate_paths,
-    provider_planning_contract_capabilities,
 )
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -366,110 +356,6 @@ def test_orientation_does_not_consume_task_or_project_context_budget(
 
 
 # --- Task 222 provider-free readiness replay --------------------------------
-
-
-def _emulated_informed_discovery(query: str, scopes: tuple[str, ...]):
-    request = parse_discovery_request(
-        json.dumps({"action": "search_text", "query": query, "paths": list(scopes)})
-    )
-    return request, execute_discovery_request(REPOSITORY_ROOT, request)
-
-
-def test_task222_provider_free_orientation_informed_readiness():
-    orientation = derive_repository_orientation(REPOSITORY_ROOT, TASK_222_TEXT)
-
-    # 1. the oriented candidate set exposes the factual production path
-    assert orientation.available is True
-    assert TASK_222_TARGET in orientation.paths
-
-    # 2. the block is in the exact prompt handed to the provider-facing builder
-    prompt = build_discovery_prompt(TASK_222_TEXT, "", orientation)
-    assert "REPOSITORY ORIENTATION (FACTS ONLY)" in prompt
-    assert TASK_222_TARGET in prompt
-
-    # 3. existing scope rules still bound the provider to <= MAX_DISCOVERY_PATHS
-    with pytest.raises(DiscoveryContractError):
-        parse_discovery_request(
-            json.dumps(
-                {
-                    "action": "search_text",
-                    "query": "rate",
-                    "paths": list(orientation.paths[: MAX_DISCOVERY_PATHS + 1]),
-                }
-            )
-        )
-
-    # 4. one informed task-literal query against the oriented path materializes
-    #    the defective region from current source
-    assert "rate" in orientation_task_literals(TASK_222_TEXT)
-    _, observation = _emulated_informed_discovery("rate", (TASK_222_TARGET,))
-    assert observation.hits
-    materialization = materialize_observation_source_context(
-        project_dir=REPOSITORY_ROOT,
-        prompt=TASK_222_TEXT,
-        planner_contract=None,
-        observation=observation,
-        materialize=materialize_planner_source_context,
-        source_cache={},
-    )
-    records = [
-        item for item in materialization.files if item.relative_path == TASK_222_TARGET
-    ]
-    assert len(records) == 1
-    record = records[0]
-    assert "success_rates" in (record.content or "")
-
-    # 5. existing target-hint extraction recognizes the region literal
-    assert record.target_hint == "success_rates"
-    assert record.target_included is True
-    assert record.target_match_count == 1
-
-    # 6. existing PL16 inventory emits at least one opaque handle
-    candidates = observed_candidate_paths(observation)
-    inventory = build_semantic_target_inventory(
-        materialization, additional_candidate_paths=candidates
-    )
-    assert len(inventory.handles) >= 1
-    handle = inventory.handles[0]
-    assert handle.path == TASK_222_TARGET
-    assert handle.target_id.startswith("tgt_")
-
-    # 7. re-derived provider capabilities; an observed path is in the same
-    # replace scope for legacy old/new as for semantic handles (PHASE36-MAINT
-    # PMAC).  Affordance only: authority is unchanged (8/9/10).
-    assert provider_planning_contract_capabilities(
-        materialization, additional_candidate_paths=candidates
-    ) == (True, True)
-
-    # 8/9/10. visibility grants no authority and creates no new-file route
-    assert record.expected is False
-    assert record.creation_authorized is False
-    assert all(item.status != SOURCE_STATUS_NEW for item in materialization.files)
-    assert not any(item.creation_authorized for item in materialization.files)
-
-
-def test_task222_unselected_oriented_paths_gain_no_authority():
-    orientation = derive_repository_orientation(REPOSITORY_ROOT, TASK_222_TEXT)
-    unselected = [value for value in orientation.paths if value != TASK_222_TARGET]
-    assert unselected
-
-    _, observation = _emulated_informed_discovery("rate", (TASK_222_TARGET,))
-    materialization = materialize_observation_source_context(
-        project_dir=REPOSITORY_ROOT,
-        prompt=TASK_222_TEXT,
-        planner_contract=None,
-        observation=observation,
-        materialize=materialize_planner_source_context,
-        source_cache={},
-    )
-    materialized = {item.relative_path for item in materialization.files}
-    assert materialized.isdisjoint(set(unselected))
-
-    inventory = build_semantic_target_inventory(
-        materialization,
-        additional_candidate_paths=observed_candidate_paths(observation),
-    )
-    assert {handle.path for handle in inventory.handles}.isdisjoint(set(unselected))
 
 
 # --- cross-task regression --------------------------------------------------

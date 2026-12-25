@@ -18,10 +18,6 @@ from app.services.orchestration.phases.post_plan_source_grounding import (
     POST_PLAN_GROUNDING_PATH_REJECTED,
     ground_post_plan_source_materialization,
 )
-from app.services.orchestration.phases.planning_support import (
-    MAX_PLANNING_RETRIES,
-    repair_context_requires_source_materialization,
-)
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.read_only_discovery import (
     execute_discovery_request,
@@ -30,7 +26,6 @@ from app.services.orchestration.planning.read_only_discovery import (
 )
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
-    render_repair_source_materialization,
 )
 from app.services.orchestration.validation.validator import ValidatorService
 
@@ -191,21 +186,6 @@ def test_grounded_clockfmt_plan_passes_existing_validator_admission(tmp_path):
     assert verdict.accepted, verdict.reasons
 
 
-def test_repair_context_receives_reacquired_test_source(tmp_path):
-    root = _workspace(tmp_path)
-    initial = _discovery_materialization(root)
-    grounded = ground_post_plan_source_materialization(
-        _normalized_plan(), project_dir=root, source_materialization=initial
-    )
-
-    repair_context = render_repair_source_materialization(
-        grounded.materialization, rejected_paths=[TEST_PATH]
-    )
-
-    assert f"### {TEST_PATH}" in repair_context
-    assert TEST_SOURCE in repair_context
-
-
 def test_path_outside_workspace_is_rejected_without_source_refresh(tmp_path):
     root = _workspace(tmp_path)
     plan = _normalized_plan()
@@ -271,60 +251,3 @@ def test_per_file_truncation_does_not_become_complete_test_evidence(tmp_path):
 
     assert result.failure_code == POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE
     assert result.failure_path == TEST_PATH
-
-
-def test_unrelated_rejection_does_not_request_source_materialization(tmp_path):
-    root = _workspace(tmp_path)
-    initial = _discovery_materialization(root)
-    inspection_only = [
-        {
-            "step_number": 1,
-            "description": "Run the existing focused test.",
-            "commands": ["python3 -m pytest -q tests/test_format.py"],
-            "verification": None,
-            "rollback": None,
-            "expected_files": [],
-            "ops": [],
-        }
-    ]
-
-    result = ground_post_plan_source_materialization(
-        inspection_only, project_dir=root, source_materialization=initial
-    )
-
-    assert result.ok
-    assert result.grounded_paths == ()
-    assert TEST_PATH not in result.materialization.file_map()
-    assert not repair_context_requires_source_materialization(
-        execution_profile="full_lifecycle",
-        reason="missing_verification_command",
-        rejection_reasons=["validator_issue: missing_verification_command"],
-    )
-
-
-def test_repair_budget_and_non_source_tasks_remain_unchanged(tmp_path):
-    root = _workspace(tmp_path)
-    initial = materialize_planner_source_context(
-        root, task_description="Inspect the existing formatter.", supporting_paths=()
-    )
-    inspection_only = [
-        {
-            "step_number": 1,
-            "description": "Inspect the formatter.",
-            "commands": [],
-            "verification": "python3 -m pytest -q tests/test_format.py",
-            "rollback": None,
-            "expected_files": [],
-            "ops": [],
-        }
-    ]
-    result = ground_post_plan_source_materialization(
-        inspection_only, project_dir=root, source_materialization=initial
-    )
-
-    assert result.ok
-    assert result.materialization is initial
-    assert MAX_PLANNING_RETRIES == 3
-    assert not repair_context_requires_source_materialization(
-        execution_profile="full_lifecycle", reason="unrelated_validator_rejection"
-    )

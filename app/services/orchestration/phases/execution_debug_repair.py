@@ -13,11 +13,9 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 from app.config import settings
 from app.runtime_naming import (
     BOUNDED_DEBUG_REPAIR_PROMPT_MODE,
-    DIFF_SCOPED_DEBUG_REPAIR_PROMPT_MODE,
     bounded_debug_repair_timeout_alias_details,
     debug_prompt_mode_alias_details,
     is_bounded_debug_repair_mode,
-    is_diff_scoped_debug_repair_mode,
 )
 from app.services.orchestration.diagnostics.debug_feedback import (
     debug_repair_source_path,
@@ -1021,8 +1019,6 @@ def _mark_bounded_debug_repair_timeout_if_applicable(
 def _debug_prompt_mode_architecture(debug_prompt_mode: str) -> Optional[str]:
     if is_bounded_debug_repair_mode(debug_prompt_mode):
         return BOUNDED_DEBUG_REPAIR_PROMPT_MODE
-    if is_diff_scoped_debug_repair_mode(debug_prompt_mode):
-        return DIFF_SCOPED_DEBUG_REPAIR_PROMPT_MODE
     return None
 
 

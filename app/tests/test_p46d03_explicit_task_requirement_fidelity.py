@@ -8,9 +8,6 @@ from app.services.agents.agent_backends import ExecutionTopology
 from app.services.orchestration.planning.prompt_contracts import (
     render_required_test_work,
 )
-from app.services.orchestration.planning.repair_prompts import (
-    _build_requested_test_target_guidance,
-)
 from app.services.orchestration.planning.task_bootstrap_contract import (
     BootstrapTaskType,
     EXPECTED_TEST_REASON_EXPLICIT_CODE_TEST_INTENT,
@@ -303,22 +300,6 @@ def test_registered_generated_test_contract_also_requires_a_new_path(tmp_path):
 
     assert rejected.passed is False
     assert accepted.passed is True, accepted.violation_codes
-
-
-def test_planning_prompt_and_repair_preserve_new_file_requirement(tmp_path):
-    prompt = render_required_test_work(TASK)
-    guidance = _build_requested_test_target_guidance(
-        task_description=TASK,
-        project_dir=_workspace(tmp_path),
-        source_materialization=None,
-    )
-
-    assert (
-        "create a new test file at a path absent from the current workspace" in prompt
-    )
-    assert "existing test that is not an acceptance test" not in prompt
-    assert "Task requires a new test file" in guidance
-    assert "path must not already exist" in guidance
 
 
 def test_general_planning_prompt_keeps_existing_file_option():

@@ -1,13 +1,10 @@
-"""P43-PRODUCT-02: the requested-test finding drives the real Planning repair path.
+"""P43-PRODUCT-02: the requested-test finding drives the real correction path.
 
-P43-PRODUCT-01 made Plan validation return a repairable finding when a Task
-explicitly requests regression tests and the Plan mutates no test path. These
-cases check what happens next, end to end through the real Planning flow:
-discovery reader, materializer, Validator, repair funnel
-(``_build_repair_rejection_reasons`` -> ``PlannerService.repair_output``),
-repair arbitration and the terminal-failure branch. Only the provider seams
-(Planning/Discovery dispatch and ``_invoke_repair_prompt``) are replaced; no
-provider is called and nothing is executed.
+A Task that explicitly requests tests and a Plan that mutates no test path give
+a repairable finding. These cases follow it through the real Planning flow:
+discovery reader, materializer, Validator, Plan correction and the terminal
+failure. Only the provider seams (Planning/Discovery dispatch and
+``_invoke_repair_prompt``) are replaced; nothing is executed.
 """
 
 from __future__ import annotations
@@ -21,7 +18,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.config import settings
 from app.services.orchestration.phases import planning_support
 from app.services.orchestration.phases.planning_flow import execute_planning_phase
 from app.services.orchestration.planning.planner import PlannerService
@@ -78,7 +74,6 @@ class _Calls:
     def __init__(self) -> None:
         self.planning = 0
         self.repair_prompts: list[str] = []
-        self.repair_kwargs: list[dict] = []
         self.verdicts: list[Any] = []
         self.terminal: list[dict] = []
 
@@ -119,17 +114,20 @@ def _run(tmp_path: Path, monkeypatch, task: str, initial, repaired):
                 ),
             }
         calls.planning += 1
-        return {"status": "completed", "output": json.dumps(initial)}
+        return {
+            "status": "completed",
+            "output": initial if isinstance(initial, str) else json.dumps(initial),
+        }
 
     async def fake_repair(runtime_service, repair_prompt, repair_timeout, **kwargs):
         calls.repair_prompts.append(repair_prompt)
-        return {"status": "completed", "output": json.dumps(repaired)}
-
-    original_repair_output = PlannerService.repair_output.__func__
-
-    def recording_repair_output(cls, *args, **kwargs):
-        calls.repair_kwargs.append(kwargs)
-        return original_repair_output(cls, *args, **kwargs)
+        answer = repaired
+        if callable(repaired):
+            answer = repaired(len(calls.repair_prompts))
+        return {
+            "status": "completed",
+            "output": answer if isinstance(answer, str) else json.dumps(answer),
+        }
 
     original_validate_plan = ValidatorService.validate_plan.__func__
 
@@ -149,9 +147,6 @@ def _run(tmp_path: Path, monkeypatch, task: str, initial, repaired):
     )
     monkeypatch.setattr(
         PlannerService, "_invoke_repair_prompt", staticmethod(fake_repair)
-    )
-    monkeypatch.setattr(
-        PlannerService, "repair_output", classmethod(recording_repair_output)
     )
     monkeypatch.setattr(
         ValidatorService, "validate_plan", classmethod(recording_validate_plan)
@@ -200,11 +195,14 @@ def _run(tmp_path: Path, monkeypatch, task: str, initial, repaired):
         emit_live=lambda *args, **kwargs: None,
         error_handler=MagicMock(),
     )
-    ctx.error_handler.attempt_json_parsing = lambda output, **kwargs: (
-        True,
-        json.loads(output),
-        "json",
-    )
+
+    def attempt_json_parsing(output, **kwargs):
+        try:
+            return True, json.loads(output), "json"
+        except json.JSONDecodeError:
+            return False, None, "json"
+
+    ctx.error_handler.attempt_json_parsing = attempt_json_parsing
     result = execute_planning_phase(
         ctx=ctx,
         workspace_review={"has_existing_files": True},
@@ -229,19 +227,7 @@ def _plan_paths(plan) -> list[tuple[str, str]]:
     ]
 
 
-@pytest.fixture(params=[None, 32768], ids=["pytest-budget", "runtime-budget"])
-def repair_budget(request, monkeypatch):
-    """Both repair-prompt shapes: the 8000-char floor and the runtime 32768."""
-
-    monkeypatch.setattr(
-        settings, "PLANNING_REPAIR_CONTEXT_TOKENS", request.param, raising=False
-    )
-    return request.param
-
-
-def test_omission_is_repaired_into_an_accepted_plan_with_tests(
-    tmp_path, monkeypatch, repair_budget
-):
+def test_omission_is_repaired_into_an_accepted_plan_with_tests(tmp_path, monkeypatch):
     root, ctx, calls, result = _run(
         tmp_path,
         monkeypatch,
@@ -256,27 +242,12 @@ def test_omission_is_repaired_into_an_accepted_plan_with_tests(
     assert first.details["requested_test_deliverable"]["code"] == REQUESTED_TEST_CODE
     assert any(reason.startswith(FINDING) for reason in first.reasons)
 
-    # (2) the finding reaches the one Planning repair as a rejection reason.
+    # (2) the finding and the whole Task reach the one correction request.
     assert calls.planning == 1
     assert len(calls.repair_prompts) == 1
-    kwargs = calls.repair_kwargs[0]
-    assert kwargs["reason"].startswith("plan_validation_failed: ")
-    assert FINDING in kwargs["reason"]
-    assert any(reason.startswith(FINDING) for reason in kwargs["rejection_reasons"])
-
-    # (3) the repair prompt keeps both the finding and the user's requirement.
     prompt = _collapsed(calls.repair_prompts[0])
-    assert FINDING in prompt
-    if repair_budget == 32768:
-        # The deployed runtime budget renders the full repair prompt, which
-        # now carries the user's objective with the finding.  The 8000-char
-        # floor uses the compact observation prompt and still omits it.
-        assert "Task objective (preserve): " in prompt
-        assert REQUIREMENT in prompt.split("Task objective (preserve): ", 1)[1]
-        # P43-PRODUCT-03: the live flow also carries the admissible test target.
-        assert "## REQUESTED TEST DELIVERABLE" in prompt
-        assert "listed in that step's expected_files" in prompt
-    assert kwargs["task_description"] == V17W_TASK
+    assert FINDING in prompt.split("## PROBLEMS", 1)[1]
+    assert _collapsed(V17W_TASK) in prompt
 
     # (4) the corrected Plan passes the unchanged Validator and is admitted.
     assert result == {"status": "completed"}, calls.terminal
@@ -294,7 +265,7 @@ def test_omission_is_repaired_into_an_accepted_plan_with_tests(
 
 
 def test_unresolved_omission_terminates_instead_of_being_accepted(
-    tmp_path, monkeypatch, repair_budget
+    tmp_path, monkeypatch
 ):
     plan = _source_only_plan()
     root, ctx, calls, result = _run(tmp_path, monkeypatch, V17W_TASK, plan, plan)
@@ -332,32 +303,3 @@ def test_initial_plan_with_tests_needs_no_repair(tmp_path, monkeypatch):
     assert result == {"status": "completed"}
     assert calls.repair_prompts == []
     assert calls.verdicts[-1].details["requested_test_deliverable"]["code"] is None
-
-
-def test_repair_prompt_keeps_objective_only_for_the_requested_test_finding(
-    tmp_path, monkeypatch
-):
-    # CI may not provide the deployment-only repair context setting.  That
-    # selects the bounded compact fallback, which must preserve the same
-    # requested-test objective contract as the full prompt.
-    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", None)
-    root = _workspace(tmp_path)
-    plan = json.dumps(_source_only_plan())
-
-    def prompt(reasons: list[str]) -> str:
-        return PlannerService.build_planning_repair_prompt_with_metadata(
-            V17W_TASK, plan, root, rejection_reasons=reasons
-        ).prompt
-
-    finding = (
-        "Task explicitly requested regression or new tests, but no plan "
-        "operation adds or edits a test file (use append_file, replace_in_file, "
-        "or authorized write_file on a test path)"
-    )
-    with_finding = _collapsed(prompt([finding]))
-    assert "Task objective (preserve): " in with_finding
-    assert REQUIREMENT in with_finding
-
-    # Other findings keep the existing "repair the plan, not the task" shape.
-    other = _collapsed(prompt(["Step 3: verification command is weak"]))
-    assert "Task objective (preserve)" not in other

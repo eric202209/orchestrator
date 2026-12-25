@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -15,7 +13,6 @@ from app.services.orchestration.operations.file_ops_contract import (
     SemanticReplaceIntent,
     classify_replace_operation,
     normalize_file_op_shape,
-    replace_mode_transitions,
     validate_file_op_shape,
 )
 from app.services.orchestration.operations.source_region_identity import (
@@ -25,21 +22,7 @@ from app.services.orchestration.execution.executor import ExecutorService
 from app.services.orchestration.planning.normalization import (
     normalize_stale_replace_ops_to_small_file_writes,
 )
-from app.services.orchestration.planning.operation_repair import (
-    OperationRepairError,
-    build_operation_anchor_registry,
-    merge_operation_repairs,
-    parse_operation_repair_response,
-    select_operation_repair_route,
-)
-from app.services.orchestration.planning.planner import (
-    PlannerService,
-    PlanningRepairOutputContractViolation,
-)
-from app.services.orchestration.phases.planning_repair_arbitration_control import (
-    arbitrate_planning_repair_candidate,
-)
-from app.services.orchestration.phases.planning_support import _PlanningRetryState
+from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.source_materialization import (
     current_source_version_identity,
     materialize_planner_source_context,
@@ -288,88 +271,6 @@ def test_semantic_immediate_repair_issues_have_no_old_anchor_reasons(tmp_path):
     assert "empty_replace_old_text_steps" not in issues
 
 
-def test_semantic_operation_never_enters_old_anchor_registry(tmp_path):
-    (tmp_path / "target.txt").write_bytes(b"before\n")
-    materialization = _materialization(tmp_path)
-    finding = {
-        "step_number": 1,
-        "operation_index": 1,
-        "relative_path": "target.txt",
-        "failure_code": "stale_old_text_absent_from_current_source",
-        "visibility": "full_file_verified",
-        "source_version_identity": materialization.file_map()[
-            "target.txt"
-        ].version_identity,
-    }
-
-    with pytest.raises(OperationRepairError, match="semantic or mixed"):
-        build_operation_anchor_registry(
-            original_plan=_step(_semantic_operation(tmp_path)),
-            rejected_findings=[finding],
-            source_materialization=materialization,
-            project_dir=tmp_path,
-        )
-
-
-def test_operation_repair_cannot_downgrade_semantic_replace_to_old_new(tmp_path):
-    (tmp_path / "target.txt").write_bytes(b"before\n")
-    materialization = _materialization(tmp_path)
-    finding = {
-        "step_number": 1,
-        "operation_index": 1,
-        "relative_path": "target.txt",
-        "failure_code": "stale_old_text_absent_from_current_source",
-        "visibility": "full_file_verified",
-        "source_version_identity": materialization.file_map()[
-            "target.txt"
-        ].version_identity,
-    }
-
-    with pytest.raises(OperationRepairError, match="semantic or mixed"):
-        merge_operation_repairs(
-            original_plan=_step(_semantic_operation(tmp_path)),
-            rejected_operations=[finding],
-            repairs=parse_operation_repair_response(
-                json.dumps(
-                    {
-                        "repairs": [
-                            {
-                                "step_number": 1,
-                                "operation_index": 1,
-                                "anchor_id": "anchor-1-1-1",
-                                "new": "after\n",
-                            }
-                        ]
-                    }
-                )
-            ),
-            source_materialization=materialization,
-            project_dir=tmp_path,
-        )
-
-
-def test_legacy_stale_finding_keeps_operation_repair_route(tmp_path):
-    (tmp_path / "target.txt").write_bytes(b"before\n")
-    materialization = _materialization(tmp_path)
-    route = select_operation_repair_route(
-        findings=[
-            {
-                "step_number": 1,
-                "operation_index": 1,
-                "relative_path": "target.txt",
-                "failure_code": "stale_old_text_absent_from_current_source",
-                "visibility": "full_file_verified",
-                "source_version_identity": materialization.file_map()[
-                    "target.txt"
-                ].version_identity,
-            }
-        ],
-        source_materialization=materialization,
-        project_dir=tmp_path,
-    )
-    assert route.lane == "operation_level"
-
-
 def test_stale_normalizer_does_not_downgrade_semantic_to_write_or_legacy(tmp_path):
     (tmp_path / "target.txt").write_bytes(b"before\n")
     operation = _semantic_operation(tmp_path, new="def value():\n    return 2\n")
@@ -385,68 +286,6 @@ def test_stale_normalizer_does_not_downgrade_semantic_to_write_or_legacy(tmp_pat
         classify_replace_operation(normalized[0]["ops"][0])
         is ReplaceOperationMode.SEMANTIC_REPLACE
     )
-
-
-def test_repair_mode_transitions_are_explicitly_detected(tmp_path):
-    (tmp_path / "target.txt").write_bytes(b"before\n")
-    legacy = _step(
-        {
-            "op": "replace_in_file",
-            "path": "target.txt",
-            "old": "before\n",
-            "new": "after\n",
-        }
-    )
-    semantic = _step(_semantic_operation(tmp_path))
-
-    downgrade = replace_mode_transitions(semantic, legacy)
-    upgrade = replace_mode_transitions(legacy, semantic)
-
-    assert downgrade and downgrade[0]["from"] == "SEMANTIC_REPLACE"
-    assert downgrade[0]["to"] == "LEGACY_REPLACE"
-    assert upgrade and upgrade[0]["from"] == "LEGACY_REPLACE"
-    assert upgrade[0]["to"] == "SEMANTIC_REPLACE"
-
-
-def test_full_plan_repair_fence_rejects_unpreservable_mode_transition(tmp_path):
-    # PHASE34-PCS1: a same-path SEMANTIC_REPLACE -> LEGACY_REPLACE downgrade of
-    # an already-valid operation is now restored deterministically instead of
-    # aborting Planning (see test_phase34_pcs1_bounded_planning_repair_contract).
-    # Every transition that cannot be preserved still fails closed here.
-    (tmp_path / "target.txt").write_bytes(b"before\n")
-    semantic = _step(_semantic_operation(tmp_path))
-    legacy = _step(
-        {
-            "op": "replace_in_file",
-            "path": "target.txt",
-            "old": "before\n",
-            "new": "after\n",
-        }
-    )
-    ctx = SimpleNamespace(
-        orchestration_state=SimpleNamespace(
-            project_dir=tmp_path, plan=semantic, phase_history=[]
-        ),
-        prompt="replace target.txt",
-        task=None,
-        logger=logging.getLogger("phase33d4-test"),
-        emit_live=lambda *_args, **_kwargs: None,
-    )
-
-    with pytest.raises(
-        PlanningRepairOutputContractViolation, match="changed replace operation mode"
-    ):
-        arbitrate_planning_repair_candidate(
-            ctx=ctx,
-            retry_state=_PlanningRetryState(),
-            previous_plan=legacy,
-            immediate_repair_issues={},
-            planning_phase_event=None,
-            output_text="[]",
-            planning_timeout_seconds=1,
-            prompt_profile=None,
-            repair_planning_output=lambda **_kwargs: None,
-        )
 
 
 def test_semantic_json_reload_preserves_projection_identity_and_apa(tmp_path):

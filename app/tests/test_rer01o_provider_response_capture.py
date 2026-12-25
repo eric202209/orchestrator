@@ -20,10 +20,6 @@ from app.services.agents.providers.openai_chat_adapter import (
 )
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.observability import planning_provider_evidence
-from app.services.orchestration.planning.planner import (
-    PlannerService,
-    PlanningRepairOutputContractViolation,
-)
 
 
 class _Response:
@@ -307,75 +303,6 @@ async def test_large_structured_response_content_is_not_retained_unbounded(
     assert assistant.get("value") is None
     assert assistant["truncated"] is True
     assert artifact["completeness"]["status"] == "incomplete"
-
-
-@pytest.mark.asyncio
-async def test_planner_rejection_is_capture_neutral_and_verdict_is_retained(
-    tmp_path, monkeypatch
-):
-    body = _body("I repaired the plan, but here are prose steps.")
-
-    def run(path: Path | None):
-        runtime = _runtime(monkeypatch, body)
-        with pytest.raises(PlanningRepairOutputContractViolation) as caught:
-            PlannerService.repair_output(
-                runtime_service=runtime,
-                task_description="Fix the existing behavior.",
-                malformed_output="[]",
-                project_dir=tmp_path,
-                timeout_seconds=30,
-                logger=__import__("logging").getLogger("rer01o"),
-                emit_live=lambda *args, **kwargs: None,
-                reason="plan_validation_failed",
-                rejection_reasons=["behavioral repair requires implementation change"],
-                provider_response_evidence_path=(str(path) if path else None),
-                provider_response_evidence_correlation_id=(
-                    "rer01o-planner-call" if path else None
-                ),
-            )
-        return type(caught.value), str(caught.value), caught.value.runtime_diagnostics
-
-    off_type, off_message, off_diagnostics = run(None)
-    evidence_path = tmp_path / "planner-rejected.json"
-    on_type, on_message, on_diagnostics = run(evidence_path)
-
-    assert (off_type, off_message) == (on_type, on_message)
-    for diagnostics in (off_diagnostics, on_diagnostics):
-        assert diagnostics["output_contract_violated"] is True
-        assert diagnostics["repair_output_fenced"] is False
-    artifact = json.loads(evidence_path.read_text(encoding="utf-8"))
-    assert artifact["planner_output_contract"]["status"] == "rejected"
-    assert artifact["planner_output_contract"]["reason"] == (
-        "repair returned prose; expected bare JSON array"
-    )
-
-
-@pytest.mark.asyncio
-async def test_fenced_output_retains_adapter_value_and_planner_normalization(
-    tmp_path, monkeypatch
-):
-    evidence_path = tmp_path / "planner-accepted.json"
-    fenced = "```json\n[{}]\n```"
-    runtime = _runtime(monkeypatch, _body(fenced))
-    result = PlannerService.repair_output(
-        runtime_service=runtime,
-        task_description="Fix the existing behavior.",
-        malformed_output="[]",
-        project_dir=tmp_path,
-        timeout_seconds=30,
-        logger=__import__("logging").getLogger("rer01o-fenced"),
-        emit_live=lambda *args, **kwargs: None,
-        reason="plan_validation_failed",
-        rejection_reasons=["repair requires a complete Plan"],
-        provider_response_evidence_path=str(evidence_path),
-        provider_response_evidence_correlation_id="rer01o-fenced-call",
-    )
-    artifact = json.loads(evidence_path.read_text(encoding="utf-8"))
-
-    assert result["output"] == "[{}]"
-    assert _representation_value(artifact, "planner_visible_content") == fenced
-    assert artifact["planner_output_contract"]["status"] == "accepted"
-    assert artifact["planner_output_contract"]["normalized"]["value"] == "[{}]"
 
 
 @pytest.mark.asyncio

@@ -91,7 +91,7 @@ def test_a_test_that_keeps_failing_can_be_retired_for_review(attempt):
     assert "still fail after an earlier repair" not in first
     rule = second.split("still fail after an earlier repair:")[1]
     assert retirable in rule and "test_skips_eliminated" not in rule.split("- Work")[0]
-    assert "ACCEPTED TASK REQUIREMENTS" in second
+    assert "## TASK\n" in second
 
     # The reviewer is told, and nothing is published without a decision.
     assert facts.review["outcome"] == "hold_for_review"

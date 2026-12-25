@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import pytest
 
 from app.services.orchestration.diagnostics.evidence_capsule import (
     WorkspaceEvidenceCapsule,
@@ -282,68 +281,3 @@ def test_render_skips_empty_command_results():
 
 
 # ── Integration: prompt injection check ───────────────────────────────────────
-
-
-def test_build_bounded_debug_repair_prompt_includes_evidence():
-    from app.services.orchestration.diagnostics.debug_feedback import (
-        DebugFeedbackEnvelope,
-        build_bounded_debug_repair_prompt,
-    )
-
-    envelope = DebugFeedbackEnvelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=0,
-        failure_phase="execution",
-        failure_class="pytest_failure",
-        workspace_path=".",
-    )
-    capsule = WorkspaceEvidenceCapsule(
-        failure_class="pytest_failure",
-        results={"python3 -m pytest -q": "1 failed in 0.1s"},
-        total_chars=18,
-    )
-    prompt = build_bounded_debug_repair_prompt(envelope, capsule)
-    assert "Workspace evidence:" in prompt
-    assert "1 failed" in prompt
-
-
-def test_build_bounded_debug_repair_prompt_no_evidence_section_when_none():
-    from app.services.orchestration.diagnostics.debug_feedback import (
-        DebugFeedbackEnvelope,
-        build_bounded_debug_repair_prompt,
-    )
-
-    envelope = DebugFeedbackEnvelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=0,
-        failure_phase="execution",
-        failure_class="pytest_failure",
-        workspace_path=".",
-    )
-    prompt = build_bounded_debug_repair_prompt(envelope, None)
-    assert "Workspace evidence:" not in prompt
-
-
-def test_build_bounded_completion_repair_prompt_includes_evidence():
-    from app.services.orchestration.phases.completion_repair_capsule import (
-        CompletionRepairCapsule,
-        build_bounded_completion_repair_prompt,
-    )
-
-    repair_capsule = CompletionRepairCapsule(
-        validation_reasons=["missing file app/main.py"],
-        relevant_files=["app/main.py"],
-        last_step_summary="Step 1: done",
-        workspace_path=".",
-        task_prompt_excerpt="Build a FastAPI app",
-    )
-    evidence = WorkspaceEvidenceCapsule(
-        failure_class="completion_validation_failed",
-        results={"find . -maxdepth 2": "app/main.py"},
-        total_chars=11,
-    )
-    prompt = build_bounded_completion_repair_prompt(repair_capsule, 2, evidence)
-    assert "Workspace evidence:" in prompt
-    assert "app/main.py" in prompt

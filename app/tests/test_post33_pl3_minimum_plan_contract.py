@@ -6,15 +6,9 @@ import json
 import logging
 from pathlib import Path
 
-import pytest
 
 from app.services.orchestration.planning.plan_sanitizer import (
     sanitize_common_plan_issues,
-)
-from app.services.orchestration.planning.semantic_target_inventory import (
-    SemanticTargetContractError,
-    build_semantic_target_inventory,
-    normalize_provider_semantic_intents,
 )
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
@@ -197,51 +191,6 @@ def test_typed_ops_derive_expected_files_but_shell_artifacts_do_not():
     assert shell[0]["expected_files"] == []
 
 
-def test_exact_semantic_target_replay_has_no_model_old_bytes(tmp_path):
-    materialization = _materialize(tmp_path)
-    inventory = build_semantic_target_inventory(materialization)
-    assert len(inventory.handles) == 1
-    target_id = inventory.handles[0].target_id
-
-    current = normalize_provider_semantic_intents(
-        _semantic_plan(target_id, compact=False),
-        inventory=inventory,
-        project_dir=tmp_path,
-        source_materialization=materialization,
-    )
-    proposed = normalize_provider_semantic_intents(
-        _semantic_plan(target_id, compact=True),
-        inventory=inventory,
-        project_dir=tmp_path,
-        source_materialization=materialization,
-    )
-    current = _canonicalize(current, TASK)
-    proposed = _canonicalize(proposed, TASK)
-
-    assert proposed == current
-    assert set(proposed[0]["ops"][0]) == {"op", "path", "selector", "new"}
-    assert "old" not in json.dumps(proposed)
-
-
-def test_ambiguous_target_cannot_be_derived_from_compact_or_current_contract(tmp_path):
-    materialization = _materialize(
-        tmp_path,
-        source=SOURCE + "\n" + SOURCE,
-    )
-    assert build_semantic_target_inventory(materialization).handles == ()
-
-    plan = _semantic_plan("tgt_unissued", compact=True)
-    with pytest.raises(SemanticTargetContractError) as exc_info:
-        normalize_provider_semantic_intents(
-            plan,
-            inventory=build_semantic_target_inventory(materialization),
-            project_dir=tmp_path,
-            source_materialization=materialization,
-        )
-
-    assert exc_info.value.code == "unknown_target_id"
-
-
 def test_wrong_target_remains_a_path_semantic_failure(tmp_path):
     correct = "app/tasks/maintenance.py"
     wrong = "app/celery_app.py"
@@ -285,28 +234,6 @@ def test_wrong_target_remains_a_path_semantic_failure(tmp_path):
 
     assert not verdict.accepted
     assert any("task scope violation" in reason for reason in verdict.reasons)
-
-
-def test_planning_prompt_subtracts_only_proven_positional_and_rollback_fields(tmp_path):
-    from app.services.orchestration.planning.planning_prompts import (
-        build_minimal_planning_prompt,
-    )
-
-    prompt = build_minimal_planning_prompt(
-        "Create notes.py",
-        project_dir=tmp_path,
-        workspace_has_existing_files=True,
-    )
-
-    assert "structured ops" in prompt
-    assert "step_number/rollback optional" in prompt
-    assert "Array order is authoritative" in prompt
-    assert "expected_files" in prompt
-    assert "commands" in prompt and "verification" in prompt
-    assert (
-        "Each step must include these required keys, optional ops, and no other keys"
-        not in prompt
-    )
 
 
 def test_only_scope_clause_ends_with_its_sentence():

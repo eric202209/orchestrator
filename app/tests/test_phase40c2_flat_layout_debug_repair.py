@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -22,12 +21,10 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     DebugFeedbackEnvelope,
     _ops_touch_source_files,
     bounded_debug_repair_ops_authority_rejection,
-    build_bounded_debug_repair_changed_file_context,
     debug_repair_source_path,
     normalize_bounded_debug_repair_payload_detailed,
 )
 from app.services.orchestration.phases.execution_debug_repair import (
-    _bounded_debug_repair_prior_source_paths,
     _bounded_debug_repair_source_edit_context,
 )
 from app.tests.phase33c4_test_helpers import executor_test_authority
@@ -257,42 +254,6 @@ def test_flat_layout_step_is_a_source_edit_context(flat_repo):
     assert _bounded_debug_repair_source_edit_context(step, None)
     test_only = {"ops": [{"op": "replace_in_file", "path": "tests/test_loader.py"}]}
     assert not _bounded_debug_repair_source_edit_context(test_only, None)
-
-
-def test_repair_prompt_shows_flat_layout_source_content(flat_repo):
-    state = SimpleNamespace(
-        execution_results=[
-            SimpleNamespace(step_number=1, files_changed=["configlib/loader.py"])
-        ],
-        plan=[],
-    )
-    prior = _bounded_debug_repair_prior_source_paths(state, 2)
-    assert prior == ["configlib/loader.py"]
-
-    rendered, metadata = build_bounded_debug_repair_changed_file_context(
-        _envelope(flat_repo), prior_source_paths=prior
-    )
-    assert "--- configlib/loader.py" in rendered
-    assert "def load_config" in rendered
-    assert metadata[
-        "bounded_execution_debug_repair_changed_file_context_complete_paths"
-    ] == ["configlib/loader.py"]
-
-
-def test_truncated_file_is_not_complete_provenance(flat_repo):
-    (flat_repo / "configlib" / "loader.py").write_text(
-        LOADER + "# pad\n" * 400, encoding="utf-8"
-    )
-    _, metadata = build_bounded_debug_repair_changed_file_context(
-        _envelope(flat_repo), prior_source_paths=["configlib/loader.py"]
-    )
-    assert metadata["bounded_execution_debug_repair_changed_file_context_paths"] == [
-        "configlib/loader.py"
-    ]
-    assert (
-        metadata["bounded_execution_debug_repair_changed_file_context_complete_paths"]
-        == []
-    )
 
 
 def test_workflow_b_raw_output_shape_round_trips_through_json():

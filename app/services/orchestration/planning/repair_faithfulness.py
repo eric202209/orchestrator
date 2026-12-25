@@ -7,9 +7,8 @@ substituting unrelated function/class names or file paths.
 
 from __future__ import annotations
 
-import json
 import re
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 _PYTHON_KEYWORDS = frozenset(
     {
@@ -165,63 +164,6 @@ def extract_required_file_paths(text: str) -> List[str]:
             found.append(path)
             seen.add(path)
     return found
-
-
-def _plan_to_text(plan: object) -> str:
-    if isinstance(plan, list):
-        try:
-            return json.dumps(plan)
-        except Exception:
-            return str(plan)
-    return str(plan or "")
-
-
-def check_plan_faithfulness(
-    task_description: str,
-    repaired_plan: object,
-    original_plan: Optional[object] = None,
-) -> Tuple[bool, List[str]]:
-    """Check whether the repaired plan preserves required symbols from the task.
-
-    Returns ``(is_faithful, missing_symbols)``.  When no specific symbols are
-    found in the task description the check trivially passes.
-
-    If ``original_plan`` is provided, only symbols that also appeared in the
-    original plan are required (avoids false positives from type annotation
-    names in the task description that were never part of the plan).
-    """
-    task_description = str(task_description or "")
-    if not task_description:
-        return True, []
-
-    required_symbols = extract_required_symbols(task_description)
-    required_paths = extract_required_file_paths(task_description)
-
-    if not required_symbols and not required_paths:
-        return True, []
-
-    if original_plan is not None:
-        original_text = _plan_to_text(original_plan).lower()
-        required_symbols = [s for s in required_symbols if s.lower() in original_text]
-        required_paths = [p for p in required_paths if p.lower() in original_text]
-
-    if not required_symbols and not required_paths:
-        return True, []
-
-    repaired_text = _plan_to_text(repaired_plan).lower()
-    missing: List[str] = []
-
-    for symbol in required_symbols:
-        if not re.search(r"\b" + re.escape(symbol.lower()) + r"\b", repaired_text):
-            missing.append(symbol)
-
-    for path in required_paths:
-        if path.lower() not in repaired_text:
-            missing.append(path)
-
-    if missing:
-        return False, missing
-    return True, []
 
 
 def build_faithfulness_prompt_block(

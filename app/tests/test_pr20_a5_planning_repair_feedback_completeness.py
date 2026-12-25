@@ -19,13 +19,6 @@ import pytest
 
 from app.config import settings
 from app.services.agents.agent_backends import ExecutionTopology
-from app.services.orchestration.phases.planning_support import (
-    _build_repair_rejection_reasons,
-)
-from app.services.orchestration.planning.repair_prompts import (
-    PLANNING_REPAIR_MAX_VALIDATION_ERROR_CHARS,
-    build_planning_repair_prompt,
-)
 from app.services.orchestration.validation.validator import ValidatorService
 from app.services.orchestration.validation.workspace_guard import normalize_plan
 from app.tests.test_pr20_a1_task_acceptance_verification import (
@@ -98,22 +91,6 @@ def _validate(output_text: str, project_dir: Path):
     )
 
 
-def _validation_error_block(output_text, project_dir, reasons) -> str:
-    prompt = build_planning_repair_prompt(
-        task_description=TASK31_PROMPT,
-        malformed_output=output_text,
-        project_dir=project_dir,
-        rejection_reasons=reasons,
-    )
-    lines = prompt[prompt.index("Validation error:\n") :].split("\n")
-    block = [lines[0]]
-    for line in lines[1:]:
-        if not line.startswith("- "):
-            break
-        block.append(line)
-    return "\n".join(block)
-
-
 def test_initial_validation_identifies_both_offending_steps(project):
     outcome = _validate(_plan_text("initial"), project)
 
@@ -124,59 +101,6 @@ def test_initial_validation_identifies_both_offending_steps(project):
     assert list(step_reasons) == ["1", "3"]
     assert step_reasons["1"] == A4_INITIAL_REASONS[0]
     assert step_reasons["3"] == STEP3_REASON
-
-
-def test_repair_feedback_includes_both_violations(project, a4_repair_context):
-    text = _plan_text("initial")
-    outcome = _validate(text, project)
-    feedback = _build_repair_rejection_reasons(outcome.reasons, outcome.details)
-
-    assert STEP3_REASON in feedback
-    assert A4_INITIAL_REASONS[0] in feedback
-    # No step-level reason the validator established is dropped.
-    for reason in outcome.details["unsupported_step_command_reasons"].values():
-        assert reason in feedback
-    assert len(feedback) == len(set(feedback))
-
-    block = _validation_error_block(text, project, feedback)
-    assert "Step [1]: brittle inline Python" in block
-    assert f"- {STEP3_REASON}\n" in block + "\n"
-    assert "one pytest call may list several node IDs" in block
-
-
-def test_feedback_is_deterministic(project):
-    text = _plan_text("initial")
-    first = _validate(text, project)
-    second = _validate(text, project)
-    assert first.details["unsupported_step_command_reasons"] == (
-        second.details["unsupported_step_command_reasons"]
-    )
-    assert _build_repair_rejection_reasons(
-        first.reasons, first.details
-    ) == _build_repair_rejection_reasons(second.reasons, second.details)
-
-
-def test_feedback_stays_within_existing_bounds(project, a4_repair_context):
-    text = _plan_text("initial")
-    outcome = _validate(text, project)
-    feedback = _build_repair_rejection_reasons(outcome.reasons, outcome.details)
-    block = _validation_error_block(text, project, feedback)
-
-    assert PLANNING_REPAIR_MAX_VALIDATION_ERROR_CHARS == 450
-    assert len(block) <= PLANNING_REPAIR_MAX_VALIDATION_ERROR_CHARS
-    assert all(len(line) <= len("- ") + 180 for line in block.split("\n")[1:])
-    assert len(block.split("\n")) - 1 <= 5
-
-
-def test_repaired_a4_plan_still_fails_on_step_3(project):
-    outcome = _validate(_plan_text("repaired"), project)
-
-    assert outcome.status == "repair_required"
-    assert outcome.reasons == [STEP3_REASON]
-    assert outcome.details["unsupported_step_command_reasons"] == {"3": STEP3_REASON}
-    assert _build_repair_rejection_reasons(outcome.reasons, outcome.details) == [
-        STEP3_REASON
-    ]
 
 
 def test_single_pytest_invocation_with_both_node_ids_is_not_rejected(project):
@@ -194,19 +118,4 @@ def test_single_pytest_invocation_with_both_node_ids_is_not_rejected(project):
     assert "unsupported_step_command_reasons" not in outcome.details
     assert "step_command_capability_unsupported" not in (
         outcome.details.get("validator_rule_ids") or []
-    )
-
-
-def test_single_offending_step_feedback_is_unchanged():
-    details = {
-        "steps_with_unsupported_commands": {"3": ["a", "b"]},
-        "unsupported_step_command_reasons": {"3": STEP3_REASON},
-    }
-    assert _build_repair_rejection_reasons([STEP3_REASON], details) == [STEP3_REASON]
-    # Verdicts persisted before PR20-A5 carry no per-step reasons.
-    assert (
-        _build_repair_rejection_reasons(
-            A4_INITIAL_REASONS, {"steps_with_unsupported_commands": {"1": ["x"]}}
-        )
-        == A4_INITIAL_REASONS
     )

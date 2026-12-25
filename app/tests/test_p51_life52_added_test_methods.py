@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 
 import pytest
 
-from app.services.orchestration.diagnostics.debug_feedback import (
-    _class_lacking_a_name,
-    build_bounded_debug_repair_changed_file_context,
-)
 from app.services.orchestration.execution.structured_op_repair import (
     AttemptAppendedTest,
     added_test_names,
@@ -113,49 +108,40 @@ def project(tmp_path):
     return tmp_path
 
 
-def test_the_class_that_lacks_the_name_is_shown(project):
-    heading, text = _class_lacking_a_name(OUTPUT, project)
-
-    assert heading == "--- class Timer in tests/__init__.py [READ-ONLY]"
-    assert "def tick(self):" in text and "self.time = 0" in text
+APPENDED = "\n\ndef test_raises():\n    with pytest.raises(KeyError):\n        {}[1]\n"
 
 
-def test_a_large_class_is_reduced_to_its_methods(project):
-    path = project / "tests/__init__.py"
-    path.write_text(HELPER + "\n".join(f"            # {n:060}" for n in range(20)))
-    path.write_text(
-        path.read_text() + "\n\n        def last(self, a=1):\n            pass\n"
-    )
-
-    text = _class_lacking_a_name(OUTPUT, project)[1]
-    assert text == "class Timer: __init__(self), tick(self), last(self, a=1)"
+def _import(new: str, *, baseline: str = BASELINE, added: str = APPENDED):
+    owned = AttemptAppendedTest(baseline.encode(), added.encode())
+    first = baseline.splitlines()[0]
+    operation = {"op": "replace_in_file", "old": first, "new": f"{new}\n{first}"}
+    return replace_in_attempt_appended_test(owned, owned.content, operation)
 
 
-@pytest.mark.parametrize("output", ["", "'dict' object has no attribute 'advance'"])
-def test_nothing_is_shown_for_other_classes(project, output):
-    assert _class_lacking_a_name(output, project) == []
+def test_an_import_for_an_added_test_is_put_next_to_it():
+    """The model writes it at the top, where the original part is protected."""
+
+    updated, reason = _import("import pytest")
+
+    assert reason is None
+    assert updated.decode() == BASELINE + "\n\nimport pytest\n" + APPENDED
 
 
-def test_an_ambiguous_name_is_not_shown(project):
-    path = project / "tests/test_ttl.py"
-    path.write_text(path.read_text() + "\nclass Timer:\n    pass\n")
-    assert _class_lacking_a_name(OUTPUT, project) == []
+def test_an_import_for_an_added_method_follows_the_class():
+    updated, reason = _import("import pytest", added=ADDED)
+
+    assert reason is None
+    assert updated.decode().startswith(BASELINE + ADDED.rstrip("\n"))
+    assert updated.decode().endswith("\n\n\nimport pytest\n")
 
 
-def test_the_class_is_shown_even_when_other_files_fill_the_space(project):
-    names = [f"mod{n}.py" for n in range(3)]
-    for name in names:
-        (project / name).write_text("value = 1  # filler text\n" * 200)
-    envelope = SimpleNamespace(
-        workspace_path=str(project),
-        changed_files=names,
-        pytest_excerpt=OUTPUT,
-        stdout_excerpt="",
-        stderr_excerpt="",
-    )
-
-    text, metadata = build_bounded_debug_repair_changed_file_context(envelope)
-
-    assert text.endswith("self.time += 1") and "class Timer" in text
-    assert "--- mod0.py" in text and "--- mod1.py" in text
-    assert len(text) <= 3000
+@pytest.mark.parametrize(
+    "new, reason",
+    [
+        ("import pytest\npytest.skip()", "protected_baseline_content"),
+        ("import other as unittest", "appended_test_structure_changed"),
+        ("from other import *", "appended_test_structure_changed"),
+    ],
+)
+def test_nothing_but_a_new_name_reaches_the_file_that_way(new, reason):
+    assert _import(new)[1] == reason

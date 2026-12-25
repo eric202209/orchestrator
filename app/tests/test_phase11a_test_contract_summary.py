@@ -1,6 +1,5 @@
 from pathlib import Path
 
-from app.services.orchestration.planning.planner import PlannerService
 from app.services.project.source_imports import (
     PythonTestContract,
     extract_python_test_contract,
@@ -101,40 +100,6 @@ def test_phase11a_summary_guides_preserve_tests_and_prefer_source_edits(
     assert len(summary) <= 1200
 
 
-def test_phase11a_minimal_planning_prompt_includes_test_contract_summary(
-    tmp_path: Path,
-):
-    _write(tmp_path / "src" / "small_cli" / "__init__.py", "")
-    _write(
-        tmp_path / "src" / "small_cli" / "cli.py",
-        "def build_parser():\n"
-        "    return None\n"
-        "\n"
-        "def main(argv=None):\n"
-        "    return 0\n",
-    )
-    _write(
-        tmp_path / "tests" / "test_cli.py",
-        "from small_cli.cli import build_parser, main\n"
-        "\n"
-        "def test_uppercase_option_prints_uppercase_message(capsys):\n"
-        "    assert main(['--uppercase', 'hello']) == 0\n"
-        "    assert capsys.readouterr().out.strip() == 'HELLO'\n",
-    )
-
-    prompt = PlannerService.build_minimal_planning_prompt(
-        "Add the --uppercase option to this small Python CLI.",
-        tmp_path,
-        workspace_has_existing_files=True,
-    )
-
-    assert "## TEST CONTRACT SUMMARY" in prompt
-    assert "src/small_cli/cli.py" in prompt
-    assert "main(['--uppercase', 'hello']) == 0" in prompt
-    assert "Keep existing tests and their assertions" in prompt
-    assert len(prompt) < 12000
-
-
 def test_phase11a_summary_is_target_oriented_without_long_excerpts(tmp_path: Path):
     _write(tmp_path / "src" / "small_cli" / "__init__.py", "")
     _write(
@@ -191,43 +156,6 @@ def test_phase11a_summary_budget_remains_under_cap(tmp_path: Path):
     assert len(summary) <= 700
     assert "## TEST CONTRACT SUMMARY" in summary
     assert "src/pkg/feature.py" in summary
-
-
-def test_phase11a_simplified_prompt_is_smaller_than_verbose_contract(tmp_path: Path):
-    _write(tmp_path / "src" / "small_cli" / "__init__.py", "")
-    _write(
-        tmp_path / "src" / "small_cli" / "cli.py",
-        "def build_parser():\n    return None\n\ndef main(argv=None):\n    return 0\n",
-    )
-    _write(
-        tmp_path / "tests" / "test_cli.py",
-        "from small_cli.cli import build_parser, main\n"
-        "\n"
-        "def test_uppercase_option_prints_uppercase_message(capsys):\n"
-        "    assert main(['--uppercase', 'hello']) == 0\n"
-        "    assert capsys.readouterr().out.strip() == 'HELLO'\n",
-    )
-
-    contract = extract_python_test_contract(tmp_path)
-    assert contract is not None
-    prompt = PlannerService.build_minimal_planning_prompt(
-        "Add the --uppercase option to this small Python CLI.",
-        tmp_path,
-        workspace_has_existing_files=True,
-    )
-
-    old_verbose_floor = (
-        len("Project imports from tests:\n")
-        + sum(len(item) + 2 for item in contract.imports)
-        + len("Public calls used by tests:\n")
-        + sum(len(item) + 2 for item in contract.public_calls)
-        + len("Existing test files:\n")
-        + sum(len(item) + 2 for item in contract.test_files)
-    )
-
-    assert old_verbose_floor > 100
-    assert len(python_test_source_context_from_tests(tmp_path)) < 700
-    assert len(prompt) < 7000
 
 
 def _write_dataflow_no_src_project(root: Path) -> None:

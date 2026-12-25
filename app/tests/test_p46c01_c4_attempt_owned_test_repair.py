@@ -258,11 +258,8 @@ def test_prompt_names_and_shows_the_repairable_region(attempt):
     prompt = attempt(_repair(FIX)).prompts[0]
 
     first_line = BASE_TEST.count("\n") + 1
-    assert f"{TEST}: line {first_line} to the end of the file" in prompt
-    assert WRONG.strip() in prompt.split("## CURRENT CONTENT OF AUTHORIZED", 1)[1]
-    assert "Do not edit tests" not in prompt
-    # The wrong appended expectation is not promoted to expected behavior.
-    assert WRONG.strip() not in prompt.split("Debug source contract:")[1].split("##")[0]
+    assert f"{TEST}: only what you added, from line {first_line} on" in prompt
+    assert WRONG.strip() in prompt.split("## CURRENT SOURCE", 1)[1]
 
 
 def test_failing_line_far_into_the_appended_text_is_shown(attempt):
@@ -277,8 +274,8 @@ def test_failing_line_far_into_the_appended_text_is_shown(attempt):
 
     facts = attempt(_repair(FIX), added=added)
 
-    context = facts.prompts[0].split("## CURRENT CONTENT OF AUTHORIZED", 1)[1]
-    assert "[TRUNCATED" in context and WRONG.strip() in context
+    context = facts.prompts[0].split("## CURRENT SOURCE", 1)[1]
+    assert WRONG.strip() in context
     assert facts.status is TaskStatus.DONE, (facts.rejections, facts.error)
 
 
@@ -290,9 +287,7 @@ def test_repair_when_the_append_step_itself_fails(attempt, commands):
     facts = attempt(_repair(FIX), plan=plan)
 
     assert facts.status is TaskStatus.DONE, (facts.rejections, facts.error)
-    # The command form is classified as a pytest failure and gets the diff prompt.
-    assert ("Unified diff capsule:" in facts.prompts[0]) is bool(commands)
-    assert "Attempt-appended test repair contract:" in facts.prompts[0]
+    assert f"{TEST}: only what you added" in facts.prompts[0]
     assert facts.pytest_runs[-1].files[TEST] == BASE_TEST + ADDED_TEST
 
 

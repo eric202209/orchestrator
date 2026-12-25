@@ -20,7 +20,6 @@ from app.services.orchestration.execution.executor_workspace_binding import (
 from app.services.orchestration.execution.runtime_context import (
     RuntimeExecutorContext,
 )
-from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.validation.runtime_pollution_guard import (
     detect_runtime_pollution,
     snapshot_workspace_entry_evidence,
@@ -246,25 +245,6 @@ def test_provider_timeout_is_not_malformed_planning_output():
         )
         == "provider_timeout"
     )
-
-
-def test_repair_timeout_diagnostics_retain_provider_endpoint_and_context():
-    class Runtime:
-        def get_backend_metadata(self):
-            return {
-                "backend": "openai_chat_completions",
-                "model_family": "qwen-local",
-                "capabilities": {"max_context_tokens": 200000},
-            }
-
-    diagnostics = PlannerService._repair_invocation_diagnostics(
-        Runtime(), "grounded repair prompt", 120
-    )
-
-    assert diagnostics["provider_endpoint"].endswith("/v1/chat/completions")
-    assert diagnostics["provider_model"] == "qwen-local"
-    assert diagnostics["provider_context_window_tokens"] == 200000
-    assert diagnostics["repair_context_estimated_tokens"] > 0
 
 
 def test_operator_pause_and_natural_failure_have_distinct_projection_causes(

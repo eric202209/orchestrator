@@ -222,7 +222,7 @@ def test_complete_expected_file_narrow_replacement_is_unchanged(tmp_path):
         root, task_description=TASK, expected_paths=[TARGET], supporting_paths=()
     )
     result = ground_post_plan_source_materialization(
-        _replace_plan(old=old, new="router = APIRouter(prefix='')"),
+        _replace_plan(old=old, new="from fastapi import APIRouter, Query\n"),
         project_dir=root,
         source_materialization=initial,
     )
@@ -232,14 +232,14 @@ def test_complete_expected_file_narrow_replacement_is_unchanged(tmp_path):
 
 def test_truncated_expected_file_with_visible_old_remains_narrow_only(tmp_path):
     root = _workspace(tmp_path)
-    old = "router = APIRouter()"
+    old = "from fastapi import APIRouter\n"
     initial = materialize_planner_source_context(
         root, task_description=TASK, expected_paths=[TARGET], supporting_paths=()
     )
     record = initial.file_map()[TARGET]
     assert record.truncated and old in (record.content or "")
     result = ground_post_plan_source_materialization(
-        _replace_plan(old=old, new="router = APIRouter(prefix='')"),
+        _replace_plan(old=old, new="from fastapi import APIRouter, Query\n"),
         project_dir=root,
         source_materialization=initial,
     )

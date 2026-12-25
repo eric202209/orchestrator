@@ -65,10 +65,7 @@ from app.services.workspace.control_state_paths import (
     FAMILY_DISCOVERY_CONTRACT_CAPTURE,
     control_state_family_dir,
 )
-from app.services.workspace.workspace_paths import (
-    HYDRATION_EXCLUDED_NAMES,
-    is_hydration_excluded_path,
-)
+from app.services.workspace.workspace_paths import HYDRATION_EXCLUDED_NAMES
 from app.task_intent import (
     TaskIntentMode,
     normalize_task_intent,
@@ -430,7 +427,7 @@ def assess_discovery_admission(
     hints = replacement_target_hints(prompt, planner_contract=planner_contract)
     if hints:
         from app.services.orchestration.planning.semantic_target_inventory import (
-            build_semantic_target_inventory,
+            eligible_replacement_paths,
         )
 
         hinted_paths = {hint.target_path for hint in hints if hint.target_path}
@@ -449,8 +446,7 @@ def assess_discovery_admission(
             return DiscoveryAdmission(
                 DISCOVERY_ADMISSION_REQUIRED, "semantic_target_not_materialized"
             )
-        inventory = build_semantic_target_inventory(materialization)
-        eligible_paths = set(inventory.eligible_existing_mutable_paths)
+        eligible_paths = eligible_replacement_paths(materialization)
         for item in target_records:
             if (
                 getattr(item, "target_match_count", 0) != 1
@@ -1895,111 +1891,6 @@ def _visible_line_ranges(
         if getattr(item, "start_line", None) is not None:
             return ((item.start_line, item.end_line),)
     return ()
-
-
-def _observation_item_lines(
-    item: DiscoveryObservation, source_materialization: Any
-) -> list[str]:
-    """Render one action.  With the canonical projection, no source bytes.
-
-    P47-CORE-14: source an observation found is shown once, inside CURRENT
-    SOURCE MATERIALIZATION, under the visible budget.  The observation keeps
-    the action, status, paths, hit locations and whether each is visible.
-    """
-
-    lines: list[str] = []
-    if item.action == "search_text":
-        lines.append(f"result_count: {item.result_count}")
-        not_shown: dict[str, list[str]] = {}
-        for hit in item.hits:
-            if source_materialization is None:
-                lines.append(f"- {hit.path}:{hit.line_number}: {hit.snippet}")
-                continue
-            visible = any(
-                start <= hit.line_number <= end
-                for start, end in _visible_line_ranges(source_materialization, hit.path)
-            )
-            if visible:
-                lines.append(
-                    f"- {hit.path}:{hit.line_number}"
-                    " (shown under CURRENT SOURCE MATERIALIZATION)"
-                )
-            else:
-                not_shown.setdefault(hit.path, []).append(str(hit.line_number))
-        if not_shown:
-            lines.append(
-                "source not shown: "
-                + "; ".join(
-                    f"{path}:{','.join(numbers)}" for path, numbers in not_shown.items()
-                )
-            )
-    elif item.action == "read_file" and item.status != OBSERVATION_FAILED:
-        for path in item.paths:
-            lines.append(f"path: {path}")
-        if source_materialization is None:
-            lines.append("content:")
-            lines.append(item.content or "(empty)")
-        else:
-            ranges = [
-                range_
-                for path in item.paths
-                for range_ in _visible_line_ranges(source_materialization, path)
-            ]
-            lines.append(
-                "content: shown under CURRENT SOURCE MATERIALIZATION ("
-                + ", ".join(f"lines {start}-{end}" for start, end in ranges)
-                + ")"
-                if ranges
-                else "content: not shown (outside the visible source budget)"
-            )
-        if item.structural_outline:
-            lines.append(
-                "bounded structural outline (facts only; source body is shown "
-                "only under CURRENT SOURCE MATERIALIZATION):"
-            )
-            lines.extend(item.structural_outline.splitlines())
-        elif item.structural_outline_status not in (None, "unsupported_language"):
-            lines.append(
-                "bounded structural outline unavailable: "
-                f"{item.structural_outline_status}"
-            )
-    return lines
-
-
-def render_discovery_observation(
-    observation: DiscoveryObservation | None,
-    source_materialization: Any = None,
-) -> str:
-    if observation is None:
-        return ""
-    lines = [
-        "## READ-ONLY OBSERVATION",
-        "This is bounded, current-workspace evidence from one pre-planning read-only action.",
-        "It is advisory context only; current source materialization and all existing validation remain authoritative.",
-        f"action: {observation.action}",
-        f"status: {observation.status}",
-    ]
-    if observation.history:
-        lines.append(f"action_count: {len(observation.history)}")
-        lines.append(
-            "The following bounded observations are reconciled evidence; source materialization remains authoritative."
-        )
-        for sequence, item in enumerate(observation.history, start=1):
-            lines.append(f"## DISCOVERY ACTION {sequence}")
-            lines.append(f"action: {item.action}")
-            lines.append(f"status: {item.status}")
-            if item.reason:
-                lines.append(f"reason: {item.reason}")
-            lines.extend(_observation_item_lines(item, source_materialization))
-            if item.truncated:
-                lines.append("truncated: true")
-        return _bounded_text("\n".join(lines), MAX_OBSERVATION_BYTES)
-    if observation.reason:
-        lines.append(f"reason: {observation.reason}")
-    lines.extend(_observation_item_lines(observation, source_materialization))
-    if observation.truncated:
-        lines.append("truncated: true")
-    return _bounded_text("\n".join(lines), MAX_OBSERVATION_BYTES)
 
 
 def discovery_output_text(

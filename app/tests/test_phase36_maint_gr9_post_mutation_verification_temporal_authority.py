@@ -437,11 +437,11 @@ def test_coordinator_passes_step_changed_files_to_every_completion_validation(
         )
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.get_effective_workspace_review_policy",
+        "app.services.orchestration.coordinators.completion_coordinator.get_effective_workspace_review_policy",
         lambda default_policy, db=None: "hold_nontrivial",
     )
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         _capture,
     )
     _complete_task(

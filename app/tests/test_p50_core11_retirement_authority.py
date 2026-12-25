@@ -2,29 +2,17 @@
 
 from __future__ import annotations
 
-import json
 import logging
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from app.config import settings
 from app.services.orchestration.coordinators.completion_coordinator import (
     CompletionCoordinator,
 )
-from app.services.orchestration.diagnostics.debug_feedback import (
-    build_bounded_debug_repair_prompt_with_metadata,
-    build_debug_feedback_envelope,
-)
-from app.services.orchestration.phases import completion_flow
-from app.services.orchestration.planning import repair_prompts
+from app.services.orchestration.validation.validator import ValidatorService
 from app.services.orchestration.planning.plan_sanitizer import (
     sanitize_common_plan_issues,
-)
-from app.services.orchestration.planning.planner import (
-    PlannerService,
-    PlanningRepairBudgetExceeded,
 )
 from app.services.orchestration.review_policy.change_sets import (
     decide_change_set_review,
@@ -41,96 +29,8 @@ from app.tests.test_phase14b1_completion_coordinator import (
     _patch_coordinator_delegates,
 )
 
-FIXTURE_ADVICE = (
-    "small_cli",
-    "import_repair",
-    "normalize_greeting",
-    "argparse",
-    "store_true",
-    "Ada Lovelace",
-    "HELLO",
-)
-STRUCTURED_PROTOCOL = "return repair_type/fix_type ops_fix with an ops array"
-
-
-def _debug_prompt(root, *, failed, output, **options):
-    envelope = build_debug_feedback_envelope(
-        task_execution_id=1,
-        task_id=1,
-        step_index=1,
-        failure_phase="execution",
-        failed_command=failed,
-        return_code=1,
-        stdout=output,
-        changed_files=options.pop("changed", []),
-        workspace_path=root,
-    )
-    return build_bounded_debug_repair_prompt_with_metadata(envelope, **options).prompt
-
 
 # --- Debug Repair: no fixture answers, protocol independent of optional text -----
-
-
-@pytest.mark.parametrize(
-    ("module", "body", "test", "output"),
-    [
-        (
-            "labels/render.py",
-            "def shout(text):\n    return text\n",
-            "from labels.render import shout\n\n\n"
-            "def test_shout():\n    assert shout('ok') == 'OK'\n",
-            "E       AssertionError: assert 'ok' == 'OK'\n"
-            "FAILED tests/test_case.py::test_shout - uppercase expected",
-        ),
-        (
-            "mailer/salute.py",
-            "def greeting(name):\n    return name\n",
-            "from mailer.salute import greeting\n\n\n"
-            "def test_greeting():\n    assert greeting('Bo') == 'Hello, Bo!'\n",
-            "E       AssertionError: assert 'Bo' == 'Hello, Bo!'\n"
-            "FAILED tests/test_case.py::test_greeting - greeting differs",
-        ),
-    ],
-    ids=["uppercase", "greeting"],
-)
-def test_unrelated_project_failures_get_no_fixture_answer(
-    tmp_path, module, body, test, output
-):
-    for path, text in {module: body, "tests/test_case.py": test}.items():
-        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / path).write_text(text)
-    prompt = _debug_prompt(
-        tmp_path,
-        failed="python -m pytest -q tests",
-        output=output,
-        changed=[module],
-        prior_source_paths=[module],
-    )
-    assert output.splitlines()[0].strip() in prompt
-    assert STRUCTURED_PROTOCOL in prompt
-    for advice in FIXTURE_ADVICE:
-        assert advice not in prompt
-
-
-def test_protocol_follows_eligibility_not_optional_contract_text(tmp_path):
-    # No source path or test is known, so no optional source contract renders.
-    source = _debug_prompt(
-        tmp_path,
-        failed="python -m pytest -q tests",
-        output="E   AssertionError: assert 1 == 2\nFAILED tests/test_x.py::test_x",
-        source_edit_context=True,
-    )
-    assert "Possible source repair path" not in source
-    assert STRUCTURED_PROTOCOL in source
-
-    # A missing third-party dependency keeps the command-only route.
-    dependency = _debug_prompt(
-        tmp_path,
-        failed="python -m pytest -q tests",
-        output="ModuleNotFoundError: No module named 'yaml'",
-    )
-    assert STRUCTURED_PROTOCOL not in dependency
-    assert "command_fix" in dependency
 
 
 # --- Verification obligations are refused, not coerced ---------------------------
@@ -156,40 +56,6 @@ def test_sanitizer_keeps_a_malformed_obligation_for_the_typed_refusal(tmp_path, 
 
 
 # --- Compact repair: the command contract is never silently left out -------------
-
-
-def _dispatch_repair(monkeypatch, root, guidance):
-    sent = []
-
-    async def capture(prompt, **_kwargs):
-        sent.append(prompt)
-        return {"status": "completed", "output": "[]"}
-
-    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", None)
-    PlannerService.repair_output(
-        SimpleNamespace(invoke_prompt=capture),
-        "Change the total in shop/cart.py",
-        json.dumps([{"description": "Change", "commands": ["rg --files"]}]),
-        root,
-        120,
-        logging.getLogger("t"),
-        lambda *a, **k: None,
-        reason="missing required field",
-        rejection_reasons=["missing required field"],
-        guidance_block=guidance,
-    )
-    return sent
-
-
-def test_floor_repair_carries_the_contract_or_is_not_sent(monkeypatch, tmp_path):
-    (prompt,) = _dispatch_repair(monkeypatch, tmp_path, "")
-    assert prompt.startswith("## EXECUTION CAPABILITY CONTRACT")
-    assert repair_prompts.render_repair_verification_contract() in prompt
-    assert len(prompt) <= repair_prompts.REPAIR_PROMPT_MAX_CHARS
-
-    source = "## CURRENT SOURCE MATERIALIZATION\n" + "value = 1\n" * 700
-    with pytest.raises(PlanningRepairBudgetExceeded):
-        _dispatch_repair(monkeypatch, tmp_path, source)
 
 
 # --- Evaluator PASS releases only a completely evidenced candidate ---------------
@@ -233,7 +99,7 @@ def test_evaluator_pass_needs_the_whole_candidate(
     verdict = _make_validation_verdict(status="accepted", accepted=True)
     _patch_coordinator_delegates(monkeypatch, validation_verdict=verdict)
     monkeypatch.setattr(
-        completion_flow.ValidatorService,
+        ValidatorService,
         "validate_baseline_publish",
         lambda **_kwargs: verdict,
     )

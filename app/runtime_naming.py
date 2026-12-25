@@ -33,9 +33,6 @@ BOUNDED_DEBUG_REPAIR_DIAGNOSTIC_LABEL = "BOUNDED_EXECUTION_DEBUG_REPAIR"
 LEGACY_BOUNDED_DEBUG_REPAIR_DIAGNOSTIC_LABEL = "PHASE7F_DEBUG_REPAIR"
 
 BOUNDED_DEBUG_REPAIR_CONTEXT = "bounded_execution_debug_repair"
-BOUNDED_DEBUG_REPAIR_COMPLIANCE_RETRY_CONTEXT = (
-    "bounded_execution_debug_repair_compliance_retry"
-)
 BOUNDED_DEBUG_REPAIR_STALE_REPLACE_CORRECTION_CONTEXT = (
     "bounded_execution_debug_repair_ops_fix_stale_replace_correction"
 )
@@ -79,24 +76,11 @@ def is_bounded_debug_repair_mode(mode: Optional[str]) -> bool:
     return canonical_debug_prompt_mode(mode) == BOUNDED_DEBUG_REPAIR_PROMPT_MODE
 
 
-def is_diff_scoped_debug_repair_mode(mode: Optional[str]) -> bool:
-    return canonical_debug_prompt_mode(mode) == DIFF_SCOPED_DEBUG_REPAIR_PROMPT_MODE
-
-
 def debug_prompt_mode_alias_details(mode: Optional[str]) -> dict[str, Optional[str]]:
     canonical = canonical_debug_prompt_mode(mode)
     return {
         "debug_prompt_mode": legacy_debug_prompt_mode(canonical),
         "debug_prompt_mode_architecture": canonical,
-    }
-
-
-def completion_repair_prompt_mode_alias_details() -> dict[str, str]:
-    return {
-        "completion_repair_prompt_mode": LEGACY_COMPLETION_REPAIR_CAPSULE_PROMPT_MODE,
-        "completion_repair_prompt_mode_architecture": (
-            COMPLETION_REPAIR_CAPSULE_PROMPT_MODE
-        ),
     }
 
 

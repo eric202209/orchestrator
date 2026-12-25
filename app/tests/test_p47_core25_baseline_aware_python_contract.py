@@ -13,7 +13,6 @@ historical more-itertools replay lives in the CORE-25 evidence probe.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -23,20 +22,7 @@ from app.services.orchestration.phases.post_plan_source_grounding import (
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
-from app.services.orchestration.validation.accepted_path_authority import (
-    accepted_path_authority_from_verdict,
-    accepted_plan_identity,
-)
-from app.services.orchestration.validation.path_authority import GrantClass, declare
-from app.services.orchestration.validation.rules.contract_python import (
-    _introduced_python_occurrences,
-    _plan_undefined_python_names,
-    _undefined_python_names,
-)
 from app.services.orchestration.validation.validator import ValidatorService
-from app.services.orchestration.validation.workspace_checks import (
-    candidate_introduced_lines,
-)
 
 IMPL = "pkg/core.py"
 TEST = "tests/test_core.py"
@@ -114,10 +100,6 @@ def _materialization(root: Path, plan: list[dict]):
     return grounded.materialization
 
 
-def _rules(plan, root, materialization):
-    return _plan_undefined_python_names(plan, root, materialization)
-
-
 def _validate(plan, root: Path, materialization):
     return ValidatorService.validate_plan(
         plan,
@@ -132,212 +114,22 @@ def _validate(plan, root: Path, materialization):
 # A / B / K -------------------------------------------------------------------
 
 
-def test_baseline_findings_are_not_attributed_to_a_valid_large_file_append(
-    tmp_path,
-):
-    root = _workspace(tmp_path, cases=1500)
-    original = (root / TEST).read_bytes()
-    plan = _plan([_append(VALID)])
-    materialization = _materialization(root, plan)
-    assert materialization.file_map()[TEST].truncated
-
-    # The unchanged baseline carries the findings; the unattributed scan
-    # (no fenced baseline) still reports them.
-    assert _rules(plan, root, None) == ([TEST], [TEST])
-    assert _rules(plan, root, materialization) == ([], [])
-
-    outcome = _validate(plan, root, materialization)
-    assert outcome.verdict.status == "accepted", outcome.verdict.reasons
-    authority = accepted_path_authority_from_verdict(outcome.verdict)
-    grant = authority.grant_for(declare(TEST))
-    assert grant.grant_class is GrantClass.EXISTING_MUTABLE
-    assert grant.baseline_content_hash == hashlib.sha256(original).hexdigest()
-    assert authority.accepted_plan_identity == accepted_plan_identity(plan)
-    assert (root / TEST).read_bytes() == original
-
-
 # C / D -----------------------------------------------------------------------
-
-
-def test_introduced_undefined_name_is_still_rejected(tmp_path):
-    root = _workspace(tmp_path)
-    plan = _plan(
-        [_append("\n\ndef test_new():\n    assert add(missing_helper(), 1) == 2\n")]
-    )
-    materialization = _materialization(root, plan)
-
-    assert _rules(plan, root, materialization) == ([TEST], [])
-    outcome = _validate(plan, root, materialization)
-    assert outcome.verdict.status != "accepted"
-    assert outcome.verdict.details["undefined_python_test_name_materializations"] == [
-        TEST
-    ]
-
-
-def test_new_occurrence_of_a_baseline_undefined_name_is_detected(tmp_path):
-    root = _workspace(tmp_path)
-    plan = _plan([_append("\n\ndef test_new():\n    assert add(x, 1) == 2\n")])
-    materialization = _materialization(root, plan)
-
-    assert _rules(plan, root, materialization) == ([TEST], [])
-
-
-def test_appended_line_inside_a_baseline_function_is_not_concealed(tmp_path):
-    # The integrity scan names ``helper`` once per test function, at its first
-    # (baseline) use; the appended use in the same function must still count.
-    root = _workspace(tmp_path, cases=0)
-    plan = _plan([_append("    assert helper() + helper() == 4\n")])
-    materialization = _materialization(root, plan)
-
-    assert _rules(plan, root, materialization)[0] == [TEST]
 
 
 # E ---------------------------------------------------------------------------
 
 
-def test_introduced_decorator_roots_are_rejected_including_baseline_names(
-    tmp_path,
-):
-    root = _workspace(tmp_path)
-    for root_name in ("missing_marker", "wrap"):
-        plan = _plan(
-            [
-                _append(
-                    f"\n\n@{root_name}\ndef test_decorated():\n"
-                    "    assert add(1, 1) == 2\n"
-                )
-            ]
-        )
-        materialization = _materialization(root, plan)
-        assert _rules(plan, root, materialization)[1] == [TEST], root_name
-
-
 # F ---------------------------------------------------------------------------
-
-
-def test_unchanged_line_that_becomes_invalid_is_reported():
-    # An append only adds module bindings, so these detectors cannot turn an
-    # unchanged line invalid; the shared attribution still reports it when a
-    # change does (here a removed import), instead of trusting the line.
-    baseline = "from pkg.core import add\n\ndef test_a():\n    assert add(1, 1) == 2\n"
-    candidate = "\n\ndef test_a():\n    assert add(1, 1) == 2\n"
-    introduced = _introduced_python_occurrences(
-        _undefined_python_names(TEST, candidate).test_names,
-        _undefined_python_names(TEST, baseline).test_names,
-        candidate_introduced_lines(baseline, candidate),
-    )
-    assert introduced == [("add", 4)]
 
 
 # G ---------------------------------------------------------------------------
 
 
-def test_new_files_and_complete_replacements_keep_the_whole_file_scan(tmp_path):
-    root = _workspace(tmp_path)
-    new_file = _plan(
-        [
-            {
-                "op": "write_file",
-                "path": "tests/test_new.py",
-                "content": "def test_new():\n    assert missing_helper() == 1\n",
-            }
-        ]
-    )
-    assert _rules(new_file, root, None)[0] == ["tests/test_new.py"]
-
-    replacement = _plan(
-        [{"op": "write_file", "path": TEST, "content": _test_source(1) + VALID}]
-    )
-    materialization = materialize_planner_source_context(
-        root,
-        task_description=TASK,
-        planner_contract=None,
-        expected_paths=[IMPL, TEST],
-        supporting_paths=(),
-    )
-    assert _rules(replacement, root, materialization) == ([TEST], [TEST])
-
-
 # H ---------------------------------------------------------------------------
 
 
-def test_sequential_appends_are_judged_in_plan_order(tmp_path):
-    root = _workspace(tmp_path)
-    second = VALID.replace("test_added_case", "test_added_case_2")
-    valid = _plan([_append(VALID)], [_append(second)])
-    materialization = _materialization(root, valid)
-    assert _rules(valid, root, materialization) == ([], [])
-    assert _validate(valid, root, materialization).verdict.status == "accepted"
-
-    # Step 1's test needs a helper only step 2 defines: the state step 1
-    # verifies is invalid, so the use is reported.
-    early_use = _plan(
-        [_append("\n\ndef test_uses_later():\n    assert later() == 1\n")],
-        [_append("\n\ndef later():\n    return 1\n")],
-    )
-    materialization = _materialization(root, early_use)
-    assert _rules(early_use, root, materialization)[0] == [TEST]
-
-    # Defined first, used later: valid in every intermediate state.
-    ordered = _plan(
-        [_append("\n\ndef later():\n    return 1\n")],
-        [_append("\n\ndef test_uses_later():\n    assert later() == 1\n")],
-    )
-    materialization = _materialization(root, ordered)
-    assert _rules(ordered, root, materialization) == ([], [])
-
-
-def test_append_after_another_operation_on_the_path_keeps_the_whole_file_scan(
-    tmp_path,
-):
-    root = _workspace(tmp_path)
-    mixed = _plan(
-        [
-            {
-                "op": "replace_in_file",
-                "path": TEST,
-                "old": "def test_case_0():",
-                "new": "def test_case_zero():",
-            }
-        ],
-        [_append(VALID)],
-    )
-    materialization = materialize_planner_source_context(
-        root,
-        task_description=TASK,
-        planner_contract=None,
-        expected_paths=[IMPL, TEST],
-        supporting_paths=(),
-    )
-    assert _rules(mixed, root, materialization) == ([TEST], [TEST])
-
-
 # I / J -----------------------------------------------------------------------
-
-
-def test_stale_or_missing_baseline_keeps_the_whole_file_scan(tmp_path):
-    root = _workspace(tmp_path)
-    plan = _plan([_append(VALID)])
-    materialization = _materialization(root, plan)
-    assert _rules(plan, root, materialization) == ([], [])
-
-    with (root / TEST).open("a", encoding="utf-8") as handle:
-        handle.write("\n# drift after Planning\n")
-    assert _rules(plan, root, materialization) == ([TEST], [TEST])
-    assert _rules(plan, root, None) == ([TEST], [TEST])
-
-
-def test_a_baseline_already_containing_the_append_does_not_hide_it(tmp_path):
-    # A re-validation over a workspace where the same append already ran (a
-    # reused workspace) must still attribute the re-appended text to the Plan.
-    root = _workspace(tmp_path)
-    content = "\n\ndef test_new():\n    assert missing_helper() == 1\n"
-    with (root / TEST).open("a", encoding="utf-8") as handle:
-        handle.write(content)
-    plan = _plan([_append(content)])
-    materialization = _materialization(root, plan)
-
-    assert _rules(plan, root, materialization)[0] == [TEST]
 
 
 # N: Execution source fencing ---------------------------------------------------

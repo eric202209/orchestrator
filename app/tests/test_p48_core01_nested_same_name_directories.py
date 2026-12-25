@@ -218,25 +218,17 @@ def _run_completion(db, tmp_path, monkeypatch, *, candidate, snapshot=True):
             return verdicts[-1]
 
         monkeypatch.setattr(ValidatorService, name, record)
-    flow = "app.services.orchestration.phases.completion_flow."
     monkeypatch.setattr(
-        flow + "get_effective_workspace_review_policy",
+        "app.services.orchestration.coordinators.completion_coordinator."
+        "get_effective_workspace_review_policy",
         lambda *args, **kwargs: "auto_publish_all",
-    )
-    repairs = []
-    monkeypatch.setattr(
-        flow + "_attempt_completion_repair",
-        lambda **kwargs: repairs.append(kwargs)
-        or {"status": "skipped", "reason": "test"},
     )
     outcome = CompletionCoordinator().complete_task(
         ctx=ctx,
         write_project_state_snapshot_fn=lambda *args, **kwargs: None,
         save_orchestration_checkpoint_fn=lambda *args, **kwargs: None,
     )
-    return SimpleNamespace(
-        outcome=outcome, verdicts=verdicts, repairs=repairs, root=root, task=task
-    )
+    return SimpleNamespace(outcome=outcome, verdicts=verdicts, root=root, task=task)
 
 
 def test_preexisting_nested_directory_does_not_refuse_completion_or_publication(
@@ -247,7 +239,6 @@ def test_preexisting_nested_directory_does_not_refuse_completion_or_publication(
     reasons = [reason for verdict in run.verdicts for reason in verdict.reasons]
     assert run.outcome["status"] == "completed", (run.outcome, reasons)
     assert run.task.status == TaskStatus.DONE
-    assert run.repairs == []
     publications = [v for v in run.verdicts if v.stage == "baseline_publish"]
     assert len(publications) == 2  # before and after the files are copied
     assert all(verdict.accepted for verdict in run.verdicts)

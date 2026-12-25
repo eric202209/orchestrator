@@ -73,7 +73,9 @@ WRONG_FIX = '    return re.sub(r"[^a-z0-9]+", "-", text).strip()\n'
 FIXED_SOURCE = SLUG_SOURCE.replace(BUGGY_LINE, CORRECT_FIX)
 FOCUSED_TEST = "python3 -m pytest -q tests/test_slug.py"
 SUITE_TEST = "python3 -m pytest -q tests"
-DIFF_REPAIR_PROMPT_MARKER = "Unified diff capsule:"
+REPAIR_PROMPT_MARKER = (
+    "You changed a software project for the Task below. Its tests were run and failed."
+)
 
 
 def _maintenance_plan(fix_line: str) -> list[dict[str, Any]]:
@@ -135,7 +137,7 @@ class _MaintenanceProviderAdapter(_DeterministicProviderAdapter):
             output = {"action": "read_file", "path": "textkit/slug.py"}
             return {"status": "completed", "output": json.dumps(output)}
         if self.repair is not None and (
-            "debug repair" in prompt.lower() or DIFF_REPAIR_PROMPT_MARKER in prompt
+            "debug repair" in prompt.lower() or REPAIR_PROMPT_MARKER in prompt
         ):
             repair = self.repair(prompt) if callable(self.repair) else self.repair
             self.calls.append(
@@ -161,12 +163,12 @@ def _slugify_probe(workspace: Path) -> str:
 def _source_repair_derived_from_prompt(prompt: str) -> list[dict[str, Any]]:
     """Build an ops_fix only from exact source text supplied to the adapter."""
 
-    marker = "--- textkit/slug.py\n"
+    marker = "### textkit/slug.py ("
     start = prompt.find(marker)
     if start < 0:
         return []
-    start += len(marker)
-    end = prompt.find("\n--- ", start)
+    start = prompt.index("\n", start) + 1
+    end = prompt.find("\n#", start)
     source = prompt[start : end if end >= 0 else None]
     old = next(
         (
@@ -557,8 +559,7 @@ def test_successful_debug_repair_reaches_verified_completion(scenario):
     debug_call = next(
         call for call in result["provider"].calls if call["kind"] == "debug_repair"
     )
-    assert DIFF_REPAIR_PROMPT_MARKER in debug_call["prompt"]
-    assert "Primary file: tests/test_slug.py" in debug_call["prompt"]
+    assert REPAIR_PROMPT_MARKER in debug_call["prompt"]
     assert WRONG_FIX in debug_call["prompt"]
     assert debug_call["response"] == VALID_SOURCE_REPAIR
 
@@ -662,7 +663,7 @@ def test_successful_debug_repair_reaches_verified_completion(scenario):
 
 
 @pytest.mark.integration_contract
-def test_diff_scoped_prompt_rejects_unsupported_command_repair(scenario):
+def test_repair_prompt_rejects_unsupported_command_repair(scenario):
     result = scenario(WRONG_FIX, UNSUPPORTED_COMMAND_REPAIR)
     debug_call = next(
         call for call in result["provider"].calls if call["kind"] == "debug_repair"
@@ -676,14 +677,12 @@ def test_diff_scoped_prompt_rejects_unsupported_command_repair(scenario):
     ]
 
     # The command response remains rejected by the real production parser.
-    assert DIFF_REPAIR_PROMPT_MARKER in prompt
+    assert REPAIR_PROMPT_MARKER in prompt
     assert (
         "step object must include title, command, and verification_command"
         not in prompt
     )
-    assert "Touch only files shown in the diff capsule" not in prompt
-    assert "Primary file: tests/test_slug.py" in prompt
-    assert '"repair_type":"ops_fix"' in prompt
+    assert '"repair_type": "ops_fix"' in prompt
     assert "- textkit/slug.py" in prompt
     assert debug_call["response"] == UNSUPPORTED_COMMAND_REPAIR
     assert rejected, result["trace"]
@@ -705,25 +704,12 @@ def test_prompt_supplied_source_is_sufficient_for_an_accepted_repair(scenario):
     prompt = debug_call["prompt"]
     response = debug_call["response"]
 
-    assert "--- textkit/slug.py\n" in prompt
+    assert "### textkit/slug.py (" in prompt
     assert response, "The deterministic adapter must derive the repair from prompt text"
     repair = response[0]
     assert repair["ops"][0]["old"] in prompt
     assert repair["ops"][0]["new"] not in prompt
     assert repair["ops"][0]["path"] == "textkit/slug.py"
-    assert "Primary file: tests/test_slug.py" in prompt
-    assert "Complete current source files shown: textkit/slug.py" in prompt
-    source_context_start = prompt.index("Current source context (bounded):\n") + len(
-        "Current source context (bounded):\n"
-    )
-    source_context_end = prompt.index("\nRules:\n", source_context_start)
-    assert len(prompt[source_context_start:source_context_end]) <= 3000
-    attempt = next(
-        event
-        for event in result["events"]
-        if event["event_type"] == "debug_repair_attempted"
-    )
-    assert attempt["details"]["diff_capsule_line_count"] <= 120
     assert not any(
         event["event_type"] == "repair_rejected" for event in result["events"]
     )
@@ -751,7 +737,7 @@ def test_prompt_supplied_source_is_sufficient_for_an_accepted_repair(scenario):
 
 
 @pytest.mark.integration_contract
-def test_diff_scoped_prompt_keeps_unauthorized_source_paths_rejected(scenario):
+def test_repair_prompt_keeps_unauthorized_source_paths_rejected(scenario):
     unauthorized_repair = [
         {
             "title": "Attempt an out-of-workspace repair",

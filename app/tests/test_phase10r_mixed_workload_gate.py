@@ -873,7 +873,7 @@ def test_implementation_plan_without_materialization_is_repair_required(tmp_path
     assert verdict.details["missing_materialization_for_implementation"] is True
 
 
-def test_frontend_only_rejects_extensionless_python_materialization(tmp_path):
+def test_frontend_only_reports_extensionless_python_materialization(tmp_path):
     plan = [
         {
             "step_number": 1,
@@ -903,8 +903,10 @@ def test_frontend_only_rejects_extensionless_python_materialization(tmp_path):
         workflow_profile="frontend_only",
     )
 
-    assert verdict.accepted is False
+    # The stack is a guess from names and wording: reported, not refused.
+    assert verdict.accepted is True
     assert verdict.details["frontend_wrong_stack_materializations"] == ["formatStatus"]
+    assert any("formatStatus" in text for text in verdict.details["observations"])
 
 
 def test_frontend_write_rejects_obvious_undefined_return_identifier(tmp_path):

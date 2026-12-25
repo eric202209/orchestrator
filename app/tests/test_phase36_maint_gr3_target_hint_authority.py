@@ -21,9 +21,6 @@ from app.services.orchestration.planning.read_only_discovery import (
     materialize_observation_source_context,
     parse_discovery_request,
 )
-from app.services.orchestration.planning.semantic_target_inventory import (
-    build_semantic_target_inventory,
-)
 from app.services.orchestration.planning.source_materialization import (
     HINT_AUTHORITY_DISCOVERY_OBSERVATION,
     HINT_AUTHORITY_PLANNER_CONTRACT,
@@ -32,7 +29,6 @@ from app.services.orchestration.planning.source_materialization import (
     SELECTION_TARGET_EXACT,
     extract_source_target_hints,
     materialize_planner_source_context,
-    observed_candidate_paths,
 )
 
 pytestmark = pytest.mark.usefixtures("small_source_budget")
@@ -103,14 +99,6 @@ def _record(materialization, path: str = TARGET):
     records = [item for item in materialization.files if item.relative_path == path]
     assert len(records) == 1, [item.relative_path for item in materialization.files]
     return records[0]
-
-
-def _handle_labels(materialization, observation) -> list[str]:
-    inventory = build_semantic_target_inventory(
-        materialization,
-        additional_candidate_paths=observed_candidate_paths(observation),
-    )
-    return [handle.label for handle in inventory.handles]
 
 
 def test_fixture_matches_reentry4_shape():
@@ -233,19 +221,6 @@ def test_r8_no_task_hint_shows_the_read_region_without_a_target(tmp_path):
     assert record.target_hint is None
     assert record.target_hint_authority is None
     assert record.start_byte == 0
-
-
-def test_r9_reentry4_window_no_longer_centers_on_false_task_target(tmp_path):
-    root = _workspace(tmp_path)
-    observation = _read_observation(root)
-
-    materialization = _observed(root, observation)
-    record = _record(materialization)
-
-    assert record.target_match_start is None
-    assert not any(
-        "APIRouter()" in label for label in _handle_labels(materialization, observation)
-    )
 
 
 def test_search_hit_orientation_still_centers_with_observation_authority(tmp_path):

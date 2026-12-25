@@ -522,7 +522,7 @@ def test_required_marker_is_forced_before_review_publication_even_flag_off(
     )
     monkeypatch.setattr(ValidatorService, "validate_task_completion", _validate)
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.get_effective_workspace_review_policy",
+        "app.services.orchestration.coordinators.completion_coordinator.get_effective_workspace_review_policy",
         lambda default_policy, db=None: "auto_publish_all",
     )
     monkeypatch.setattr(

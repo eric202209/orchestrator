@@ -19,29 +19,11 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List
 from datetime import UTC, datetime
 from enum import Enum
-from app.services.orchestration.operations.file_ops_contract import (
-    render_supported_file_ops,
-)
-from app.services.orchestration.planning.prompt_contracts import (
-    C2_PLAN_COMMANDS_RULE,
-    C2_VALID_MINIMAL_JSON_EXAMPLE,
-    render_final_verification_rule,
-    render_operator_guidance_precedence,
-    render_required_test_work,
-    render_operation_choice_contract,
-    render_source_edit_decision_contract,
-    render_verification_contract,
-    route_admits_command_inspection,
-)
 from app.services.workspace.control_state_paths import (
     ControlStateLocation,
     resolve_project_control_root,
 )
 from app.services.workspace.system_settings import get_effective_workspace_root
-from app.services.orchestration.planning.workspace_identity import (
-    PlannerWorkspaceIdentity,
-    render_planner_workspace_identity,
-)
 
 # ---------------------------------------------------------------------------
 # Workspace constants
@@ -154,9 +136,6 @@ class OrchestrationState:
     # Resolved <runtime_root>/control/projects/<project_id>, memoized per state so
     # the runtime-root lookup happens once per run, not once per event append.
     _control_root_cache: Optional[str] = None
-    # Artifact-driven Continuation: populated by _inject_project_artifacts_into_context
-    # when ARTIFACT_CONTINUATION_ENABLED=True. Injected post-shaping in assemble_planning_prompt.
-    artifact_supplement: Optional[str] = None
 
     # ── Workspace paths ──────────────────────────────────────────────────────
 
@@ -298,14 +277,6 @@ class OrchestrationState:
 # ---------------------------------------------------------------------------
 
 
-def estimate_token_count(text: str) -> int:
-    """
-    Rough token count estimate (1 token ≈ 4 chars for English text).
-    This is conservative to avoid context window overflow.
-    """
-    return max(1, len(text) // 4)
-
-
 # ---------------------------------------------------------------------------
 # Prompt Templates
 # ---------------------------------------------------------------------------
@@ -329,10 +300,9 @@ class PromptTemplates:
     Collection of LLM prompt templates for OpenClaw orchestration.
 
     Phase templates (call in order):
-    1. TASK_PLANNING — one call, produces JSON step plan
-    2. STEP_EXECUTION — one call per step
-    3. DEBUGGING_TASK — one call per failed attempt
-    4. TASK_SUMMARY — one call at the end
+    1. STEP_EXECUTION — one call per step
+    2. DEBUGGING_TASK — one call per failed attempt
+    3. TASK_SUMMARY — one call at the end
 
     Supporting templates:
     CODE_IMPLEMENTATION, CODE_REVIEW, GIT_COMMIT, TESTING_STRATEGY,
@@ -341,105 +311,6 @@ class PromptTemplates:
 
     Note: All prompts are designed to be concise to avoid context window overflow.
     """
-
-    # ── 1. PLANNING (Concise version) ─────────────────────────────────────────
-
-    # P44-CORE-01-R1: the route-specific TASK_PLANNING slots. The local
-    # values are the template's previous text, unchanged.
-    TASK_PLANNING_LOCAL_JSON_EXAMPLE = """[
-  {
-    "description": "Inspect the current workspace",
-    "commands": ["rg --files . | sort"],
-    "verification": "python -m pytest --version",
-    "expected_files": []
-  },
-  {
-    "description": "Create required files",
-    "ops": [
-      {"op": "write_file", "path": "README.md", "content": "# Project Notes\\n\\nInitial implementation notes.\\n"}
-    ],
-    "commands": [],
-    "verification": "python -c \\"import pathlib; assert pathlib.Path('README.md').exists()\\"",
-    "expected_files": ["README.md"]
-  },
-  {
-    "description": "Run verification",
-    "commands": ["npm run build"],
-    "verification": "npm run build",
-    "expected_files": []
-  }
-]"""
-
-    TASK_PLANNING = """Return ONLY a valid JSON array. First character must be `[`. Last must be `]`.
-No prose. No markdown fences. No plan.json. No explanation.
-
-{operator_guidance_precedence}\
-**Task:** {task_description}
-
-**Execution Profile:** {execution_profile}
-
-**Context:** {project_context}
-
-**Project Structure Capsule:**
-{project_structure_capsule}
-
-**Workspace:**
-- Root: {workspace_root}
-- Project Workspace (baseline authority): {project_workspace}
-- Runtime Workspace (physical execution root): {project_dir}
-
-{workspace_identity_guidance}
-
-**Execution Boundary:**
-1. Working directory is already `{project_dir}`; every command runs there.
-2. Use relative paths only; no `..`, `~`, absolute paths, or sibling project folders.
-3. Execution expands planned file paths under `{project_dir}`.
-
-**Requirements:**
-1. Create 2 to 4 sequential steps; preserve every required action and check
-2. Each step: atomic, verifiable, rollback-safe
-3. Output JSON array only. The first non-whitespace character must be `[` and the last must be `]`
-4. Do NOT create documentation files unless the task explicitly asks for them
-5. Avoid README files, notes files, summaries, or explanation documents unless required by the task
-6. Prefer the smallest workable plan; each step should change one concern only
-7. Array order is authoritative; if `step_number` is supplied, Orchestrator normalizes it to the positional sequence before execution
-8. Required keys, with no extra keys except optional `step_number`, `rollback`, and `ops`: description, commands, verification, expected_files
-9. `commands` must be a JSON array of strings; it may be empty when `ops` contains deterministic file operations
-10. `verification` must always be present and must be one shell string or null
-11. If supplied, `rollback` must be one shell string or null; workspace snapshots own restoration
-12. `expected_files` must always be present and must be a JSON array of relative path strings (or [])
-13. Optional `ops` may contain these operations with relative `path` values and required string fields: {supported_file_ops}
-14. {operation_choice_contract}
-{source_edit_decision_rule}
-
-**Planning Rules:**
-1. Short runnable shell only. `commands` must not be prose or pseudo-commands such as `"create files"` or `"implement component"`.
-2. Incremental: create dirs first, one file at a time, install deps in a separate step from code changes.
-3. Relative paths everywhere; no `cd ... && ...`, nested project folders, or `{project_dir}/` prefixes in `expected_files`.
-4. No background processes, &, nohup, disown, dev servers, or long commands.
-5. {source_before_edit_rule} Each command is a standalone shell command (no comma-joining).
-6. If prior artifacts are mentioned in context, extend them instead of recreating parallel implementations.
-7. For file changes, use `ops` instead of shell file bodies. Select `write_file`, `append_file`, or `replace_in_file` according to the source-edit decision contract and its evidence requirements; do not shell-quote file bodies.
-8. {commands_rule} Never use heredoc syntax. Use `ops` for file bodies and deterministic file mutations.
-9. {final_verification_rule}
-10. {verification_contract}
-11. If a scaffold command is genuinely required, run it in the current workspace and use `ops` for any follow-up source edits.
-12. When the task asks you to correct existing product behavior, tests are verification, not the repair. The plan must include an `ops` mutation of the implementation, configuration, or data that actually changes the behavior; a plan whose only mutations are test files does not complete such a task.{required_test_rule}
-
-**Execution Profile Rules:**
-{execution_profile_rules}
-
-**Workflow Phases:**
-{workflow_guidance}
-
-Invalid: Objects like {{"steps": [...]}} instead of a top-level array.
-
-**Valid Minimal JSON Example:**
-{valid_json_example}
-
-"""
-
-    # ── 2. STEP EXECUTION (Concise) ───────────────────────────────────────────
 
     STEP_EXECUTION = """Execute this step.
 
@@ -927,7 +798,6 @@ Examples:
     def get_template(cls, template_name: str) -> Optional[str]:
         """Return a raw template string by name."""
         templates = {
-            "task_planning": cls.TASK_PLANNING,
             "step_execution": cls.STEP_EXECUTION,
             "step_execution_structured": cls.STEP_EXECUTION_STRUCTURED,
             "debugging": cls.DEBUGGING_TASK,
@@ -954,7 +824,6 @@ Examples:
             # Get available templates by trying common names
             common_templates = [
                 "task_execution",
-                "task_planning",
                 "task_debugging",
                 "task_summary",
                 "tool_call",
@@ -965,174 +834,6 @@ Examples:
                 f"Available: {common_templates}"
             )
         return template.format(**context)
-
-    @classmethod
-    def build_planning_prompt(
-        cls,
-        task_description: str,
-        project_context: Optional[str] = None,
-        workspace_root: Optional[str] = None,
-        project_dir: Optional[str] = None,
-        execution_profile: str = "full_lifecycle",
-        workflow_profile: str = "default",
-        workflow_phases: Optional[List[str]] = None,
-        project_structure_capsule: Optional[str] = None,
-        workspace_identity: PlannerWorkspaceIdentity | None = None,
-        planner_contract: Optional[Dict[str, Any]] = None,
-        source_materialization: Any = None,
-        additional_candidate_paths: Any = (),
-        intent_mode: str = "default",
-    ) -> str:
-        """
-        Build a prompt for task planning phase.
-
-        Args:
-            task_description: The task to plan.
-            project_context: Additional context about the project.
-            workspace_root: Workspace root path (defaults to OPENCLAW_WORKSPACE_ROOT).
-            project_dir: Project directory path.
-
-        Returns:
-            Planning prompt string ready for LLM call.
-        """
-        ws_root = workspace_root or str(get_effective_workspace_root())
-
-        # Create a slug from project context (remove spaces, special chars)
-        import re
-
-        if project_context:
-            # Extract project name from description, convert to slug
-            project_name = project_context.split()[0]  # Get first word
-            # Create slug: lowercase, replace spaces/special chars with hyphens
-            slug = re.sub(r"[^a-zA-Z0-9]+", "-", project_name.lower()).strip("-")
-        else:
-            slug = "project"
-
-        proj_dir = project_dir or f"{ws_root}/{slug}"
-
-        compact_task_description = " ".join((task_description or "").split())[:6000]
-        compact_project_context = (
-            project_context or "No additional context provided."
-        )[:850]
-        compact_project_structure_capsule = (
-            project_structure_capsule
-            or "No structural project index was available for this planning attempt."
-        )[:2200]
-        workflow_phases = workflow_phases or []
-        workflow_guidance = (
-            "No explicit phase structure. Use current default planning behavior."
-        )
-        if workflow_phases:
-            phase_lines = "\n".join(
-                f"{idx}. {phase}" for idx, phase in enumerate(workflow_phases, start=1)
-            )
-            workflow_guidance = (
-                f"Workflow profile: {workflow_profile}\n"
-                "Plan must respect this phase order:\n"
-                f"{phase_lines}\n"
-                "Keep steps grouped inside this sequence. Do not skip ahead.\n"
-                "Frontend+backend: use subdirs (frontend/, backend/) inside task root. No ../backend or sibling folders."
-            )
-
-        semantic_mode_available = True
-        legacy_replace_available = True
-        if source_materialization is not None:
-            from app.services.orchestration.planning.source_materialization import (
-                provider_planning_contract_capabilities,
-            )
-
-            semantic_mode_available, legacy_replace_available = (
-                provider_planning_contract_capabilities(
-                    source_materialization,
-                    additional_candidate_paths=additional_candidate_paths,
-                )
-            )
-
-        # P44-CORE-02: read from the full Task text, not the compact copy.
-        from app.services.orchestration.planning.task_bootstrap_contract import (
-            planning_bootstrap_task_type,
-        )
-
-        bootstrap_task_type = planning_bootstrap_task_type(
-            task_description, planner_contract
-        )
-        required_test_work = render_required_test_work(task_description)
-        context = {
-            "task_description": compact_task_description,
-            "execution_profile": execution_profile,
-            "execution_profile_rules": cls.describe_execution_profile(
-                execution_profile
-            ),
-            "operator_guidance_precedence": (
-                render_operator_guidance_precedence(project_context) + "\n\n"
-                if render_operator_guidance_precedence(project_context)
-                else ""
-            ),
-            "project_context": compact_project_context,
-            "project_structure_capsule": compact_project_structure_capsule,
-            "workspace_root": ws_root,
-            "project_dir": proj_dir,
-            "project_workspace": (
-                workspace_identity.display_project_workspace_path
-                if workspace_identity is not None
-                else proj_dir
-            ),
-            "workspace_identity_guidance": render_planner_workspace_identity(
-                workspace_identity
-            ),
-            "workflow_guidance": workflow_guidance,
-            "supported_file_ops": render_supported_file_ops(),
-            "operation_choice_contract": render_operation_choice_contract(
-                semantic_mode_available=semantic_mode_available,
-                legacy_replace_available=legacy_replace_available,
-            ),
-            "source_edit_decision_rule": (
-                f"14a. {render_source_edit_decision_contract()}"
-                if source_materialization is not None
-                else ""
-            ),
-            "verification_contract": render_verification_contract(bootstrap_task_type),
-            "final_verification_rule": render_final_verification_rule(
-                bootstrap_task_type
-            ),
-            "required_test_rule": (
-                f"\n13. {required_test_work}" if required_test_work else ""
-            ),
-        }
-        if route_admits_command_inspection():
-            context.update(
-                source_before_edit_rule=(
-                    "Don't assume files exist; inspect before editing."
-                ),
-                commands_rule=(
-                    "Keep `commands` for shell tasks such as installs, builds, "
-                    "tests, inspection, and verification."
-                ),
-                valid_json_example=cls.TASK_PLANNING_LOCAL_JSON_EXAMPLE,
-            )
-        else:
-            context.update(
-                source_before_edit_rule=(
-                    "Don't assume files exist; read the provided source context "
-                    "before editing."
-                ),
-                commands_rule=C2_PLAN_COMMANDS_RULE,
-                valid_json_example=C2_VALID_MINIMAL_JSON_EXAMPLE,
-            )
-
-        prompt = cls.render("task_planning", **context)
-        from app.task_intent import render_create_only_guidance
-
-        intent_guidance = render_create_only_guidance(intent_mode)
-        if intent_guidance:
-            prompt = f"{prompt}\n\n{intent_guidance}"
-        if planner_contract:
-            from app.services.orchestration.planning.planner_contract_registry import (
-                render_planner_contract_context,
-            )
-
-            prompt = f"{prompt}\n\n{render_planner_contract_context(planner_contract)}"
-        return prompt
 
     @classmethod
     def build_execution_prompt(
@@ -1297,7 +998,7 @@ Examples:
         Build a prompt for task execution (legacy single-mode method).
 
         This is kept for backward compatibility but the new orchestration
-        workflow uses build_planning_prompt() + build_execution_prompt() + build_debugging_prompt().
+        workflow uses build_change_prompt() + build_execution_prompt() + build_debugging_prompt().
 
         Args:
             task_description: The task to execute.

@@ -31,17 +31,8 @@ from app.services.orchestration.planning.read_only_discovery import (
     DISCOVERY_ADMISSION_SKIPPED,
     assess_discovery_admission,
 )
-from app.services.orchestration.planning.repair_prompts import (
-    build_planning_repair_prompt_with_metadata,
-)
-from app.services.orchestration.planning.semantic_target_inventory import (
-    SemanticTargetContractError,
-    build_semantic_target_inventory,
-    normalize_provider_semantic_intents,
-)
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
-    provider_planning_contract_capabilities,
 )
 from app.services.orchestration.validation.parsing import parse_planning_json_document
 from app.tasks import worker
@@ -256,11 +247,7 @@ def test_length_limited_repair_is_rejected_with_its_real_reason(scripted):
 
     assert attempt.status == TaskStatus.FAILED
     assert not c3._reached_execution(attempt)
-    reasons = [r["contract_reason"] for r in attempt.metadata if "contract_reason" in r]
-    assert reasons == [
-        "repair response reached the provider output limit; expected a complete "
-        "JSON array"
-    ]
+    assert "the answer reached the output limit" in str(attempt.metadata)
 
 
 # --- Edit targets ---------------------------------------------------------
@@ -287,52 +274,6 @@ def _materialize(root, task: str, source: str = TALLY, path: str = "votes/tally.
     return materialization, record
 
 
-def test_quoted_identifier_locates_source_but_is_not_a_replacement_region(tmp_path):
-    materialization, record = _materialize(tmp_path, TASK)
-
-    # Locator evidence is unchanged.
-    assert (record.target_hint, record.target_hint_type) == (
-        "tally_votes",
-        "quoted_snippet",
-    )
-    assert record.target_match_count == 1 and record.target_included
-    assert "def tally_votes" in record.content
-    # It is not offered as an edit target, initially or to Planning Repair.
-    inventory = build_semantic_target_inventory(materialization)
-    assert inventory.handles == ()
-    assert provider_planning_contract_capabilities(materialization) == (False, True)
-    block = materialization.to_prompt_block(provider_safe=True)
-    assert "target_id:" not in block
-    assert "Legacy replace_in_file may use exact old/new" in block
-    repair = build_planning_repair_prompt_with_metadata(
-        TASK,
-        "[]",
-        tmp_path,
-        guidance_block=block,
-    ).prompt
-    assert "target_region_text:" not in repair
-    # A remembered handle cannot be used either.
-    with pytest.raises(SemanticTargetContractError) as refused:
-        normalize_provider_semantic_intents(
-            [
-                {
-                    "ops": [
-                        {
-                            "op": "replace_in_file",
-                            "path": "votes/tally.py",
-                            "target_id": "tgt_b422c1f896f0322ba6306964",
-                            "new": "    for ballot in ballots:\n",
-                        }
-                    ]
-                }
-            ],
-            inventory=inventory,
-            project_dir=tmp_path,
-            source_materialization=materialization,
-        )
-    assert refused.value.code == "unknown_target_id"
-
-
 def test_quoted_identifier_still_satisfies_discovery_admission(tmp_path):
     """A located name needs no extra Discovery request just because it is a locator."""
 
@@ -352,25 +293,6 @@ def test_quoted_identifier_still_satisfies_discovery_admission(tmp_path):
         prompt=definition, planner_contract=None, materialization=materialization
     )
     assert admission.status == DISCOVERY_ADMISSION_REQUIRED
-
-
-@pytest.mark.parametrize(
-    ("quoted", "region"),
-    [
-        ("total += 1", "total += 1"),
-        ("for ballot in ballots:", None),
-        ("tally_votes(ballots)", "tally_votes(ballots)"),
-        # An identifier-shaped string value is data, not a code name.
-        ("mode_name", "mode_name"),
-    ],
-)
-def test_quoted_code_and_literal_regions_stay_available(tmp_path, quoted, region):
-    materialization, _ = _materialize(
-        tmp_path, f"In votes/tally.py change `{quoted}` as described."
-    )
-    handles = build_semantic_target_inventory(materialization).handles
-
-    assert [handle.region_text for handle in handles] == ([region] if region else [])
 
 
 # --- Circuit breaker admission --------------------------------------------
@@ -418,7 +340,11 @@ def test_admission_is_consistent_for_every_persisted_count(
     attempt = scripted((TRUNCATED, "length"), INVALID_SYNTAX, INVALID_SHELL, _plan())
 
     assert attempt.status == TaskStatus.FAILED
-    assert _breaker(attempt)["total_failures"] == MAX_PLANNING_RETRIES
+    if persisted:
+        assert _breaker(attempt)["total_failures"] == MAX_PLANNING_RETRIES
+    else:
+        # Two corrections are all an attempt gets, whatever each one reported.
+        assert _breaker(attempt) is None
     assert attempt.calls.count("planner_or_execution_reasoning") == plans
     assert attempt.repairs == repairs
     assert attempt.retries == []

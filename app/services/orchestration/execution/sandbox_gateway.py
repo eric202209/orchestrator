@@ -416,12 +416,63 @@ def execute_candidate_command_in_sandbox(
 _CONTAINED_SOURCE_PATH = re.compile(r"(?<![\w./-])/ws/src/(?=[\w.])")
 
 
+# pytest's own report of a test that is still running (faulthandler_timeout).
+_HANG_REPORT = re.compile(r"^Timeout \(\d+:\d\d:\d\d(?:\.\d+)?\)!$", re.MULTILINE)
+_HANG_FRAME = re.compile(
+    r'^  File "/ws/src/(?!\.|sandbox_)([^"]+)", line (\d+) in (\S+)$', re.MULTILINE
+)
+
+
+_HANG_REPORT_OPTION = "faulthandler_timeout"
+_HANG_THREAD = re.compile(r"^(?:Current t|T)hread .*:$", re.MULTILINE)
+
+
+def _hang_report_failed(result: ExecutionResult | None) -> bool:
+    """Whether pytest stopped because its hang report could not start."""
+
+    return result is not None and any(
+        line.startswith("INTERNALERROR>")
+        and line.endswith("RuntimeError: unable to start watchdog thread")
+        for line in f"{result.stdout}\n{result.stderr}".splitlines()
+    )
+
+
+def _hanging_test(output: str) -> str:
+    """The test a stopped run was in, as the failure record pytest never wrote."""
+
+    report = _HANG_REPORT.search(output)
+    if report is None:
+        return ""
+    # Every thread is listed on its own; the test runs in one of them. Most
+    # recent call first; the test is the outermost frame that is one.
+    for thread in reversed(_HANG_THREAD.split(output[report.end() :])):
+        frames = _HANG_FRAME.findall(thread)
+        tests = [i for i, frame in enumerate(frames) if frame[2].startswith("test")]
+        if tests:
+            break
+    else:
+        return ""
+    calls = frames[tests[-1] :: -1]
+    path, line, _ = calls[-1]
+    return "\n".join(
+        [
+            "=== FAILURES ===",
+            f"____ {calls[0][2]} ____",
+            *(f"{path}:{line}: in {name}" for path, line, name in calls[-6:]),
+            "E   Timeout: this test never finished; it was still here when stopped",
+            f"{path}:{line}: Timeout",
+        ]
+    )
+
+
 def contained_output(result: ExecutionResult) -> str:
     """Stdout and stderr of one run, naming project files as the project does."""
 
     output = "\n".join(
         part for part in (result.stdout.strip(), result.stderr.strip()) if part
     )
+    if result.execution_status == "TIMEOUT" and (hanging := _hanging_test(output)):
+        output = hanging
     return _CONTAINED_SOURCE_PATH.sub("", output)
 
 
@@ -1064,6 +1115,21 @@ def resolve_attempt_authority(context: SandboxExecutionContext) -> dict[str, Any
     }
 
 
+def _run_seconds_cap(locked: bool) -> int:
+    return (
+        C2_SANDBOX_TIMEOUT_CAP_SECONDS
+        if locked
+        else C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS
+    )
+
+
+def _run_seconds(context: SandboxExecutionContext, timeout_seconds: int) -> int:
+    """How long a run asked for ``timeout_seconds`` is given."""
+
+    cap = _run_seconds_cap(_holds_writer_lock(context.db))
+    return max(1, min(int(timeout_seconds), MAX_TIMEOUT_SECONDS, cap))
+
+
 class SandboxExecutionGateway:
     def __init__(self, client: Any, *, clock: Callable[[], float] = time.time):
         self.client, self.clock = client, clock
@@ -1130,17 +1196,32 @@ class SandboxExecutionGateway:
                 arguments = source_option + arguments
                 if len(arguments) < MAX_PYTEST_ARGS:
                     arguments = arguments + runner_option_override(snapshot)
+                if len(arguments) < MAX_PYTEST_ARGS:
+                    # Names the test that hangs before the run is stopped.
+                    report_after = max(1, _run_seconds(context, timeout_seconds) // 2)
+                    arguments = arguments + [
+                        f"--override-ini={_HANG_REPORT_OPTION}={report_after}"
+                    ]
         except SandboxSnapshotRejected as exc:
             return SandboxGatewayOutcome(False, exc.reason)
-        code = encode_tool_invocation(tool, arguments)
-        return self._execute(
-            context,
-            PYTEST_PROFILE,
-            code,
-            timeout_seconds,
-            snapshot=snapshot,
-            snapshot_sha256=digest,
-        )
+
+        def run(selected: list[str]) -> SandboxGatewayOutcome:
+            return self._execute(
+                context,
+                PYTEST_PROFILE,
+                encode_tool_invocation(tool, selected),
+                timeout_seconds,
+                snapshot=snapshot,
+                snapshot_sha256=digest,
+            )
+
+        outcome = run(arguments)
+        if _hang_report_failed(outcome.result):
+            # A project's test left no thread for it. That run ended because of
+            # this option, not because of the project.
+            logger.info("[C2_SANDBOX] no thread for the hang report; run without it")
+            outcome = run([arg for arg in arguments if _HANG_REPORT_OPTION not in arg])
+        return outcome
 
     def _execute(
         self,
@@ -1153,12 +1234,8 @@ class SandboxExecutionGateway:
         snapshot_sha256: str | None = None,
     ) -> SandboxGatewayOutcome:
         locked = _holds_writer_lock(context.db)
-        cap = (
-            C2_SANDBOX_TIMEOUT_CAP_SECONDS
-            if locked
-            else C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS
-        )
-        timeout = max(1, min(int(timeout_seconds), MAX_TIMEOUT_SECONDS, cap))
+        cap = _run_seconds_cap(locked)
+        timeout = _run_seconds(context, timeout_seconds)
         # The Launcher runs one check at a time and refuses another attempt's
         # meanwhile. Wait for that run, but never while holding the lock.
         give_up_at = time.monotonic() + (0 if locked else cap)

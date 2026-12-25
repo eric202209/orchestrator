@@ -9,69 +9,11 @@ Covers the three provider-free repairs made by this gate:
 
 from __future__ import annotations
 
-import collections
-import re
-from pathlib import Path
 
 from app.services.orchestration.phases.planning_verification import (
     _strengthen_weak_expected_file_verifications,
 )
-from app.services.orchestration.planning.planner import PlannerService
-from app.services.orchestration.planning.planning_prompts import (
-    build_minimal_planning_prompt,
-    build_ultra_minimal_planning_prompt,
-)
 from app.services.orchestration.validation.validator import ValidatorService
-
-
-def _minimal_prompt(tmp_path: Path, profile: str = "local_qwen_json_array") -> str:
-    return build_minimal_planning_prompt(
-        "Prevent empty project names at the API boundary.",
-        tmp_path,
-        prompt_profile=profile,
-        apply_prompt_profile=PlannerService.apply_prompt_profile,
-    )
-
-
-def _duplicate_rule_numbers(prompt: str) -> list[str]:
-    numbers = re.findall(r"^\s*(\d+[a-z]?)\.", prompt, re.M)
-    return sorted(
-        number for number, count in collections.Counter(numbers).items() if count > 1
-    )
-
-
-def test_minimal_prompt_no_longer_forbids_implementation(tmp_path):
-    prompt = _minimal_prompt(tmp_path)
-    assert "Do not implement anything." not in prompt
-    # The steps the same prompt still requires are implementation steps.
-    assert "must write real file content" in prompt
-
-
-def test_ultra_minimal_prompt_rule_numbers_are_unique(tmp_path):
-    prompt = build_ultra_minimal_planning_prompt(
-        "Prevent empty project names at the API boundary.",
-        tmp_path,
-        prompt_profile="local_qwen_small_json_array",
-        apply_prompt_profile=PlannerService.apply_prompt_profile,
-    )
-    assert _duplicate_rule_numbers(prompt) == []
-
-
-def test_minimal_prompt_rule_numbers_are_unique(tmp_path):
-    assert _duplicate_rule_numbers(_minimal_prompt(tmp_path)) == []
-
-
-def test_profile_suffix_is_unnumbered():
-    prompt = PlannerService.apply_prompt_profile(
-        "1. base rule\n", prompt_profile="local_qwen_small_json_array"
-    )
-    assert "Output discipline for this model:" in prompt
-    assert "- Return only a JSON array of steps." in prompt
-    assert _duplicate_rule_numbers(prompt) == []
-
-
-def test_default_profile_appends_nothing():
-    assert PlannerService.apply_prompt_profile("1. base rule\n") == "1. base rule\n"
 
 
 def test_explicit_weak_verification_is_not_replaced_by_intermediate_write_content():

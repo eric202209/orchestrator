@@ -112,6 +112,25 @@ def test_other_results_continue(attempt, result):
     assert _prepare(attempt)[1].discovery == 1
 
 
+def test_pytest_that_stops_on_the_unchanged_project_stops_the_attempt(attempt):
+    attempt.prompt = "Add half_up to money.py. Add tests for it."
+    attempt.result = (
+        3,
+        "INTERNALERROR> Traceback (most recent call last):\n"
+        "INTERNALERROR> pytest.PytestConfigWarning: Unknown config option: x_mode\n"
+        "\nno tests ran in 0.02s\n",
+    )
+    _result, seen = _prepare(attempt)
+
+    assert seen.discovery == 0
+    reason = seen.failures[0]["failure_reason"]
+    assert "Unknown config option: x_mode" in reason
+    assert "without the plugins" in reason
+
+    attempt.result = (3, "")
+    assert _prepare(attempt)[1].discovery == 1
+
+
 @pytest.mark.parametrize(
     "refusal, requests", [("snapshot_too_large", 0), ("host_unavailable", 1)]
 )

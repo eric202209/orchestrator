@@ -2,19 +2,16 @@
 
 Moved verbatim from validator.py in Phase 20K (validator rule split,
 slice 1). Functions here cover Python source syntax validity, src-layout
-package-root/import contracts, import-time argparse usage, and
-undefined test-name/decorator detection.
+package-root/import contracts, import-time argparse usage, and undefined names.
 """
 
 from __future__ import annotations
 
 import ast
-import builtins
 import hashlib
 import re
-from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional
+from typing import Any, Dict, List, Optional
 
 from app.services.orchestration.operations.file_ops_contract import (
     normalize_file_op_shape,
@@ -26,31 +23,44 @@ from app.services.orchestration.operations.source_region_identity import (
 from app.services.orchestration.planning.source_materialization import (
     current_source_version_identity,
 )
-from app.services.orchestration.planning.source_operation_verification import (
-    resolve_version_fenced_source,
-)
 from app.services.project.source_imports import extract_python_test_contract
 
 from ..integrity import (
     is_python_test_path,
-    undefined_test_names,
+    module_level_names,
     unresolved_python_names,
 )
-from ..workspace_checks import candidate_introduced_lines
 from ..workspace_guard import TaskWorkspaceViolationError, normalize_path_reference
 from .contract_placeholders import _plan_materialized_file_targets
 
 
-def _plan_python_source_syntax_issues(
+def _undefined_names(text: str) -> set[str]:
+    """The names a module uses and nothing in it defines."""
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return set()
+    return {name for name, _ in unresolved_python_names(tree) or ()}
+
+
+def _plan_python_result_issues(
     plan: List[Dict[str, Any]],
     project_dir: Optional[Path],
-) -> List[Dict[str, Any]]:
-    """Compile simulated Python file-op results without touching the workspace."""
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """What is wrong with the Python files the Plan leaves behind.
+
+    The operations are applied in memory, as execution applies them.  Returns
+    the files that do not compile; the files that still use a name whose
+    definition or import the Plan removes; and the files that use another name
+    this reading cannot resolve.  The first two are facts about the Plan.  The
+    last is not: Python can bind names at run time, and running the tests tells.
+    """
 
     root = Path(project_dir).resolve() if project_dir is not None else None
     simulated_files: Dict[str, str] = {}
     issues: List[Dict[str, Any]] = []
-    seen_issue_paths: set[str] = set()
+    originals: Dict[str, str] = {}
 
     def _read_current(relative_path: str) -> str:
         if relative_path in simulated_files:
@@ -71,17 +81,20 @@ def _plan_python_source_syntax_issues(
             return ""
 
     def _record_issue(relative_path: str, exc: SyntaxError) -> None:
-        if relative_path in seen_issue_paths:
-            return
-        seen_issue_paths.add(relative_path)
         candidate_content = simulated_files.get(relative_path) or ""
         candidate_excerpt = " ".join(candidate_content.split())[:500]
+        end = exc.lineno or 0
         issues.append(
             {
                 "path": relative_path,
                 "line": exc.lineno,
                 "offset": exc.offset,
                 "message": str(exc.msg or "invalid Python syntax"),
+                # The model never saw this file; a line number alone says nothing.
+                "lines": "\n".join(
+                    line[:160]
+                    for line in candidate_content.splitlines()[max(0, end - 3) : end]
+                ),
                 "candidate_content_excerpt": candidate_excerpt,
                 "candidate_content": candidate_content[:12000],
                 "candidate_content_truncated": len(candidate_content) > 12000,
@@ -114,6 +127,7 @@ def _plan_python_source_syntax_issues(
                     continue
 
             current = _read_current(relative_path)
+            originals.setdefault(relative_path, current)
             if op_name == "write_file":
                 candidate_content = str(operation.get("content") or "")
             elif op_name == "append_file":
@@ -155,10 +169,6 @@ def _plan_python_source_syntax_issues(
                     ):
                         continue
                     simulated_files[relative_path] = candidate_content
-                    try:
-                        compile(candidate_content, relative_path, "exec")
-                    except SyntaxError as exc:
-                        _record_issue(relative_path, exc)
                     continue
                 old = operation.get("old")
                 new = operation.get("new")
@@ -169,12 +179,23 @@ def _plan_python_source_syntax_issues(
                 candidate_content = current.replace(old, new, 1)
 
             simulated_files[relative_path] = candidate_content
-            try:
-                compile(candidate_content, relative_path, "exec")
-            except SyntaxError as exc:
-                _record_issue(relative_path, exc)
 
-    return issues
+    removed: List[Dict[str, Any]] = []
+    unresolved: List[Dict[str, Any]] = []
+    for relative_path, content in simulated_files.items():
+        try:
+            compile(content, relative_path, "exec")
+        except (SyntaxError, ValueError) as exc:
+            if isinstance(exc, SyntaxError):
+                _record_issue(relative_path, exc)
+            continue
+        original = originals[relative_path]
+        added = _undefined_names(content) - _undefined_names(original)
+        lost = added & module_level_names(original)
+        for names, found in ((lost, removed), (added - lost, unresolved)):
+            if names:
+                found.append({"path": relative_path, "names": sorted(names)[:20]})
+    return issues, removed, unresolved
 
 
 def _python_src_package_root(path: str) -> Optional[str]:
@@ -345,330 +366,6 @@ def _expected_source_files_not_materialized(
     return missing_sources
 
 
-def _plan_python_write_scan_texts(
-    plan: List[Dict[str, Any]],
-    project_dir: Optional[Path],
-    source_materialization: Any = None,
-) -> Iterator[tuple[str, str, str, Optional[str]]]:
-    """Yield ``(path, content, scan_text, baseline_text)`` per Python write/append.
-
-    P47-CORE-25: an ``append_file`` to an existing file is judged on the exact
-    result of the Plan's appends so far (the executor writes ``content``
-    unchanged after the current bytes), with ``baseline_text`` set to the
-    version-fenced pre-Plan file.  Without that evidence, or after another
-    operation changed the path earlier in the Plan, ``baseline_text`` is None
-    and the scan text is the unattributed legacy one.
-    """
-
-    root = project_dir.resolve() if project_dir is not None else None
-    baselines: Dict[str, str] = {}
-    candidates: Dict[str, str] = {}
-    unattributable: set[str] = set()
-    for step in plan:
-        for operation in step.get("ops", []) or []:
-            if not isinstance(operation, dict):
-                continue
-            op_name = str(operation.get("op") or "")
-            path_text = str(operation.get("path") or "").strip().lstrip("./")
-            content = str(operation.get("content") or "")
-            if op_name != "append_file":
-                unattributable.add(path_text)
-                candidates.pop(path_text, None)
-            elif path_text not in unattributable and path_text not in candidates:
-                baseline = None
-                if (
-                    source_materialization is not None
-                    and root is not None
-                    and Path(path_text).suffix.lower() == ".py"
-                ):
-                    resolved = resolve_version_fenced_source(
-                        source_materialization, path_text, root
-                    )
-                    if resolved.failure_code is None:
-                        baseline = resolved.full_content
-                if baseline is None:
-                    unattributable.add(path_text)
-                else:
-                    baselines[path_text] = candidates[path_text] = baseline
-            if op_name not in {"write_file", "append_file"}:
-                continue
-            if op_name == "append_file" and path_text in candidates:
-                candidates[path_text] += content
-                yield path_text, content, candidates[path_text], baselines[path_text]
-                continue
-            scan_text = content
-            if op_name == "append_file" and project_dir is not None:
-                existing_path = (project_dir / path_text).resolve()
-                try:
-                    if root is not None and existing_path.is_relative_to(root):
-                        try:
-                            existing_text = existing_path.read_text(encoding="utf-8")
-                        except UnicodeDecodeError:
-                            existing_text = existing_path.read_text(
-                                encoding="utf-8", errors="ignore"
-                            )
-                        except OSError:
-                            existing_text = ""
-                        if existing_text:
-                            scan_text = f"{existing_text.rstrip()}\n{content}"
-                except ValueError:
-                    pass
-            yield path_text, content, scan_text, None
-
-
-class _UndefinedPythonNames(NamedTuple):
-    test_names: List[tuple[str, int]]
-    decorators: List[tuple[str, int]]
-
-
-def _undefined_python_names(path_text: str, text: str) -> _UndefinedPythonNames:
-    """Both undefined-name contracts of one Python text, from one parse."""
-
-    try:
-        tree = ast.parse(text)
-    except (SyntaxError, ValueError):
-        return _UndefinedPythonNames([], [])
-    unresolved = unresolved_python_names(tree)
-    if not unresolved:
-        return _UndefinedPythonNames([], [])
-    decorators: List[tuple[str, int]] = []
-    for node in ast.walk(tree):
-        for decorator in getattr(node, "decorator_list", None) or ():
-            root = _python_expression_root(decorator)
-            if root is not None and (root.id, root.lineno) in unresolved:
-                decorators.append((root.id, root.lineno))
-    return _UndefinedPythonNames(
-        (
-            undefined_test_names(tree, unresolved)
-            if is_python_test_path(path_text)
-            else []
-        ),
-        decorators,
-    )
-
-
-def _introduced_python_occurrences(
-    found: List[tuple[str, int]],
-    baseline_found: List[tuple[str, int]],
-    added_lines: Dict[int, str],
-) -> List[tuple[str, int]]:
-    """``found`` candidate occurrences not attributable to the baseline.
-
-    Lines come from the CORE-13 line attribution.  An occurrence on an added
-    line is always introduced, even when the baseline has the same name.  On
-    unchanged lines a name is the baseline's only up to its baseline count, so
-    previously valid code that the change made invalid is still reported.
-    """
-
-    remaining = Counter(name for name, _ in baseline_found)
-    introduced: List[tuple[str, int]] = []
-    for name, line in sorted(found, key=lambda item: (item[1], item[0])):
-        if line not in added_lines and remaining[name] > 0:
-            remaining[name] -= 1
-            continue
-        introduced.append((name, line))
-    return introduced
-
-
-def _plan_undefined_python_names(
-    plan: List[Dict[str, Any]],
-    project_dir: Optional[Path],
-    source_materialization: Any = None,
-) -> tuple[List[str], List[str]]:
-    """Paths whose Plan writes add undefined test names and decorator roots.
-
-    P47-OPTIMIZATION-01: both contracts share one construction, parse and line
-    attribution per write.  The baseline is analysed only when the written
-    result has a finding to attribute.
-    """
-
-    test_name_paths: set[str] = set()
-    decorator_paths: set[str] = set()
-    baselines: Dict[str, _UndefinedPythonNames] = {}
-    for path_text, content, scan_text, baseline_text in _plan_python_write_scan_texts(
-        plan, project_dir, source_materialization
-    ):
-        if Path(path_text).suffix.lower() != ".py" or not content.strip():
-            continue
-        found = _undefined_python_names(path_text, scan_text)
-        if baseline_text is not None and any(found):
-            if path_text not in baselines:
-                baselines[path_text] = _undefined_python_names(path_text, baseline_text)
-            added = candidate_introduced_lines(baseline_text, scan_text)
-            found = _UndefinedPythonNames(
-                *(
-                    _introduced_python_occurrences(current, known, added)
-                    for current, known in zip(found, baselines[path_text])
-                )
-            )
-        if found.test_names:
-            test_name_paths.add(path_text)
-        if found.decorators:
-            decorator_paths.add(path_text)
-    return sorted(test_name_paths), sorted(decorator_paths)
-
-
-# PHASE40C5: ``write_file`` replaces the whole file. Workflows A and B returned
-# function-only content for existing modules, deleting imports and helpers that
-# the new content itself still referenced. Flag only names the replaced
-# content bound and the new content uses but no longer binds anywhere.
-_PYTHON_MODULE_DUNDERS = frozenset(
-    {
-        "__name__",
-        "__file__",
-        "__doc__",
-        "__package__",
-        "__spec__",
-        "__loader__",
-        "__builtins__",
-        "__path__",
-        "__annotations__",
-    }
-)
-
-
-def _python_module_scope_bindings(statements: List[ast.stmt]) -> set[str]:
-    names: set[str] = set()
-    for node in statements:
-        if isinstance(node, ast.Import):
-            names.update(
-                alias.asname or alias.name.split(".")[0] for alias in node.names
-            )
-        elif isinstance(node, ast.ImportFrom):
-            names.update(alias.asname or alias.name for alias in node.names)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                names.update(_python_bound_names(target))
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            names.update(_python_bound_names(node.target))
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
-            names.update(_python_bound_names(node.target))
-        elif isinstance(node, (ast.With, ast.AsyncWith)):
-            for item in node.items:
-                if item.optional_vars is not None:
-                    names.update(_python_bound_names(item.optional_vars))
-        for field_name in ("body", "orelse", "finalbody"):
-            nested = getattr(node, field_name, None)
-            if isinstance(nested, list) and not isinstance(
-                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-            ):
-                names.update(_python_module_scope_bindings(nested))
-        for handler in getattr(node, "handlers", None) or []:
-            names.update(_python_module_scope_bindings(handler.body))
-    return names
-
-
-def _python_unbound_name_references(tree: ast.Module) -> set[str]:
-    """Return loaded names bound nowhere in the module (any scope)."""
-
-    postponed = any(
-        isinstance(node, ast.ImportFrom)
-        and node.module == "__future__"
-        and any(alias.name == "annotations" for alias in node.names)
-        for node in tree.body
-    )
-    annotation_nodes: set[int] = set()
-    if postponed:
-        for node in ast.walk(tree):
-            for annotation in (
-                getattr(node, "annotation", None),
-                getattr(node, "returns", None),
-            ):
-                if isinstance(annotation, ast.AST):
-                    annotation_nodes.update(id(sub) for sub in ast.walk(annotation))
-
-    bound: set[str] = set(dir(builtins)) | _PYTHON_MODULE_DUNDERS
-    loaded: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            if isinstance(node.ctx, ast.Load):
-                if id(node) not in annotation_nodes:
-                    loaded.add(node.id)
-            else:
-                bound.add(node.id)
-        elif isinstance(node, ast.arg):
-            bound.add(node.arg)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bound.add(node.name)
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            for alias in node.names:
-                bound.add(alias.asname or alias.name.split(".")[0])
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            bound.update(node.names)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            bound.add(node.name)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
-            bound.add(node.name)
-        elif isinstance(node, ast.MatchMapping) and node.rest:
-            bound.add(node.rest)
-    return loaded - bound
-
-
-def _plan_write_file_drops_referenced_python_definitions(
-    plan: List[Dict[str, Any]],
-    project_dir: Optional[Path],
-) -> List[Dict[str, Any]]:
-    if project_dir is None:
-        return []
-    root = Path(project_dir).resolve()
-    simulated: Dict[str, str] = {}
-    findings: List[Dict[str, Any]] = []
-    for step_index, step in enumerate(plan or [], start=1):
-        if not isinstance(step, dict):
-            continue
-        for raw_operation in step.get("ops", []) or []:
-            if not isinstance(raw_operation, dict):
-                continue
-            operation = normalize_file_op_shape(raw_operation)
-            if str(operation.get("op") or "") != "write_file":
-                continue
-            content = operation.get("content")
-            path_text = str(operation.get("path") or "").strip()
-            if not isinstance(content, str) or Path(path_text).suffix != ".py":
-                continue
-            try:
-                relative_path = normalize_path_reference(path_text, root)
-            except TaskWorkspaceViolationError:
-                continue
-            previous = simulated.get(relative_path)
-            if previous is None:
-                candidate = root / relative_path
-                try:
-                    if not candidate.is_file():
-                        simulated[relative_path] = content
-                        continue
-                    previous = candidate.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    continue
-            simulated[relative_path] = content
-            try:
-                before = ast.parse(previous)
-                after = ast.parse(content)
-            except SyntaxError:
-                continue
-            if any(
-                isinstance(node, ast.ImportFrom)
-                and any(alias.name == "*" for alias in node.names)
-                for node in ast.walk(after)
-            ):
-                continue
-            dropped = sorted(
-                _python_unbound_name_references(after)
-                & _python_module_scope_bindings(before.body)
-            )
-            if dropped:
-                findings.append(
-                    {
-                        "path": relative_path,
-                        "step_number": step.get("step_number", step_index),
-                        "dropped_referenced_names": dropped[:20],
-                    }
-                )
-    return findings
-
-
 def _plan_writes_import_time_python_parse_args(
     plan: List[Dict[str, Any]],
     project_dir: Optional[Path],
@@ -711,48 +408,6 @@ def _plan_writes_import_time_python_parse_args(
                 continue
             if _python_module_has_import_time_parse_args(tree):
                 bad_paths.append(path_text or "(missing path)")
-    return sorted(set(bad_paths))
-
-
-def _plan_appends_contextual_python_fragments(
-    plan: List[Dict[str, Any]],
-) -> List[str]:
-    bad_paths: List[str] = []
-    block_continuation_pattern = re.compile(
-        r"^(?:elif\b.*:|else\s*:|except\b.*:|finally\s*:|case\b.*:)"
-    )
-    indented_flow_exit_pattern = re.compile(r"^(?:return\b|break\b|continue\b)")
-
-    for step in plan:
-        for operation in step.get("ops", []) or []:
-            if not isinstance(operation, dict):
-                continue
-            if str(operation.get("op") or "") != "append_file":
-                continue
-            path_text = str(operation.get("path") or "").strip().lstrip("./")
-            if Path(path_text).suffix.lower() != ".py":
-                continue
-            content = str(operation.get("content") or "")
-            if not content.strip():
-                continue
-            try:
-                ast.parse(content)
-                continue
-            except SyntaxError:
-                pass
-
-            for raw_line in content.splitlines():
-                if not raw_line.strip():
-                    continue
-                stripped = raw_line.strip()
-                is_indented = raw_line[:1].isspace()
-                if block_continuation_pattern.match(stripped):
-                    bad_paths.append(path_text or "(missing path)")
-                    break
-                if is_indented and indented_flow_exit_pattern.match(stripped):
-                    bad_paths.append(path_text or "(missing path)")
-                    break
-
     return sorted(set(bad_paths))
 
 
@@ -955,29 +610,6 @@ def _is_dunder_name_name(node: ast.AST) -> bool:
 
 def _is_main_string(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and node.value == "__main__"
-
-
-def _python_bound_names(node: ast.AST) -> set[str]:
-    if isinstance(node, ast.Name):
-        return {node.id}
-    if isinstance(node, (ast.Tuple, ast.List)):
-        names: set[str] = set()
-        for child in node.elts:
-            names.update(_python_bound_names(child))
-        return names
-    return set()
-
-
-def _python_expression_root(node: ast.AST) -> Optional[ast.Name]:
-    current = node
-    while isinstance(current, (ast.Call, ast.Attribute, ast.Subscript)):
-        if isinstance(current, ast.Call):
-            current = current.func
-        elif isinstance(current, ast.Attribute):
-            current = current.value
-        else:
-            current = current.value
-    return current if isinstance(current, ast.Name) else None
 
 
 # --------------------------------------------------------------------------

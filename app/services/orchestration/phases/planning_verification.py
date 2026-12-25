@@ -144,6 +144,7 @@ BASELINE_PASSED = "passed"
 BASELINE_TESTS_FAILED = "tests_failed"
 BASELINE_UNUSABLE = "unusable"
 SANDBOX_MODULE_UNAVAILABLE = "sandbox_module_unavailable"
+PYTEST_STOPPED = "pytest_internal_error"
 # The project as it is cannot be sent to the Sandbox, whatever a Task changes.
 _PROJECT_REFUSALS = (
     "snapshot_too_large",
@@ -463,7 +464,11 @@ def tests_that_cannot_start(ctx: Any, project_dir: Path) -> str | None:
             or_(
                 *(
                     LogEntry.message.contains(reason, autoescape=True)
-                    for reason in (SANDBOX_MODULE_UNAVAILABLE, *_PROJECT_REFUSALS)
+                    for reason in (
+                        SANDBOX_MODULE_UNAVAILABLE,
+                        PYTEST_STOPPED,
+                        *_PROJECT_REFUSALS,
+                    )
                 )
             ),
         )
@@ -495,6 +500,10 @@ def tests_that_cannot_start(ctx: Any, project_dir: Path) -> str | None:
     except OSError as exc:
         reason = str(exc).removeprefix("sandbox_gateway_refused:")
         return reason if reason in _PROJECT_REFUSALS else None
+    crash = [line for line in output.splitlines() if line.startswith("INTERNALERROR>")]
+    if return_code == 3 and crash:
+        # pytest itself failed on the unchanged project, whatever the Task names.
+        return f"{PYTEST_STOPPED}: {crash[-1].partition('>')[2].strip()[:200]}"
     # Exit 4: pytest cannot start at all. Exit 2: some file does not load,
     # which matters only when these are the files the Task names.
     if return_code == 0 and named and unsent_project_files(project_dir):

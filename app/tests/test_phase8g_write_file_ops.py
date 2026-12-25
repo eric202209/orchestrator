@@ -69,7 +69,7 @@ def test_validate_plan_allows_empty_commands_when_write_file_ops_present(tmp_pat
     assert "missing_commands_steps" not in result.details
 
 
-def test_validate_step_success_rejects_undefined_python_test_names(tmp_path):
+def test_validate_step_success_leaves_unresolved_test_names_to_the_test_run(tmp_path):
     tests_dir = tmp_path / "tests"
     tests_dir.mkdir()
     (tests_dir / "test_cli.py").write_text(
@@ -97,16 +97,15 @@ def test_validate_step_success_rejects_undefined_python_test_names(tmp_path):
         reported_changed_files=["tests/test_cli.py"],
     )
 
-    assert verdict.accepted is False
-    assert "test_integrity_findings" in verdict.details
     assert {
-        finding["code"] for finding in verdict.details["test_integrity_findings"]
-    } == {"undefined_test_name"}
-    assert any("runner" in reason for reason in verdict.reasons)
-    assert any("cli" in reason for reason in verdict.reasons)
+        (finding["code"], finding["severity"])
+        for finding in verdict.details["test_integrity_findings"]
+    } == {("undefined_test_name", "warning")}
+    assert verdict.status != "rejected"
+    assert not verdict.repairable
 
 
-def test_validate_plan_rejects_append_test_with_undefined_python_names(tmp_path):
+def test_validate_plan_observes_append_test_with_unresolved_python_names(tmp_path):
     tests_dir = tmp_path / "tests"
     tests_dir.mkdir()
     (tests_dir / "test_cli.py").write_text(
@@ -149,46 +148,10 @@ def test_validate_plan_rejects_append_test_with_undefined_python_names(tmp_path)
         project_dir=tmp_path,
     )
 
-    assert verdict.accepted is False
-    assert verdict.details["undefined_python_test_name_materializations"] == [
-        "tests/test_cli.py"
-    ]
-
-
-def test_validate_plan_rejects_undefined_python_test_names_without_project_dir():
-    verdict = ValidatorService.validate_plan(
-        [
-            {
-                "step_number": 1,
-                "description": "Write uppercase regression test",
-                "commands": [
-                    "python -m pytest tests/test_cli.py -q",
-                ],
-                "verification": "python -m pytest tests/test_cli.py -q",
-                "expected_files": ["tests/test_cli.py"],
-                "ops": [
-                    {
-                        "op": "write_file",
-                        "path": "tests/test_cli.py",
-                        "content": (
-                            "def test_uppercase():\n"
-                            "    result = runner.invoke(cli, ['--uppercase'])\n"
-                            "    assert result.exit_code == 0\n"
-                        ),
-                    }
-                ],
-            }
-        ],
-        output_text="[]",
-        task_prompt="Implement --uppercase for the small_cli CLI",
-        execution_profile="implementation",
-        project_dir=None,
-    )
-
-    assert verdict.accepted is False
-    assert verdict.details["undefined_python_test_name_materializations"] == [
-        "tests/test_cli.py"
-    ]
+    assert "undefined_python_names" not in verdict.details
+    observed = " ".join(verdict.details["observations"])
+    assert "cli" in observed
+    assert "runner" in observed
 
 
 def test_validate_plan_rejects_physical_src_import_in_src_layout(tmp_path):
@@ -622,7 +585,7 @@ def test_validate_plan_allows_src_import_outside_src_layout(tmp_path):
     assert "physical_src_import_materializations" not in verdict.details
 
 
-def test_validate_plan_rejects_append_source_with_undefined_decorator_root(tmp_path):
+def test_validate_plan_observes_append_source_with_unresolved_decorator_root(tmp_path):
     src_dir = tmp_path / "src" / "small_cli"
     src_dir.mkdir(parents=True)
     (src_dir / "cli.py").write_text(
@@ -662,44 +625,9 @@ def test_validate_plan_rejects_append_source_with_undefined_decorator_root(tmp_p
         project_dir=tmp_path,
     )
 
-    assert verdict.accepted is False
-    assert verdict.details["undefined_python_decorator_materializations"] == [
-        "src/small_cli/cli.py"
-    ]
-
-
-def test_validate_plan_rejects_undefined_python_decorator_without_project_dir():
-    verdict = ValidatorService.validate_plan(
-        [
-            {
-                "step_number": 1,
-                "description": "Write CLI command",
-                "commands": ['python -c "import src.small_cli.cli"'],
-                "verification": 'python -c "import src.small_cli.cli"',
-                "expected_files": ["src/small_cli/cli.py"],
-                "ops": [
-                    {
-                        "op": "write_file",
-                        "path": "src/small_cli/cli.py",
-                        "content": (
-                            "@cli.command()\n"
-                            "def uppercase(message: str):\n"
-                            "    print(message.upper())\n"
-                        ),
-                    }
-                ],
-            }
-        ],
-        output_text="[]",
-        task_prompt="Implement --uppercase for the small_cli CLI",
-        execution_profile="implementation",
-        project_dir=None,
-    )
-
-    assert verdict.accepted is False
-    assert verdict.details["undefined_python_decorator_materializations"] == [
-        "src/small_cli/cli.py"
-    ]
+    assert "undefined_python_names" not in verdict.details
+    observed = " ".join(verdict.details["observations"])
+    assert "cli" in observed
 
 
 def test_validate_plan_rejects_python_parse_args_at_import_time(tmp_path):
@@ -821,13 +749,9 @@ def test_validate_plan_rejects_python_append_file_indented_elif_fragment(tmp_pat
     )
 
     assert verdict.accepted is False
-    assert verdict.details["unsafe_python_append_fragments"] == [
-        "src/medium_cli/cli.py"
-    ]
     reasons = " ".join(verdict.reasons)
-    assert "contextual Python control-flow fragments" in reasons
-    assert "replace_in_file" in reasons
-    assert "write_file" in reasons
+    assert "invalid syntax" in reasons
+    assert "src/medium_cli/cli.py" in reasons
 
 
 @pytest.mark.parametrize(
@@ -867,7 +791,7 @@ def test_validate_plan_rejects_python_append_file_orphan_block_continuations(
     )
 
     assert verdict.accepted is False
-    assert verdict.details["unsafe_python_append_fragments"] == ["src/app.py"]
+    assert "invalid syntax" in " ".join(verdict.reasons)
 
 
 @pytest.mark.parametrize(
@@ -906,7 +830,7 @@ def test_validate_plan_rejects_python_append_file_indented_flow_exits(
     )
 
     assert verdict.accepted is False
-    assert verdict.details["unsafe_python_append_fragments"] == ["src/app.py"]
+    assert "invalid syntax" in " ".join(verdict.reasons)
 
 
 @pytest.mark.parametrize(

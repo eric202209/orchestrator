@@ -21,14 +21,7 @@ import re
 from unittest.mock import MagicMock
 
 from app.config import settings
-from app.services.orchestration.phases.planning_flow import (
-    _get_targeted_second_repair_reason,
-    execute_planning_phase,
-)
-from app.services.orchestration.phases.planning_support import _PlanningRetryState
-from app.services.orchestration.planning.repair_prompts import (
-    build_planning_repair_prompt_with_metadata,
-)
+from app.services.orchestration.phases.planning_flow import execute_planning_phase
 from app.services.orchestration.types import OrchestrationRunContext
 from app.services.orchestration.validation.parsing import extract_structured_text
 from app.tests.planner_timeout_test_helpers import _patch_planning_flow_external_writes
@@ -211,12 +204,6 @@ def _run_planning(tmp_path, monkeypatch, responses):
     return result, prompts, issued
 
 
-def _validation_block(prompt: str) -> str:
-    start = prompt.index("Validation error:")
-    end = prompt.index("## PYTHON TEST SOURCE CONTEXT", start)
-    return prompt[start:end]
-
-
 def test_second_syntax_repair_prompt_shows_the_def_def_line(tmp_path, monkeypatch):
     result, prompts, issued = _run_planning(
         tmp_path,
@@ -230,11 +217,9 @@ def test_second_syntax_repair_prompt_shows_the_def_def_line(tmp_path, monkeypatc
     )
 
     assert "id" not in issued, "a bare identifier is not a replacement target"
-    # Discovery, first-pass Planning, repair 1, targeted syntax second repair.
-    assert len(prompts) == 4
-    block = _validation_block(prompts[3])
-    assert "Candidate source excerpt with real newlines preserved:" in block
-    assert "   4: def def parse_amount(text: str) -> int:" in block
+    # Discovery, first-pass Planning, one correction; the same defect again ends it.
+    assert len(prompts) == 3
+    assert "def def parse_amount(text: str) -> int:" in prompts[2]
     # The Validator is unchanged: the same misuse is still rejected.
     assert result["status"] == "failed"
 
@@ -265,68 +250,3 @@ def test_valid_plan_is_accepted_without_repair(tmp_path, monkeypatch):
 
     assert result == {"status": "completed"}
     assert len(prompts) == 2
-
-
-def _syntax_verdict(candidate: str, line: int):
-    return type(
-        "Verdict",
-        (),
-        {
-            "reasons": [
-                "Plan writes Python source with invalid syntax "
-                f"(python_source_syntax_invalid; pkg/mod.py line {line}, offset 5: "
-                "invalid syntax)"
-            ],
-            "details": {
-                "python_source_syntax_invalid": [
-                    {
-                        "path": "pkg/mod.py",
-                        "line": line,
-                        "offset": 5,
-                        "message": "invalid syntax",
-                        "candidate_content": candidate,
-                    }
-                ],
-                "semantic_violation_codes": ["python_source_syntax_invalid"],
-            },
-        },
-    )()
-
-
-def _repair_prompt(tmp_path, monkeypatch, rejection_reasons):
-    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 32768)
-    return build_planning_repair_prompt_with_metadata(
-        task_description="Repair pkg/mod.py",
-        malformed_output="[]",
-        project_dir=tmp_path,
-        rejection_reasons=rejection_reasons,
-    ).prompt
-
-
-def test_error_line_survives_for_a_mid_size_file(tmp_path, monkeypatch):
-    # ~2 KB: below the old 2400-char whole-file threshold, so before the
-    # correction the excerpt began at line 1 and the error line fell past
-    # the per-reason cap.
-    lines = [
-        f"value_{index:02d} = {index}  # padding padding" for index in range(1, 61)
-    ]
-    lines[44] = "def def broken(x):"
-    retry_state = _PlanningRetryState()
-    retry_state.repair_prompt_used = True
-    reason = _get_targeted_second_repair_reason(
-        retry_state=retry_state,
-        plan_verdict=_syntax_verdict("\n".join(lines) + "\n", 45),
-    )
-
-    prompt = _repair_prompt(tmp_path, monkeypatch, [reason.rejection_text])
-
-    assert "  45: def def broken(x):" in prompt
-
-
-def test_ordinary_reasons_keep_the_180_char_cap(tmp_path, monkeypatch):
-    long_reason = "plan_validation_failed: " + "x" * 400
-    prompt = _repair_prompt(tmp_path, monkeypatch, [long_reason])
-
-    block = _validation_block(prompt) if "## PYTHON TEST" in prompt else prompt
-    assert ("- " + long_reason[:180]) in block
-    assert long_reason[:181] not in block

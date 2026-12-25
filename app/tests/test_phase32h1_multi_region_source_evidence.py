@@ -122,6 +122,7 @@ def _materialize(project_dir, task, expected, supporting=()):
         task_description=task,
         expected_paths=expected,
         supporting_paths=list(supporting),
+        maximum_bytes_per_file=MAX_SOURCE_CONTENT_PER_FILE_CHARS,
     )
 
 
@@ -329,9 +330,8 @@ def test_case5_expected_python_file_exposes_head_and_target_spans(tmp_path):
     assert primary.start_line > head.end_line
 
     prompt = materialization.to_prompt_block()
-    assert f"{head.start_line}-{head.end_line}" in prompt
-    assert f"{primary.start_line}-{primary.end_line}" in prompt
-    assert SPAN_STRUCTURAL_HEAD in prompt
+    assert f"### {REFERENCE_TARGET}\nstatus: {record.status}\n(parts of" in prompt
+    assert content in prompt
 
 
 def test_case5_both_reference_replacements_are_model_visible(tmp_path):

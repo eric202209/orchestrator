@@ -13,9 +13,6 @@ from app.services.orchestration.types import (
     ValidationVerdict,
 )
 from app.services.orchestration.validation.validator import ValidatorService
-from app.services.orchestration.phases.completion_repair import (
-    _apply_completion_repair_ops_direct,
-)
 
 
 def test_changed_python_test_is_the_focused_candidate_verification(
@@ -244,56 +241,6 @@ def test_static_checks_are_candidate_file_scoped(tmp_path: Path) -> None:
     )
 
 
-def test_candidate_repair_rejects_undeclared_fourth_path_before_mutation(
-    tmp_path: Path,
-) -> None:
-    authorized = tmp_path / "app" / "owned.py"
-    authorized.parent.mkdir(parents=True)
-    authorized.write_text("value = 1\n", encoding="utf-8")
-
-    result = _apply_completion_repair_ops_direct(
-        [{"op": "write_file", "path": "app/fourth.py", "content": "bad = 1\n"}],
-        tmp_path,
-        repair_authorized_scope={"app/owned.py"},
-    )
-
-    assert result["success"] is False
-    assert result["applied"] == []
-    assert any("outside repair_authorized_scope" in error for error in result["errors"])
-    assert not (tmp_path / "app" / "fourth.py").exists()
-
-
-def test_candidate_repair_batch_rolls_back_byte_identically(tmp_path: Path) -> None:
-    target = tmp_path / "app" / "owned.py"
-    target.parent.mkdir(parents=True)
-    before = b"value = 1\n"
-    target.write_bytes(before)
-
-    result = _apply_completion_repair_ops_direct(
-        [
-            {
-                "op": "replace_in_file",
-                "path": "app/owned.py",
-                "old": "value = 1",
-                "new": "value = 2",
-            },
-            {
-                "op": "replace_in_file",
-                "path": "app/missing.py",
-                "old": "x",
-                "new": "y",
-            },
-        ],
-        tmp_path,
-        repair_authorized_scope={"app/owned.py", "app/missing.py"},
-    )
-
-    assert result["success"] is False
-    assert result["applied"] == []
-    assert target.read_bytes() == before
-    assert not (tmp_path / "app" / "missing.py").exists()
-
-
 def test_candidate_identity_includes_candidate_bytes(tmp_path: Path) -> None:
     candidate = tmp_path / "app" / "owned.py"
     candidate.parent.mkdir(parents=True)
@@ -359,39 +306,3 @@ def test_repository_pytest_is_only_an_explicit_fallback(tmp_path: Path) -> None:
     assert fallback.command.endswith(" -m pytest")
     assert fallback.source == "explicit_repository_pytest_fallback"
     assert fallback.fallback is True
-
-
-def test_candidate_repair_rolls_back_when_second_write_raises(
-    tmp_path: Path, monkeypatch
-) -> None:
-    first = tmp_path / "app" / "first.py"
-    second = tmp_path / "app" / "second.py"
-    first.parent.mkdir(parents=True)
-    first.write_bytes(b"first = 1\n")
-    second.write_bytes(b"second = 1\n")
-    original_write_text = Path.write_text
-
-    def fail_second(path: Path, content: str, **kwargs):
-        if path == second:
-            raise OSError("synthetic second-write failure")
-        return original_write_text(path, content, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", fail_second)
-    result = _apply_completion_repair_ops_direct(
-        [
-            {"op": "write_file", "path": "app/first.py", "content": "first = 2\n"},
-            {
-                "op": "write_file",
-                "path": "app/second.py",
-                "content": "second = 2\n",
-            },
-        ],
-        tmp_path,
-        repair_authorized_scope={"app/first.py", "app/second.py"},
-    )
-
-    assert result["success"] is False
-    assert result["rolled_back"] is True
-    assert result["applied"] == []
-    assert first.read_bytes() == b"first = 1\n"
-    assert second.read_bytes() == b"second = 1\n"

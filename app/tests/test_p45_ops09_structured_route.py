@@ -10,7 +10,7 @@ from app.services.agents.agent_runtime import (
     resolve_runtime_configuration,
     validate_runtime_provider_contract,
 )
-from app.services.agents.agent_backends import ExecutionTopology, get_backend_descriptor
+from app.services.agents.agent_backends import ExecutionTopology
 from app.services.agents.providers.openai_chat_adapter import (
     OpenAIChatCompletionsRuntime,
 )
@@ -18,18 +18,12 @@ from app.services.agents.runtime_configuration import (
     BackendRole,
     RoleRuntimeConfiguration,
 )
-from app.services.orchestration.phases.completion_flow import _attempt_completion_repair
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.validation.validator import ValidatorService
 from app.tests.test_p43_product25a_r1_c2_verification_admission import (
     INIT,
     PAGING,
     _u3_plan,
-)
-from app.tests.test_phase13b_e51_completion_repair_fast_route_telemetry import (
-    _FakeFastRuntime,
-    _completion_validation,
-    _seed_ctx,
 )
 
 
@@ -182,27 +176,3 @@ def test_structured_provider_response_reaches_plan_validator_without_effects(
     assert (tmp_path / "pagekit" / "paging.py").read_text(encoding="utf-8") == (
         original_paging
     )
-
-
-def test_native_parent_completion_repair_uses_role_owned_structured_runtime(
-    db_session, monkeypatch, tmp_path: Path
-):
-    ctx, parent_runtime = _seed_ctx(db_session, tmp_path)
-    parent_runtime.backend_descriptor = get_backend_descriptor("local_openclaw")
-    structured_runtime = _FakeFastRuntime("not json")
-    monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow._create_completion_repair_runtime",
-        lambda *_args: structured_runtime,
-    )
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_BACKEND", None)
-    monkeypatch.setattr(settings, "LOW_RESOURCE_SINGLE_MODEL", False)
-    monkeypatch.setattr(settings, "REPAIR_BACKEND", "openai_chat_completions")
-
-    _attempt_completion_repair(
-        ctx=ctx,
-        completion_validation=_completion_validation(),
-        save_orchestration_checkpoint_fn=lambda *args, **kwargs: None,
-    )
-
-    assert structured_runtime.prompts
-    assert not parent_runtime.prompts

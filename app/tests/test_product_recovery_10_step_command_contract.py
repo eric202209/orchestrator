@@ -14,12 +14,6 @@ from typing import Any
 import pytest
 
 from app.services.agents.agent_backends import ExecutionTopology
-from app.services.orchestration.planning import repair_prompts
-from app.services.orchestration.planning.planner import PlannerService
-from app.services.orchestration.planning.source_materialization import (
-    materialize_planner_source_context,
-)
-from app.services.orchestration.prompt_templates import PromptTemplates
 from app.services.orchestration.validation.rules.core_execution_capability import (
     render_planning_execution_capability_contract,
 )
@@ -112,70 +106,7 @@ def test_shared_contract_states_the_per_step_channel_rule(workspace: Path):
 # Tests B and C
 
 
-def test_full_minimal_and_ultra_minimal_prompts_carry_the_shared_rule(
-    workspace: Path,
-):
-    materialization = materialize_planner_source_context(
-        workspace, task_description=TASK, expected_paths=["dataflow/aggregate.py"]
-    )
-    prompts = (
-        PromptTemplates.build_planning_prompt(
-            task_description=TASK,
-            project_dir=str(workspace),
-            project_structure_capsule="dataflow/aggregate.py",
-            source_materialization=materialization,
-        ),
-        PlannerService.build_minimal_planning_prompt(
-            TASK, workspace, source_materialization=materialization
-        ),
-        PlannerService.build_ultra_minimal_planning_prompt(
-            TASK, workspace, source_materialization=materialization
-        ),
-    )
-    contract = render_planning_execution_capability_contract(
-        runtime_service=SimpleNamespace(), project_dir=workspace
-    )
-
-    for prompt in prompts:
-        rendered = PlannerService.include_execution_capability_contract(
-            prompt, runtime_service=SimpleNamespace(), project_dir=workspace
-        )
-        assert rendered.startswith(contract)
-        _assert_step_channel_contract(rendered)
-
-
 # Test D
-
-
-def test_repair_prompt_for_mixed_step_reason_carries_the_shared_rule(
-    workspace: Path,
-):
-    plan = [_step(1, [CAT_A, CAT_N, PYTEST_A, PYTEST_B])]
-    reason = _command_reason(_validate(plan, workspace))
-    assert repair_prompts._is_execution_shape_rejection([reason])
-
-    materialization = materialize_planner_source_context(
-        workspace, task_description=TASK, expected_paths=["dataflow/aggregate.py"]
-    )
-    compact = PlannerService.build_compact_planning_repair_prompt(
-        malformed_output=json.dumps(plan),
-        rejection_reasons=[reason],
-        task_description=TASK,
-        project_dir=workspace,
-        source_materialization=materialization,
-    )
-    full = PlannerService.build_planning_repair_prompt_with_metadata(
-        task_description=TASK,
-        malformed_output=json.dumps(plan),
-        project_dir=workspace,
-        rejection_reasons=[reason],
-    ).prompt
-    for prompt in (compact, full):
-        rendered = PlannerService.include_execution_capability_contract(
-            prompt, runtime_service=SimpleNamespace(), project_dir=workspace
-        )
-        _assert_step_channel_contract(rendered)
-        assert MIX_MARKER in rendered
 
 
 # Tests E, F and J

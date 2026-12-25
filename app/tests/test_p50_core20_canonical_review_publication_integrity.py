@@ -1022,7 +1022,7 @@ def _admission_seen_by_completion(db_session, tmp_path, monkeypatch, *, identity
         )
 
     monkeypatch.setattr(
-        "app.services.orchestration.phases.completion_flow.ValidatorService.validate_task_completion",
+        "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         capture,
     )
     try:

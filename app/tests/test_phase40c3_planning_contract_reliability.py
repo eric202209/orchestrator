@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -224,63 +223,6 @@ def test_prompt_contract_is_prepended_before_task_content(tmp_path: Path):
     assert prompt.index("## EXECUTION CAPABILITY CONTRACT") < prompt.index(
         "Task objective"
     )
-
-
-def test_planning_repair_prompt_retains_actionable_capability_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    (tmp_path / "tests").mkdir()  # P51-HARNESS-37: an existing example target
-    captured_prompts: list[str] = []
-
-    async def _capture_repair_prompt(
-        _runtime_service: Any, prompt: str, _timeout: int, **_kwargs: Any
-    ) -> dict[str, Any]:
-        captured_prompts.append(prompt)
-        return {"output": "[]", "diagnostics": {}}
-
-    monkeypatch.setattr(
-        PlannerService,
-        "_invoke_repair_prompt",
-        staticmethod(_capture_repair_prompt),
-    )
-    malformed = json.dumps(
-        [
-            {
-                "step_number": 1,
-                "description": "inspect source",
-                "commands": ['python -c "from package.module import value"'],
-                "verification": None,
-                "rollback": None,
-                "expected_files": ["package/module.py"],
-                "ops": [],
-            }
-        ]
-    )
-    PlannerService.repair_output(
-        runtime_service=SimpleNamespace(),
-        task_description="Repair package/module.py and verify the fix.",
-        malformed_output=malformed,
-        project_dir=tmp_path,
-        timeout_seconds=30,
-        logger=logging.getLogger("phase40c3-test"),
-        emit_live=lambda *_args, **_kwargs: None,
-        reason="unsupported_step_command",
-        rejection_reasons=[
-            "unsupported_step_command: rejected 'python -c from package'; "
-            "structured runtime has no command tools. Use Plan ops for edits; "
-            "keep goal, scope, checks."
-        ],
-    )
-
-    assert len(captured_prompts) == 1
-    prompt = captured_prompts[0]
-    assert prompt.startswith("## EXECUTION CAPABILITY CONTRACT")
-    assert "this runtime has no native command tools" in prompt
-    assert "python -m pytest -q tests" in prompt
-    assert "Use Plan ops for edits" in prompt
-    assert "keep goal, scope, checks" in prompt
-    assert "drop work" in prompt
-    assert "relabel an edit as verification" in prompt
 
 
 def test_json_schema_mode_is_derived_from_plan_schema_and_provider_adapter():

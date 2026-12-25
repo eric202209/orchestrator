@@ -1375,7 +1375,7 @@ class OpenAIChatCompletionsRuntime:
         return AgentInterfaceDescriptor(
             backend=self.backend_descriptor.name,
             model_family=model_family,
-            planning_prompt_template="assemble_planning_prompt",
+            planning_prompt_template="build_change_prompt",
             execution_prompt_template="assemble_execution_prompt",
             prompt_dialect=(
                 profile.prompt_dialect if profile else "openai_chat_completions"

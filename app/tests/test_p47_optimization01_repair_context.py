@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import ast
-import json
 
 import pytest
 
-from app.config import settings
-from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.source_materialization import (
     SOURCE_STATUS_OMITTED,
     materialize_planner_source_context,
@@ -52,26 +49,6 @@ def _plan():
     ]
 
 
-@pytest.mark.parametrize(
-    ("reason", "stated"),
-    [
-        ("POST_PLAN_GROUNDING_INCOMPLETE_EVIDENCE: Plan mutates pkg/core.py", True),
-        ("POST_PLAN_GROUNDING_REJECTED: old text is not in pkg/core.py", True),
-        # A repair of the Plan's shape keeps the pinned task-free prompt.
-        ("Step 3: verification command is weak", False),
-    ],
-)
-def test_grounding_repair_states_the_task(tmp_path, monkeypatch, reason, stated):
-    monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 32768)
-    prompt = PlannerService.build_planning_repair_prompt_with_metadata(
-        TASK,
-        json.dumps(_plan()),
-        _workspace(tmp_path),
-        rejection_reasons=[reason],
-    ).prompt
-    assert (f"Task objective (preserve): {TASK}" in prompt) is stated
-
-
 def test_a_materialization_omission_reason_is_stated_once(tmp_path):
     from dataclasses import replace
 
@@ -111,16 +88,15 @@ def test_a_materialization_omission_reason_is_stated_once(tmp_path):
             },
         ),
     )
-    text = render_planner_source_materialization(displaced, provider_safe=True)
+    text = render_planner_source_materialization(displaced)
     assert text.count("pkg/other.py") == 1
-    assert f"displaced ({reason})" in text
     assert "### pkg/core.py" in text
 
     # Without the report entry the record itself still states the omission.
     unreported = replace(displaced, region_report=())
-    text = render_planner_source_materialization(unreported, provider_safe=True)
+    text = render_planner_source_materialization(unreported)
     assert text.count("pkg/other.py") == 1
-    assert "Related files whose source is not shown: pkg/other.py" in text
+    assert "Files whose source is not shown: pkg/other.py" in text
 
 
 def test_placeholder_functions_are_not_presented_as_required_work(tmp_path):
