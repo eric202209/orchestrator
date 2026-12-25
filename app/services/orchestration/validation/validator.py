@@ -527,7 +527,8 @@ def _explicit_task_scope_paths(*values: Any) -> set[str]:
     # description).
     for value in values:
         for match in re.finditer(
-            r"\b(?P<keyword>only|hard\s+scope\s*:)\b(?P<body>.{0,320})",
+            # Not the word in "keyword-only" or "read-only".
+            r"(?<!-)\b(?P<keyword>only|hard\s+scope\s*:)\b(?P<body>.{0,320})",
             str(value or ""),
             flags=re.IGNORECASE | re.DOTALL,
         ):
@@ -1269,6 +1270,7 @@ def _observed_baseline_transition(
     """
     from app.services.orchestration.diagnostics.debug_feedback import (
         observed_pytest_case_count,
+        pytest_totals,
         observed_pytest_failures,
     )
     from app.services.orchestration.execution.sandbox_gateway import (
@@ -1290,9 +1292,10 @@ def _observed_baseline_transition(
     command = str(focused_result.get("command") or "")
     args = sandbox_pytest_arguments(command, project_dir)
     output = str(focused_result.get("output") or "")
-    if not args or not re.search(r"\b[1-9]\d* passed\b", output):
+    totals = pytest_totals(output) or {}
+    if not args or not totals.get("passed"):
         return None
-    if re.search(r"\b(?:skipped|deselected|xfailed|xpassed)\b", output):
+    if totals.keys() & {"skipped", "deselected", "xfailed", "xpassed"}:
         return None
     candidate_observation = observed_pytest_failures(output)
     if candidate_observation.get("failure_count") != 0:
@@ -1415,15 +1418,30 @@ def _task_behavior_verification_continuity(
     ]
     if checks_not_executed:
         base["checks_not_executed"] = checks_not_executed
-    for finding in getattr(candidate_checks, "findings", ()) or ():
-        if finding.rule_id == "focused_pytest_failures_predate_candidate":
-            comparison = finding.evidence["baseline_comparison"]
+    # What a Step's check left open stays open when a later check passes; for
+    # older failures the last comparison is the one that applies.
+    comparisons = [
+        result.get("baseline_comparison")
+        for result in (step_verification_results or [])
+        if isinstance(result, dict) and result.get("status") == "success"
+    ] + [
+        finding.evidence.get("baseline_comparison")
+        for finding in getattr(candidate_checks, "findings", ()) or ()
+    ]
+    unsteady: dict[str, None] = {}
+    for comparison in filter(None, comparisons):
+        unsteady.update(
+            (f"{path}::{name}", None) for path, name, _error in comparison["unsteady"]
+        )
+        if comparison["no_regression"]:
             base["failures_before_task"] = {
                 "count": comparison["failure_count"],
                 "tests": [
                     f"{path}::{name}" for path, name, _error in comparison["failures"]
                 ],
             }
+    if unsteady:
+        base["unsteady_tests"] = list(unsteady)
     # P50-CORE-13: product-source mutation, not the wording-derived profile,
     # decides applicability. The verification profile has no source mutation.
     if not requirement_present or not candidate_source_mutation:
@@ -4809,10 +4827,16 @@ class ValidatorService:
             )
         # P51-CORE-40: an admitted style gate that was not executed is missing
         # verification, so it must not release automatic promotion.
-        # Tests that failed before the Task as well were not judged at all.
-        if task_behavior_verification.get(
-            "checks_not_executed"
-        ) or task_behavior_verification.get("failures_before_task"):
+        # Tests that failed before the Task as well were not judged at all, and
+        # one that both failed and passed settles nothing.
+        if any(
+            task_behavior_verification.get(name)
+            for name in (
+                "checks_not_executed",
+                "failures_before_task",
+                "unsteady_tests",
+            )
+        ):
             verification_insufficient = True
         details["validation_evidence"][
             "verification_insufficient"

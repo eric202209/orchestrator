@@ -32,8 +32,6 @@ _RESULT_LINE = re.compile(
     r"^(\S+::.+?|\S+) (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b.*\[\s*\d+%\]$"
 )
 _SUMMARY_LINE = re.compile(r"^(FAILED|ERROR) (.+)$")
-_TOTALS_LINE = re.compile(r"^=+ (.*\d+ [a-z].*) in [\d.]+s\b.*=+$")
-_TOTAL = re.compile(r"(\d+) (passed|failed|error)")
 _LISTED_TESTS = 20
 
 
@@ -49,9 +47,10 @@ class PytestReport:
 def parse_report(output: str) -> Optional[PytestReport]:
     """The outcomes of one ``-vv --tb=no`` run; None unless it is complete."""
 
+    from app.services.orchestration.diagnostics.debug_feedback import pytest_totals
+
     results: dict[str, set[str]] = {}
     counted = {"passed": 0, "failed": 0, "error": 0}
-    totals: Optional[dict[str, int]] = None
     summary: list[tuple[str, str]] = []
     for line in str(output or "").splitlines():
         result = _RESULT_LINE.match(line)
@@ -64,13 +63,8 @@ def parse_report(output: str) -> Optional[PytestReport]:
         listed = _SUMMARY_LINE.match(line)
         if listed:
             summary.append((listed.group(1), listed.group(2)))
-            continue
-        total = _TOTALS_LINE.match(line)
-        if total:
-            totals = dict.fromkeys(counted, 0)
-            for number, name in _TOTAL.findall(total.group(1)):
-                totals[name] += int(number)
-    if totals is None or totals != counted:
+    totals = pytest_totals(output)
+    if totals is None or counted != {name: totals.get(name, 0) for name in counted}:
         return None
     failures: dict[str, set[tuple[str, str]]] = {}
     for outcome, text in summary:
@@ -120,12 +114,21 @@ class BaselineComparison:
     # Those of them that only pass without the older failures before them.
     passed_alone: tuple[str, ...] = ()
     errors: Mapping[str, str] = field(default_factory=dict)
+    # In files the attempt did not change: failed, and passed when the same check
+    # was repeated on the same candidate. The changed code may still be the cause.
+    unsteady: tuple[str, ...] = ()
 
     @property
     def no_regression(self) -> bool:
         return bool(self.established) and not (
             self.relevant or self.new or self.not_run
         )
+
+    @property
+    def may_continue(self) -> bool:
+        """The attempt goes on, to a review: neither case is a passed check."""
+
+        return self.no_regression or bool(self.unsteady)
 
     def to_dict(self) -> dict[str, Any]:
         def rows(tests: Iterable[str]) -> list[list[str]]:
@@ -145,6 +148,7 @@ class BaselineComparison:
             "resolved": rows(self.resolved),
             "added_passed": rows(self.added_passed),
             "passed_alone": rows(self.passed_alone),
+            "unsteady": rows(self.unsteady),
         }
 
 
@@ -347,13 +351,49 @@ def _remembered(key: tuple, produce: Any) -> Any:
     return _CACHE[key]
 
 
+def _failed_in_unchanged_files(original: Path, root: Path, output: str) -> list[str]:
+    """Every failed test, if no file that holds one was changed; else nothing."""
+
+    from app.services.orchestration.diagnostics.debug_feedback import repair_progress
+
+    progress = repair_progress(output)
+    failing = sorted(progress.failing) if progress else []
+    try:
+        unchanged = all(
+            (original / path).read_bytes() == (root / path).read_bytes()
+            for path in {test.partition("::")[0] for test in failing}
+        )
+    except OSError:
+        return []
+    return failing if unchanged else []
+
+
+def _failures_now_pass(before: str, exit_code: int | None, after: str) -> bool:
+    """Whether every failure became a pass: not skipped, and none missing."""
+
+    from app.services.orchestration.diagnostics.debug_feedback import pytest_totals
+
+    expected, observed = pytest_totals(before), pytest_totals(after)
+    if exit_code != 0 or not expected or not observed:
+        return False
+    failed = expected.pop("failed", 0) + expected.pop("error", 0)
+    expected["passed"] = expected.get("passed", 0) + failed
+    # Warnings and subtests are not test cases.
+    cases = ("passed", "skipped", "deselected", "xfailed", "xpassed")
+    return all(expected.get(name, 0) == observed.get(name, 0) for name in cases)
+
+
 def compare_with_original_project(
-    context: Any, *, project_dir: Path, pytest_args: Iterable[str]
+    context: Any, *, project_dir: Path, pytest_args: Iterable[str], output: str = ""
 ) -> Optional[BaselineComparison]:
     """Compare a failed contained check with the attempt's original project.
 
+    ``output`` is what the failed check reported. If the original passes and only
+    tests in unchanged files failed, the check is repeated once. Passing then
+    shows an inconsistent result, not that the change is unrelated to it.
+
     None when the attempt has no original snapshot or a contained run was
-    refused. At most two runs, and one when the original passes.
+    refused. At most two runs.
     """
 
     from app.models import Task
@@ -366,6 +406,7 @@ def compare_with_original_project(
     )
 
     root = Path(project_dir)
+    pytest_args = list(pytest_args)
     recorded = pre_run_baseline(root, context.task_id, context.task_execution_id)
     original = Path(recorded["snapshot_path"]) if recorded else None
     if original is None or not original.is_dir():
@@ -386,19 +427,22 @@ def compare_with_original_project(
     except (SandboxSnapshotRejected, OSError):
         return None
 
+    def contained(place: Path, args: list[str]) -> Optional[tuple[int | None, str]]:
+        try:
+            return run_contained_tool(
+                replace(context, verification_stage="baseline_comparison"),
+                "pytest",
+                args,
+                place,
+                C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+            )
+        except OSError:
+            return None
+
     def run(place: Path, selected: list[str]) -> Optional[tuple[int | None, Any]]:
         def produce() -> Optional[tuple[int | None, Any]]:
-            try:
-                exit_code, output = run_contained_tool(
-                    replace(context, verification_stage="baseline_comparison"),
-                    "pytest",
-                    [*_REPORT_FLAGS, *selected],
-                    place,
-                    C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
-                )
-            except OSError:
-                return None
-            return exit_code, parse_report(output)
+            ran = contained(place, [*_REPORT_FLAGS, *selected])
+            return None if ran is None else (ran[0], parse_report(ran[1]))
 
         key = (context.task_execution_id, entries[place][1], tuple(selected))
         return _remembered(key, produce)
@@ -408,7 +452,12 @@ def compare_with_original_project(
         return None
     exit_code, before = baseline
     if exit_code == 0:
-        return BaselineComparison("baseline_passed")
+        failed = _failed_in_unchanged_files(original, root, output)
+        repeated = contained(root, pytest_args) if failed else None
+        passed_now = repeated is not None and _failures_now_pass(output, *repeated)
+        return BaselineComparison(
+            "baseline_passed", unsteady=tuple(failed) if passed_now else ()
+        )
     if exit_code != 1:
         # Not collected, not started or out of time: it says nothing.
         return BaselineComparison("no_comparable_baseline")
@@ -543,6 +592,12 @@ def added_tests_failing_alike(
 def describe_established(comparison: BaselineComparison) -> str:
     """One line on the tests that were set aside."""
 
+    if comparison.unsteady:
+        return (
+            f"{len(comparison.unsteady)} test(s) failed and then passed when the "
+            "same check was repeated. The test files are unchanged, but the changed "
+            f"code may be the cause: {', '.join(comparison.unsteady[:5])}"
+        )
     count = len(comparison.established)
     shown = ", ".join(comparison.established[:5])
     more = f" and {count - 5} more" if count > 5 else ""

@@ -75,6 +75,7 @@ export interface ChangeSetReviewDecision {
     executed_commands?: string[];
     checks_not_executed?: string[];
     failures_before_task?: { count: number; tests: string[] };
+    unsteady_tests?: string[];
     retired_tests?: string[];
     generated_test_baseline?: {
       status: 'fails_on_baseline' | 'passes_on_baseline' | 'not_established';

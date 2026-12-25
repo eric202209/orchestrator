@@ -1521,7 +1521,7 @@ def _source_line_table(text: str) -> tuple[bytes, ...]:
 
 
 def _parsed_python(path: str, raw: bytes) -> ast.Module | None:
-    if not path.endswith(".py"):
+    if not path.endswith((".py", ".pyi")):
         return None
     try:
         return ast.parse(raw.decode("utf-8", errors="replace"))
@@ -2022,7 +2022,7 @@ def symbol_regions(path: str, raw: bytes) -> tuple[SymbolRegion, ...]:
 def python_symbol_definitions(relative_path: str, raw: bytes) -> dict[str, list[Any]]:
     """Qualified name -> every definition region (typing overloads excluded)."""
 
-    if not str(relative_path).endswith(".py"):
+    if not str(relative_path).endswith((".py", ".pyi")):
         return {}
     try:
         regions = symbol_regions(relative_path, raw)

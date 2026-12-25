@@ -1292,6 +1292,7 @@ def serialize_step_result(step_result: StepResult) -> Dict[str, Any]:
         "accepted_plan_identity": step_result.accepted_plan_identity,
         "error_message": step_result.error_message,
         "attempt": step_result.attempt,
+        "baseline_comparison": step_result.baseline_comparison,
     }
 
 
@@ -1308,6 +1309,7 @@ def restore_step_result(data: Dict[str, Any]) -> StepResult:
         accepted_plan_identity=data.get("accepted_plan_identity"),
         error_message=data.get("error_message", ""),
         attempt=data.get("attempt", 1),
+        baseline_comparison=data.get("baseline_comparison"),
     )
 
 

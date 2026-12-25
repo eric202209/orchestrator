@@ -330,6 +330,15 @@ export function describeVerificationEvidence(
     });
   }
 
+  const unsteady = behavior?.unsteady_tests || [];
+  if (unsteady.length > 0) {
+    lines.push({
+      label: 'Tests with changing results',
+      result: 'Failed, then passed when repeated. The test files are unchanged, but the changed code may be the cause',
+      tests: unsteady,
+    });
+  }
+
   const notExecuted = behavior?.checks_not_executed || [];
   if (notExecuted.length > 0) {
     lines.push({

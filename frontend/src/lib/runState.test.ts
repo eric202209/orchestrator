@@ -229,6 +229,12 @@ describe('describeVerificationEvidence', () => {
     expect(line.tests).toEqual(['tests/t.py::test_run']);
   });
 
+  it('names tests that failed once and passed when repeated', () => {
+    const line = describeBehavior({ ...generated, unsteady_tests: ['tests/t.py::test_speed'] })[1];
+    expect(line.label).toBe('Tests with changing results');
+    expect(line.tests).toEqual(['tests/t.py::test_speed']);
+  });
+
   it('claims nothing when nothing was recorded', () => {
     expect(describeVerificationEvidence(null)).toEqual([]);
     expect(describeBehavior({ status: 'task_specific_evidence_unavailable' }, false)).toEqual([]);

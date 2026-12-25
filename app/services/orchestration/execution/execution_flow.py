@@ -1033,14 +1033,6 @@ def _execute_verification_in_sandbox(
         success, output = _judge_against_original_project(
             sandbox_context, Path(project_dir), pytest_args, output, evidence
         )
-        if not success:
-            # Read here: the output kept below is shortened and may lose tests.
-            from app.services.orchestration.diagnostics.debug_feedback import (
-                repair_progress,
-            )
-
-            progress = repair_progress(output)
-            evidence["repair_progress"] = progress.to_dict() if progress else None
     return (
         {
             "success": success,
@@ -1060,7 +1052,7 @@ def _judge_against_original_project(
     output: str,
     evidence: Dict[str, Any],
 ) -> tuple[bool, str]:
-    """Whether failed tests are all older than the attempt, and what to report.
+    """Whether the attempt may go on after failed tests, and what to report.
 
     Passing this way is not a passed check: the evidence keeps the exit code
     and the comparison, and Completion holds the change for review.
@@ -1076,17 +1068,21 @@ def _judge_against_original_project(
 
     try:
         comparison = compare_with_original_project(
-            context, project_dir=project_dir, pytest_args=pytest_args
+            context, project_dir=project_dir, pytest_args=pytest_args, output=output
         )
         if comparison is None:
             return False, output
         evidence["baseline_comparison"] = comparison.to_dict()
-        if comparison.no_regression:
-            evidence["verification_status"] = "no_new_failures"
-            return True, (
-                "No new failures compared with the original project. "
-                f"{describe_established(comparison)}"
+        if comparison.may_continue:
+            unsteady = bool(comparison.unsteady)
+            evidence["verification_status"] = (
+                "inconsistent" if unsteady else "no_new_failures"
             )
+            return True, (
+                "Inconsistent test results. "
+                if unsteady
+                else "No new failures compared with the original project. "
+            ) + describe_established(comparison)
         focused = failures_to_repair(context, comparison, project_dir=project_dir)
         evidence["baseline_comparison"]["added_failing_alike"] = (
             added_tests_failing_alike(
@@ -1099,7 +1095,16 @@ def _judge_against_original_project(
     except SandboxLateResult:
         # The attempt lost its authority; its caller finds that out itself.
         return False, output
+    if focused:
+        evidence["repair_progress"] = _measured_progress(focused)
     return False, focused or output
+
+
+def _measured_progress(output: str) -> Optional[Dict[str, Any]]:
+    from app.services.orchestration.diagnostics.debug_feedback import repair_progress
+
+    progress = repair_progress(output)
+    return progress.to_dict() if progress else None
 
 
 def contained_verification_evidence(
@@ -1131,7 +1136,6 @@ _VERIFICATION_OUTPUT_HEAD_CHARS = 1200
 _PROJECTED_LINE_MAX_CHARS = 300
 _OMISSION_MARKER_COST = 32
 _PYTEST_RECORD_LINE = re.compile(r"^_{3,} .*[A-Za-z0-9].* _{3,}$")
-_PYTEST_SUMMARY_LINE = re.compile(r"^(?:FAILED|ERROR) \S+::\S")
 _INFORMATIVE_OUTPUT_LINES = (
     # pytest sections and totals
     re.compile(r"^=+ .+ =+$|^=* ?(?:\d+ [a-z]+(?:, )?)+ in [\d.]+s\b"),
@@ -1187,20 +1191,8 @@ def project_verification_output(
             if pattern.search(line):
                 ranked.append((priority, index))
                 break
-    # pytest's closing list is what shows whether a Repair made progress; the
-    # error text it repeats is already in the records above.
-    chosen: dict[int, str] = {
-        index: line.partition(" - ")[0]
-        for index, line in enumerate(lines)
-        if index not in record and _PYTEST_SUMMARY_LINE.match(line)
-    }
-    listed = sum(len(line) + 1 for line in chosen.values())
-    if listed > budget // 2:
-        chosen, listed = {}, 0
-    budget -= listed
+    chosen: dict[int, str] = {}
     for _priority, index in sorted(ranked):
-        if index in chosen:
-            continue
         if index in record and record[index] not in chosen:
             continue
         line = lines[index]
@@ -1333,6 +1325,9 @@ def _verification_evidence_record(
         "output_truncated": output_truncated,
         "capture_error": capture_error or command_redaction_error,
     }
+    if verification_status == "failed":
+        # Measured here, on the complete output, and read by every later decision.
+        record["repair_progress"] = _measured_progress(output_text)
     return record
 
 

@@ -787,13 +787,14 @@ def _execute_command(
     return completed.returncode, _combined_output(completed.stdout, completed.stderr)
 
 
-def _failures_older_than_candidate(
-    project_dir: Path, command: str
+def _failures_left_to_review(
+    project_dir: Path, command: str, output: str
 ) -> dict[str, Any] | None:
-    """The comparison, when every failure predates the candidate and says so.
+    """The comparison, when every failure is older or did not happen again.
 
-    The absence of new failures is not evidence for the change, so at least one
-    test the candidate added must also pass. Otherwise None: the run failed.
+    The absence of new failures is not evidence for the change, so beside older
+    failures at least one test the candidate added must pass. Otherwise None: the
+    run failed.
     """
 
     from app.services.orchestration.execution.baseline_comparison import (
@@ -811,12 +812,12 @@ def _failures_older_than_candidate(
     if context is None or not arguments or not sandbox_c2_mode_enabled():
         return None
     comparison = compare_with_original_project(
-        context, project_dir=project_dir, pytest_args=arguments
+        context, project_dir=project_dir, pytest_args=arguments, output=output
     )
     if (
         comparison is None
-        or not comparison.no_regression
-        or not comparison.added_passed
+        or not comparison.may_continue
+        or not (comparison.added_passed or comparison.unsteady)
     ):
         return None
     return {
@@ -1829,7 +1830,7 @@ def validate_candidate_delta(
     focused_returncode: int | None = None
     focused_pytest_result: dict[str, Any] | None = None
     start_error: OSError | None = None
-    only_older_failures = False
+    left_to_review = False
     if selection.command:
         commands_run.append(selection.command)
         try:
@@ -1879,22 +1880,27 @@ def validate_candidate_delta(
                 )
             )
         elif returncode == 1 and (
-            older := _failures_older_than_candidate(project_dir, selection.command)
+            compared := _failures_left_to_review(project_dir, selection.command, output)
         ):
-            only_older_failures = True
+            left_to_review = True
+            unsteady = bool(compared["baseline_comparison"]["unsteady"])
             findings.append(
                 CandidateFinding(
-                    rule_id="focused_pytest_failures_predate_candidate",
+                    rule_id=(
+                        "focused_pytest_results_inconsistent"
+                        if unsteady
+                        else "focused_pytest_failures_predate_candidate"
+                    ),
                     source="pytest",
                     category="test",
                     severity="warning",
-                    attribution="pre_existing",
+                    attribution="unknown" if unsteady else "pre_existing",
                     repairable=False,
-                    message=f"Focused candidate pytest: {older['summary']}",
+                    message=f"Focused candidate pytest: {compared['summary']}",
                     evidence={
                         "command": selection.command,
                         "returncode": returncode,
-                        **older,
+                        **compared,
                     },
                 )
             )
@@ -1975,7 +1981,7 @@ def validate_candidate_delta(
             )
 
     generated_test_baseline = None
-    if (focused_returncode == 0 or only_older_failures) and sandbox_c2_mode_enabled():
+    if (focused_returncode == 0 or left_to_review) and sandbox_c2_mode_enabled():
         generated_test_baseline = _observe_generated_tests_on_baseline(
             project_dir=project_dir,
             change_set=change_set,

@@ -69,6 +69,9 @@ def _imported_names(source: bytes) -> set[str]:
             names.update(alias.name.partition(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             names.add(node.module.partition(".")[0])
+    if "zoneinfo" in names:
+        # It loads this package's data without importing it by name.
+        names.add("tzdata")
     return names
 
 
@@ -249,8 +252,12 @@ def _pytest_setting(contents: Mapping[str, bytes], name: str) -> list[str] | Non
 # Options of common plugins that report on or parallelise a run. Without the
 # plugin pytest refuses to start. No single test's result depends on them. A
 # coverage threshold is a requirement, not a report: see
-# ``unenforced_coverage_threshold``.
-_RUNNER_OPTIONS = ("--cov", "--no-cov", "--numprocesses", "--dist", "--html")
+# ``unenforced_coverage_threshold``. Report files cannot be written: the project
+# is read-only in the Sandbox, and pytest would end without a result.
+_RUNNER_OPTIONS = (
+    *("--cov", "--no-cov", "--numprocesses", "--dist", "--html"),
+    *("--junit", "--log-file", "--report-log", "--resultlog"),
+)
 _RUNNER_FLAGS = ("--cov-append", "--cov-branch", "--no-cov", "--no-cov-on-fail")
 
 

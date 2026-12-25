@@ -294,11 +294,10 @@ def _pytest_failure_excerpt(*outputs: str) -> str:
                     break
             else:
                 captured.append(failure)
-        for line in str(output or "").splitlines():
-            totals = _PYTEST_TOTALS_RE.match(line)
-            if totals:
-                counts = re.findall(r"(\d+) (?:failed|errors?)\b", totals.group(1))
-                reported = max(reported or 0, sum(map(int, counts)))
+        totals = pytest_totals(output)
+        if totals is not None:
+            failed = totals.get("failed", 0) + totals.get("error", 0)
+            reported = max(reported or 0, failed)
     if not captured:
         return ""
     note = ""
@@ -435,6 +434,20 @@ def classify_debug_failure(
 _OBSERVED_FAILURE_LIMIT = 20
 
 
+def pytest_totals(output: str) -> Optional[dict[str, int]]:
+    """The counts of pytest's closing line; None when the output has none."""
+
+    totals = None
+    for line in str(output or "").splitlines():
+        match = _PYTEST_TOTALS_RE.match(line)
+        if match:
+            totals = {
+                name.removesuffix("s") if name == "errors" else name: int(number)
+                for number, name in re.findall(r"(\d+) ([a-z]+(?: [a-z]+)*)", match[1])
+            }
+    return totals
+
+
 def observed_pytest_failures(output: str) -> dict[str, Any]:
     """P48-ARCH-05-R1: the failures one pytest run reported, as observed.
 
@@ -459,30 +472,18 @@ def observed_pytest_failures(output: str) -> dict[str, Any]:
         }
         if item not in failures:
             failures.append(item)
-    count: Optional[int] = None
-    for line in str(output or "").splitlines():
-        totals = _PYTEST_TOTALS_RE.match(line)
-        if totals:
-            found = re.findall(r"(\d+) (?:failed|errors?)\b", totals.group(1))
-            count = sum(map(int, found))
+    totals = pytest_totals(output)
+    count = None if totals is None else totals.get("failed", 0) + totals.get("error", 0)
     return {"failures": failures[:_OBSERVED_FAILURE_LIMIT], "failure_count": count}
 
 
 def observed_pytest_case_count(output: str) -> Optional[int]:
     """Number of cases in pytest's final totals line, when observable."""
 
-    summary = None
-    for line in str(output or "").splitlines():
-        match = _PYTEST_TOTALS_RE.match(line)
-        if match:
-            summary = match.group(1)
-    if summary is None:
-        return None
-    counts = re.findall(
-        r"(\d+) (?:passed|failed|errors?|skipped|deselected|xfailed|xpassed)\b",
-        summary,
-    )
-    return sum(map(int, counts)) if counts else None
+    outcomes = ("passed", "failed", "error", "skipped", "deselected", "xfailed")
+    totals = pytest_totals(output) or {}
+    counts = [totals[name] for name in (*outcomes, "xpassed") if name in totals]
+    return sum(counts) if counts else None
 
 
 def accepted_baseline_admission(
@@ -755,6 +756,7 @@ def build_debug_feedback_envelope(
     stdout_excerpt = _excerpt(stdout)
     stderr_excerpt = _excerpt(stderr)
     combined_output = "\n".join(part for part in [stdout, stderr, *reasons] if part)
+    failure_excerpt = _pytest_failure_excerpt(stdout, stderr)
     return DebugFeedbackEnvelope(
         task_execution_id=task_execution_id,
         task_id=task_id,
@@ -764,10 +766,7 @@ def build_debug_feedback_envelope(
         return_code=return_code,
         stdout_excerpt=stdout_excerpt,
         stderr_excerpt=stderr_excerpt,
-        pytest_excerpt=(
-            _pytest_failure_excerpt(stdout, stderr)
-            or _first_pytest_excerpt(combined_output)
-        ),
+        pytest_excerpt=failure_excerpt or _first_pytest_excerpt(combined_output),
         validator_reasons=reasons[:10],
         changed_files=[str(path) for path in (changed_files or []) if str(path)][:20],
         expected_files=[str(path) for path in (expected_files or []) if str(path)][:20],
@@ -778,7 +777,8 @@ def build_debug_feedback_envelope(
             else classify_debug_failure(
                 failed_command=failed_command,
                 stdout=stdout_excerpt,
-                stderr=stderr_excerpt,
+                # The start of a long run shows no failure at all.
+                stderr=f"{stderr_excerpt}\n{failure_excerpt}",
                 validator_reasons=reasons,
                 return_code=return_code,
             )

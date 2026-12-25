@@ -12,9 +12,6 @@ from app.services.orchestration.diagnostics.debug_feedback import (
 from app.services.orchestration.diagnostics.signature_guard import (
     check_bounded_debug_repair_signature_contract,
 )
-from app.services.orchestration.execution.execution_flow import (
-    project_verification_output,
-)
 from app.services.orchestration.execution.structured_op_repair import (
     AttemptAppendedTest,
     replace_in_attempt_appended_test,
@@ -218,20 +215,6 @@ def test_only_a_complete_failure_list_counts():
     assert repair_progress(text).failing == {"tests/t.py::a", "tests/t.py::b"}
     assert repair_progress(text.replace("2 failed", "5 failed")) is None
     assert repair_progress("3 passed in 0.1s") is None
-    # A shortened output still counts when it names every failure.
-    long_text = text.replace(">       x\n", "    filler = 1\n" * 400 + ">       x\n")
-    shortened = project_verification_output(long_text)
-    assert "verification output projected" in shortened
-    assert repair_progress(shortened).failing == {"tests/t.py::a", "tests/t.py::b"}
-
-
-def test_shortening_keeps_the_names_of_many_failing_tests():
-    names = {f"test_case_{i}": "FileNotFoundError" for i in range(15)}
-    text = _run(names).replace(">       x\n", "    filler = 1\n" * 200 + ">       x\n")
-    shortened = project_verification_output(text)
-    assert len(shortened) <= 4000 < len(text)
-    assert repair_progress(shortened).failing == repair_progress(text).failing
-    assert len(repair_progress(shortened).failing) == 15
 
 
 def test_repair_may_correct_the_signature_of_a_function_the_attempt_added(tmp_path):

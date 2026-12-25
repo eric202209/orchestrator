@@ -199,6 +199,7 @@ def _step_verification_results(orchestration_state: Any) -> list[dict[str, Any]]
                 getattr(result, "verification_output", "") or ""
             )[:800],
             "error_message": str(getattr(result, "error_message", "") or "")[:500],
+            "baseline_comparison": getattr(result, "baseline_comparison", None),
         }
         for result in (orchestration_state.execution_results or [])
     ]

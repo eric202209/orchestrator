@@ -85,6 +85,8 @@ class StepResult:
     error_message: str = ""
     attempt: int = 1
     verification_evidence_ref: Optional[str] = None
+    # Set when the declared check failed and the Step could still go on.
+    baseline_comparison: Optional[Dict[str, Any]] = None
     # Execution provenance for bounded repair decisions. Older checkpoints
     # leave these unset and therefore cannot authorize generated-test repair.
     created_files: List[str] = field(default_factory=list)

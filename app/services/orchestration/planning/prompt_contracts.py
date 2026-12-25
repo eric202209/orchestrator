@@ -206,18 +206,19 @@ C2_PLAN_COMMANDS_RULE = (
 # admits (checked against the admission predicates in the R1 regression).
 C2_VALID_MINIMAL_JSON_EXAMPLE = """[
   {
-    "description": "Create the smallest required implementation files",
+    "description": "Create the smallest required files and their test",
     "ops": [
-      {"op": "write_file", "path": "README.md", "content": "# Project Notes\\n\\nInitial implementation notes.\\n"}
+      {"op": "write_file", "path": "notes.py", "content": "def title():\\n    return \\"Notes\\"\\n"},
+      {"op": "write_file", "path": "tests/test_notes.py", "content": "from notes import title\\n\\n\\ndef test_title():\\n    assert title() == \\"Notes\\"\\n"}
     ],
     "commands": [],
     "verification": null,
-    "expected_files": ["README.md"]
+    "expected_files": ["notes.py", "tests/test_notes.py"]
   },
   {
-    "description": "Run a one-shot verification",
-    "commands": ["python -m pytest -q tests"],
-    "verification": "python -m pytest -q tests",
+    "description": "Run the test files this Task is about",
+    "commands": [],
+    "verification": "python -m pytest -q tests/test_notes.py",
     "expected_files": []
   }
 ]"""

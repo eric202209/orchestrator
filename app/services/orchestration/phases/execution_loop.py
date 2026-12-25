@@ -36,7 +36,6 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     debug_repair_editable_source_paths,
     debug_repair_source_path,
     RepairProgress,
-    repair_progress,
     operator_deleted_source_paths,
     normalize_bounded_debug_repair_payload_detailed,
     parse_bounded_debug_repair_output_strict,
@@ -1847,6 +1846,9 @@ def execute_step_loop(
             error_message=step_result.get("error", ""),
             attempt=current_attempt,
             verification_evidence_ref=verification_evidence_ref,
+            baseline_comparison=(verification_evidence_summaries or [{}])[-1].get(
+                "baseline_comparison"
+            ),
         )
         runtime_metadata = (
             runtime_service.get_backend_metadata()
@@ -2553,11 +2555,7 @@ def execute_step_loop(
         # One repair per attempt, and another only while repairs make progress.
         # The step attempt limit and the request budget still bound the total.
         measured = (verification_evidence_summaries or [{}])[-1].get("repair_progress")
-        progress = (
-            RepairProgress.from_dict(measured)
-            if measured
-            else repair_progress(step_record.verification_output or step_output or "")
-        )
+        progress = RepairProgress.from_dict(measured) if measured else None
         previous_progress = getattr(orchestration_state, "debug_repair_progress", None)
         debug_repair_used = (
             task_execution_id is not None
@@ -3661,6 +3659,7 @@ def execute_step_loop(
                         accepted_plan_identity=execution_plan_identity,
                         error_message="",
                         attempt=current_attempt,
+                        baseline_comparison=step_record.baseline_comparison,
                     )
                 )
                 save_orchestration_checkpoint(
