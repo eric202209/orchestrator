@@ -133,9 +133,9 @@ class OrchestrationState:
     relaxed_mode: bool = False
     completion_repair_attempts: int = 0
     debug_repair_task_execution_ids: List[int] = field(default_factory=list)
-    # Tests that failed before the attempt's last Debug Repair. Not persisted: a
-    # state rebuilt from a checkpoint has no proof of progress.
-    debug_repair_failing_tests: List[str] = field(default_factory=list)
+    # ``repair_progress`` of the run before the attempt's last Debug Repair. Not
+    # persisted: a state rebuilt from a checkpoint has no proof of progress.
+    debug_repair_progress: Any = None
     # Phase 13B: bounded execution recovery budget and repeated-failure tracking.
     execution_recovery_attempts: int = 0
     execution_recovery_signature_hashes: List[str] = field(default_factory=list)

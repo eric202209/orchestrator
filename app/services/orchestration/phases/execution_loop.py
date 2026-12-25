@@ -36,7 +36,7 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     build_debug_feedback_envelope,
     debug_repair_editable_source_paths,
     debug_repair_source_path,
-    failing_test_ids,
+    repair_progress,
     operator_deleted_source_paths,
     normalize_bounded_debug_repair_payload_detailed,
     parse_bounded_debug_repair_output_strict,
@@ -203,8 +203,10 @@ from app.services.orchestration.phases.execution_debug_repair import (
     _is_weak_completion_verifier_failure,
     _mark_bounded_debug_repair_timeout_if_applicable,
     _safe_relative_op_path,
+    attempt_owned_tests,
     derive_bounded_debug_repair_appended_tests,
     derive_bounded_debug_repair_generated_test_paths,
+    only_added_tests_fail,
 )
 from app.services.orchestration.prompt_templates import OrchestrationStatus, StepResult
 from app.schemas.knowledge import KnowledgeContext
@@ -2532,19 +2534,21 @@ def execute_step_loop(
             )
             if str(item).isdigit()
         )
-        # One repair per attempt, and another only while repairs converge: the
-        # failing tests must be a strict subset of those before the last one.
+        # One repair per attempt, and another only while repairs make progress.
         # The step attempt limit and the request budget still bound the total.
-        failing_tests = failing_test_ids(
-            step_record.verification_output or step_output or ""
-        )
-        previous_failing_tests = frozenset(
-            getattr(orchestration_state, "debug_repair_failing_tests", None) or ()
-        )
-        debug_repair_exhausted = (
+        progress = repair_progress(step_record.verification_output or step_output or "")
+        previous_progress = getattr(orchestration_state, "debug_repair_progress", None)
+        debug_repair_used = (
             task_execution_id is not None
             and int(task_execution_id) in debug_repair_used_ids
-            and not (failing_tests and failing_tests < previous_failing_tests)
+        )
+        debug_repair_exhausted = debug_repair_used and not (
+            progress is not None and progress.improves_on(previous_progress)
+        )
+        still_failing_tests = (
+            progress.failing & previous_progress.failing
+            if debug_repair_used and progress and previous_progress
+            else frozenset()
         )
         bounded_debug_repair_allowed = (
             debug_feedback_envelope is not None
@@ -2553,7 +2557,7 @@ def execute_step_loop(
             and not debug_repair_exhausted
         )
         if bounded_debug_repair_allowed:
-            orchestration_state.debug_repair_failing_tests = sorted(failing_tests)
+            orchestration_state.debug_repair_progress = progress
         test_repair_evidence = {
             "accepted_path_authority": accepted_path_authority,
             "accepted_plan": accepted_plan_snapshot,
@@ -2575,6 +2579,18 @@ def execute_step_loop(
             derive_bounded_debug_repair_appended_tests(**test_repair_evidence)
             if bounded_debug_repair_allowed
             else {}
+        )
+        # Both kinds follow one rule: a created file has an empty baseline.
+        owned_tests = attempt_owned_tests(
+            Path(orchestration_state.project_dir),
+            generated_test_paths,
+            appended_tests,
+            still_failing_tests,
+        )
+        retirable_tests = sorted(
+            f"{path}::{name}"
+            for path, test in owned_tests.items()
+            for name in test.retirable
         )
         repairable_test_paths = (*generated_test_paths, *appended_tests)
         # P46C-05A: the check a source or test repair reruns belongs to the
@@ -2606,6 +2622,18 @@ def execute_step_loop(
             terminal_message = (
                 "Phase 7F debug repair budget exhausted for this TaskExecution"
             )
+            only_added = only_added_tests_fail(
+                Path(orchestration_state.project_dir),
+                pre_run_baseline(
+                    orchestration_state.project_dir, task_id, task_execution_id
+                ),
+                progress.failing if progress else (),
+            )
+            if only_added:
+                terminal_message += (
+                    ". Only tests this attempt added still fail; the project's own "
+                    "tests in this run pass. The test or the change may be wrong"
+                )
             emit_live(
                 "ERROR",
                 f"[ORCHESTRATION] {terminal_message}",
@@ -2777,6 +2805,8 @@ def execute_step_loop(
                         accepted_operations=accepted_operations,
                         source_context_metadata=source_context_metadata,
                         step_owns_verification=accepted_verification is not None,
+                        retirable_tests=retirable_tests,
+                        task_description=prompt,
                     )
                     debug_source_api_contract_metadata.update(
                         {
@@ -2819,6 +2849,7 @@ def execute_step_loop(
                         else None
                     ),
                     deleted_source_paths=debug_deleted_source_paths,
+                    retirable_tests=retirable_tests,
                 )
                 debug_prompt = debug_prompt_result.prompt
                 debug_source_api_contract_metadata = dict(
@@ -3324,7 +3355,7 @@ def execute_step_loop(
                     ) or bounded_debug_repair_effect_rejection(
                         debug_data.get("ops"),
                         project_dir=Path(orchestration_state.project_dir),
-                        appended_tests=appended_tests,
+                        appended_tests=owned_tests,
                     )
                     if ops_authority_rejection == "unauthorized_source_path":
                         debug_repair_refused_paths = [
@@ -3788,7 +3819,7 @@ def execute_step_loop(
                             bounded_debug_repair_effect_rejection(
                                 corrected_debug_data.get("ops"),
                                 project_dir=correction_project_dir,
-                                appended_tests=appended_tests,
+                                appended_tests=owned_tests,
                             )
                         )
 
@@ -4057,6 +4088,7 @@ def execute_step_loop(
                     sig_violations = check_bounded_debug_repair_signature_contract(
                         project_dir=Path(orchestration_state.project_dir),
                         ops=debug_data.get("ops"),
+                        owned_test_paths=owned_tests,
                     )
                     if sig_violations:
                         # E54: guard-triggered single retry for duplicate_definition violations
@@ -4154,7 +4186,7 @@ def execute_step_loop(
                                         project_dir=Path(
                                             orchestration_state.project_dir
                                         ),
-                                        appended_tests=appended_tests,
+                                        appended_tests=owned_tests,
                                     )
                                 ):
                                     _e54_retry_sig_violations = (
@@ -4163,6 +4195,7 @@ def execute_step_loop(
                                                 orchestration_state.project_dir
                                             ),
                                             ops=_e54_retry_data.get("ops"),
+                                            owned_test_paths=owned_tests,
                                         )
                                     )
                                     if not _e54_retry_sig_violations:
@@ -4402,7 +4435,7 @@ def execute_step_loop(
                         step["commands"] = [verification_fix]
                     step_updated = True
                 debug_repair_appended_tests_by_step[step_index] = (
-                    appended_tests if fix_type == "ops_fix" else {}
+                    owned_tests if fix_type == "ops_fix" else {}
                 )
                 if fix_type == "ops_fix" and generated_test_paths:
                     generated_paths_used = {

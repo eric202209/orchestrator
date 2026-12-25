@@ -80,6 +80,7 @@ from .integrity import (
     is_python_test_path,
     pre_existing_python_test_files,
     pre_existing_source_files,
+    retired_added_tests,
     scan_test_file_changes,
 )
 from app.services.orchestration.planning.behavioral_repair_contract import (
@@ -4795,7 +4796,23 @@ class ValidatorService:
         # not. This is not a warning, so a strict profile cannot turn an
         # unsettled name back into a refusal.
         symbol_limitation = unsettled_symbol_limitation(symbol_observation)
-        if symbol_limitation and not task_behavior_verification["task_specific"]:
+        # A test Repair removed is named to the reviewer and never released
+        # without one.
+        retired_tests = retired_added_tests(plan, project_dir)
+        if retired_tests:
+            task_behavior_verification["retired_tests"] = retired_tests[:20]
+            symbol_limitation = "; ".join(
+                text
+                for text in (
+                    "Repair removed test(s) this attempt had added because they "
+                    "kept failing: " + ", ".join(retired_tests[:5]),
+                    symbol_limitation,
+                )
+                if text
+            )
+        if symbol_limitation and (
+            retired_tests or not task_behavior_verification["task_specific"]
+        ):
             details["validation_evidence"]["verification_insufficient"] = True
             details["validation_evidence"]["task_behavior_verification"] = {
                 **task_behavior_verification,

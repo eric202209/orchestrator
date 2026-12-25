@@ -323,7 +323,18 @@ export function describeVerificationEvidence(
 
   const notExecuted = behavior?.checks_not_executed || [];
   if (notExecuted.length > 0) {
-    lines.push({ label: 'Optional checks not run', result: notExecuted.join(', ') });
+    lines.push({
+      label: 'Project checks not run',
+      result: notExecuted.map((check) => check.replace(/_/g, ' ')).join(', '),
+    });
+  }
+  const retired = behavior?.retired_tests || [];
+  if (retired.length > 0) {
+    lines.push({
+      label: 'New tests removed by repair',
+      result: 'These kept failing and were removed. Check that the change is right without them',
+      tests: retired,
+    });
   }
   if (decision?.verification_insufficient) {
     lines.push({

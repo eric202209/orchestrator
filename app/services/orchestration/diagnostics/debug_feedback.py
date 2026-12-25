@@ -640,15 +640,61 @@ _MISSING_MODULE_RE = re.compile(
 )
 
 
-def failing_test_ids(output: str) -> frozenset[str]:
-    """Every failing test of one pytest run, or nothing if the list is partial."""
+# Errors with which a test reports a result other than the one it expected.
+TEST_DISAGREEMENT_ERRORS = frozenset({"AssertionError", "assert", "Failed"})
+_COLLECTION_FAILURE_RE = re.compile(
+    r"(?m)^ERROR \S+\.py(?: - .*)?$|errors? during collection"
+    r"|^ImportError while loading conftest"
+)
+
+
+@dataclass(frozen=True)
+class RepairProgress:
+    """How far one failed pytest run got."""
+
+    collected: bool
+    failing: frozenset[str] = frozenset()
+    # Failing tests that broke before any expectation was checked; None when
+    # the output does not show every failure.
+    unreached: Optional[frozenset[str]] = None
+
+    def improves_on(self, earlier: Optional["RepairProgress"]) -> bool:
+        """Collection now works, fewer tests fail, or more reach their check.
+
+        In that order, so every improvement is strict and cannot repeat.
+        """
+
+        if earlier is None or not self.collected:
+            return False
+        if not earlier.collected or self.failing < earlier.failing:
+            return True
+        return (
+            self.failing == earlier.failing
+            and self.unreached is not None
+            and earlier.unreached is not None
+            and self.unreached < earlier.unreached
+        )
+
+
+def repair_progress(output: str) -> Optional[RepairProgress]:
+    """The progress one failed pytest run shows; None when its list is partial."""
 
     text = str(output or "")
+    if _COLLECTION_FAILURE_RE.search(text):
+        return RepairProgress(collected=False)
     names = frozenset(re.findall(r"(?m)^(?:FAILED|ERROR) (\S+::\S+)", text))
-    counts = re.findall(
-        r"(\d+) (?:failed|errors?)\b", text.rstrip().rpartition("\n")[2]
-    )
-    return names if names and sum(map(int, counts)) == len(names) else frozenset()
+    observed = observed_pytest_failures(text)
+    failures, count = observed["failures"], observed["failure_count"]
+    if not names or count != len(names):
+        return None
+    unreached = None
+    if len(failures) == count and all(item["file"] for item in failures):
+        unreached = frozenset(
+            f"{item['file']}::{item['test']}"
+            for item in failures
+            if item["error"] not in TEST_DISAGREEMENT_ERRORS
+        )
+    return RepairProgress(True, names, unreached)
 
 
 _UNKNOWN_PYTEST_OPTIONS_RE = re.compile(
@@ -909,6 +955,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
     step_owns_verification: bool = False,
     editable_source_paths: Optional[Iterable[str]] = None,
     deleted_source_paths: Iterable[str] = (),
+    retirable_tests: Iterable[str] = (),
 ) -> DebugRepairPromptBuildResult:
     """Render the bounded debug repair prompt with source/API metadata.
 
@@ -980,9 +1027,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
             read_only_unless_in=editable_source_paths,
         )
     )
-    task_contract_section, task_contract_metadata = (
-        _bounded_debug_repair_task_contract_section(task_description)
-    )
+    task_contract, task_contract_metadata = task_contract_section(task_description)
     source_contract_section = f"\n{source_contract}\n" if source_contract else ""
     source_api_contract_section = (
         f"\n{source_api_contract}\n" if source_api_contract else ""
@@ -1019,8 +1064,10 @@ def build_bounded_debug_repair_prompt_with_metadata(
             + "".join(f"  - {path}\n" for path in generated_test_paths)
             + "- Modify only those exact paths, using replace_in_file with current visible text.\n"
             "- Existing baseline tests, protected acceptance files, and every other test path remain immutable.\n"
+            "- Do not remove, rename or skip tests, or remove assertions.\n"
             "- This contract grants no authority to create, delete, or modify any other file.\n"
         )
+    generated_test_contract_section += render_test_retirement_rule(retirable_tests)
     structured_source_repair = _structured_source_repair_applies(
         envelope,
         source_edit_context=source_edit_context,
@@ -1131,7 +1178,7 @@ def build_bounded_debug_repair_prompt_with_metadata(
         f"Failure class: {envelope.failure_class}\n"
         f"Failed command: {envelope.failed_command or '(none recorded)'}\n"
         f"Return code: {envelope.return_code}\n"
-        f"{task_contract_section}"
+        f"{task_contract}"
         "Validator reasons:\n"
         f"{json.dumps(envelope.validator_reasons[:8], ensure_ascii=True)}\n"
         "Failure excerpts:\n"
@@ -1177,8 +1224,27 @@ def render_appended_test_contract(
         "- Use replace_in_file with exact current appended text that occurs only once "
         "in the whole file. Never use write_file or append_file on these paths.\n"
         "- A wrong input or a wrong expectation inside the appended tests may be "
-        "corrected. Do not add, remove, or rename tests, assertions, or other "
-        "top-level statements, and do not weaken what a test requires.\n"
+        "corrected. A missing import or helper may be added under a new name. "
+        "Do not remove, rename or skip tests, remove assertions, or weaken what "
+        "a test requires.\n"
+    )
+
+
+def render_test_retirement_rule(retirable_tests: Iterable[str]) -> str:
+    """When this repair may remove a test the attempt itself added."""
+
+    names = sorted(retirable_tests)
+    if not names:
+        return ""
+    return (
+        "\nTests added by this attempt that still fail after an earlier repair:\n"
+        + "".join(f"  - {name}\n" for name in names)
+        + "- Work out from the Task requirements what each should expect, then "
+        "correct the implementation or the test.\n"
+        "- Only if the requirements do not determine what such a test checks, "
+        "remove that whole test function with replace_in_file and an empty new "
+        "text. At least one added test must remain. Say in diagnosis which test "
+        "was removed and why; the reviewer is told about every removal.\n"
     )
 
 
@@ -1329,7 +1395,7 @@ def render_failure_ownership(
     )
 
 
-def _bounded_debug_repair_task_contract_section(
+def task_contract_section(
     task_description: Optional[str],
 ) -> tuple[str, dict[str, Any]]:
     """Render the accepted Task text as a bounded behavioral contract.
@@ -3294,7 +3360,8 @@ def bounded_debug_repair_effect_rejection(
     """Reject ops by what they would actually do to the current candidate.
 
     P46C-01-C4.  An op on an ``appended_tests`` file must stay inside the text
-    this attempt appended, and the file must still be in the admitted state.
+    this attempt wrote and keep what its tests require, and the file must still
+    be in the admitted state.
     ``no_content_change``: the ops together leave every file as it is, so a
     rerun could only repeat the failure.  An op whose result is not determined
     here (for example a stale ``old``) is left to the checks that own it.

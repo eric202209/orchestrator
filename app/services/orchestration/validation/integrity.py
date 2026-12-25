@@ -365,6 +365,32 @@ def generated_tests(
     return generated
 
 
+_TEST_FUNCTION_RE = re.compile(r"(?m)^\s*(?:async\s+)?def\s+(test\w*)\s*\(")
+
+
+def retired_added_tests(plan: Any, project_dir: Path) -> list[str]:
+    """Tests the accepted Plan wrote that the final candidate no longer has."""
+
+    planned: dict[str, set[str]] = {}
+    for step in plan or []:
+        for operation in (step.get("ops") if isinstance(step, dict) else None) or []:
+            path = operation.get("path") if isinstance(operation, dict) else None
+            if not isinstance(path, str) or not is_python_test_path(path):
+                continue
+            names = planned.setdefault(path.removeprefix("./"), set())
+            if operation.get("op") == "write_file":
+                names.clear()
+            names -= set(_TEST_FUNCTION_RE.findall(str(operation.get("old") or "")))
+            for field in ("content", "new"):
+                names |= set(_TEST_FUNCTION_RE.findall(str(operation.get(field) or "")))
+    return sorted(
+        f"{path}::{name}"
+        for path, names in planned.items()
+        for name in names
+        - set(_TEST_FUNCTION_RE.findall(_snapshot_text(project_dir, path) or ""))
+    )
+
+
 def scan_python_test_text(text: str, rel_path: str) -> list[IntegrityFinding]:
     """Scan supplied Python test text without reading it from disk."""
 

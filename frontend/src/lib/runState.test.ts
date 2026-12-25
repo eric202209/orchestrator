@@ -203,7 +203,7 @@ describe('describeVerificationEvidence', () => {
     expect(lines.map((line) => line.label)).toEqual([
       'Tests on the changed code',
       'New tests on the original code',
-      'Optional checks not run',
+      'Project checks not run',
       'Automatic promotion',
     ]);
     expect(lines[1].result).toContain('does not show that the Task is complete');

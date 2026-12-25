@@ -57,7 +57,9 @@ def normalize_replacement_ops(parsed_data: dict[str, Any]) -> list[dict[str, Any
 
 @dataclass(frozen=True)
 class AttemptAppendedTest:
-    """An existing test file as ``protected baseline`` + ``attempt appends``.
+    """A test file as ``protected baseline`` + ``attempt appends``.
+
+    A file this attempt created has an empty baseline.
 
     P46C-01-C4: evidence only.  It narrows what a Debug Repair may change in a
     file the accepted Plan may already mutate; it grants no path authority.
@@ -65,6 +67,8 @@ class AttemptAppendedTest:
 
     baseline: bytes
     appended: bytes
+    # Added tests that still fail after an earlier repair of this attempt.
+    retirable: frozenset[str] = frozenset()
 
     @property
     def content(self) -> bytes:
@@ -82,10 +86,9 @@ def replace_in_attempt_appended_test(
 
     Only an exact ``replace_in_file`` whose target occurs once in the whole
     file and lies entirely in the appended bytes is allowed.  The result must
-    keep every baseline byte and baseline top-level statement, and must not add,
-    remove or rename a top-level statement or change its number of assertions:
-    text inserted at the boundary could otherwise extend a baseline test, a new
-    binding could disable one, and an appended requirement could be dropped.
+    keep every baseline byte and baseline top-level statement, bind no name the
+    baseline uses, and keep every added test with at least as many assertions.
+    Only a ``retirable`` test may be removed, and never the last added one.
     This does not judge whether a changed expectation is correct.
     """
 
@@ -112,30 +115,119 @@ def replace_in_attempt_appended_test(
     updated = current[:start] + replacement + current[start + len(target) :]
     try:
         baseline_body = ast.parse(owned.baseline).body
-        before, after = ast.parse(current).body, ast.parse(updated).body
+        after = ast.parse(updated).body
     except (SyntaxError, ValueError, RecursionError):
         return current, "appended_test_structure_changed"
+    try:
+        before = ast.parse(current).body
+    except (SyntaxError, ValueError, RecursionError):
+        if baseline_body:
+            return current, "appended_test_structure_changed"
+        before = []
     protected = len(baseline_body)
     if [ast.dump(node) for node in after[:protected]] != [
         ast.dump(node) for node in baseline_body
     ]:
         return current, "protected_baseline_content"
-    if [_statement_identity(node) for node in after] != [
-        _statement_identity(node) for node in before
-    ]:
+    if _drops_test_requirement(
+        before[protected:], after[protected:], owned.retirable
+    ) or (
+        baseline_body
+        and _may_affect_baseline(baseline_body, before[protected:], after[protected:])
+    ):
         return current, "appended_test_structure_changed"
     return updated, None
 
 
-def _statement_identity(node: ast.stmt) -> tuple[Any, ...]:
-    if not isinstance(
-        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign)
-    ):
-        # Imports, annotated assignments and blocks can rebind a baseline name.
-        return (ast.dump(node),)
-    return (
-        type(node),
-        getattr(node, "name", None),
-        [ast.dump(target) for target in getattr(node, "targets", ())],
-        sum(isinstance(child, ast.Assert) for child in ast.walk(node)),
+def _assertions_by_test(body: list[ast.stmt], prefix: str = "") -> dict[str, int]:
+    """Number of checks in each test function, by the name pytest reports."""
+
+    found: dict[str, int] = {}
+    for node in body:
+        if isinstance(node, ast.ClassDef):
+            found.update(_assertions_by_test(node.body, f"{prefix}{node.name}::"))
+        elif isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and node.name.startswith("test"):
+            found[prefix + node.name] = sum(map(_is_check, ast.walk(node)))
+    return found
+
+
+def _is_check(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assert):
+        return True
+    if not isinstance(node, ast.Call):
+        return False
+    name = getattr(node.func, "attr", None) or getattr(node.func, "id", "")
+    return name.startswith("assert") or name in {"raises", "warns"}
+
+
+def added_test_names(owned: AttemptAppendedTest) -> frozenset[str]:
+    """Tests in the text the attempt wrote, by the name pytest reports."""
+
+    try:
+        protected = len(ast.parse(owned.baseline).body)
+        body = ast.parse(owned.content).body[protected:]
+    except (SyntaxError, ValueError, RecursionError):
+        return frozenset()
+    return frozenset(_assertions_by_test(body))
+
+
+def _drops_test_requirement(
+    before: list[ast.stmt], after: list[ast.stmt], retirable: frozenset[str]
+) -> bool:
+    earlier, later = _assertions_by_test(before), _assertions_by_test(after)
+    if earlier and not later:
+        return True
+    return any(
+        later[name] < checks if name in later else name not in retirable
+        for name, checks in earlier.items()
     )
+
+
+def _may_affect_baseline(
+    baseline: list[ast.stmt], before: list[ast.stmt], after: list[ast.stmt]
+) -> bool:
+    """Whether a changed top-level statement could reach a baseline test.
+
+    An existing function, class or assignment may change in place. A new
+    import, function or class may only bind names the baseline never mentions.
+    """
+
+    def identity(node: ast.stmt) -> tuple[Any, ...]:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return (type(node), node.name)
+        if isinstance(node, ast.Assign):
+            return (type(node), *(ast.dump(target) for target in node.targets))
+        return (ast.dump(node),)
+
+    known = {identity(node) for node in before}
+    mentioned = {
+        str(value)
+        for statement in baseline
+        for node in ast.walk(statement)
+        for field in ("id", "arg", "name", "asname", "value")
+        if isinstance(value := getattr(node, field, None), str)
+    }
+    for node in after:
+        if identity(node) in known:
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = {
+                alias.asname or alias.name.partition(".")[0] for alias in node.names
+            }
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            # An autouse fixture runs for baseline tests too.
+            if "autouse" in ast.dump(node):
+                return True
+            names = {node.name}
+        else:
+            return True
+        if any(
+            name == "*"
+            or name in mentioned
+            or name.startswith(("pytest_", "pytestmark", "setup", "teardown", "__"))
+            for name in names
+        ):
+            return True
+    return False

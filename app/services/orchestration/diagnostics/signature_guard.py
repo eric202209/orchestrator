@@ -6,7 +6,7 @@ import ast
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from app.services.orchestration.validation.path_authority import (
     PathAuthorityError,
@@ -47,8 +47,13 @@ def check_bounded_debug_repair_signature_contract(
     *,
     project_dir: Path,
     ops: Any,
+    owned_test_paths: Iterable[str] = (),
 ) -> list[SignatureViolation]:
     """Return violations where repair ops change existing Python function signatures.
+
+    ``owned_test_paths`` are test files the attempt itself wrote. Nothing calls
+    their functions by signature (a fixture argument may be added), and
+    ``replace_in_attempt_appended_test`` decides what may be removed.
 
     Checks for: signature_changed, duplicate_definition, post_parse_error,
     missing_existing_definition.  Does not mutate the workspace.
@@ -95,6 +100,13 @@ def check_bounded_debug_repair_signature_contract(
             continue
 
         contract_violations = _compare_signature_contract(rel_path, pre_tree, post_tree)
+        if rel_path in set(owned_test_paths):
+            contract_violations = [
+                violation
+                for violation in contract_violations
+                if violation.violation_type
+                not in {"signature_changed", "missing_existing_definition"}
+            ]
         pre_display = _collect_function_sigs(pre_tree)
         post_display = _collect_function_sigs(post_tree)
         violations.extend(

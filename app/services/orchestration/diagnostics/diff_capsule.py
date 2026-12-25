@@ -15,6 +15,8 @@ from app.services.orchestration.diagnostics.debug_feedback import (
     captured_failures_are_visible,
     first_captured_failure,
     render_appended_test_contract,
+    render_test_retirement_rule,
+    task_contract_section,
     render_diagnosis_contract,
     render_failure_ownership,
     render_repair_verification_rule,
@@ -224,6 +226,8 @@ def build_bounded_diff_repair_prompt(
     accepted_operations: Optional[Iterable[Mapping[str, Any]]] = None,
     source_context_metadata: Optional[Mapping[str, Any]] = None,
     step_owns_verification: bool = False,
+    retirable_tests: Iterable[str] = (),
+    task_description: Optional[str] = None,
 ) -> str:
     targets = [
         str(path).strip() for path in repair_target_paths or [] if str(path).strip()
@@ -282,7 +286,7 @@ def build_bounded_diff_repair_prompt(
         generated_test_section = (
             "\nAuthorized generated-test paths (conditionally repairable before publication):\n"
             + "".join(f"- {path}\n" for path in created_tests)
-            + "Only these exact paths may receive replace_in_file operations, using current visible text. Existing baseline tests, protected acceptance files, and all other test paths remain immutable.\n"
+            + "Only these exact paths may receive replace_in_file operations, using current visible text. Do not remove, rename or skip tests, and do not remove assertions. Existing baseline tests, protected acceptance files, and all other test paths remain immutable.\n"
         )
         generated_test_rule = "6. Do not modify existing baseline tests, protected acceptance files, or any test path not listed in the authorized generated-test paths section.\n"
     if appended_tests:
@@ -318,7 +322,8 @@ def build_bounded_diff_repair_prompt(
         f"Workspace scope: {workspace}\n"
         f"Failure class: {capsule.failure_class}\n"
         f"Primary file: {capsule.primary_file}\n"
-        f"Failure line: {capsule.failure_line}\n\n"
+        f"Failure line: {capsule.failure_line}\n"
+        f"{task_contract_section(task_description)[0]}\n"
         "Unified diff capsule:\n"
         f"{diff_text}\n"
         f"{failure_section}"
@@ -331,6 +336,7 @@ def build_bounded_diff_repair_prompt(
         f"{source_context_section}"
         f"{generated_test_section}"
         f"{appended_test_section}"
+        f"{render_test_retirement_rule(retirable_tests)}"
         f"{render_diagnosis_contract(test_repair=bool(generated_tests))}"
         "Rules:\n"
         "1. The parser accepts one object with diagnosis, then repair_type or fix_type "

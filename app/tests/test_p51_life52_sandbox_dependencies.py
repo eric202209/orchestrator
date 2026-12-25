@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -20,10 +21,14 @@ from app.services.orchestration.execution.sandbox_gateway import (
     _with_project_dependencies,
     build_workspace_snapshot,
 )
+from app.services.orchestration.validation.validator import ValidatorService
 from app.services.sandbox_bridge.contract import (
     MAX_SNAPSHOT_FILES,
     decode_workspace_snapshot,
 )
+from app.tests import test_pr20_reset03c_validator_runner_failures as runners
+
+c2_route = runners.c2_route
 
 
 @pytest.fixture
@@ -192,3 +197,86 @@ def test_an_option_of_an_unavailable_plugin_is_an_environment_limit(tmp_path):
     assert unavailable_baseline_modules(output, tmp_path) == []
     _write(tmp_path, "pytest.ini", "[pytest]\naddopts = --ds=x\n")
     assert unavailable_baseline_modules(output, tmp_path) == ["--ds"]
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"pytest.ini": "[pytest]\naddopts = --cov=x --cov-fail-under=90\n"}, "90"),
+        ({"pytest.ini": "[pytest]\naddopts = --cov x --cov-fail-under 85\n"}, "85"),
+        (
+            {
+                "pyproject.toml": "[tool.pytest.ini_options]\naddopts = '--cov'\n"
+                "[tool.coverage.report]\nfail_under = 80\n"
+            },
+            "80",
+        ),
+        (
+            {
+                "pytest.ini": "[pytest]\naddopts = --cov\n",
+                ".coveragerc": "[report]\nfail_under = 75\n",
+            },
+            "75",
+        ),
+        ({"pytest.ini": "[pytest]\naddopts = --cov --html=r.html -n 4\n"}, None),
+        ({"pytest.ini": "[pytest]\naddopts = --cov --cov-fail-under=0\n"}, None),
+        # A threshold the ordinary test run does not apply is not its requirement.
+        ({".coveragerc": "[report]\nfail_under = 75\n"}, None),
+        ({}, None),
+    ],
+)
+def test_a_coverage_requirement_is_recognised(tmp_path, files, expected):
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    assert deps.unenforced_coverage_threshold(tmp_path) == expected
+
+
+def test_an_unmeasured_coverage_requirement_keeps_the_change_in_review(
+    tmp_path, c2_route
+):
+    """The original configuration counts, also when the candidate drops it."""
+
+    c2_route(0)
+    root = runners._project(tmp_path, "ok")
+    (root / "pytest.ini").write_text("[pytest]\naddopts = --cov --cov-fail-under=90\n")
+    snapshot = tmp_path / "pre-run"
+    shutil.copytree(root, snapshot, symlinks=True)
+    (root / "mod.py").write_text("X = 1\nY = 2\n")
+    (root / "pytest.ini").write_text("[pytest]\n")
+    files = ["mod.py", "pytest.ini"]
+
+    verdict = ValidatorService.validate_task_completion(
+        project_dir=root,
+        plan=[
+            {"step_number": 1, "description": "Add Y", "expected_files": files},
+            {
+                "step_number": 2,
+                "description": "Test",
+                "verification": "python -m pytest -q tests/test_ok.py",
+            },
+        ],
+        task_prompt="Add a constant Y = 2 to mod.py.",
+        execution_profile="full_lifecycle",
+        validation_severity="standard",
+        completion_evidence={
+            "candidate_delta_required": True,
+            "run_candidate_checks": True,
+            "summary_generated": True,
+            "execution_results_count": 2,
+            "reported_changed_files": files,
+            "step_verification_results": [{"step_number": 2, "status": "passed"}],
+            "change_set": {
+                "added_files": [],
+                "modified_files": files,
+                "deleted_files": [],
+                "snapshot_path": str(snapshot),
+            },
+        },
+    )
+    assert verdict.status == "warning", verdict.reasons
+    evidence = verdict.details["validation_evidence"]
+    assert evidence["verification_insufficient"] is True
+    assert evidence["task_behavior_verification"]["checks_not_executed"] == [
+        "coverage_threshold"
+    ]
+    assert any("90% test coverage" in reason for reason in verdict.reasons)

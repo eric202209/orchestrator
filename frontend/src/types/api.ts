@@ -73,6 +73,7 @@ export interface ChangeSetReviewDecision {
     verification_command_quality?: string | null;
     executed_commands?: string[];
     checks_not_executed?: string[];
+    retired_tests?: string[];
     generated_test_baseline?: {
       status: 'fails_on_baseline' | 'passes_on_baseline' | 'not_established';
       generated_tests?: string[];

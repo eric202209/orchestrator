@@ -793,10 +793,6 @@ def _execute_command(
     return completed.returncode, _combined_output(completed.stdout, completed.stderr)
 
 
-# How pytest reports a test that ran and disagreed with the code under test.
-_TEST_DISAGREEMENT_ERRORS = frozenset({"AssertionError", "assert", "Failed"})
-
-
 def _baseline_observation_context():
     """The bound attempt, with its run labelled as a baseline observation."""
 
@@ -827,6 +823,7 @@ def _observe_generated_tests_on_baseline(
     """
 
     from app.services.orchestration.diagnostics.debug_feedback import (
+        TEST_DISAGREEMENT_ERRORS,
         observed_pytest_failures,
         observed_pytest_outcomes,
     )
@@ -892,7 +889,7 @@ def _observe_generated_tests_on_baseline(
         if (path, name) in generated
     }
     detecting = sorted(
-        test for test, error in failed.items() if error in _TEST_DISAGREEMENT_ERRORS
+        test for test, error in failed.items() if error in TEST_DISAGREEMENT_ERRORS
     )
     if detecting:
         return {**record, "status": "fails_on_baseline", "detecting_tests": detecting}
@@ -1867,6 +1864,37 @@ def validate_candidate_delta(
                         "command": selection.command,
                         "returncode": returncode,
                         "output": output,
+                    },
+                )
+            )
+
+    if focused_returncode is not None and sandbox_c2_mode_enabled():
+        from app.services.orchestration.execution.sandbox_dependencies import (
+            unenforced_coverage_threshold,
+        )
+
+        # The original configuration: a candidate cannot drop its own gate.
+        original = Path(str(change_set.get("snapshot_path") or project_dir))
+        threshold = unenforced_coverage_threshold(
+            original if original.is_dir() else project_dir
+        )
+        if threshold is not None:
+            findings.append(
+                CandidateFinding(
+                    rule_id="coverage_threshold_not_executed_under_containment",
+                    source="coverage_threshold",
+                    category="test",
+                    severity="warning",
+                    attribution="unknown",
+                    repairable=False,
+                    message=(
+                        f"The project requires {threshold}% test coverage, which "
+                        "contained execution cannot measure; it was not checked"
+                    ),
+                    evidence={
+                        "execution_status": "not_executed",
+                        "capability_reason": "coverage_plugin_unavailable",
+                        "required_percent": threshold,
                     },
                 )
             )

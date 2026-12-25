@@ -21,7 +21,7 @@ import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping
 
 # Hidden, so pytest never collects tests from it.
 DEPENDENCY_DIR = ".sandbox-deps"
@@ -190,14 +190,17 @@ def dependency_entries(
     ]
 
 
-def _pytest_setting(snapshot: list[dict[str, object]], name: str) -> list[str] | None:
-    """One list-valued pytest setting of the project; None when unreadable."""
-
-    contents = {
+def _root_files(snapshot: list[dict[str, object]]) -> dict[str, bytes]:
+    return {
         str(entry["path"]): base64.b64decode(str(entry["content"]))
         for entry in snapshot
         if "/" not in str(entry["path"])
     }
+
+
+def _pytest_setting(contents: Mapping[str, bytes], name: str) -> list[str] | None:
+    """One list-valued pytest setting of the project; None when unreadable."""
+
     if {"pytest.toml", ".pytest.toml"} & set(contents):
         return None
     # pytest uses the first of these files that configures it.
@@ -235,8 +238,9 @@ def _pytest_setting(snapshot: list[dict[str, object]], name: str) -> list[str] |
 
 
 # Options of common plugins that report on or parallelise a run. Without the
-# plugin pytest refuses to start. No single test's result depends on them, but a
-# project's coverage threshold (--cov-fail-under) is not enforced in the Sandbox.
+# plugin pytest refuses to start. No single test's result depends on them. A
+# coverage threshold is a requirement, not a report: see
+# ``unenforced_coverage_threshold``.
 _RUNNER_OPTIONS = ("--cov", "--no-cov", "--numprocesses", "--dist", "--html")
 _RUNNER_FLAGS = ("--cov-append", "--cov-branch", "--no-cov", "--no-cov-on-fail")
 
@@ -248,7 +252,7 @@ def runner_option_override(snapshot: list[dict[str, object]]) -> list[str]:
     the run and is reported as an environment limit.
     """
 
-    configured = _pytest_setting(snapshot, "addopts")
+    configured = _pytest_setting(_root_files(snapshot), "addopts")
     kept: list[str] = []
     pending = list(configured or [])
     while pending:
@@ -268,12 +272,68 @@ def runner_option_override(snapshot: list[dict[str, object]]) -> list[str]:
     return [f"--override-ini=addopts={shlex.join(kept)}"]
 
 
+def unenforced_coverage_threshold(project_root: Path) -> str | None:
+    """The minimum coverage the project's own pytest run enforces, if any.
+
+    The Sandbox cannot measure coverage, so a contained run says nothing about it.
+    """
+
+    files: dict[str, bytes] = {}
+    for name in (
+        *("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"),
+        ".coveragerc",
+    ):
+        try:
+            files[name] = (Path(project_root) / name).read_bytes()
+        except OSError:
+            continue
+    options = _pytest_setting(files, "addopts") or []
+    if not any(option.startswith("--cov") for option in options):
+        return None
+    threshold = ""
+    for index, option in enumerate(options):
+        name, _, value = option.partition("=")
+        if name == "--cov-fail-under":
+            threshold = value or " ".join(options[index + 1 : index + 2])
+    if not threshold:
+        threshold = _configured_fail_under(files)
+    try:
+        return threshold if float(threshold) > 0 else None
+    except ValueError:
+        return None
+
+
+def _configured_fail_under(files: Mapping[str, bytes]) -> str:
+    """coverage.py's own ``fail_under``, from the first file that sets it."""
+
+    for name, section in (
+        (".coveragerc", "report"),
+        ("setup.cfg", "coverage:report"),
+        ("tox.ini", "coverage:report"),
+        ("pyproject.toml", None),
+    ):
+        try:
+            text = files.get(name, b"").decode("utf-8")
+            if section is None:
+                tables = tomllib.loads(text).get("tool", {}).get("coverage", {})
+                value = str(tables.get("report", {}).get("fail_under", ""))
+            else:
+                parser = configparser.ConfigParser(interpolation=None, strict=False)
+                parser.read_string(text)
+                value = parser.get(section, "fail_under", fallback="")
+        except (UnicodeError, ValueError, AttributeError, configparser.Error):
+            continue
+        if value:
+            return value
+    return ""
+
+
 def dependency_pytest_arguments(
     snapshot: list[dict[str, object]], *, src_layout: bool
 ) -> list[str] | None:
     """Put the dependencies last on the test path, after the project's own."""
 
-    configured = _pytest_setting(snapshot, "pythonpath")
+    configured = _pytest_setting(_root_files(snapshot), "pythonpath")
     if configured is None:
         return None
     if src_layout:

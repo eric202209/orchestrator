@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 
 from app.config import settings
 from app.runtime_naming import (
@@ -26,7 +27,9 @@ from app.services.orchestration.operations.file_ops_contract import (
 )
 from app.services.orchestration.execution.structured_op_repair import (
     AttemptAppendedTest,
+    added_test_names,
 )
+from app.services.orchestration.validation.integrity import generated_tests
 from app.services.orchestration.validation.path_authority import (
     GrantClass,
     GrantProvenance,
@@ -679,6 +682,57 @@ def derive_bounded_debug_repair_appended_tests(
         ):
             owned[path] = test
     return owned
+
+
+def attempt_owned_tests(
+    project_dir: Path,
+    created_paths: Iterable[str],
+    appended_tests: Mapping[str, AttemptAppendedTest],
+    still_failing: Iterable[str],
+) -> dict[str, AttemptAppendedTest]:
+    """Every test file this repair may change, with the tests it may retire.
+
+    ``still_failing`` are the test ids that failed before and after an earlier
+    repair of this attempt. A parametrized test is never retired: its other
+    cases may pass.
+    """
+
+    owned = {
+        **{
+            path: AttemptAppendedTest(b"", (project_dir / path).read_bytes())
+            for path in created_paths
+        },
+        **appended_tests,
+    }
+    names: dict[str, set[str]] = {}
+    for test_id in still_failing:
+        path, _, name = test_id.partition("::")
+        if "[" not in name:
+            names.setdefault(path, set()).add(name)
+    return {
+        path: replace(
+            test,
+            retirable=added_test_names(test) & names.get(path, set()),
+        )
+        for path, test in owned.items()
+    }
+
+
+def only_added_tests_fail(
+    project_dir: Path, baseline: Optional[Mapping[str, Any]], failing: Iterable[str]
+) -> bool:
+    """Whether every failing test is one this attempt added or edited."""
+
+    snapshot = Path(str((baseline or {}).get("snapshot_path") or ""))
+    failed = {
+        (path, name.partition("[")[0].replace("::", "."))
+        for path, _, name in (test_id.partition("::") for test_id in failing)
+    }
+    if not failed or not baseline or not snapshot.is_dir():
+        return False
+    return failed <= generated_tests(
+        project_dir, snapshot, {path for path, _name in failed}
+    )
 
 
 def _bounded_debug_repair_stale_replace_issues(
