@@ -12,8 +12,8 @@ from app.services.orchestration.execution.sandbox_gateway import (
     unsent_project_files,
 )
 from app.services.sandbox_bridge.contract import (
-    MAX_SNAPSHOT_BYTES,
     MAX_SNAPSHOT_FILE_BYTES,
+    PREVIOUS_CAPACITY,
     MAX_SNAPSHOT_FILES,
 )
 
@@ -87,7 +87,7 @@ def test_documentation_images_do_not_displace_code_or_test_data(project):
     }
     # Room is left for the packages the project has installed.
     total = sum(entry["size"] for entry in build_workspace_snapshot(root)[0])
-    assert total <= MAX_SNAPSHOT_BYTES * 3 / 4
+    assert total <= PREVIOUS_CAPACITY.total_bytes * 3 / 4
 
 
 def test_many_data_files_leave_every_python_file(project):
@@ -106,7 +106,7 @@ def test_a_small_edit_does_not_change_which_files_are_sent(project):
 
 
 def test_python_over_the_limit_is_still_refused(project):
-    big = b"#" * MAX_SNAPSHOT_FILE_BYTES
+    big = b"#" * PREVIOUS_CAPACITY.file_bytes
     root = project({f"pkg/m{i}.py": big for i in range(5)})
     with pytest.raises(SandboxSnapshotRejected) as refused:
         build_workspace_snapshot(root)

@@ -34,10 +34,12 @@ from app.services.sandbox_bridge.authorization import (
     operation_sha256,
 )
 from app.services.sandbox_bridge.contract import (
+    CAPACITY,
     MAX_REQUEST_WIRE_BYTES,
-    MAX_RESULT_BYTES,
+    MAX_FRAME_BYTES,
     MAX_SNAPSHOT_BYTES,
     MAX_SNAPSHOT_FILE_BYTES,
+    PREVIOUS_CAPACITY,
     MAX_SNAPSHOT_FILES,
     MAX_SNAPSHOT_PATH_CHARS,
     PYTEST_PROFILE,
@@ -197,6 +199,11 @@ def _tree(tmp_path: Path, files: dict[str, bytes]) -> Path:
     return root.resolve()
 
 
+@pytest.fixture
+def larger_launcher(monkeypatch):
+    monkeypatch.setattr(sandbox_gateway, "snapshot_capacity", lambda: CAPACITY)
+
+
 # B, C, G -------------------------------------------------------------------
 
 
@@ -236,7 +243,7 @@ def test_largest_ascii_snapshot_fits_the_transport_frame(tmp_path):
 
     wire = _request(entries, 9).to_wire()
     assert len(json.dumps(wire, separators=(",", ":"))) <= MAX_REQUEST_WIRE_BYTES
-    assert MAX_REQUEST_WIRE_BYTES < MAX_FRAME == MAX_RESULT_BYTES
+    assert MAX_REQUEST_WIRE_BYTES < MAX_FRAME == MAX_FRAME_BYTES
 
     with _Launcher(tmp_path) as launcher:
         result = launcher.client.execute(_request(entries, launcher.epoch))
@@ -270,7 +277,7 @@ def _too_large_total():
     ],
 )
 def test_oversized_snapshot_is_refused_by_worker_and_launcher(
-    tmp_path, make, worker_reason, launcher_reason
+    tmp_path, larger_launcher, make, worker_reason, launcher_reason
 ):
     files = make()
     with pytest.raises(SandboxSnapshotRejected) as refused:
@@ -295,7 +302,7 @@ def test_snapshot_over_the_wire_bound_is_reported_as_never_submitted(
     # not keep this snapshot inside the frame.
     size = MAX_SNAPSHOT_BYTES // MAX_SNAPSHOT_FILES
     entries = [
-        _entry(f"{i:04d}" + "\U0001f600" * 60, b"x" * size)
+        _entry(f"{i:04d}" + "\U0001f600" * 200, b"x" * size)
         for i in range(MAX_SNAPSHOT_FILES)
     ]
     _files, digest = decode_workspace_snapshot(entries)
@@ -437,3 +444,75 @@ def test_changed_snapshot_content_is_refused_before_staging(tmp_path):
         "operation_digest_mismatch",
     )
     assert launcher.materialized == []
+
+
+# P51-ENV-54: larger limits, and a Launcher that does not have them ---------
+
+
+@pytest.fixture
+def configured(tmp_path, monkeypatch):
+    """The application's own settings for the Launcher at ``launcher.sock``."""
+
+    key = tmp_path / "bridge.key"
+    key.write_text(KEY.hex())
+    key.chmod(0o600)
+    monkeypatch.setattr(sandbox_gateway, "_CAPACITY", {})
+    monkeypatch.setenv("SANDBOX_BRIDGE_KEY_FILE", str(key))
+    return lambda path: monkeypatch.setenv("SANDBOX_BRIDGE_SOCKET", str(path))
+
+
+def test_a_compiled_file_over_the_previous_limit_reaches_staging(tmp_path, configured):
+    files = {"native.so": b"\0" * (5 * 1024 * 1024), "tests/test_a.py": b"x = 1\n"}
+    root = _tree(tmp_path, files)
+    with _Launcher(tmp_path) as launcher:
+        configured(launcher.socket_path)
+        assert sandbox_gateway.snapshot_capacity() == CAPACITY
+        entries, _digest = build_workspace_snapshot(root)
+        result = launcher.client.execute(_request(entries, launcher.epoch))
+
+    assert result.execution_status == "SUCCESS"
+    assert launcher.materialized == [files]
+
+
+def test_a_launcher_without_the_question_keeps_the_previous_limits(
+    tmp_path, configured
+):
+    path = tmp_path / "old.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen(1)
+    asked = []
+
+    def answer():
+        conn, _ = server.accept()
+        with conn:
+            asked.append(_receive(conn)["operation"])
+            refused = ExecutionResult(
+                "invalid", "REJECTED", None, "", "", error_code="invalid_envelope"
+            )
+            _send(conn, dict(refused.__dict__))
+
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    configured(path)
+    root = _tree(tmp_path, {"native.so": b"\0" * (2 * 1024 * 1024), "a.py": b"x = 1\n"})
+    # Asked once; both snapshots use the answer.
+    for _ in range(2):
+        entries, _digest = build_workspace_snapshot(root)
+        assert [entry["path"] for entry in entries] == ["a.py"]
+    assert sandbox_gateway.snapshot_capacity() == PREVIOUS_CAPACITY
+    thread.join(5)
+    server.close()
+    assert asked == ["capacity"]
+
+
+def test_an_answer_with_another_key_does_not_raise_the_limits(tmp_path):
+    with _Launcher(tmp_path) as launcher:
+        client = SandboxClient(launcher.socket_path, b"w" * 32)
+        assert client.snapshot_capacity() == PREVIOUS_CAPACITY
+
+
+def test_no_launcher_means_the_previous_limits_until_one_answers(tmp_path, configured):
+    configured(tmp_path / "absent.sock")
+    assert sandbox_gateway.snapshot_capacity() == PREVIOUS_CAPACITY
+    assert sandbox_gateway._CAPACITY == {}

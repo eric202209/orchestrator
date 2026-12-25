@@ -60,7 +60,7 @@ def tree(tmp_path):
 
 def _commands(tree: Path) -> list[dict]:
     snapshot, _ = gateway.build_workspace_snapshot(tree)
-    return deps.project_environment(snapshot, None, gateway.DEPENDENCY_RULES)[0]
+    return deps.project_environment(snapshot, None, gateway.dependency_rules())[0]
 
 
 def _declared(entries: list[dict]) -> dict:

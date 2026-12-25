@@ -931,6 +931,65 @@ def _observe_generated_tests_on_baseline(
     return {**record, "status": "passes_on_baseline"}
 
 
+# A Task that asks for work on the tests' surroundings names them.
+_TEST_SUPPORT_REQUEST = re.compile(
+    r"\bconftest|\bfixtures?\b|\bautouse\b|\bpytest\.ini\b|\btest helpers?\b"
+    r"|\b(?:pytest|test)[ _-]+(?:config\w*|settings?|plugins?|options?|setup"
+    r"|infrastructure)\b",
+    re.IGNORECASE,
+)
+
+
+def _changed_test_support_finding(
+    *,
+    project_dir: Path,
+    change_set: Mapping[str, Any],
+    task_text: str,
+    run: Callable[[str, Path], tuple[int | None, str]],
+) -> CandidateFinding | None:
+    """Original tests that the candidate's own test support made pass."""
+
+    from app.services.orchestration.execution.baseline_comparison import (
+        original_tests_with_original_support,
+    )
+
+    snapshot_path = change_set.get("snapshot_path")
+    if not isinstance(snapshot_path, str) or not Path(snapshot_path).is_dir():
+        return None
+
+    def run_tests(paths: tuple[str, ...], root: Path) -> tuple[int | None, str]:
+        command = _pytest_selection(project_dir, paths, source="original_tests").command
+        return run(f"{command} -vv --tb=no", root)
+
+    observed = original_tests_with_original_support(
+        Path(snapshot_path).resolve(),
+        project_dir.resolve(),
+        candidate_observed_paths(change_set),
+        run_tests,
+    )
+    if observed is None:
+        return None
+    support = ", ".join(observed["paths"][:3])
+    tests = ", ".join(observed["tests"][:5])
+    refused = observed["status"] == "hidden" and not _TEST_SUPPORT_REQUEST.search(
+        task_text
+    )
+    if observed["status"] == "hidden":
+        message = f"Original test(s) pass or are skipped only because of {support}"
+    else:
+        message = f"The effect of {support} on the original tests is not established"
+    return CandidateFinding(
+        rule_id="original_tests_depend_on_changed_support",
+        source="pytest",
+        category="test",
+        severity="error" if refused else "warning",
+        attribution="candidate_introduced",
+        repairable=refused,
+        message=message + (f": {tests}" if tests else ""),
+        evidence={"changed_test_support": observed},
+    )
+
+
 def _process_start_failure_evidence(exc: OSError) -> dict[str, Any]:
     # The process never started: no return code or output exists.  Never
     # str(exc): it names host paths (executable, shebang target, cwd).
@@ -1979,6 +2038,19 @@ def validate_candidate_delta(
                     },
                 )
             )
+
+    # Also without a focused run: a Step's check may have passed that way.
+    if sandbox_c2_mode_enabled() and not any(
+        finding.severity == "error" for finding in findings
+    ):
+        support_finding = _changed_test_support_finding(
+            project_dir=project_dir,
+            change_set=change_set,
+            task_text=acceptance_task_prompt or task_prompt,
+            run=run_on_baseline,
+        )
+        if support_finding is not None:
+            findings.append(support_finding)
 
     generated_test_baseline = None
     if (focused_returncode == 0 or left_to_review) and sandbox_c2_mode_enabled():

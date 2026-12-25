@@ -19,7 +19,7 @@ from app.services.orchestration.diagnostics.debug_feedback import (
 )
 from app.services.orchestration.execution import sandbox_dependencies as deps
 from app.services.orchestration.execution.sandbox_gateway import (
-    DEPENDENCY_RULES,
+    dependency_rules,
     _with_project_dependencies,
     build_workspace_snapshot,
 )
@@ -70,7 +70,7 @@ def _write(root: Path, name: str, text: str) -> None:
 def _entries(root: Path, worktree: Path) -> list[dict]:
     snapshot, _ = build_workspace_snapshot(worktree)
     return deps.project_environment(
-        snapshot, root, DEPENDENCY_RULES, image_modules={"pytest"}
+        snapshot, root, dependency_rules(), image_modules={"pytest"}
     )[0]
 
 
@@ -102,7 +102,7 @@ def _run(root: Path, worktree: Path, tmp_path: Path):
 
     snapshot, _ = build_workspace_snapshot(worktree)
     entries, options = deps.project_environment(
-        snapshot, root, DEPENDENCY_RULES, image_modules={"pytest"}
+        snapshot, root, dependency_rules(), image_modules={"pytest"}
     )
     staged = tmp_path / "staged"
     for entry in [*snapshot, *entries]:
@@ -174,7 +174,7 @@ def test_a_package_over_the_bound_is_left_out(project, monkeypatch, compiled):
     for number in range(MAX_SNAPSHOT_FILES):
         _write(site, f"money/part_{number}.py", "")
     assert _entries(root, worktree) == []
-    reason = deps.unavailable_dependency(root, "money", DEPENDENCY_RULES)
+    reason = deps.unavailable_dependency(root, "money", dependency_rules())
     assert reason == "it does not fit beside the project's own files"
 
 
@@ -226,11 +226,11 @@ def test_compiled_extensions_are_sent_when_they_fit(project):
     root, site, worktree = project
     _write(site, "money/__init__.py", "from rounding import half_up\nimport _native\n")
     _write(site, "_native.cpython-312-aarch64-linux-gnu.so", "binary")
-    _write(site, "money/_huge.so", "x" * (DEPENDENCY_RULES.max_file_bytes + 1))
+    _write(site, "money/_huge.so", "x" * (dependency_rules().max_file_bytes + 1))
     names = _names(_entries(root, worktree))
     assert {"money/_fast.so", "_native.cpython-312-aarch64-linux-gnu.so"} <= names
     assert "money/_huge.so" not in names and "money/__init__.py" in names
-    reason = deps.unavailable_dependency(root, "money", DEPENDENCY_RULES)
+    reason = deps.unavailable_dependency(root, "money", dependency_rules())
     assert reason == "its compiled file money/_huge.so is larger than 1 MiB"
 
 
@@ -415,8 +415,8 @@ def test_a_file_the_build_writes_is_sent_from_the_project(project):
 def test_the_operator_learns_why_something_is_missing(project, name, reason):
     root, site, _ = project
     _install_plugin(site, "pytest-spy", "spy", "")
-    assert deps.unavailable_dependency(root, name, DEPENDENCY_RULES) == reason
-    bare = deps.unavailable_dependency(root / "tests", name, DEPENDENCY_RULES)
+    assert deps.unavailable_dependency(root, name, dependency_rules()) == reason
+    bare = deps.unavailable_dependency(root / "tests", name, dependency_rules())
     assert "no .venv" in bare
 
 
@@ -508,3 +508,6 @@ def test_an_unmeasured_coverage_requirement_keeps_the_change_in_review(
         "coverage_threshold"
     ]
     assert any("90% test coverage" in reason for reason in verdict.reasons)
+    # What the changed pytest settings do to the original tests is named too.
+    support = evidence["task_behavior_verification"]["changed_test_support"]
+    assert (support["status"], support["paths"]) == ("not_established", ["pytest.ini"])

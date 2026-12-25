@@ -23,7 +23,10 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Optional
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
+
+from app.services.workspace.control_state_paths import CONTROL_STATE_DIR_NAME
+from app.services.workspace.workspace_paths import RUNTIME_METADATA_FILENAME
 
 # Every outcome by full test ID and each exception type, without tracebacks:
 # the usual report of many failures exceeds the Sandbox output limit.
@@ -506,18 +509,35 @@ def compare_with_original_project(
     )
 
 
+# At a project's root: packages, history and the Orchestrator's own records.
+_NOT_COPIED = frozenset(
+    {".git", ".venv", "venv", "node_modules"}
+    | {CONTROL_STATE_DIR_NAME, RUNTIME_METADATA_FILENAME}
+)
+
+
 @contextmanager
 def original_with_tests(
     original: Path, project_dir: Path, paths: Iterable[str]
 ) -> Iterator[Path]:
-    """A copy of the original project with only these test files replaced."""
+    """A copy of ``original`` with only these files as they are in ``project_dir``.
+
+    A file that ``project_dir`` does not have is absent from the copy too.
+    """
 
     with tempfile.TemporaryDirectory(
         prefix="generated-test-baseline-", ignore_cleanup_errors=True
     ) as directory:
         root = Path(directory).resolve() / "baseline"
         # Links stay links, and no test file is read or written through one.
-        shutil.copytree(original, root, symlinks=True)
+        shutil.copytree(
+            original,
+            root,
+            symlinks=True,
+            ignore=lambda folder, names: (
+                _NOT_COPIED & set(names) if Path(folder) == original else set()
+            ),
+        )
         for path in paths:
             source, target = project_dir / path, root / path
             if (
@@ -525,6 +545,9 @@ def original_with_tests(
                 or target.resolve() != target
             ):
                 raise OSError(f"test path uses a symbolic link: {path}")
+            if not source.is_file():
+                target.unlink(missing_ok=True)
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
         yield root
@@ -587,6 +610,151 @@ def added_tests_failing_alike(
         return []
     known = failure_reports(before) if exit_code == 1 else {}
     return sorted(name for name, report in failed.items() if known.get(name) == report)
+
+
+def changed_test_support(
+    original: Path, project_dir: Path, changed: Iterable[str]
+) -> dict[str, str]:
+    """Changed files that may decide how original tests run, and where those are.
+
+    The tests an attempt adds or edits are its own. What surrounds them reaches
+    the project's tests too: fixtures, plugins, helpers and pytest settings.
+    """
+
+    from app.services.orchestration.execution.sandbox_dependencies import (
+        pytest_configuration,
+    )
+    from app.services.orchestration.execution.sandbox_gateway import (
+        PYTEST_CONFIG_FILES,
+    )
+    from app.services.orchestration.execution.structured_op_repair import (
+        changes_test_support,
+        fixture_names,
+    )
+    from app.services.orchestration.planning.orientation_import_facts import (
+        is_test_path,
+    )
+    from app.services.orchestration.validation.integrity import (
+        is_python_test_path,
+        python_files,
+    )
+
+    def read(root: Path, path: str) -> bytes | None:
+        return (root / path).read_bytes() if (root / path).is_file() else None
+
+    found: dict[str, str] = {}
+    fixtures: frozenset[str] | None = None
+    for path in changed:
+        folder, _, name = path.rpartition("/")
+        before, after = read(original, path), read(project_dir, path)
+        if before == after:
+            continue
+        if name in PYTEST_CONFIG_FILES:
+            if pytest_configuration(path, before) != pytest_configuration(path, after):
+                found[path] = folder
+        elif name == "conftest.py":
+            found[path] = folder
+        elif is_python_test_path(path):
+            if before is None:
+                # Its own tests, but a plugin it names is loaded for all.
+                if b"pytest_plugins" in (after or b""):
+                    found[path] = ""
+            elif after is not None:
+                if fixtures is None:
+                    fixtures = fixture_names(
+                        (project_dir / item).read_bytes()
+                        for item in python_files(project_dir)
+                        if (project_dir / item).is_file()
+                    )
+                if changes_test_support(before, after, fixtures):
+                    found[path] = path
+        elif path.endswith(".py") and before is not None and is_test_path(path):
+            found[path] = ""
+    return found
+
+
+def original_tests_with_original_support(
+    original: Path,
+    project_dir: Path,
+    changed: Iterable[str],
+    run: Callable[[tuple[str, ...], Path], tuple[int | None, str]],
+) -> Optional[dict[str, Any]]:
+    """Whether original tests pass only because of how the attempt set them up.
+
+    The changed code is tested once more with the project's own test support. A
+    test the attempt left alone that then fails, or that no longer runs with the
+    attempt's support, was not passed by the code. None when no such support was
+    changed or it makes no difference.
+    """
+
+    from app.services.orchestration.validation.integrity import (
+        generated_tests,
+        is_python_test_path,
+    )
+
+    changed = list(changed)
+    support = changed_test_support(original, project_dir, changed)
+    if not support:
+        return None
+    record: dict[str, Any] = {"paths": sorted(support), "tests": []}
+    places = sorted(set(support.values()))
+    targets = () if "" in places else tuple(places)
+    tests = [path for path in changed if is_python_test_path(path)]
+    own = generated_tests(project_dir, original, tests)
+    # Removed ones; removing a check is judged by ``check_test_preservation``.
+    own |= {
+        item
+        for item in generated_tests(original, project_dir, tests)
+        if (project_dir / item[0]).is_file()
+    }
+    try:
+        with original_with_tests(project_dir, original, support) as root:
+            if not all((root / target).exists() for target in targets):
+                return {**record, "status": "not_established"}
+            restored = run(targets, root)
+        # The usual run may have covered less than the changed support does.
+        current = run(targets, project_dir)
+    except OSError:
+        return {**record, "status": "not_established"}
+    before, after = (
+        # Exit code 5: pytest ran and no test was left to run.
+        (
+            PytestReport(frozenset(), {}, frozenset())
+            if exit_code == 5
+            else parse_report(output) if exit_code in {0, 1} else None
+        )
+        for exit_code, output in (restored, current)
+    )
+    if before is None or after is None:
+        return {**record, "status": "not_established"}
+
+    def untouched(test: str) -> bool:
+        path, _, name = test.partition("[")[0].partition("::")
+        return (original / path).is_file() and (
+            (path, name.replace("::", ".")) not in own
+        )
+
+    ran = {test.partition("[")[0] for test in {*after.passed, *after.failures}}
+    hidden = {
+        test: {outcome for outcome, _error in found}
+        for test, found in before.failures.items()
+        if untouched(test) and test not in after.failures
+    }
+    disabled = {
+        test
+        for test in before.passed
+        if untouched(test) and test.partition("[")[0] not in ran
+    }
+    if not hidden and not disabled:
+        return None
+    # A test that cannot be set up may only need the changed support, for
+    # example after a rename. One that ran and failed was hidden by it.
+    failed = any("FAILED" in outcomes for outcomes in hidden.values())
+    return {
+        **record,
+        "status": "hidden" if failed or disabled else "not_established",
+        "tests": sorted({*hidden, *disabled})[:_LISTED_TESTS],
+    }
 
 
 def describe_established(comparison: BaselineComparison) -> str:

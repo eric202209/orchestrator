@@ -353,7 +353,11 @@ def c2_route(monkeypatch):
         monkeypatch.setattr(
             sandbox_gateway,
             "current_sandbox_execution_context",
-            lambda: object() if context else None,
+            lambda: (
+                sandbox_gateway.SandboxExecutionContext(None, 1, 1, 1, None)
+                if context
+                else None
+            ),
         )
         monkeypatch.setattr(
             sandbox_gateway.SandboxExecutionGateway,

@@ -229,6 +229,17 @@ describe('describeVerificationEvidence', () => {
     expect(line.tests).toEqual(['tests/t.py::test_run']);
   });
 
+  it('names changed test setup that original tests depend on', () => {
+    const line = (status: string) =>
+      describeBehavior({
+        ...generated,
+        changed_test_support: { status, paths: ['tests/conftest.py'], tests: ['tests/t.py::test_old'] },
+      }).find((item) => item.label === 'Changed test setup');
+    expect(line('hidden')?.result).toContain('only because of tests/conftest.py');
+    expect(line('hidden')?.tests).toEqual(['tests/t.py::test_old']);
+    expect(line('not_established')?.result).toContain('could not be established');
+  });
+
   it('names tests that failed once and passed when repeated', () => {
     const line = describeBehavior({ ...generated, unsteady_tests: ['tests/t.py::test_speed'] })[1];
     expect(line.label).toBe('Tests with changing results');

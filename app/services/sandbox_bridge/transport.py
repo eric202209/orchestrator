@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import errno
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import hmac
 import json
@@ -19,15 +19,18 @@ import time
 from typing import Callable
 
 from .contract import (
+    CAPACITY,
     ExecutionRequest,
     ExecutionResult,
-    MAX_RESULT_BYTES,
+    MAX_FRAME_BYTES,
+    PREVIOUS_CAPACITY,
     RequestRejected,
+    SnapshotCapacity,
 )
 from .authorization import verify_authorization
 from .ledger import RequestLedger
 
-MAX_FRAME = MAX_RESULT_BYTES
+MAX_FRAME = MAX_FRAME_BYTES
 
 
 class RequestNotSubmitted(RequestRejected):
@@ -200,24 +203,48 @@ class SandboxClient:
         reply is not authentic.
         """
 
+        epoch = self._ask("epoch", "launcher_epoch")["launcher_epoch"]
+        if type(epoch) is not int or epoch < 1:
+            raise RequestRejected("epoch_reply_invalid")
+        return epoch
+
+    def snapshot_capacity(self) -> SnapshotCapacity:
+        """What this Launcher accepts, never more than this version sends.
+
+        One without an authentic answer gets the limits every version accepts.
+        Raises OSError/TimeoutError when unavailable.
+        """
+
+        try:
+            reply = self._ask("capacity", "file_bytes", "total_bytes")
+        except RequestRejected:
+            return PREVIOUS_CAPACITY
+        if any(type(value) is not int or value < 1 for value in reply.values()):
+            return PREVIOUS_CAPACITY
+        return SnapshotCapacity(
+            min(reply["file_bytes"], CAPACITY.file_bytes),
+            min(reply["total_bytes"], CAPACITY.total_bytes),
+        )
+
+    def _ask(self, operation: str, *names: str) -> dict[str, object]:
+        """An authenticated question about the Launcher itself; it runs nothing."""
+
         nonce = secrets.token_hex(32)
-        body = {"operation": "epoch", "nonce": nonce}
+        body = {"operation": operation, "nonce": nonce}
         sock = self._connect_before_submission()
         with sock:
             sock.settimeout(self.connect_timeout + 3)
             _send(sock, {**body, "mac": _mac(self.key, _canonical(body))})
             response = _receive(sock)
-        if set(response) != {"launcher_epoch", "nonce", "mac"}:
-            raise RequestRejected("epoch_reply_invalid")
-        reply = {"launcher_epoch": response["launcher_epoch"], "nonce": nonce}
+        if set(response) != {*names, "nonce", "mac"}:
+            raise RequestRejected(f"{operation}_reply_invalid")
+        answer = {name: response[name] for name in names}
         if response["nonce"] != nonce or not hmac.compare_digest(
-            str(response["mac"]), _mac(self.key, _canonical(reply))
+            str(response["mac"]),
+            _mac(self.key, _canonical({**answer, "nonce": nonce})),
         ):
-            raise RequestRejected("epoch_reply_unauthenticated")
-        epoch = response["launcher_epoch"]
-        if type(epoch) is not int or epoch < 1:
-            raise RequestRejected("epoch_reply_invalid")
-        return epoch
+            raise RequestRejected(f"{operation}_reply_unauthenticated")
+        return answer
 
     def cancel(self, request_id: str, cancellation_token: str) -> bool:
         body = {
@@ -337,8 +364,13 @@ class HostSocketLauncher:
             try:
                 self._authorized_peer(conn)
                 envelope = _receive(conn)
-                if envelope.get("operation") == "epoch":
-                    body = {"operation": "epoch", "nonce": envelope.get("nonce")}
+                about = {
+                    "epoch": {"launcher_epoch": self.epoch},
+                    "capacity": asdict(CAPACITY),
+                }
+                operation = envelope.get("operation")
+                if isinstance(operation, str) and operation in about:
+                    body = {"operation": operation, "nonce": envelope.get("nonce")}
                     if (
                         set(envelope) != {"operation", "nonce", "mac"}
                         or not isinstance(body["nonce"], str)
@@ -348,7 +380,7 @@ class HostSocketLauncher:
                         )
                     ):
                         raise RequestRejected("invalid_authentication")
-                    reply = {"launcher_epoch": self.epoch, "nonce": body["nonce"]}
+                    reply = {**about[operation], "nonce": body["nonce"]}
                     _send(conn, {**reply, "mac": _mac(self.key, _canonical(reply))})
                     return
                 if envelope.get("operation") == "cancel":

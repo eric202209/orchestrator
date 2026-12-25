@@ -468,6 +468,27 @@ def _pytest_setting(contents: Mapping[str, bytes], name: str) -> list[str] | Non
     return []
 
 
+def pytest_configuration(path: str, data: bytes | None) -> str | None:
+    """What one configuration file tells pytest; None when it says nothing."""
+
+    if data is None:
+        return None
+    name, text = path.rpartition("/")[2], data.decode("utf-8", errors="replace")
+    try:
+        if name == "pyproject.toml":
+            options = tomllib.loads(text).get("tool", {}).get("pytest")
+            return repr(options) if options else None
+        if name in {"tox.ini", "setup.cfg"}:
+            section = "pytest" if name == "tox.ini" else "tool:pytest"
+            parser = configparser.ConfigParser(interpolation=None, strict=False)
+            parser.read_string(text)
+            return repr(parser.items(section)) if parser.has_section(section) else None
+    except (ValueError, AttributeError, configparser.Error):
+        pass
+    # A file of pytest's own counts by being there, also when it is empty.
+    return text
+
+
 # Options of common plugins that report on or parallelise a run. Without the
 # plugin pytest refuses to start. No single test's result depends on them. A
 # coverage threshold is a requirement, not a report: see

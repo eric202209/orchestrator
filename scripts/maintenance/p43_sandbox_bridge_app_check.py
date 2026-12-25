@@ -47,7 +47,7 @@ def processes() -> list[str]:
 
 
 def unfinished(*, stopped: bool) -> dict[str, object]:
-    from sqlalchemy import or_
+    from sqlalchemy import and_, or_
 
     from app.api.v1.endpoints.admin import _get_queue_health
     from app.config import settings
@@ -79,8 +79,12 @@ def unfinished(*, stopped: bool) -> dict[str, object]:
             .filter(
                 or_(
                     TaskExecution.status == TaskStatus.RUNNING,
-                    TaskExecution.dispatch_state.in_(
-                        ("PENDING_BINDING", "READY", "CLAIMED")
+                    # A finished or cancelled one can keep its last dispatch state.
+                    and_(
+                        TaskExecution.status == TaskStatus.PENDING,
+                        TaskExecution.dispatch_state.in_(
+                            ("PENDING_BINDING", "READY", "CLAIMED")
+                        ),
                     ),
                 )
             )

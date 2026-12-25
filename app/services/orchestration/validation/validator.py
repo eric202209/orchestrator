@@ -1408,6 +1408,9 @@ def _task_behavior_verification_continuity(
     ]
     if checks_not_executed:
         base["checks_not_executed"] = checks_not_executed
+    for finding in getattr(candidate_checks, "findings", ()) or ():
+        if finding.evidence.get("changed_test_support"):
+            base["changed_test_support"] = finding.evidence["changed_test_support"]
     # What a Step's check left open stays open when a later check passes; for
     # older failures the last comparison is the one that applies.
     comparisons = [
@@ -4799,6 +4802,7 @@ class ValidatorService:
                 "checks_not_executed",
                 "failures_before_task",
                 "unsteady_tests",
+                "changed_test_support",
             )
         ):
             verification_insufficient = True

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 from pathlib import Path
+from types import SimpleNamespace
 import re
 import shutil
 import subprocess
@@ -336,3 +338,40 @@ def test_pytest_check_uses_the_real_gateway_and_needs_a_passed_test(
     assert request.version == 3
     assert (report["request_id"], report["uid"]) == (request.request_id, os.geteuid())
     assert report["checks"]["authorized_and_accepted"]
+
+
+@pytest.mark.parametrize(
+    "status, waits",
+    [("cancelled", False), ("failed", False), ("pending", True), ("running", True)],
+)
+def test_only_work_that_can_still_run_delays_maintenance(
+    db_session, monkeypatch, status, waits
+):
+    """A cancelled execution keeps the dispatch state it had last."""
+
+    from app.models import TaskExecution, TaskStatus
+
+    monkeypatch.setattr(
+        "app.api.v1.endpoints.admin._get_queue_health",
+        lambda: {
+            "status": "ok",
+            "active_tasks": 0,
+            "reserved_tasks": 0,
+            "scheduled_tasks": 0,
+        },
+    )
+    monkeypatch.setattr(
+        "app.services.agents.backend_concurrency.make_redis_client",
+        lambda: SimpleNamespace(llen=lambda _: 0, hlen=lambda _: 0),
+    )
+    monkeypatch.setattr("app.database.SessionLocal", lambda: db_session)
+    check = runpy.run_path(str(REPO / APP_CHECK), run_name="check")
+    check["claimed_attempt"](db_session)
+    execution = db_session.query(TaskExecution).one()
+    assert execution.dispatch_state == "CLAIMED"
+    execution.status = TaskStatus(status)
+    db_session.commit()
+
+    found = check["unfinished"](stopped=False)
+
+    assert found.get("executions") == (1 if waits else None)

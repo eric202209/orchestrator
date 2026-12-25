@@ -339,6 +339,18 @@ export function describeVerificationEvidence(
     });
   }
 
+  const support = behavior?.changed_test_support;
+  if (support) {
+    lines.push({
+      label: 'Changed test setup',
+      result:
+        support.status === 'hidden'
+          ? `These original tests pass or are skipped only because of ${support.paths.join(', ')}`
+          : `Whether ${support.paths.join(', ')} hides failures of the original tests could not be established`,
+      tests: support.tests,
+    });
+  }
+
   const notExecuted = behavior?.checks_not_executed || [];
   if (notExecuted.length > 0) {
     lines.push({

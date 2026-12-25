@@ -53,15 +53,15 @@ from app.services.sandbox_bridge.authorization import (
 )
 from app.services.sandbox_bridge.contract import (
     MAX_PYTEST_ARGS,
-    MAX_SNAPSHOT_BYTES,
-    MAX_SNAPSHOT_FILE_BYTES,
     MAX_SNAPSHOT_FILES,
     MAX_TIMEOUT_SECONDS,
+    PREVIOUS_CAPACITY,
     PROFILE,
     PYTEST_PROFILE,
     ExecutionRequest,
     ExecutionResult,
     RequestRejected,
+    SnapshotCapacity,
     decode_workspace_snapshot,
     encode_tool_invocation,
     validate_snapshot_path,
@@ -673,8 +673,41 @@ _OMITTING_SHARE = 0.75
 
 def _always_sent(path: str) -> bool:
     return path.endswith((".py", ".pyi")) or (
-        path.rpartition("/")[2] in _PYTEST_CONFIG_FILES
+        path.rpartition("/")[2] in PYTEST_CONFIG_FILES
     )
+
+
+def _client_from_environment() -> SandboxClient:
+    from app.services.sandbox_bridge.host_service import load_key
+
+    socket_path = os.environ.get("SANDBOX_BRIDGE_SOCKET", "").strip()
+    key_file = os.environ.get("SANDBOX_BRIDGE_KEY_FILE", "").strip()
+    if not socket_path or not key_file:
+        raise SandboxAuthorityError("sandbox_bridge_unconfigured")
+    try:
+        key = load_key(Path(key_file))
+    except Exception:
+        raise SandboxAuthorityError("sandbox_bridge_key_unavailable") from None
+    return SandboxClient(socket_path, key)
+
+
+_CAPACITY: dict[str, SnapshotCapacity] = {}
+
+
+def snapshot_capacity() -> SnapshotCapacity:
+    """What the running Launcher accepts, asked once per process and Launcher.
+
+    The application restarts with a replaced Launcher. Until one answers, the
+    limits that every version accepts apply.
+    """
+
+    socket_path = os.environ.get("SANDBOX_BRIDGE_SOCKET", "").strip()
+    if socket_path not in _CAPACITY:
+        try:
+            _CAPACITY[socket_path] = _client_from_environment().snapshot_capacity()
+        except (SandboxAuthorityError, OSError):
+            return PREVIOUS_CAPACITY
+    return _CAPACITY[socket_path]
 
 
 def _within_limits(sizes: dict[str, int]) -> set[str]:
@@ -684,21 +717,22 @@ def _within_limits(sizes: dict[str, int]) -> set[str]:
     data beside code is preferred to other files and small files to large ones.
     """
 
+    capacity = snapshot_capacity()
     admitted = dict(sizes)
     for path, size in sizes.items():
-        if size > MAX_SNAPSHOT_FILE_BYTES:
+        if size > capacity.file_bytes:
             if _always_sent(path):
                 raise SandboxSnapshotRejected("snapshot_file_too_large")
             del admitted[path]
     if len(admitted) <= MAX_SNAPSHOT_FILES and (
-        sum(admitted.values()) <= MAX_SNAPSHOT_BYTES
+        sum(admitted.values()) <= capacity.total_bytes
     ):
         return set(admitted)
     sent = {path for path in admitted if _always_sent(path)}
     total = sum(admitted[path] for path in sent)
     if len(sent) > MAX_SNAPSHOT_FILES:
         raise SandboxSnapshotRejected("snapshot_file_count_exceeded")
-    if total > MAX_SNAPSHOT_BYTES:
+    if total > capacity.total_bytes:
         raise SandboxSnapshotRejected("snapshot_too_large")
     code = {path.partition("/")[0] for path in sent if "/" in path}
     for path in sorted(
@@ -707,7 +741,7 @@ def _within_limits(sizes: dict[str, int]) -> set[str]:
     ):
         if (
             len(sent) < MAX_SNAPSHOT_FILES * _OMITTING_SHARE
-            and total + admitted[path] <= MAX_SNAPSHOT_BYTES * _OMITTING_SHARE
+            and total + admitted[path] <= capacity.total_bytes * _OMITTING_SHARE
         ):
             sent.add(path)
             total += admitted[path]
@@ -868,7 +902,7 @@ def build_workspace_snapshot(
 _SANDBOX_IMAGE_MODULES = frozenset(
     {"_pytest", "iniconfig", "packaging", "pluggy", "py", "pygments", "pytest"}
 )
-_PYTEST_CONFIG_FILES = frozenset(
+PYTEST_CONFIG_FILES = frozenset(
     {
         "pytest.toml",
         ".pytest.toml",
@@ -920,7 +954,7 @@ def src_layout_pytest_arguments(
         raise SandboxSnapshotRejected("snapshot_shadowed_by_sandbox_image")
     if source_names & (root_names | sys.stdlib_module_names):
         return []
-    for name in _PYTEST_CONFIG_FILES & set(paths):
+    for name in PYTEST_CONFIG_FILES & set(paths):
         if b"pythonpath" in base64.b64decode(str(paths[name]["content"])):
             return []
     for argument in pytest_args:
@@ -929,7 +963,7 @@ def src_layout_pytest_arguments(
         parts = argument.partition("::")[0].rstrip("/").split("/")
         for depth in range(1, len(parts) + 1):
             directory = "/".join(parts[:depth])
-            if any(f"{directory}/{name}" in paths for name in _PYTEST_CONFIG_FILES):
+            if any(f"{directory}/{name}" in paths for name in PYTEST_CONFIG_FILES):
                 return []
     if len(pytest_args) >= MAX_PYTEST_ARGS:
         return []
@@ -952,12 +986,14 @@ def _dependency_admitted(path: str, data: bytes) -> bool:
     return True
 
 
-DEPENDENCY_RULES = SnapshotRules(
-    MAX_SNAPSHOT_FILES,
-    MAX_SNAPSHOT_BYTES,
-    MAX_SNAPSHOT_FILE_BYTES,
-    _dependency_admitted,
-)
+def dependency_rules() -> SnapshotRules:
+    capacity = snapshot_capacity()
+    return SnapshotRules(
+        MAX_SNAPSHOT_FILES,
+        capacity.total_bytes,
+        capacity.file_bytes,
+        _dependency_admitted,
+    )
 
 
 def _with_project_dependencies(
@@ -972,7 +1008,7 @@ def _with_project_dependencies(
     entries, options = project_environment(
         snapshot,
         _project_root(context),
-        DEPENDENCY_RULES,
+        dependency_rules(),
         image_modules=_SANDBOX_IMAGE_MODULES,
         src_layout=src_layout,
     )
@@ -1012,7 +1048,7 @@ def explain_unavailable_modules(
 
     root = _project_root(context)
     return "; ".join(
-        f"{name}: {unavailable_dependency(root, name, DEPENDENCY_RULES)}"
+        f"{name}: {unavailable_dependency(root, name, dependency_rules())}"
         for name in names[:5]
     )
 
@@ -1154,17 +1190,7 @@ class SandboxExecutionGateway:
 
     @classmethod
     def from_environment(cls) -> "SandboxExecutionGateway":
-        from app.services.sandbox_bridge.host_service import load_key
-
-        socket_path = os.environ.get("SANDBOX_BRIDGE_SOCKET", "").strip()
-        key_file = os.environ.get("SANDBOX_BRIDGE_KEY_FILE", "").strip()
-        if not socket_path or not key_file:
-            raise SandboxAuthorityError("sandbox_bridge_unconfigured")
-        try:
-            key = load_key(Path(key_file))
-        except Exception:
-            raise SandboxAuthorityError("sandbox_bridge_key_unavailable") from None
-        return cls(SandboxClient(socket_path, key))
+        return cls(_client_from_environment())
 
     def execute_python(
         self, context: SandboxExecutionContext, script: str, timeout_seconds: int

@@ -373,3 +373,41 @@ def _may_affect_baseline(
         ):
             return True
     return False
+
+
+def changes_test_support(before: bytes, after: bytes, fixtures: frozenset[str]) -> bool:
+    """Whether an edited test module could treat its original tests differently.
+
+    The rule Repair is held to, for any edit: tests that were added or edited
+    are the attempt's own, everything else must stay out of reach.
+    """
+
+    try:
+        original, current = ast.parse(before).body, ast.parse(after).body
+    except (SyntaxError, ValueError, RecursionError):
+        return True
+    names = [getattr(node, "name", None) for node in current]
+
+    def support(node: ast.stmt) -> str:
+        """The statement without the tests in it; empty for a test."""
+
+        if names.count(getattr(node, "name", None)) == 1:
+            if isinstance(node, ast.ClassDef):
+                others = [item for item in node.body if support_member(item)]
+                return ast.dump(_class_with(node, others))
+            if not support_member(node):
+                return ""
+        return ast.dump(node)
+
+    def support_member(node: ast.stmt) -> bool:
+        return not (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("test")
+        )
+
+    known = {support(node) for node in original}
+    kept = {support(node) for node in current}
+    added = [node for node in current if support(node) not in known | {""}]
+    return bool(known - kept - {""}) or _may_affect_baseline(
+        original, [], added, fixtures
+    )

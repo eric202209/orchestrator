@@ -20,27 +20,40 @@ PROFILE = "python312-no-network-v1"
 PYTEST_PROFILE = "python312-pytest-no-network-v1"
 PROFILES = frozenset({PROFILE, PYTEST_PROFILE})
 MAX_CODE_BYTES = 64 * 1024
-# P47-PORTABILITY-01: sized to the existing transport frame (MAX_RESULT_BYTES),
-# which bounds per-request memory on both sides. A full ASCII-path snapshot
-# fits it base64-encoded; larger values need a larger frame, not only these.
+# P47-PORTABILITY-01: sized to the transport frame (MAX_FRAME_BYTES), which
+# bounds per-request memory on both sides. A full ASCII-path snapshot fits it
+# base64-encoded; larger values need a larger frame, not only these.
 MAX_SNAPSHOT_FILES = 1024
-MAX_SNAPSHOT_FILE_BYTES = 1024 * 1024
-MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
+MAX_SNAPSHOT_FILE_BYTES = 8 * 1024 * 1024
+MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 MAX_SNAPSHOT_PATH_CHARS = 240
 MAX_SNAPSHOT_DEPTH = 16
 MAX_PYTEST_ARGS = 32
 MAX_PYTEST_ARG_CHARS = 512
 MAX_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
-MAX_RESULT_BYTES = 6 * 1024 * 1024
+MAX_FRAME_BYTES = 12 * 1024 * 1024
 # One transport frame, less the request envelope (operation and MAC).
-MAX_REQUEST_WIRE_BYTES = MAX_RESULT_BYTES - 4096
+MAX_REQUEST_WIRE_BYTES = MAX_FRAME_BYTES - 4096
 MAX_REQUEST_AGE_SECONDS = 30
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
 class RequestRejected(ValueError):
     """Stable, fail-closed contract rejection."""
+
+
+@dataclass(frozen=True)
+class SnapshotCapacity:
+    """The snapshot sizes one Launcher accepts."""
+
+    file_bytes: int
+    total_bytes: int
+
+
+CAPACITY = SnapshotCapacity(MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_BYTES)
+# A Launcher that does not know the question has the limits before P51-ENV-54.
+PREVIOUS_CAPACITY = SnapshotCapacity(1024 * 1024, 4 * 1024 * 1024)
 
 
 def validate_snapshot_path(name: object) -> PurePosixPath:
