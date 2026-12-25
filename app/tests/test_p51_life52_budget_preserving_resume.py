@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -24,6 +25,7 @@ from app.services.execution import workflow_budget as budget
 from app.services.execution import workflow_lifecycle as workflow
 from app.services.orchestration.lifecycle.authority import derive_lifecycle_authority
 from app.services.orchestration.prompt_templates import OrchestrationStatus
+from app.services.orchestration.validation.validator import ValidatorService
 from app.services.session.intervention_service import submit_intervention_reply
 from app.services.session.session_lifecycle_service import (
     pause_session_lifecycle,
@@ -360,6 +362,52 @@ def test_lost_steps_are_repeated_without_new_repair_allowance():
     assert state.changed_files == []
     assert state.status == OrchestrationStatus.EXECUTING
     assert len(state.plan) == 2 and state.completion_repair_attempts == 1
+
+
+@pytest.mark.parametrize("old, accepted", [("def f850():", True), ("absent", False)])
+def test_an_accepted_plan_is_still_valid_on_resume(tmp_path, old, accepted):
+    """A stored Plan has no Planning evidence; its targets are read again.
+
+    Together these files exceed the source that Planning can show at once.
+    """
+
+    source = "".join(f"def f{n}():\n    return {n}\n\n\n" for n in range(900))
+    tests = ["tests/test_app.py", "tests/test_cli.py", "tests/test_io.py"]
+    files = ["app.py", "cli.py", "io_tools.py", *tests]
+    (tmp_path / "tests").mkdir()
+    for name in files:
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    ops = [
+        {"op": "append_file", "path": name, "content": "\n\nX = 1\n"} for name in files
+    ]
+    ops[0] = {
+        "op": "replace_in_file",
+        "path": "app.py",
+        "old": old,
+        "new": "def g850():",
+    }
+    plan = [
+        {
+            "step_number": 1,
+            "description": "Rename the function",
+            "commands": [],
+            "rollback": None,
+            "expected_files": files,
+            "ops": ops,
+            "verification": "python -m pytest -q tests/test_app.py",
+        }
+    ]
+    text = f"Rename f850 in app.py, cli.py and io_tools.py. Add tests to {', '.join(tests)}."
+    verdict = ValidatorService.validate_plan(
+        plan,
+        output_text=json.dumps(plan),
+        task_prompt=text,
+        execution_profile="full_lifecycle",
+        project_dir=tmp_path,
+        title="Rename f850",
+        description=text,
+    )
+    assert verdict.accepted is accepted, verdict.reasons
 
 
 def test_session_logs_keep_the_part_before_the_pause(paused, broker):

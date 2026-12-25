@@ -504,7 +504,9 @@ def test_long_traceback_keeps_exception_lines_within_the_same_budget():
     assert projected.startswith(output[:head_chars] + "\n")
     source_lines = set(output.splitlines())
     for line in projected[head_chars:].splitlines():
-        assert line in source_lines or line.startswith("["), line
+        # pytest's closing list is reduced to the test names.
+        named = line.startswith("FAILED ") and f"\n{line} - " in output
+        assert named or line in source_lines or line.startswith("["), line
 
     _, before = _rendered_excerpts(head_only)
     envelope, after = _rendered_excerpts(projected)

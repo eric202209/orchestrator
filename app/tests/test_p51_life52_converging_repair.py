@@ -6,6 +6,9 @@ import pytest
 
 from app.models import TaskStatus
 from app.services.orchestration.diagnostics.debug_feedback import repair_progress
+from app.services.orchestration.diagnostics.signature_guard import (
+    check_bounded_debug_repair_signature_contract,
+)
 from app.services.orchestration.execution.execution_flow import (
     project_verification_output,
 )
@@ -190,3 +193,38 @@ def test_only_a_complete_failure_list_counts():
     shortened = project_verification_output(long_text)
     assert "verification output projected" in shortened
     assert repair_progress(shortened).failing == {"tests/t.py::a", "tests/t.py::b"}
+
+
+def test_shortening_keeps_the_names_of_many_failing_tests():
+    names = {f"test_case_{i}": "FileNotFoundError" for i in range(15)}
+    text = _run(names).replace(">       x\n", "    filler = 1\n" * 200 + ">       x\n")
+    shortened = project_verification_output(text)
+    assert len(shortened) <= 4000 < len(text)
+    assert repair_progress(shortened).failing == repair_progress(text).failing
+    assert len(repair_progress(shortened).failing) == 15
+
+
+def test_repair_may_correct_the_signature_of_a_function_the_attempt_added(tmp_path):
+    before, current = tmp_path / "before", tmp_path / "current"
+    original = "def load(path):\n    return path\n"
+    for root, text in (
+        (before, original),
+        (current, original + "\n\ndef new(): ...\n"),
+    ):
+        root.mkdir()
+        (root / "app.py").write_text(text, encoding="utf-8")
+
+    def violations(old, new, change_set):
+        found = check_bounded_debug_repair_signature_contract(
+            project_dir=current,
+            ops=[{"op": "replace_in_file", "path": "app.py", "old": old, "new": new}],
+            change_set=change_set,
+        )
+        return [(item.qualified_name, item.violation_type) for item in found]
+
+    known = {"snapshot_path": str(before)}
+    added = ("def new(): ...", "def new(key): ...")
+    assert violations(*added, known) == []
+    assert violations(*added, None) == [("new", "signature_changed")]
+    existing = ("def load(path):", "def load(path, mode):")
+    assert violations(*existing, known) == [("load", "signature_changed")]

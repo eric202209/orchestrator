@@ -2501,6 +2501,20 @@ class ValidatorService:
                 expected_paths=_plan_target_paths(plan),
                 creation_authorized_paths=plan_creation_paths,
             )
+            # A stored Plan carries no Planning evidence. Read the source its
+            # operations touch the way Planning did, or a file larger than the
+            # visible bound would refuse an already accepted Plan on Resume.
+            from app.services.orchestration.phases.post_plan_source_grounding import (
+                ground_post_plan_source_materialization,
+            )
+
+            grounding = ground_post_plan_source_materialization(
+                plan,
+                project_dir=Path(project_dir),
+                source_materialization=source_materialization,
+            )
+            if grounding.ok:
+                source_materialization = grounding.materialization
         if source_materialization is not None:
             details["source_materialization"] = (
                 source_materialization.to_metadata()

@@ -937,6 +937,15 @@ def test_detect_placeholder_content_accepts_single_quoted_python_main_guard(tmp_
     )
 
 
+def test_a_file_that_only_mentions_main_has_no_broken_entrypoint(tmp_path):
+    test_file = tmp_path / "test_cli.py"
+    test_file.write_text(
+        "from tool.__main__ import run\n\n\ndef test_run():\n    assert run()\n",
+        encoding="utf-8",
+    )
+    assert ValidatorService._detect_placeholder_content(test_file) == []
+
+
 def test_detect_placeholder_content_allows_fixture_todo_markers(tmp_path):
     fixture = tmp_path / "fixtures" / "sample.md"
     fixture.parent.mkdir()

@@ -17,7 +17,7 @@ CommandQuality = Literal[
     "behavioral", "regression_test", "smoke_only", "insufficient", "missing"
 ]
 
-TEST_FILE_PATTERN = re.compile(r"(^|/)(test_[^/]+|[^/]+_test)\.py$")
+TEST_FILE_PATTERN = re.compile(r"(^|/)(test_[^/]+|[^/]+_test|tests)\.py$")
 SKIP_PATTERN = re.compile(
     r"pytest\.mark\.(?:skip|xfail)|unittest\.skip|@skip(?:if|unless)?\b"
 )

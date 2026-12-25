@@ -1025,6 +1025,8 @@ def _execute_verification_in_sandbox(
             f"Sandbox verification {result.execution_status.lower()} "
             f"(exit {result.exit_code}): {raw_command}"
         )
+    if result.execution_status == "TIMEOUT":
+        output = f"Verification timed out after {result.duration:.0f}s.\n{output}"
     evidence = contained_verification_evidence(
         raw_command, result, started_at=started_at, ended_at=ended_at, output=output
     )
@@ -1069,6 +1071,7 @@ _VERIFICATION_OUTPUT_HEAD_CHARS = 1200
 _PROJECTED_LINE_MAX_CHARS = 300
 _OMISSION_MARKER_COST = 32
 _PYTEST_RECORD_LINE = re.compile(r"^_{3,} .*[A-Za-z0-9].* _{3,}$")
+_PYTEST_SUMMARY_LINE = re.compile(r"^(?:FAILED|ERROR) \S+::\S")
 _INFORMATIVE_OUTPUT_LINES = (
     # pytest sections and totals
     re.compile(r"^=+ .+ =+$|^=* ?(?:\d+ [a-z]+(?:, )?)+ in [\d.]+s\b"),
@@ -1124,8 +1127,20 @@ def project_verification_output(
             if pattern.search(line):
                 ranked.append((priority, index))
                 break
-    chosen: dict[int, str] = {}
+    # pytest's closing list is what shows whether a Repair made progress; the
+    # error text it repeats is already in the records above.
+    chosen: dict[int, str] = {
+        index: line.partition(" - ")[0]
+        for index, line in enumerate(lines)
+        if index not in record and _PYTEST_SUMMARY_LINE.match(line)
+    }
+    listed = sum(len(line) + 1 for line in chosen.values())
+    if listed > budget // 2:
+        chosen, listed = {}, 0
+    budget -= listed
     for _priority, index in sorted(ranked):
+        if index in chosen:
+            continue
         if index in record and record[index] not in chosen:
             continue
         line = lines[index]

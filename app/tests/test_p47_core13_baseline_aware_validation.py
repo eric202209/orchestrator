@@ -182,7 +182,7 @@ def test_correct_fix_beside_baseline_markers_passes_both_stages(workspace):
         "def a():\n    # FIXME later\n    return 1\n",
         "def a():\n    pass\n",
         "def a():\n    raise NotImplementedError('a')\n",
-        "import sys\nMAIN = sys.modules['__main__']\n",
+        "def a():\n    if __name__ == __main__:\n        return 1\n",
     ],
 )
 def test_each_retained_marker_is_accepted_only_with_its_baseline(workspace, debt):
@@ -204,6 +204,21 @@ def test_sequential_steps_keep_the_task_baseline(workspace):
 def test_renamed_function_keeps_its_old_todo(workspace):
     workspace.write(FIXED.replace("def size(", "def length("))
     assert workspace.both() == []
+
+
+@pytest.mark.parametrize("calls_it", [True, False])
+def test_a_wrapped_function_keeps_its_old_todo(workspace, calls_it):
+    """The old body, under a new name, still does the work for the old name."""
+
+    source = "def size(items):\n    # TODO: support generators\n    return len(items)\n"
+    workspace.write(source)
+    workspace.snapshot()
+    result = "_size(items or [])" if calls_it else "0"
+    workspace.write(
+        source.replace("def size(", "def _size(")
+        + f"\n\ndef size(items):\n    return {result}\n"
+    )
+    assert len(workspace.both()) == (0 if calls_it else 1)
 
 
 def test_repaired_syntax_error_does_not_inherit_old_stubs(workspace):

@@ -37,7 +37,9 @@ def try_deterministic_patch(
     if file_path.suffix != ".py":
         return None
 
-    if _is_test_file(file_path):
+    from app.services.orchestration.validation.integrity import is_python_test_path
+
+    if is_python_test_path(file_path):
         fn_name = _infer_test_function_name(new)
         if fn_name:
             return replace_test_function(
@@ -305,10 +307,6 @@ def _infer_added_import(old: str, new: str) -> Optional[str]:
 
 
 # --- Internal helpers ---
-
-
-def _is_test_file(path: Path) -> bool:
-    return path.name.startswith("test_") or path.name.endswith("_test.py")
 
 
 def _find_test_targets(

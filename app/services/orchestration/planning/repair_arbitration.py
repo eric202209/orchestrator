@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from app.services.orchestration.planning.orientation_import_facts import is_test_path
 from app.services.orchestration.planning.source_api_contract import (
     SourceApiContractCapsule,
 )
@@ -267,7 +268,7 @@ def _risk_status(
     details: dict[str, Any],
 ) -> dict[str, Any]:
     paths = _write_paths(plan)
-    test_paths = [path for path in paths if _is_test_path(path)]
+    test_paths = [path for path in paths if is_test_path(path)]
     workspace_paths = [
         path
         for path in paths
@@ -404,7 +405,7 @@ def _planned_test_writes(plan: Any) -> dict[str, str]:
                 continue
             path = str(operation.get("path") or "").strip().lstrip("./")
             content = operation.get("content")
-            if path and _is_test_path(path) and isinstance(content, str):
+            if path and is_test_path(path) and isinstance(content, str):
                 writes[path] = content
     return writes
 
@@ -544,15 +545,6 @@ def _top_level_public_symbols(content: str) -> set[str] | None:
             if node.name and not node.name.startswith("_"):
                 symbols.add(node.name)
     return symbols
-
-
-def _is_test_path(path: str) -> bool:
-    normalized = str(path or "").replace("\\", "/").lstrip("./")
-    name = Path(normalized).name
-    return normalized.startswith(("tests/", "test/")) or (
-        normalized.endswith(".py")
-        and (name.startswith("test_") or name.endswith("_test.py"))
-    )
 
 
 def _looks_like_workspace_rewrite(path: str) -> bool:

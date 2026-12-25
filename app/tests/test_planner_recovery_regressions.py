@@ -18,6 +18,8 @@ import app.services.orchestration.phases.failure_flow as failure_flow
 from app.services.orchestration.phases.planning_flow import (
     _finalize_planning_timeout_failure,
 )
+from app.services.orchestration.planning import planner as planner_module
+from app.services.orchestration.policy import MINIMAL_PLANNING_TIMEOUT_SECONDS
 from app.services.orchestration.types import OrchestrationRunContext
 from app.schemas.knowledge import KnowledgeContext, KnowledgeItemRef, RecommendedAction
 from app.services.planning.planner_service import PlannerService
@@ -1109,6 +1111,15 @@ def test_planning_lock_wait_timeout_terminalizes_execution_without_retry(db_sess
     assert session.is_active is False
     assert task_execution.status == TaskStatus.FAILED
     assert task_execution.completed_at is not None
+    # Waiting for another Task says nothing about the size of this one.
+    assert "smaller steps" not in (task.error_message or "")
+
+
+def test_a_task_waits_for_planning_as_long_as_another_may_plan():
+    assert (
+        planner_module.OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS
+        >= MINIMAL_PLANNING_TIMEOUT_SECONDS
+    )
 
 
 def test_phase7f_bounded_debug_timeout_terminalizes_without_retry_or_restore(

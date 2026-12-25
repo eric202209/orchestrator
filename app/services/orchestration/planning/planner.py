@@ -52,6 +52,7 @@ from app.services.orchestration.operations.file_ops_contract import (
     classify_replace_operation,
     operation_has_file_op_path,
 )
+from app.services.orchestration.planning.orientation_import_facts import is_test_path
 from app.services.orchestration.planning.planning_prompts import (
     PLANNING_VALID_MINIMAL_JSON_EXAMPLE,
     VERIFICATION_PROFILE_PLANNING_CONTRACT_LINE,
@@ -133,8 +134,13 @@ OPENCLAW_PLANNING_LOCK_PATH = Path(
         str(Path(tempfile.gettempdir()) / "orchestrator-openclaw-planning.lock"),
     )
 )
+# Another Task's Planning request may use its whole timeout. Giving up earlier
+# would fail this Task, or cost it its better prompt, for merely waiting.
 OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS = float(
-    os.environ.get("ORCHESTRATOR_OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS", "30")
+    os.environ.get(
+        "ORCHESTRATOR_OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS",
+        str(MINIMAL_PLANNING_TIMEOUT_SECONDS),
+    )
 )
 OPENCLAW_PLANNING_LOCK_POLL_SECONDS = float(
     os.environ.get("ORCHESTRATOR_OPENCLAW_PLANNING_LOCK_POLL_SECONDS", "0.05")
@@ -1590,12 +1596,7 @@ class PlannerService:
     @staticmethod
     def _is_python_test_path(path_text: str) -> bool:
         normalized = str(path_text or "").replace("\\", "/").lstrip("./")
-        name = Path(normalized).name
-        return normalized.endswith(".py") and (
-            name.startswith("test_")
-            or name.endswith("_test.py")
-            or "/tests/" in f"/{normalized}"
-        )
+        return normalized.endswith(".py") and is_test_path(normalized)
 
     @staticmethod
     def _python_test_assertion_count(content: str) -> int:

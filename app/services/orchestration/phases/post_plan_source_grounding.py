@@ -411,6 +411,12 @@ def _merge_materialization(
     return replace(
         materialization,
         files=(*kept, *additions),
+        # A path read here is no longer unavailable.
+        unavailable_reasons=tuple(
+            reason
+            for reason in materialization.unavailable_reasons
+            if reason.rpartition(":")[0] not in replaced
+        ),
         materialized_source_bytes=sum(
             _content_bytes(item) for item in kept if item.planning_visible
         ),

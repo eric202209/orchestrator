@@ -57,7 +57,7 @@ def is_test_path(path: str) -> bool:
     return (
         any(part in _TEST_SEGMENTS for part in parts[:-1])
         or name.startswith("test_")
-        or name == "conftest.py"
+        or name in {"conftest.py", "tests.py"}
         or name.endswith("_test.py")
         or ".test." in name
         or ".spec." in name

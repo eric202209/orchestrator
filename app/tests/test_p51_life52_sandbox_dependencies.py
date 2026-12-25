@@ -1,4 +1,4 @@
-"""A project's installed pure-Python packages reach the contained pytest run."""
+"""A project's installed packages reach the contained pytest run."""
 
 from __future__ import annotations
 
@@ -78,6 +78,7 @@ def test_imported_packages_and_their_imports_are_sent(project):
     entries = _entries(root, worktree)
     assert _names(entries) == {
         "money/__init__.py",
+        "money/_fast.so",
         "money-1.0.dist-info/METADATA",
         "rounding.py",
     }
@@ -154,6 +155,34 @@ def test_a_dependency_missing_its_own_module_is_an_environment_limit(tmp_path):
         "E   ModuleNotFoundError: No module named '_money_native'\n"
     )
     assert unavailable_baseline_modules(output, tmp_path) == ["_money_native"]
+
+
+def test_compiled_extensions_are_sent_when_they_fit(project):
+    root, site, worktree = project
+    _write(site, "money/__init__.py", "from rounding import half_up\nimport _native\n")
+    _write(site, "_native.cpython-312-aarch64-linux-gnu.so", "binary")
+    _write(site, "money/_huge.so", "x" * (DEPENDENCY_RULES.max_file_bytes + 1))
+    names = _names(_entries(root, worktree))
+    assert {"money/_fast.so", "_native.cpython-312-aarch64-linux-gnu.so"} <= names
+    assert "money/_huge.so" not in names and "money/__init__.py" in names
+
+
+@pytest.mark.parametrize(
+    "frame, expected",
+    [(".sandbox-deps/money/core.py", ["money"]), ("tests/conftest.py", [])],
+)
+def test_only_a_package_that_cannot_load_is_an_environment_limit(
+    tmp_path, frame, expected
+):
+    """The same error in project code stays a finding about the code."""
+
+    output = (
+        "ImportError while loading conftest '/ws/src/tests/conftest.py'.\n"
+        f"{frame}:26: in <module>\n"
+        "    from . import _native\n"
+        "E   ImportError: cannot import name '_native' from partially initialized\n"
+    )
+    assert unavailable_baseline_modules(output, tmp_path) == expected
 
 
 def test_the_gateway_uses_the_attempts_own_project(project, db_session):

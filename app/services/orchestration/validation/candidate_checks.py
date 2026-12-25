@@ -23,6 +23,7 @@ from app.services.orchestration.execution.python_resolution import (
     resolve_project_python,
 )
 from app.services.orchestration.types import CandidateFinding
+from app.services.orchestration.validation.integrity import is_python_test_path
 
 from .integrity import generated_tests, is_product_source_path
 from .path_authority import (
@@ -554,13 +555,6 @@ def candidate_observed_paths(change_set: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(paths)
 
 
-def _is_python_test(path: str) -> bool:
-    name = Path(path).name
-    return path.endswith(".py") and (
-        name.startswith("test_") or name.endswith("_test.py")
-    )
-
-
 def _pytest_selection(
     project_dir: Path,
     paths: Sequence[str],
@@ -622,7 +616,7 @@ def select_candidate_verification(
     changed_python_tests = tuple(
         path
         for path in observed_paths
-        if _is_python_test(path) and (project_dir / path).is_file()
+        if is_python_test_path(path) and (project_dir / path).is_file()
     )
     if changed_python_tests:
         return _pytest_selection(
@@ -640,7 +634,7 @@ def select_candidate_verification(
             tokens = []
         for token in tokens:
             raw_path = token.split("::", 1)[0]
-            if not _is_python_test(raw_path):
+            if not is_python_test_path(raw_path):
                 continue
             try:
                 path = normalize_path_reference(raw_path, project_dir)
@@ -658,7 +652,7 @@ def select_candidate_verification(
     regression_tests: list[str] = []
     for changed_path in scoped_paths:
         path = Path(changed_path)
-        if path.suffix != ".py" or _is_python_test(changed_path):
+        if path.suffix != ".py" or is_python_test_path(changed_path):
             continue
         test_name = f"test_{path.stem}.py"
         for candidate in (

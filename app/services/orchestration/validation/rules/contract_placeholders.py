@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import re
 import shlex
+import textwrap
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -66,7 +67,8 @@ def _write_file_content_has_placeholder_implementation(
         return True
 
     try:
-        tree = ast.parse(raw)
+        # An edit replaces or adds part of a file, often indented.
+        tree = ast.parse(textwrap.dedent(raw))
     except SyntaxError:
         return True
 

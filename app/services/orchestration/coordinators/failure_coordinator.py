@@ -755,7 +755,12 @@ class FailureCoordinator:
                     session, alert_level="error", alert_message=alert_message[:2000]
                 )
 
-        if is_timeout and task and not fenced_handoff:
+        if (
+            is_timeout
+            and task
+            and not fenced_handoff
+            and not is_planning_lock_wait_timeout
+        ):
             task.error_message += " (Task timed out after 5 minutes)"
             task.error_message += "\nSuggested fix: Break task into smaller steps"
 

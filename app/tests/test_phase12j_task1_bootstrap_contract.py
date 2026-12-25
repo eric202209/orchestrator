@@ -21,12 +21,14 @@ from app.services.orchestration.phases.planning_task1_bootstrap import (
     task1_bootstrap_contract_passed,
     task1_plan_failed_only_brittle_command_shape,
 )
+from app.services.orchestration.planning.orientation_import_facts import is_test_path
 from app.services.orchestration.planning.source_materialization import (
     materialize_planner_source_context,
 )
 from app.services.orchestration.planning.task_bootstrap_contract import (
     validate_task1_bootstrap_contract,
 )
+from app.services.orchestration.validation.integrity import is_python_test_path
 from app.services.orchestration.validation.workspace_checks import (
     extract_inline_python_dash_c_script,
     uses_brittle_python_inline_command,
@@ -1367,3 +1369,67 @@ def test_task1_product_health_counts_events_and_blocked_projects(mem_db):
     assert metrics["blocked_after_task1_count"] == 1
     assert metrics["ordered_project_first_task_success_rate"] == 0.0
     assert metrics["blocked_after_task1_rate"] == 1.0
+
+
+def test_a_tests_module_is_the_requested_test_file():
+    """``tests.py``, beside the code it covers, is an ordinary test module."""
+
+    assert is_python_test_path("tool/tests.py") and is_test_path("tool/tests.py")
+    assert not is_test_path("tool/contests.py")
+
+    def contract(test_file):
+        append = {"op": "append_file", "content": "\n\ndef test_y(): assert 1\n"}
+        return validate_task1_bootstrap_contract(
+            plan=[
+                _step(
+                    ops=[
+                        {**append, "path": "tool/__init__.py"},
+                        {**append, "path": test_file},
+                    ],
+                    expected_files=["tool/__init__.py", test_file],
+                    verification=f"python -m pytest -q {test_file}",
+                )
+            ],
+            task_prompt="Add y to tool. Add tests to tool/tests.py.",
+            existing_files={"tool/__init__.py", "tool/tests.py"},
+        )
+
+    missing = "task1_bootstrap_missing_expected_test_files"
+    assert missing not in contract("tool/tests.py").violation_codes
+    assert missing in contract("tool/other.py").violation_codes
+
+
+@pytest.mark.parametrize(
+    "new, accepted",
+    [
+        # An ordinary handler, in an indented part of a function.
+        (
+            "    try:\n        return float(text)\n    except ValueError:\n"
+            "        pass\n    return total(text)\n",
+            True,
+        ),
+        ("def parse(text, default=None):\n    pass\n", False),
+        ("    # TODO: implement this properly later\n    return None\n", False),
+        ("    raise NotImplementedError('parse is missing')\n", False),
+    ],
+)
+def test_only_placeholder_code_lacks_implementation_evidence(new, accepted):
+    verdict = validate_task1_bootstrap_contract(
+        plan=[
+            _step(
+                ops=[
+                    {
+                        "op": "replace_in_file",
+                        "path": "tool/core.py",
+                        "old": "    return float(text)\n",
+                        "new": new,
+                    }
+                ],
+                expected_files=["tool/core.py"],
+            )
+        ],
+        task_prompt="Fix parse in tool/core.py.",
+        existing_files={"tool/core.py"},
+    )
+    missing = "task1_bootstrap_minimum_implementation_evidence_missing"
+    assert (missing not in verdict.violation_codes) is accepted

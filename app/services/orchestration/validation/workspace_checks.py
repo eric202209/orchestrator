@@ -83,6 +83,7 @@ class _PythonStructure:
     def __init__(self, tree: ast.Module) -> None:
         self.scopes: set[str] = set()
         self._scope_by_line: Dict[int, str] = {}
+        self._function_bodies: Dict[str, List[ast.stmt]] = {}
         self.pass_stubs: Counter[str] = Counter()
         self.raise_stubs: Counter[str] = Counter()
         # Lines whose NotImplemented text is a complete language construct.
@@ -94,6 +95,8 @@ class _PythonStructure:
                 scope = f"{scope}.{node.name}" if scope else node.name
                 owner = node
                 self.scopes.add(scope)
+                if not isinstance(node, ast.ClassDef):
+                    self._function_bodies[scope] = node.body
                 # A parent is visited first, so the innermost scope remains.
                 for line in range(node.lineno, node.end_lineno + 1):
                     self._scope_by_line[line] = scope
@@ -113,6 +116,11 @@ class _PythonStructure:
 
     def scope_at(self, line: int) -> str:
         return self._scope_by_line.get(line, "")
+
+    def function_body(self, scope: str) -> str:
+        """The statements of one function, whatever its name; ``""`` if none."""
+
+        return "\n".join(map(ast.dump, self._function_bodies.get(scope, ())))
 
     def _record_protocol_use(self, node: ast.AST, owner: ast.AST) -> None:
         if _is_abstract(owner) and _raises_not_implemented(node):
@@ -271,6 +279,11 @@ def _moved_to_other_implementation(
 
     if old == new or (old and old not in current.scopes):
         return False  # Same scope, or the scope was renamed around the line.
+    body = baseline.function_body(old)
+    if body and body == current.function_body(new):
+        name = new.rpartition(".")[2]
+        if re.search(rf"(?:id|attr)='{name}'", current.function_body(old)):
+            return False  # Renamed unchanged, and the old name now calls it.
     # A comment at the edge of a block can change between the block and its
     # parent when a neighbouring statement changes; that is not a move.
     nested = f"{new}.".startswith(f"{old}." if old else "") or f"{old}.".startswith(
@@ -316,9 +329,9 @@ def candidate_introduced_lines(
 
 
 def _has_broken_main_check(content: str) -> bool:
-    return "__main__" in content and not re.search(
-        r"if\s+__name__\s*==\s*(['\"])__main__\1\s*:", content
-    )
+    # The name compared without quotes. Anything else is a syntax error, or a
+    # file that only mentions ``__main__``, such as a test importing it.
+    return bool(re.search(r"(?m)^\s*if\s+__name__\s*==\s*__main__\b", content))
 
 
 def detect_placeholder_content(

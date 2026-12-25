@@ -6,7 +6,7 @@ import ast
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Mapping
 
 from app.services.orchestration.validation.path_authority import (
     PathAuthorityError,
@@ -47,13 +47,14 @@ def check_bounded_debug_repair_signature_contract(
     *,
     project_dir: Path,
     ops: Any,
-    owned_test_paths: Iterable[str] = (),
+    change_set: Mapping[str, Any] | None = None,
 ) -> list[SignatureViolation]:
     """Return violations where repair ops change existing Python function signatures.
 
-    ``owned_test_paths`` are test files the attempt itself wrote. Nothing calls
-    their functions by signature (a fixture argument may be added), and
-    ``replace_in_attempt_appended_test`` decides what may be removed.
+    A function the attempt itself added is not an existing contract: Repair may
+    correct its signature. ``change_set`` names the snapshot that decides this;
+    without it every current function counts as existing. For the attempt's own
+    tests, ``replace_in_attempt_appended_test`` decides what may be removed.
 
     Checks for: signature_changed, duplicate_definition, post_parse_error,
     missing_existing_definition.  Does not mutate the workspace.
@@ -100,11 +101,13 @@ def check_bounded_debug_repair_signature_contract(
             continue
 
         contract_violations = _compare_signature_contract(rel_path, pre_tree, post_tree)
-        if rel_path in set(owned_test_paths):
+        original = _original_definitions(change_set, rel_path)
+        if original is not None:
             contract_violations = [
                 violation
                 for violation in contract_violations
-                if violation.violation_type
+                if violation.qualified_name in original
+                or violation.violation_type
                 not in {"signature_changed", "missing_existing_definition"}
             ]
         pre_display = _collect_function_sigs(pre_tree)
@@ -131,6 +134,25 @@ def check_bounded_debug_repair_signature_contract(
         )
 
     return violations
+
+
+def _original_definitions(
+    change_set: Mapping[str, Any] | None, rel_path: str
+) -> set[str] | None:
+    """Functions the file had before the attempt; None when that is unknown."""
+
+    snapshot = Path(str((change_set or {}).get("snapshot_path") or ""))
+    if not change_set or not snapshot.is_dir():
+        return None
+    path = snapshot / rel_path
+    if not path.exists():
+        return set()
+    try:
+        return set(
+            _collect_contract_signatures(ast.parse(path.read_text(encoding="utf-8")))
+        )
+    except (OSError, SyntaxError, ValueError):
+        return None
 
 
 def signature_violation_event_details(

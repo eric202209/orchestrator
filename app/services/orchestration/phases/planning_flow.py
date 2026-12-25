@@ -2666,4 +2666,11 @@ def execute_planning_phase(
         )
         if ctx.restore_workspace_snapshot_if_needed:
             ctx.restore_workspace_snapshot_if_needed("planning parse error")
+        if getattr(exc, "failure_category", None) == "resource_exhaustion":
+            # No request is left, so a retry could only hide this reason.
+            return {
+                "status": "failed",
+                "reason": str(exc),
+                "failure_category": "resource_exhaustion",
+            }
         return {"status": "failed", "reason": "planning_parse_error"}

@@ -31,6 +31,7 @@ from app.models import (
     TaskStatus,
 )
 from app.services.execution import workflow_lifecycle as workflow
+from app.services.orchestration.execution import sandbox_gateway
 from app.services.orchestration.execution import execution_flow
 from app.services.orchestration.execution.execution_flow import assess_step_execution
 from app.services.orchestration.execution.sandbox_gateway import (
@@ -530,7 +531,7 @@ def test_invalid_authentication_expiry_replay_and_v1_are_rejected(
 
 
 def test_host_rejection_from_executor_admission_is_not_retried_locally(
-    lifecycle, host, tmp_path, no_local_execution
+    lifecycle, host, tmp_path, no_local_execution, monkeypatch
 ):
     _, db = lifecycle
     session, task, _, execution = _claimed_attempt(db)
@@ -543,6 +544,8 @@ def test_host_rejection_from_executor_admission_is_not_retried_locally(
         )
 
     host(busy)
+    # The Host stays busy for as long as the attempt waits for it.
+    monkeypatch.setattr(sandbox_gateway, "C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS", 0)
     result = _run_step(tmp_path, _context(db, session, task, execution))
     assert result["status"] == "failed"
     assert "host_rejected:launcher_busy" in result["output"]

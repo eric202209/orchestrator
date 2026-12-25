@@ -1,11 +1,12 @@
-"""Pure-Python project dependencies for the contained pytest run.
+"""Installed project dependencies for the contained pytest run.
 
 The Sandbox has no network and its image holds only pytest. A project whose own
 virtualenv (``.venv`` or ``venv`` beside its source) already has its packages
 can still be tested: the ones it imports travel as ordinary files of the same
 bounded, digest-bound snapshot. Nothing is installed, downloaded or executed
-here. Compiled extensions are never sent, and a package that does not fit is
-left out, so its import fails as an unavailable module, not as a coding error.
+here. Compiled extensions travel too when they fit the same limits. Whatever
+does not fit is left out, so its import fails as an unavailable module, not as
+a coding error.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from typing import Callable, Iterable, Mapping
 DEPENDENCY_DIR = ".sandbox-deps"
 # The interpreter of the pinned Sandbox image.
 _SITE_PACKAGES = "lib/python3.12/site-packages"
-_COMPILED_SUFFIXES = (".so", ".pyd", ".dylib", ".pyc", ".pyo", ".a")
+_UNUSED_SUFFIXES = (".pyd", ".dylib", ".pyc", ".pyo", ".a")
 _SKIPPED_DIRS = frozenset({"__pycache__", "tests", "test"})
 # JSON framing per entry also counts against the wire limit.
 _BYTES_RESERVED_PER_FILE = 256
@@ -96,7 +97,10 @@ def _package_files(site: Path, name: str, rules: SnapshotRules) -> dict[str, byt
     elif (site / f"{name}.py").is_file():
         paths = [site / f"{name}.py"]
     else:
-        return {}
+        # A compiled module without a package, such as ``_cffi_backend``.
+        paths = sorted(site.glob(f"{name}.*.so"))
+        if not paths:
+            return {}
     for record in sorted(site.glob("*.dist-info/RECORD")):
         listing = (_read_file(record, rules.max_file_bytes) or b"").decode(
             "utf-8", errors="replace"
@@ -108,7 +112,7 @@ def _package_files(site: Path, name: str, rules: SnapshotRules) -> dict[str, byt
     contents: dict[str, bytes] = {}
     for path in paths:
         relative = path.relative_to(site).as_posix()
-        if relative.endswith(_COMPILED_SUFFIXES) or not rules.admits_path(
+        if relative.endswith(_UNUSED_SUFFIXES) or not rules.admits_path(
             f"{DEPENDENCY_DIR}/{relative}"
         ):
             continue

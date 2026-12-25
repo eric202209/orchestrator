@@ -3767,6 +3767,10 @@ def execute_orchestration_task(
                 planning_failure = RuntimeError(
                     str(planning_phase_result.get("reason") or "planning_failed")
                 )
+                if planning_phase_result.get("failure_category") == (
+                    "resource_exhaustion"
+                ):
+                    planning_failure.failure_category = "resource_exhaustion"
                 if getattr(run_ctx, "planning_repair_response_completed", False):
                     planning_failure.runtime_diagnostics = {
                         "planning_repair_response_completed": True,

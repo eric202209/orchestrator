@@ -19,6 +19,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from app.services.execution.workflow_budget import BudgetOutcome
+from app.services.execution.workflow_lifecycle import WorkflowResourceExhausted
 from app.services.orchestration.phases import planning_support
 from app.services.orchestration.phases import plan_target_refinement as ptr
 from app.services.orchestration.phases.planning_flow import execute_planning_phase
@@ -60,6 +62,7 @@ from app.services.observability.planning_provider_evidence import (
 )
 from app.services.session.execution_policy import (
     classify_failure,
+    is_celery_retry_exempt_category,
     is_retry_exempt_category,
 )
 from app.tests.planner_timeout_test_helpers import (
@@ -770,6 +773,10 @@ def _flow(monkeypatch):
     )
 
 
+class _WorkspaceViolation(Exception):
+    pass
+
+
 def _run(tmp_path, monkeypatch, initial, repaired, selection="{}"):
     root = _workspace(tmp_path)
     calls = _Calls()
@@ -833,7 +840,7 @@ def _run(tmp_path, monkeypatch, initial, repaired, selection="{}"):
         extract_plan_steps=lambda value: value if isinstance(value, list) else None,
         looks_like_truncated_multistep_plan=lambda text, plan: False,
         normalize_plan_with_live_logging=lambda *args, **kwargs: args[3],
-        workspace_violation_error_cls=RuntimeError,
+        workspace_violation_error_cls=_WorkspaceViolation,
     )
     return root, ctx, calls, terminal, result
 
@@ -994,6 +1001,30 @@ def test_flow_b_provider_failure_is_not_a_rejected_repair_answer(
     assert result["reason"] != "planning_operation_repair_failed"
     assert "PROVIDER_REQUEST_BUDGET_EXHAUSTED" in ctx.orchestration_state.abort_reason
     assert len(requests) == 1 and calls.repair_prompts == []
+
+
+def test_flow_b_a_spent_request_budget_keeps_its_own_category(
+    tmp_path, monkeypatch, _flow
+):
+    """As a parse error it would be retried, although no request is left."""
+
+    def refused(cls, **kwargs):
+        raise WorkflowResourceExhausted(
+            BudgetOutcome.PROVIDER_REQUEST_BUDGET_EXHAUSTED,
+            stage="planning_repair",
+            runtime_role="repair",
+        )
+
+    monkeypatch.setattr(PlannerService, "repair_operations", classmethod(refused))
+    *_, result = _run(
+        tmp_path, monkeypatch, _plan(INVENTED_OLD, NEW_REF), [], SELECT_REGION
+    )
+    assert result["failure_category"] == "resource_exhaustion"
+    assert is_celery_retry_exempt_category(
+        classify_failure(
+            result["reason"], "", {"failure_category": "resource_exhaustion"}
+        )
+    )
 
 
 def test_flow_c_a_plan_with_another_defect_still_gets_the_full_repair(
@@ -1227,3 +1258,29 @@ def test_opt_in_target_selection_uses_private_provider_capture_without_raw_dupli
     assert "invocation_options" in seen
     assert not discovery_capture_path.exists()
     assert document["stage_outcomes"]["target_selection_parse"]["status"] == "accepted"
+
+
+def test_a_symbol_the_task_names_is_shown_whole_before_other_selections(tmp_path):
+    """Selected regions share the budget, but not at the cost of the target."""
+
+    root = _workspace(tmp_path)
+
+    def pick(name, following):
+        first, last = _lines_of(CORE, f"def {name}", f"def {following}")
+        return SourceRegionPick(
+            TARGET, name, sm.REGION_ORIGIN_SEARCH_HIT, tuple(range(first, last))
+        )
+
+    others = tuple(pick(f"helper_{i}", f"helper_{i + 1}") for i in range(1, 8))
+    target = pick("tail_1", "tail_2")
+    materialization = materialize_planner_source_context(
+        root,
+        task_description="tail_1 returns the wrong value; it works like helper_2.",
+        region_picks=(*others, target),
+        maximum_total_source_bytes=1500,
+    )
+
+    status = {item["label"]: item["status"] for item in materialization.region_report}
+    assert status["tail_1"] == "complete"
+    assert status["helper_1"] != "complete"
+    assert materialization.materialized_source_bytes <= 1500

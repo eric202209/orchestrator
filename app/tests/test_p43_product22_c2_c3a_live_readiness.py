@@ -53,7 +53,7 @@ from app.services.orchestration.worker_boundary import (
     protected_product_execution_mode,
 )
 from app.services.sandbox_bridge import host_service
-from app.services.sandbox_bridge.contract import RequestRejected
+from app.services.sandbox_bridge.contract import ExecutionResult, RequestRejected
 from app.services.sandbox_bridge.transport import (
     HostSocketLauncher,
     SandboxClient,
@@ -215,12 +215,45 @@ def test_gateway_refuses_without_epoch_and_never_executes(
     )
 
 
-def test_c2_sandbox_timeout_is_capped_below_sqlite_busy_timeout(lifecycle, host):
+class _BusyOnce:
+    """A Launcher that is running another attempt's check at first."""
+
+    def __init__(self):
+        self.requests = []
+
+    def launcher_epoch(self):
+        return 1
+
+    def execute(self, request):
+        self.requests.append(request)
+        busy = len(self.requests) == 1
+        return ExecutionResult(
+            request.request_id,
+            "REJECTED" if busy else "SUCCESS",
+            None if busy else 0,
+            "",
+            "",
+            error_code="launcher_busy" if busy else None,
+        )
+
+
+def test_the_short_limit_applies_while_the_writer_lock_is_held(lifecycle):
     _, db = lifecycle
     session, task, _, execution = _claimed_attempt(db)
-    path = host(FakeDocker())
-    request = _authorized_request(db, session, task, execution, path=path)
-    # _authorized_request asks for 30 s; LOCAL_VERIFICATION_TIMEOUT_SECONDS is 300.
+    db.commit()
+    context = _context(db, session, task, execution)
+    client = _BusyOnce()
+
+    free = SandboxExecutionGateway(client).execute_python(context, "pass", 300)
+    assert free.accepted and len(client.requests) == 2
+    assert {item.timeout_seconds for item in client.requests} == {60}
+
+    client = _BusyOnce()
+    task.description = "uncommitted write"
+    db.flush()
+    held = SandboxExecutionGateway(client).execute_python(context, "pass", 300)
+    assert held.reason == "host_rejected:launcher_busy"
+    [request] = client.requests
     assert request.timeout_seconds == C2_SANDBOX_TIMEOUT_CAP_SECONDS == 10
     # connect (2) + epoch (5) + timeout + response wait (10) < busy_timeout (30)
     assert 2 + 5 + C2_SANDBOX_TIMEOUT_CAP_SECONDS + 10 < 30
@@ -1301,84 +1334,46 @@ def _run_loop(ctx):
     )
 
 
-SANDBOX_DELAY_SECONDS = 1.5
-
-
-def test_execution_loop_holds_writer_lock_across_sandbox_call(
+def test_a_stop_during_a_contained_check_takes_effect_at_once(
     lifecycle, host, tmp_path, no_local_execution
 ):
-    """Reproduce, measure, and bound the C2-C2B writer-lock finding.
+    """The loop holds no write lock while the Sandbox works.
 
-    1. The loop reserves mutation authority (unchanged Task UPDATE, no commit)
-       and then calls the Gateway on the same transaction.
-    2. A concurrent cancellation transaction from another connection is
-       blocked for the whole delayed Sandbox response.
-    3. With a busy timeout shorter than the hold, cancellation FAILS with
-       "database is locked" — the defect if hold > the API's 30 s busy_timeout.
-    4. Once the Worker commits, the cancellation commits and the late result
-       cannot complete the attempt (existing CAS).
+    A cancellation from another connection commits during the check, and the
+    attempt whose result arrives afterwards is cancelled, never completed.
     """
 
-    factory, db = lifecycle
+    _, db = lifecycle
     session, task, link, execution = _claimed_attempt(db)
     db_path = str(db.get_bind().url.database)
     project_dir = tmp_path / "loop-workspace"
     project_dir.mkdir()
     ctx = _loop_context(db, session, task, link, execution, project_dir)
-    observations = {}
+    task_id, session_id = task.id, session.id
+    cancelled = []
 
-    def cancel_with_busy_timeout(busy_timeout):
-        connection = sqlite3.connect(db_path, timeout=busy_timeout)
-        started = time.monotonic()
+    def cancel(_request):
+        # Runs inside the Launcher while the Worker thread awaits the reply.
+        connection = sqlite3.connect(db_path, timeout=0.2)
         try:
             connection.execute(
-                "UPDATE tasks SET status='CANCELLED' WHERE id=?", (task.id,)
+                "UPDATE tasks SET status='CANCELLED' WHERE id=?", (task_id,)
             )
             connection.execute(
                 "UPDATE sessions SET status='stopped', is_active=0 WHERE id=?",
-                (session.id,),
+                (session_id,),
             )
             connection.commit()
-            return "committed", time.monotonic() - started
-        except sqlite3.OperationalError as exc:
-            return str(exc), time.monotonic() - started
+            cancelled.append(True)
         finally:
             connection.close()
 
-    waiter = {}
-
-    def delayed_host(request):
-        # Runs inside the Launcher while the Worker thread awaits the reply.
-        observations["short"] = cancel_with_busy_timeout(0.2)
-
-        def long_wait():
-            waiter["result"] = cancel_with_busy_timeout(30)
-            waiter["committed_at"] = time.monotonic()
-
-        thread = threading.Thread(target=long_wait)
-        thread.start()
-        waiter["thread"] = thread
-        time.sleep(SANDBOX_DELAY_SECONDS)
-        observations["reply_at"] = time.monotonic()
-
-    docker = FakeDocker(on_execute=delayed_host)
+    docker = FakeDocker(on_execute=cancel)
     host(docker)
-    started = time.monotonic()
     result = _run_loop(ctx)
-    loop_returned = time.monotonic()
-    waiter["thread"].join(35)
 
-    assert len(docker.calls) == 1
-    # (2)/(3) Blocked: a short busy timeout fails outright while the lock is held.
-    assert observations["short"][0] == "database is locked"
-    # The long waiter could commit only after the delayed Sandbox reply.
-    status, waited = waiter["result"]
-    assert status == "committed"
-    assert waiter["committed_at"] >= observations["reply_at"]
-    assert waited >= SANDBOX_DELAY_SECONDS - 0.3
-    hold = waiter["committed_at"] - started
-    # (4) Cancellation is authoritative afterward: the existing completion CAS
-    # refuses to mark the attempt DONE from the loop's stale objects.
+    assert len(docker.calls) == 1 and cancelled == [True]
+    assert result["status"] == "cancelled"
     with pytest.raises(TaskCompletionRejected):
         mark_task_attempt_done(
             task=ctx.task, session_task_link=link, task_execution=execution
@@ -1386,24 +1381,9 @@ def test_execution_loop_holds_writer_lock_across_sandbox_call(
     db.rollback()
     db.expire_all()
     final = db.query(TaskExecution.status).filter_by(id=execution.id).scalar()
-    task_status = db.query(Task.status).filter_by(id=task.id).scalar()
+    task_status = db.query(Task.status).filter_by(id=task_id).scalar()
     assert task_status == TaskStatus.CANCELLED
     assert final != TaskStatus.DONE
-    print(
-        json.dumps(
-            {
-                "loop_status": result.get("status"),
-                "loop_reason": result.get("reason"),
-                "sandbox_delay_s": SANDBOX_DELAY_SECONDS,
-                "cancel_wait_s": round(waited, 3),
-                "lock_hold_from_loop_start_s": round(hold, 3),
-                "loop_return_s": round(loop_returned - started, 3),
-                "short_busy_timeout_result": observations["short"][0],
-                "task_execution_status": str(final),
-            },
-            sort_keys=True,
-        )
-    )
 
 
 def test_c2_live_env_template_matches_admission_and_entrypoint():

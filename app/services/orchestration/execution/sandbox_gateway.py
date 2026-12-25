@@ -40,6 +40,7 @@ import shlex
 import socket
 import sys
 import threading
+import re
 import time
 import uuid
 from typing import Any, Callable, Iterator
@@ -81,12 +82,15 @@ logger = logging.getLogger(__name__)
 
 C2_BRIDGE_MODE = "c2b-sandbox"
 AUTHORIZATION_TTL_SECONDS = 20
-# C2-C3A: the execution loop's _reserve_mutation_authority holds the SQLite
-# writer lock across this call. Worst-case hold is connect (2 s) + epoch reply
-# (5 s) + timeout + 10 s response wait; with this cap it stays below the
-# 30 s SQLite busy_timeout, so a concurrent cancellation waits instead of
-# failing with "database is locked". Not a cancellation mechanism.
+# C2-C3A: for a caller that holds the SQLite writer lock across this call.
+# Worst-case hold is connect (2 s) + epoch reply (5 s) + timeout + 10 s response
+# wait; with this cap it stays below the 30 s SQLite busy_timeout, so a
+# concurrent cancellation waits instead of failing with "database is locked".
+# Not a cancellation mechanism.
 C2_SANDBOX_TIMEOUT_CAP_SECONDS = 10
+# Without the lock nobody waits for the run. The Launcher itself allows 120 s.
+C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS = 60
+_BUSY_POLL_SECONDS = 2
 # Refusals that mean the contained route itself was unavailable, as opposed
 # to a policy, authority or request refusal (P47-CORE-22 attribution).
 SANDBOX_INFRASTRUCTURE_REFUSALS = frozenset(
@@ -483,20 +487,26 @@ _VENV_PYTHONS = frozenset(
 )
 
 
+_PYTEST_NAME_FILTER = re.compile(r""" -k[ =]?(?:"[\w ]+"|'[\w ]+'|\w+)(?= |$)""")
+
+
 def sandbox_pytest_arguments(command: str, project_dir: Path) -> list[str] | None:
     """Pytest arguments for an admitted pytest command, else None.
 
     Reuses the existing acceptance-command grammar (``_admit_pytest_command``:
     no shell metacharacters, allowlisted flags, workspace-relative paths). The
     interpreter token is not executed: the Sandbox image provides Python, so
-    an absolute or project-venv interpreter is normalized to ``python``.
+    an absolute or project-venv interpreter is normalized to ``python``. A
+    ``-k`` filter is dropped: the named files are checked completely, which
+    is never less than what the command asked for.
     """
 
     from app.services.orchestration.validation.candidate_checks import (
         _admit_pytest_command,
     )
 
-    tokens = " ".join(str(command or "").split()).split(" ")
+    text = _PYTEST_NAME_FILTER.sub("", " ".join(str(command or "").split()))
+    tokens = text.split(" ")
     if tokens and (Path(tokens[0]).is_absolute() or tokens[0] in _VENV_PYTHONS):
         if Path(tokens[0]).name.startswith("python"):
             tokens[0] = "python"
@@ -825,6 +835,20 @@ def _current_worker_identity() -> tuple[int, str, str | None]:
     return pid, socket.gethostname(), current_process_start_identity(pid)
 
 
+def _holds_writer_lock(db: Any) -> bool:
+    """Whether this session has an uncommitted write; True when unknown.
+
+    The SQLite driver opens a transaction only before a write, so an open one
+    holds the database's single writer lock.
+    """
+
+    try:
+        held = db.connection().connection.dbapi_connection.in_transaction
+    except Exception:
+        return True
+    return held is not False
+
+
 def resolve_attempt_authority(context: SandboxExecutionContext) -> dict[str, Any]:
     """Read the live attempt and verify this Worker owns its current claim."""
 
@@ -1005,18 +1029,40 @@ class SandboxExecutionGateway:
         snapshot: list[dict[str, object]] | None = None,
         snapshot_sha256: str | None = None,
     ) -> SandboxGatewayOutcome:
+        locked = _holds_writer_lock(context.db)
+        cap = (
+            C2_SANDBOX_TIMEOUT_CAP_SECONDS
+            if locked
+            else C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS
+        )
+        timeout = max(1, min(int(timeout_seconds), MAX_TIMEOUT_SECONDS, cap))
+        # The Launcher runs one check at a time and refuses another attempt's
+        # meanwhile. Wait for that run, but never while holding the lock.
+        give_up_at = time.monotonic() + (0 if locked else cap)
+        while True:
+            outcome = self._submit(
+                context, profile, code, timeout, snapshot, snapshot_sha256
+            )
+            if (
+                outcome.reason != "host_rejected:launcher_busy"
+                or time.monotonic() >= give_up_at
+            ):
+                return outcome
+            time.sleep(_BUSY_POLL_SECONDS)
+
+    def _submit(
+        self,
+        context: SandboxExecutionContext,
+        profile: str,
+        code: str,
+        timeout: int,
+        snapshot: list[dict[str, object]] | None,
+        snapshot_sha256: str | None,
+    ) -> SandboxGatewayOutcome:
         try:
             authority = resolve_attempt_authority(context)
         except SandboxAuthorityError as exc:
             return SandboxGatewayOutcome(False, exc.reason)
-        timeout = max(
-            1,
-            min(
-                int(timeout_seconds),
-                MAX_TIMEOUT_SECONDS,
-                C2_SANDBOX_TIMEOUT_CAP_SECONDS,
-            ),
-        )
         try:
             launcher_epoch = self.client.launcher_epoch()
         except RequestRejected as exc:

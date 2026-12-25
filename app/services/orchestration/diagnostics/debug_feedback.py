@@ -635,6 +635,7 @@ def render_baseline_comparison(envelope: "DebugFeedbackEnvelope") -> str:
 
 _PYTEST_FRAME_RE = re.compile(r"^([^\s:][^:]*\.py):\d+: in ")
 _PYTEST_EXCEPTION_RE = re.compile(r"^E\s+[A-Za-z_][\w.]*(?::|$)")
+_IMPORT_ERROR = " ImportError: "
 _MISSING_MODULE_RE = re.compile(
     r"^E\s+ModuleNotFoundError: No module named '([A-Za-z_][\w.]*)'"
 )
@@ -719,7 +720,8 @@ def unavailable_baseline_modules(output: str, baseline_root: Path) -> list[str]:
     verification environment, whichever candidate is being checked. Every
     reported exception must be a ``ModuleNotFoundError`` raised from a file
     that already imports the module in ``baseline_root``, for a module with no
-    file or directory of its name there. Anything else returns ``[]``: an
+    file or directory of its name there, or an ``ImportError`` inside an
+    installed package. Anything else returns ``[]``: an
     import the candidate added, or any other error, stays a candidate finding.
     """
 
@@ -739,6 +741,13 @@ def unavailable_baseline_modules(output: str, baseline_root: Path) -> list[str]:
             continue
         missing = _MISSING_MODULE_RE.match(line)
         if missing is None:
+            parts = Path(frame).parts
+            if len(parts) > 1 and parts[0] == DEPENDENCY_DIR and _IMPORT_ERROR in line:
+                # The installed package itself does not load in the Sandbox.
+                name = parts[1].removesuffix(".py")
+                if name not in modules:
+                    modules.append(name)
+                continue
             return []
         module = missing.group(1).partition(".")[0]
         relative = Path(frame)

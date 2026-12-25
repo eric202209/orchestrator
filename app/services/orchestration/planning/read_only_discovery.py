@@ -26,6 +26,7 @@ from app.services.orchestration.planning.direct_import_grounding import (
     declared_deletion_importers,
     required_test_importers,
 )
+from app.services.orchestration.planning.orientation_import_facts import is_test_path
 from app.services.orchestration.planning.source_materialization import (
     HINT_AUTHORITY_DISCOVERY_QUERY,
     HINT_AUTHORITY_DISCOVERY_OBSERVATION,
@@ -49,7 +50,6 @@ from app.services.orchestration.planning.source_materialization import (
     build_structural_selection_outline,
     extract_source_target_hints,
     python_symbol_definitions,
-    _is_test_path as is_test_path,
     implementation_source_paths,
     replacement_target_hints,
     requests_new_implementation,

@@ -155,7 +155,7 @@ def _is_test_path(path_text: str) -> bool:
     # invisible to the bootstrap contract's existing-test evidence.
     stem = path.stem.lower()
     return path.suffix.lower() in SOURCE_EXTENSIONS and (
-        stem == "test"
+        stem in {"test", "tests"}
         or stem.startswith("test_")
         or stem.endswith("_test")
         or stem.endswith(".test")
@@ -895,6 +895,10 @@ def _minimum_implementation_evidence(
     plan: list[dict[str, Any]],
     existing_files: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
+    from app.services.orchestration.validation.validator import (
+        _write_file_content_has_placeholder_implementation,
+    )
+
     for step in plan:
         for operation in step.get("ops") or []:
             if not isinstance(operation, dict):
@@ -910,8 +914,9 @@ def _minimum_implementation_evidence(
             if not _is_source_path(path):
                 continue
             content_key = "content" if operation_name != "replace_in_file" else "new"
-            content = str(operation.get(content_key) or "").strip()
-            if PLACEHOLDER_RE.search(content):
+            raw = str(operation.get(content_key) or "")
+            content = raw.strip()
+            if _write_file_content_has_placeholder_implementation(path, raw):
                 continue
             if len(content) >= 24:
                 return True

@@ -15,6 +15,7 @@ from typing import Any, Collection, Iterable, Mapping
 from app.services.orchestration.operations.file_ops_contract import (
     strip_current_directory_prefix,
 )
+from app.services.orchestration.planning.orientation_import_facts import is_test_path
 from app.services.orchestration.planning.planner_contract_registry import (
     planner_contract_source_paths,
     planner_contract_test_paths,
@@ -679,9 +680,6 @@ def requests_unnamed_implementation_change(task_description: str) -> bool:
     Task then costs one bounded Discovery turn, not a Plan for unseen source.
     """
 
-    from app.services.orchestration.planning.orientation_import_facts import (
-        is_test_path,
-    )
     from app.services.orchestration.planning.task_bootstrap_contract import (
         explicit_test_writing_requirement,
     )
@@ -776,9 +774,6 @@ def acceptance_implementation_imports(
         DirectImportExpansion,
         direct_first_party_imports,
     )
-    from app.services.orchestration.planning.orientation_import_facts import (
-        is_test_path,
-    )
 
     acceptance_paths = _ordered_unique_paths(
         [
@@ -814,10 +809,6 @@ def implementation_source_paths(
     materialization: PlannerSourceMaterialization,
 ) -> list[str]:
     """Non-test source that is materialized or authorized for creation."""
-
-    from app.services.orchestration.planning.orientation_import_facts import (
-        is_test_path,
-    )
 
     return [
         item.relative_path
@@ -1946,6 +1937,49 @@ def _projected_record(
     )
 
 
+def _task_named_picks_first(
+    root: Path,
+    picks: tuple[SourceRegionPick, ...],
+    task_text: str,
+    source_cache: dict[str, str] | None,
+    budget_bytes: int,
+) -> tuple[tuple[SourceRegionPick, ...], int]:
+    """Order the selected symbols the Task names first, and count them.
+
+    ``PathSpec.match_file`` precedes ``Backend.match_file`` when the Task names
+    both parts of the former; otherwise the symbol it mentions first leads.
+    Only regions that fit completely are counted: a function shown in fragments
+    cannot be edited, while a large class must not take the whole budget.
+    """
+
+    mentioned: dict[str, int] = {}
+    for position, word in enumerate(re.findall(r"[A-Za-z_]\w*", task_text)):
+        mentioned.setdefault(word, position)
+    cache = source_cache if source_cache is not None else {}
+
+    def rank(pick: SourceRegionPick) -> tuple[int, int]:
+        parts = pick.label.removesuffix("()").split(".")
+        found = [mentioned[part] for part in parts if part in mentioned]
+        if pick.origin == REGION_ORIGIN_READ_FILE or not found:
+            return (0, 0)
+        return (-len(found), min(found))
+
+    ordered = sorted(picks, key=rank)
+    first: list[SourceRegionPick] = []
+    for pick in ordered:
+        path = (root / pick.path).resolve()
+        if rank(pick) == (0, 0) or not path.is_relative_to(root) or not path.is_file():
+            continue
+        table = _source_line_table(_read_source_text(path, pick.path, cache) or "")
+        lines = {number for number in pick.lines if 1 <= number <= len(table)}
+        size = sum(len(table[number - 1]) for number in lines)
+        size += _PREFIX_MARKER_BYTES + _SUFFIX_MARKER_BYTES
+        if lines and size <= budget_bytes:
+            budget_bytes -= size
+            first.append(pick)
+    return (*first, *(pick for pick in ordered if pick not in first)), len(first)
+
+
 def project_source_regions(
     project_dir: Path,
     picks: Iterable[SourceRegionPick],
@@ -1965,7 +1999,7 @@ def project_source_regions(
     Returns one record per selected path (in first-selection order) and one
     truthful report entry per pick.  ``existing_paths`` already have a record
     and are never projected twice.  The first ``priority_picks`` picks (Plan
-    targets) are allocated in full before the others share what remains.
+    targets, symbols the Task names) are allocated in full before the others share what remains.
     """
 
     root = Path(project_dir).resolve()
@@ -2135,16 +2169,6 @@ def project_source_regions(
     return tuple(records), tuple(report)
 
 
-def _is_test_path(relative_path: str) -> bool:
-    path = Path(relative_path)
-    if path.parts and path.parts[0] in {"test", "tests"}:
-        return True
-    if "tests" in path.parts or "test" in path.parts:
-        return True
-    name = path.name
-    return name.startswith("test_") or name.endswith("_test.py")
-
-
 def _prioritized_source_paths(
     root: Path,
     candidates: list[str],
@@ -2166,7 +2190,7 @@ def _prioritized_source_paths(
     prescans = 0
     for index, relative_path in enumerate(candidates):
         if relative_path in expected_set:
-            priority = "P1" if _is_test_path(relative_path) else "P0"
+            priority = "P1" if is_test_path(relative_path) else "P0"
         else:
             priority = "P3" if relative_path in supporting_set else "P4"
             if target_hints and prescans < maximum_files:
@@ -2719,11 +2743,16 @@ def materialize_planner_source_context(
                 continue
             if not items:
                 continue
+            remaining_bytes = max(0, maximum_total_source_bytes - total_bytes)
+            items, named_first = _task_named_picks_first(
+                root, items, task_text, source_cache, remaining_bytes
+            )
             projected, report = project_source_regions(
                 root,
                 items,
                 workspace_identity=identity,
-                budget_bytes=max(0, maximum_total_source_bytes - total_bytes),
+                budget_bytes=remaining_bytes,
+                priority_picks=named_first,
                 source_cache=source_cache,
                 expected_paths=expected_set,
                 maximum_files=max(0, maximum_files - position),

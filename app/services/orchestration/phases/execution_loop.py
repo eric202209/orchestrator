@@ -66,6 +66,7 @@ from app.services.agents.agent_backends import ExecutionTopology
 from app.services.agents.runtime_invocation import debug_repair_invocation_options
 from app.services.orchestration.execution.sandbox_gateway import (
     SandboxExecutionContext,
+    sandbox_c2_mode_enabled,
 )
 from app.services.orchestration.execution.path_guard import (
     detect_advisory_nested_scaffold,
@@ -1307,6 +1308,8 @@ def execute_step_loop(
                 if local_inspection_result is not None:
                     step_result = local_inspection_result
                 else:
+                    if sandbox_c2_mode_enabled():
+                        db.commit()  # As for the step verification below.
                     local_verification_result = _execute_simple_verification_step(
                         project_dir=orchestration_state.project_dir,
                         commands=step_commands,
@@ -1321,6 +1324,13 @@ def execute_step_loop(
                     if local_verification_result is not None:
                         step_result = local_verification_result
                     else:
+                        lost_status = _reserve_mutation_authority(
+                            db, session_id, task_id
+                        )
+                        if lost_status is not None:
+                            return _cancel_for_session_stop(
+                                lost_status, f"before step {step_index + 1} commands"
+                            )
                         local_shell_result = _execute_local_shell_commands_step(
                             project_dir=orchestration_state.project_dir,
                             commands=step_commands,
@@ -1530,6 +1540,10 @@ def execute_step_loop(
         lost_status = _reserve_mutation_authority(db, session_id, task_id)
         if lost_status is not None:
             return _cancel_for_session_stop(lost_status, "before step verification")
+        if sandbox_c2_mode_enabled():
+            # The contained run cannot change the workspace. Without the lock a
+            # Stop takes effect at once and the check may use its own time limit.
+            db.commit()
         assessment = assess_step_execution(
             db=db,
             session_id=session_id,
@@ -1547,6 +1561,9 @@ def execute_step_loop(
             ),
             task_execution_id=ctx.task_execution_id,
         )
+        lost_status = _reserve_mutation_authority(db, session_id, task_id)
+        if lost_status is not None:
+            return _cancel_for_session_stop(lost_status, "during step verification")
         step_output = assessment.step_output
         step_status = assessment.step_status
         missing_files = assessment.missing_files
@@ -4088,7 +4105,11 @@ def execute_step_loop(
                     sig_violations = check_bounded_debug_repair_signature_contract(
                         project_dir=Path(orchestration_state.project_dir),
                         ops=debug_data.get("ops"),
-                        owned_test_paths=owned_tests,
+                        change_set=pre_run_baseline(
+                            orchestration_state.project_dir,
+                            task_id,
+                            ctx.task_execution_id,
+                        ),
                     )
                     if sig_violations:
                         # E54: guard-triggered single retry for duplicate_definition violations
@@ -4195,7 +4216,11 @@ def execute_step_loop(
                                                 orchestration_state.project_dir
                                             ),
                                             ops=_e54_retry_data.get("ops"),
-                                            owned_test_paths=owned_tests,
+                                            change_set=pre_run_baseline(
+                                                orchestration_state.project_dir,
+                                                task_id,
+                                                ctx.task_execution_id,
+                                            ),
                                         )
                                     )
                                     if not _e54_retry_sig_violations:

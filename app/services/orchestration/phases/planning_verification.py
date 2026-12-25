@@ -9,6 +9,7 @@ from typing import Any
 
 # P48-ARCH-01: the Planning verification builders and the route predicate have
 # one owner, the Plan Sanitizer; this module re-exports them for its callers.
+from app.services.orchestration.planning.orientation_import_facts import is_test_path
 from app.services.orchestration.planning.plan_sanitizer import (
     _contained_verification_route,
     _python_exists_verification_command,
@@ -198,16 +199,6 @@ def _planned_change_paths(plan: list[dict[str, Any]]) -> set[str]:
     return paths
 
 
-def _is_test_like(path: str) -> bool:
-    name = path.rsplit("/", 1)[-1]
-    return (
-        name.startswith("test_")
-        or name.endswith("_test.py")
-        or name == "conftest.py"
-        or bool({"tests", "test"} & set(path.split("/")[:-1]))
-    )
-
-
 def _touches(path: str, planned: set[str]) -> bool:
     path = _plan_path(path)
     return bool(path) and any(
@@ -371,7 +362,7 @@ def classify_baseline_pytest_result(
         if "no tests ran" not in text:
             return BASELINE_INDETERMINATE, "exit_5_without_empty_run"
         targets = [arg.partition("::")[0] for arg in pytest_args if arg[:1] != "-"]
-        if any(_is_test_like(path) for path in planned) or any(
+        if any(is_test_path(path) for path in planned) or any(
             _touches(path, planned) for path in targets
         ):
             return BASELINE_DEFERRED, "tests_planned"
@@ -406,7 +397,7 @@ def _run_baseline_pytest(
     """One contained run; returns ``(outcome, cause, return_code, output)``."""
 
     from app.services.orchestration.execution.sandbox_gateway import (
-        C2_SANDBOX_TIMEOUT_CAP_SECONDS,
+        C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
         SANDBOX_INFRASTRUCTURE_REFUSALS,
         SandboxExecutionContext,
         SandboxLateResult,
@@ -427,7 +418,7 @@ def _run_baseline_pytest(
             return_code, output = execute_candidate_command_in_sandbox(
                 project_dir=project_dir,
                 command=command,
-                timeout_seconds=C2_SANDBOX_TIMEOUT_CAP_SECONDS,
+                timeout_seconds=C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
             )
     except SandboxLateResult as exc:
         return BASELINE_REFUSED, str(exc), None, ""
