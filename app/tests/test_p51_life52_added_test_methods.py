@@ -8,6 +8,7 @@ import pytest
 from app.services.orchestration.execution.structured_op_repair import (
     AttemptAppendedTest,
     added_test_names,
+    fixture_names,
     replace_in_attempt_appended_test,
 )
 
@@ -145,3 +146,57 @@ def test_an_import_for_an_added_method_follows_the_class():
 )
 def test_nothing_but_a_new_name_reaches_the_file_that_way(new, reason):
     assert _import(new)[1] == reason
+
+
+HELPERS = b"""import pytest
+
+@pytest.fixture(autouse=True)
+def patched(monkeypatch): ...
+
+@pytest.fixture(name="db")
+def _database(): ...
+
+settings = pytest.fixture(lambda: {})
+
+def build(): ...
+"""
+
+
+@pytest.mark.parametrize(
+    "new, allowed",
+    [
+        ("from helpers import build", True),
+        # Runs for every test of the file, without any of them naming it.
+        ("from helpers import patched", False),
+        ("from helpers import patched as other", False),
+        # Replaces the fixture that a conftest fixture asks for.
+        ("from fakes import db", False),
+        ("from helpers import settings", False),
+        ("from fakes import root as tmp_path_factory", False),
+        ("from fakes import start as setUpModule", False),
+    ],
+)
+def test_an_import_brings_no_fixture_into_the_original_tests(new, allowed):
+    owned = AttemptAppendedTest(
+        BASELINE.encode(), APPENDED.encode(), fixtures=fixture_names([HELPERS])
+    )
+    first = BASELINE.splitlines()[0]
+    operation = {"op": "replace_in_file", "old": first, "new": f"{new}\n{first}"}
+    reason = replace_in_attempt_appended_test(owned, owned.content, operation)[1]
+    assert reason == (None if allowed else "appended_test_structure_changed")
+
+
+def test_an_added_fixture_does_not_become_autouse():
+    added = (
+        "\n\nimport pytest\n\n\n@pytest.fixture\ndef mine():\n    return 1\n" + APPENDED
+    )
+    owned = AttemptAppendedTest(BASELINE.encode(), added.encode())
+    for new, reason in (
+        ("@pytest.fixture(autouse=True)\n", "appended_test_structure_changed"),
+        ('@pytest.fixture(scope="module")\n', None),
+    ):
+        operation = {"op": "replace_in_file", "old": "@pytest.fixture\n", "new": new}
+        assert (
+            replace_in_attempt_appended_test(owned, owned.content, operation)[1]
+            == reason
+        )

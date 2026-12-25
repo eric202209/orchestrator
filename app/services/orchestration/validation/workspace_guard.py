@@ -817,15 +817,18 @@ def compute_workspace_checksum(project_dir: Path) -> Dict[str, str]:
     if not project_dir.exists():
         return checksums
     for path in sorted(project_dir.rglob("*")):
-        if not path.is_file():
+        if not path.is_file() and not path.is_symlink():
             continue
         relative = path.relative_to(project_dir)
         if any(part in _CHECKSUM_IGNORED for part in relative.parts):
             continue
         try:
             target = link_to_project_file(path, project_dir)
-            if target and not _CHECKSUM_IGNORED.intersection(Path(target).parts):
+            if not path.is_file() or (
+                target and not _CHECKSUM_IGNORED.intersection(Path(target).parts)
+            ):
                 # The file is observed under its own path; here only the link is.
+                # A link to a directory or to nothing has no content either.
                 checksums[relative.as_posix()] = f"link:{os.readlink(path)}"
                 continue
             checksums[relative.as_posix()] = hashlib.sha256(

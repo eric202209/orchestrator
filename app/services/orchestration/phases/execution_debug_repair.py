@@ -34,9 +34,13 @@ from app.services.orchestration.operations.file_ops_contract import (
 )
 from app.services.orchestration.execution.structured_op_repair import (
     AttemptAppendedTest,
+    fixture_names,
     added_test_names,
 )
-from app.services.orchestration.validation.integrity import generated_tests
+from app.services.orchestration.validation.integrity import (
+    generated_tests,
+    python_files,
+)
 from app.services.orchestration.validation.path_authority import (
     GrantClass,
     GrantProvenance,
@@ -646,6 +650,11 @@ def derive_bounded_debug_repair_appended_tests(
                 appended[path] = appended.get(path, "") + content
 
     owned: dict[str, AttemptAppendedTest] = {}
+    fixtures = fixture_names(
+        (root / path).read_bytes()
+        for path in (python_files(root) if appended else ())
+        if (root / path).is_file()
+    )
     for path, content in appended.items():
         if path in excluded or not path.endswith(".py") or not content:
             continue
@@ -677,6 +686,7 @@ def derive_bounded_debug_repair_appended_tests(
             test = AttemptAppendedTest(
                 baseline=baseline_bytes,
                 appended=appended_bytes,
+                fixtures=fixtures,
             )
         except (PathAuthorityError, OSError, UnicodeEncodeError):
             continue

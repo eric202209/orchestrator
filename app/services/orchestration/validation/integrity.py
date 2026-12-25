@@ -60,6 +60,10 @@ def is_python_test_path(path: str | Path) -> bool:
 
 
 def python_test_files(project_dir: str | Path) -> list[str]:
+    return [path for path in python_files(project_dir) if is_python_test_path(path)]
+
+
+def python_files(project_dir: str | Path) -> list[str]:
     root = Path(project_dir)
     if not root.exists():
         return []
@@ -79,9 +83,7 @@ def python_test_files(project_dir: str | Path) -> list[str]:
             continue
         if set(rel.parts) & ignored_parts:
             continue
-        rel_text = str(rel).replace("\\", "/")
-        if is_python_test_path(rel_text):
-            results.append(rel_text)
+        results.append(str(rel).replace("\\", "/"))
     return sorted(results)
 
 

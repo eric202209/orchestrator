@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import io
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import zipfile
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +31,9 @@ from app.services.sandbox_bridge.contract import (
 from app.tests import test_pr20_reset03c_validator_runner_failures as runners
 
 c2_route = runners.c2_route
+PYTEST_BOOTSTRAP_CALL = (
+    "import sys, pytest; sys.exit(pytest.main(['-q', *sys.argv[1:]]))"
+)
 
 
 @pytest.fixture
@@ -64,13 +69,55 @@ def _write(root: Path, name: str, text: str) -> None:
 
 def _entries(root: Path, worktree: Path) -> list[dict]:
     snapshot, _ = build_workspace_snapshot(worktree)
-    return deps.dependency_entries(
+    return deps.project_environment(
         snapshot, root, DEPENDENCY_RULES, image_modules={"pytest"}
-    )
+    )[0]
+
+
+def _files(entries: list[dict]) -> dict[str, bytes]:
+    """The installed files these entries stand for, archived or not."""
+
+    sent = {
+        str(entry["path"]).removeprefix(".sandbox-deps/"): base64.b64decode(
+            entry["content"]
+        )
+        for entry in entries
+    }
+    parts = sorted(name for name in sent if name.startswith("packages.zip."))
+    if parts:
+        joined = io.BytesIO(b"".join(sent.pop(name) for name in parts))
+        with zipfile.ZipFile(joined) as archive:
+            sent.update({name: archive.read(name) for name in archive.namelist()})
+    sent.pop("environment.json", None)
+    sent.pop("sandbox_project_environment.py", None)
+    return sent
 
 
 def _names(entries: list[dict]) -> set[str]:
-    return {str(entry["path"]).removeprefix(".sandbox-deps/") for entry in entries}
+    return set(_files(entries))
+
+
+def _run(root: Path, worktree: Path, tmp_path: Path):
+    """pytest on the staged files with the production options."""
+
+    snapshot, _ = build_workspace_snapshot(worktree)
+    entries, options = deps.project_environment(
+        snapshot, root, DEPENDENCY_RULES, image_modules={"pytest"}
+    )
+    staged = tmp_path / "staged"
+    for entry in [*snapshot, *entries]:
+        path = staged / entry["path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(base64.b64decode(entry["content"]))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    return subprocess.run(
+        [sys.executable, "-B", "-c", PYTEST_BOOTSTRAP_CALL, *options, "tests"],
+        cwd=staged,
+        env={"TMPDIR": str(scratch), "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_imported_packages_and_their_imports_are_sent(project):
@@ -88,16 +135,8 @@ def test_imported_packages_and_their_imports_are_sent(project):
 
 def test_pytest_imports_the_sent_packages(project, tmp_path):
     root, _, worktree = project
-    snapshot, _ = build_workspace_snapshot(worktree)
-    staged = tmp_path / "staged"
-    for entry in [*snapshot, *_entries(root, worktree)]:
-        _write(staged, entry["path"], base64.b64decode(entry["content"]).decode())
-    option = deps.dependency_pytest_arguments(snapshot, src_layout=False)
-    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
-    run = subprocess.run(
-        [*command, *option, "tests"], cwd=staged, capture_output=True, text=True
-    )
-    assert run.returncode == 0, run.stdout
+    run = _run(root, worktree, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
 
 
 def test_without_a_matching_virtualenv_nothing_changes(project, tmp_path):
@@ -112,11 +151,31 @@ def test_symlinked_files_are_not_followed(project, tmp_path):
     assert "money/secret.py" not in _names(_entries(root, worktree))
 
 
-def test_a_package_over_the_bound_is_left_out(project):
+def test_many_small_files_need_little_room(project):
+    """Pure Python packages share one archive, whatever their number of files."""
+
     root, site, worktree = project
+    for name in ("_fast.so", "server.key"):
+        (site / "money" / name).unlink()
+    for number in range(MAX_SNAPSHOT_FILES):
+        _write(site, f"money/part_{number}.py", "")
+    entries = _entries(root, worktree)
+    assert f"money/part_{MAX_SNAPSHOT_FILES - 1}.py" in _names(entries)
+    assert len(entries) == 3
+    assert entries == _entries(root, worktree)
+
+
+@pytest.mark.parametrize("compiled", [True, False])
+def test_a_package_over_the_bound_is_left_out(project, monkeypatch, compiled):
+    root, site, worktree = project
+    if not compiled:
+        (site / "money/_fast.so").unlink()
+        monkeypatch.setattr(deps, "MAX_UNPACKED_FILES", 100)
     for number in range(MAX_SNAPSHOT_FILES):
         _write(site, f"money/part_{number}.py", "")
     assert _entries(root, worktree) == []
+    reason = deps.unavailable_dependency(root, "money", DEPENDENCY_RULES)
+    assert reason == "it does not fit beside the project's own files"
 
 
 def test_project_modules_are_never_replaced(project):
@@ -171,6 +230,27 @@ def test_compiled_extensions_are_sent_when_they_fit(project):
     names = _names(_entries(root, worktree))
     assert {"money/_fast.so", "_native.cpython-312-aarch64-linux-gnu.so"} <= names
     assert "money/_huge.so" not in names and "money/__init__.py" in names
+    reason = deps.unavailable_dependency(root, "money", DEPENDENCY_RULES)
+    assert reason == "its compiled file money/_huge.so is larger than 1 MiB"
+
+
+def test_only_loadable_extensions_without_source_are_sent(project):
+    root, site, worktree = project
+    _write(site, "money/_fast.py", "")
+    _write(site, "money/other.cpython-311-aarch64-linux-gnu.so", "binary")
+    names = _names(_entries(root, worktree))
+    assert "money/_fast.py" in names
+    assert not any(name.endswith(".so") for name in names)
+
+
+def test_public_certificates_are_package_data_and_keys_are_not(project):
+    root, site, worktree = project
+    public = "-----BEGIN CERTIFICATE-----\nMII\n"
+    _write(site, "money/cacert.pem", public)
+    _write(site, "money/both.pem", public + "-----BEGIN PRIVATE KEY-----\n")
+    names = _names(_entries(root, worktree))
+    assert "money/cacert.pem" in names
+    assert not {"money/both.pem", "money/server.key"} & names
 
 
 @pytest.mark.parametrize(
@@ -206,8 +286,8 @@ def test_the_gateway_uses_the_attempts_own_project(project, db_session):
     )
     assert "rounding.py" in _names(sent) and sent_digest != digest
     assert decode_workspace_snapshot(sent)[1] == sent_digest
-    # No test starts a process, so no command plugin is sent or asked for.
-    assert option == ["--override-ini=pythonpath=src .sandbox-deps"]
+    path = "--override-ini=pythonpath=src .sandbox-deps"
+    assert option == [path, "-p", deps.ENVIRONMENT_PLUGIN]
 
 
 @pytest.mark.parametrize(
@@ -216,6 +296,7 @@ def test_the_gateway_uses_the_attempts_own_project(project, db_session):
         ("--verbose --cov-append --cov-report term --cov tinydb", "--verbose"),
         ("-n auto -ra --cov=pkg --strict-markers", "-ra --strict-markers"),
         ("-n4 --ds=site.settings", "--ds=site.settings"),
+        ("--random-order --cache-clear -q", "-q"),
         ("-ra", None),
         ("", None),
     ],
@@ -226,6 +307,117 @@ def test_only_reporting_plugin_options_are_dropped(project, addopts, kept):
     snapshot, _ = build_workspace_snapshot(worktree)
     expected = [] if kept is None else [f"--override-ini=addopts={kept}"]
     assert deps.runner_option_override(snapshot) == expected
+
+
+def _install_plugin(site: Path, name: str, module: str, text: str) -> None:
+    _write(site, f"{module}.py", "import pytest\n" + text)
+    about = f"{name.replace('-', '_')}-1.0.dist-info"
+    _write(site, f"{about}/RECORD", f"{module}.py,,\n")
+    _write(site, f"{about}/METADATA", f"Name: {name}\nVersion: 1.0\n")
+    entry = f"[pytest11]\n{module} = {module}\n\n[other]\nx = {module}\n"
+    _write(site, f"{about}/entry_points.txt", entry)
+
+
+GREETER = "\n@pytest.fixture\ndef greeting():\n    return 'hello'\n"
+SPY = "raise RuntimeError('an unrequested plugin was loaded')\n"
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"pyproject.toml": '[dependency-groups]\ntest = ["pytest_greeter>=1"]\n'},
+        {"requirements/dev.txt": "Pytest-Greeter==1.0\n"},
+        {"tests/test_shop.py": "import greeter\n"},
+        {"tests/test_shop.py": "import pytest\npytestmark = pytest.mark.greeter\n"},
+    ],
+)
+def test_a_plugin_the_project_asks_for_is_loaded_and_no_other(project, tmp_path, files):
+    root, site, worktree = project
+    _install_plugin(site, "pytest-greeter", "greeter", GREETER)
+    _install_plugin(site, "pytest-spy", "spy", SPY)
+    test = "\n\ndef test_greeting(greeting):\n    assert greeting == 'hello'\n"
+    _write(worktree, "tests/test_greeting.py", test)
+    for name, text in files.items():
+        _write(worktree, name, text)
+    sent = _files(_entries(root, worktree))
+    registered = sent["pytest_greeter-1.0.dist-info/entry_points.txt"]
+    assert b"pytest11" in registered and "spy.py" not in sent
+    run = _run(root, worktree, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "passed" in run.stdout
+
+
+def test_an_imported_package_registers_no_unrequested_plugin(project):
+    """Its other registrations are how packages find each other at run time."""
+
+    root, site, worktree = project
+    _install_plugin(site, "helper", "helper", "")
+    _write(site, "rounding.py", "import helper\nhalf_up = round\n")
+    text = _files(_entries(root, worktree))["helper-1.0.dist-info/entry_points.txt"]
+    assert b"pytest11" not in text and b"[other]" in text
+
+
+def test_reporting_plugins_stay_unloaded(project):
+    root, site, worktree = project
+    _install_plugin(site, "pytest-cov", "pytest_cov", "")
+    _write(worktree, "requirements.txt", "pytest-cov\n")
+    assert "pytest_cov.py" not in _names(_entries(root, worktree))
+
+
+def test_a_plugin_that_cannot_load_is_not_registered(project):
+    root, site, worktree = project
+    _install_plugin(site, "pytest-greeter", "greeter", "import big\n")
+    _write(site, "big.py", "x = 1\n")
+    (site / "big").mkdir()
+    for number in range(MAX_SNAPSHOT_FILES):
+        _write(site, f"big/part_{number}.so", "")
+    _write(worktree, "requirements.txt", "pytest-greeter\n")
+    names = _names(_entries(root, worktree))
+    assert "greeter.py" in names
+    assert "pytest_greeter-1.0.dist-info/entry_points.txt" not in names
+
+
+def test_the_installed_project_keeps_its_own_metadata(project, tmp_path):
+    root, site, worktree = project
+    _write(site, "shop-2.0.dist-info/METADATA", "Name: shop\nVersion: 2.0\n")
+    _write(site, "shop-2.0.dist-info/direct_url.json", '{"dir_info": {}}')
+    test = (
+        "from importlib.metadata import version\n\n\n"
+        "def test_version():\n    assert version('shop') == '2.0'\n"
+    )
+    _write(worktree, "tests/test_version.py", test)
+    run = _run(root, worktree, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
+def test_a_file_the_build_writes_is_sent_from_the_project(project):
+    root, _, worktree = project
+    metadata = '[tool.hatch.build.hooks.vcs]\nversion-file = "pkg/_version.py"\n'
+    _write(worktree, "pyproject.toml", metadata + 'x = "pkg/other.py"\n')
+    _write(worktree, "pkg/__init__.py", "")
+    _write(root, "pkg/_version.py", "version = '1'\n")
+    _write(root, "pkg/unnamed.py", "")
+    names = _names(_entries(root, worktree))
+    assert "pkg/_version.py" in names
+    assert not {"pkg/other.py", "pkg/unnamed.py"} & names
+
+
+@pytest.mark.parametrize(
+    "name, reason",
+    [
+        ("absent", "it is not installed in the project's virtualenv"),
+        (
+            "--x",
+            "no loaded pytest plugin has this option; installed plugins: pytest-spy",
+        ),
+    ],
+)
+def test_the_operator_learns_why_something_is_missing(project, name, reason):
+    root, site, _ = project
+    _install_plugin(site, "pytest-spy", "spy", "")
+    assert deps.unavailable_dependency(root, name, DEPENDENCY_RULES) == reason
+    bare = deps.unavailable_dependency(root / "tests", name, DEPENDENCY_RULES)
+    assert "no .venv" in bare
 
 
 def test_an_option_of_an_unavailable_plugin_is_an_environment_limit(tmp_path):

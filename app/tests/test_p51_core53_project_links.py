@@ -98,3 +98,18 @@ def test_the_change_set_holds_the_file_and_not_its_link(
     link = [] if project_link == "same" else ["README.rst"]
     assert change_set["modified_files"] == [*link, DOC]
     assert os.path.islink(workspace / "README.rst")
+
+
+@pytest.mark.parametrize("target", ["other", "missing", "../outside"])
+def test_a_redirected_directory_link_is_a_change(workspace, target):
+    (workspace / "other").mkdir()
+    (workspace.parent / "outside").mkdir()
+    link = workspace / "manual"
+    link.symlink_to("docs")
+
+    def change():
+        link.unlink()
+        link.symlink_to(target)
+
+    assert _violations(workspace, change) == ["manual"]
+    assert _violations(workspace, lambda: None) == []

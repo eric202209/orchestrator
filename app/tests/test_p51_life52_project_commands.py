@@ -60,7 +60,7 @@ def tree(tmp_path):
 
 def _commands(tree: Path) -> list[dict]:
     snapshot, _ = gateway.build_workspace_snapshot(tree)
-    return deps.project_command_entries(snapshot, [], None, src_layout=False)
+    return deps.project_environment(snapshot, None, gateway.DEPENDENCY_RULES)[0]
 
 
 def _declared(entries: list[dict]) -> dict:
@@ -77,7 +77,7 @@ def _run(tree: Path, tmp_path: Path, entries: list[dict]):
         path = staged / str(entry["path"])
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(base64.b64decode(str(entry["content"])))
-    plugin = ["-p", deps.COMMANDS_PLUGIN] if entries else []
+    plugin = ["-p", deps.ENVIRONMENT_PLUGIN] if entries else []
     arguments = [*plugin, "-p", "no:cacheprovider", "tests"]
     (tmp_path / "args.json").write_text(
         json.dumps({"tool": "pytest", "args": arguments})
@@ -155,7 +155,7 @@ def test_the_gateway_adds_the_commands_when_they_fit(tree, db_session, monkeypat
     sent, sent_digest, options = gateway._with_project_dependencies(
         context, snapshot, digest, src_layout=False
     )
-    assert options == ["-p", deps.COMMANDS_PLUGIN]
+    assert options == ["-p", deps.ENVIRONMENT_PLUGIN]
     assert len(sent) == len(snapshot) + 2 and sent_digest != digest
 
     def too_large(_entries):

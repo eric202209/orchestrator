@@ -100,6 +100,7 @@ def test_required_tests_that_cannot_start_stop_before_any_request(attempt):
     assert seen.discovery == 0
     assert "sandbox_module_unavailable:hypothesis" in seen.failures[0]["failure_reason"]
     assert "No model request was made" in seen.failures[0]["failure_reason"]
+    assert "hypothesis: the project has no .venv" in seen.failures[0]["failure_reason"]
     assert attempt.runs == [["pytest", "-qq", "--collect-only", "tests/test_money.py"]]
 
 
@@ -125,10 +126,38 @@ def test_pytest_that_stops_on_the_unchanged_project_stops_the_attempt(attempt):
     assert seen.discovery == 0
     reason = seen.failures[0]["failure_reason"]
     assert "Unknown config option: x_mode" in reason
-    assert "without the plugins" in reason
+    assert "requirements name it" in reason
 
     attempt.result = (3, "")
     assert _prepare(attempt)[1].discovery == 1
+
+
+STARTUP = (
+    "Traceback (most recent call last):\n"
+    '  File "money.py", line 1, in <module>\n    import crypto\n'
+    "{}"
+    "\nDuring handling of the above exception, another exception occurred:\n\n"
+    "pytest.PytestConfigWarning: Failed to import filter module 'money'\n"
+)
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (
+            '  File ".sandbox-deps/crypto/errors.py", line 9, in <module>\n'
+            "    from crypto._rust import errors\n"
+            "ImportError: cannot import name 'errors' from 'crypto._rust'\n",
+            "sandbox_module_unavailable:crypto",
+        ),
+        ("NameError: name 'y' is not defined\n", "Failed to import filter module"),
+    ],
+)
+def test_pytest_that_ends_while_starting_stops_the_attempt(attempt, error, expected):
+    attempt.result = (1, STARTUP.format(error))
+    _result, seen = _prepare(attempt)
+    assert seen.discovery == 0
+    assert expected in seen.failures[0]["failure_reason"]
 
 
 @pytest.mark.parametrize(

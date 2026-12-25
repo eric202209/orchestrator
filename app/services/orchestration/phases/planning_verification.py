@@ -423,6 +423,22 @@ def _baseline_context(ctx: Any) -> Any:
     )
 
 
+_STARTUP_ERROR = re.compile(r"(?m)^[\w.]+(?:Error|Exception|Warning|Failure): .+$")
+# An import error inside an installed package: its frame directly precedes it.
+_FAILING_PACKAGE = re.compile(
+    r'(?m)^  File "\.sandbox-deps/(\w+)[^\n]*\n(?:    [^\n]*\n)*'
+    r"(?:ImportError|ModuleNotFoundError): "
+)
+
+
+def explain_missing_environment(ctx: Any, names: list[str]) -> str:
+    from app.services.orchestration.execution.sandbox_gateway import (
+        explain_unavailable_modules,
+    )
+
+    return explain_unavailable_modules(_baseline_context(ctx), names)
+
+
 def tests_that_cannot_start(ctx: Any, project_dir: Path) -> str | None:
     """Why the tests this Task needs cannot run on the unchanged project.
 
@@ -501,9 +517,15 @@ def tests_that_cannot_start(ctx: Any, project_dir: Path) -> str | None:
         reason = str(exc).removeprefix("sandbox_gateway_refused:")
         return reason if reason in _PROJECT_REFUSALS else None
     crash = [line for line in output.splitlines() if line.startswith("INTERNALERROR>")]
-    if return_code == 3 and crash:
+    if return_code == 1:
+        # Collection alone has no failing test: pytest ended while starting.
+        crash = _STARTUP_ERROR.findall(output)
+        package = _FAILING_PACKAGE.findall(output)
+        if crash and package and "ImportError" in crash[0]:
+            return f"{SANDBOX_MODULE_UNAVAILABLE}:{package[-1]}"
+    if return_code in {1, 3} and crash:
         # pytest itself failed on the unchanged project, whatever the Task names.
-        return f"{PYTEST_STOPPED}: {crash[-1].partition('>')[2].strip()[:200]}"
+        return f"{PYTEST_STOPPED}: {crash[-1].removeprefix('INTERNALERROR>').strip()[:200]}"
     # Exit 4: pytest cannot start at all. Exit 2: some file does not load,
     # which matters only when these are the files the Task names.
     if return_code == 0 and named and unsent_project_files(project_dir):

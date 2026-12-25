@@ -500,6 +500,17 @@ model request is spent. A configured route is admitted without contacting the
 Launcher. If the Launcher is down, the first check fails as an infrastructure
 refusal, which is not retried or repaired.
 
+**Packages and pytest plugins.** Nothing is installed in the container. Create a
+`.venv` in the project folder, preferably with Python 3.12, and install the
+project's test requirements there. The worker sends the packages the project
+imports. It loads a pytest plugin when the project's configuration or requirement
+files name it, a file imports it, or a test uses its marker. Plugins that only
+report on, reorder or spread a run, such as `pytest-cov` and `pytest-xdist`, are
+not loaded. The project and its packages share one limit of 4 MiB and 1,024 files,
+with 1 MiB per file. Packages without compiled code are sent compressed. Packages
+with a compiled file over 1 MiB, such as `pydantic` and `cryptography`, do not
+work yet.
+
 **What it protects.** The sandbox contains generated code only. The API, worker,
 database, Redis, model server and Host remain trusted. Anyone who controls the
 worker can use its key. The Launcher has Docker access, which is equivalent to

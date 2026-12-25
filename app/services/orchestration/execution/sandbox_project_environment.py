@@ -1,30 +1,55 @@
-"""Commands a project declares, for tests that start them by name.
+"""The project's installed environment inside the contained pytest run.
 
 A file of the contained pytest snapshot, never imported by the Orchestrator.
-Installing a package creates one small script per declared command, which
-imports a function and calls it.  Nothing is installed in the Sandbox and no
-staged file is executable, so ``subprocess.run(["tool", ...])`` cannot find
-such a script.  This pytest plugin starts the same function with the Sandbox's
-own interpreter instead.  It starts nothing else, and only inside the Sandbox.
+pytest loads it first.  It does two things an installation would have done:
+
+- Pure Python packages arrive as one compressed archive; it unpacks them into
+  the Sandbox's own temporary folder and puts them on the import path.
+- Installing a package creates one small script per declared command, which
+  imports a function and calls it.  No staged file is executable, so
+  ``subprocess.run(["tool", ...])`` cannot find such a script.  The same
+  function is started with the Sandbox's own interpreter instead.
+
+It starts nothing else, and only inside the Sandbox.
 """
 
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import zipfile
 
 _ROOT = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(_ROOT, ".sandbox-deps", "commands.json"), "rb") as _handle:
+_SENT = os.path.join(_ROOT, ".sandbox-deps")
+_UNPACKED = os.path.join(tempfile.gettempdir(), "sandbox-packages")
+with open(os.path.join(_SENT, "environment.json"), "rb") as _handle:
     _DECLARED = json.load(_handle)
 _COMMANDS = _DECLARED["commands"]
 _PATHS = [os.path.normpath(os.path.join(_ROOT, path)) for path in _DECLARED["paths"]]
 
-# Started interpreters find the project and its dependencies as if installed.
-os.environ["PYTHONPATH"] = os.pathsep.join(
-    dict.fromkeys([*_PATHS, *filter(None, [os.environ.get("PYTHONPATH")])])
-)
+if _DECLARED["archives"]:
+    _parts = []
+    for _name in _DECLARED["archives"]:
+        with open(os.path.join(_SENT, _name), "rb") as _handle:
+            _parts.append(_handle.read())
+    with zipfile.ZipFile(io.BytesIO(b"".join(_parts))) as _archive:
+        _archive.extractall(_UNPACKED)
+    del _parts, _archive
+    # Beside the packages that were sent as files, after the project's own.
+    _after = sys.path.index(_SENT) + 1 if _SENT in sys.path else len(sys.path)
+    sys.path.insert(_after, _UNPACKED)
+    if _PATHS:
+        _PATHS.append(_UNPACKED)
+
+if _PATHS:
+    # Started interpreters find the project and its dependencies as if installed.
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        dict.fromkeys([*_PATHS, *filter(None, [os.environ.get("PYTHONPATH")])])
+    )
 
 
 def _script(name):
@@ -79,4 +104,5 @@ class _Popen(subprocess.Popen):
 
 
 _Popen.__name__ = _Popen.__qualname__ = "Popen"
-subprocess.Popen = _Popen
+if _COMMANDS:
+    subprocess.Popen = _Popen

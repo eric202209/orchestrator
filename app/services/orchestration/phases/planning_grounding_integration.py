@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict
 from app.services.orchestration.phases.planning_verification import (
     PYTEST_STOPPED,
     SANDBOX_MODULE_UNAVAILABLE,
+    explain_missing_environment,
     tests_that_cannot_start,
 )
 from app.services.orchestration.planning.planner import PlannerService
@@ -28,12 +29,13 @@ def _stop_before_provider_use(
 ) -> Dict[str, Any]:
     reason = "verification_unsupported_operation"
     if unavailable.startswith(SANDBOX_MODULE_UNAVAILABLE):
-        remedy = (
-            "The Sandbox uses the packages in the project's .venv, each file up to "
-            "1 MiB."
-        )
+        names = unavailable.partition(":")[2].split(",")
+        remedy = f"Cause: {explain_missing_environment(ctx, names)}."
     elif unavailable.startswith(PYTEST_STOPPED):
-        remedy = "The Sandbox runs pytest without the plugins of the project's .venv."
+        remedy = (
+            "The Sandbox loads a pytest plugin when it is installed in the project's "
+            ".venv and the project's configuration or requirements name it."
+        )
     else:
         remedy = (
             "The Sandbox accepts a project of up to 1,024 files, 4 MB in total and "

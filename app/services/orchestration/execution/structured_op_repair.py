@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
-from typing import Any, Mapping
+import re
+from typing import Any, Iterable, Mapping
 
 from app.services.orchestration.operations.file_ops_contract import (
     normalize_file_op_shape,
@@ -69,6 +70,8 @@ class AttemptAppendedTest:
     appended: bytes
     # Added tests that still fail after an earlier repair of this attempt.
     retirable: frozenset[str] = frozenset()
+    # Names pytest would give a meaning in the whole file (``fixture_names``).
+    fixtures: frozenset[str] = frozenset()
 
     @property
     def content(self) -> bytes:
@@ -141,7 +144,9 @@ def replace_in_attempt_appended_test(
         baseline_body
         and (
             not _members(methods) <= _members(old_methods)
-            or _may_affect_baseline(baseline_body, old_statements, statements)
+            or _may_affect_baseline(
+                baseline_body, old_statements, statements, owned.fixtures
+            )
         )
     ):
         return current, "appended_test_structure_changed"
@@ -268,13 +273,59 @@ def _drops_test_requirement(
     )
 
 
+# pytest's own fixtures; several of them build on each other.
+_PYTEST_FIXTURES = frozenset(
+    "cache capfd capfdbinary caplog capsys capsysbinary capteesys "
+    "doctest_namespace monkeypatch pytestconfig pytester record_property "
+    "record_testsuite_property record_xml_attribute recwarn request testdir "
+    "tmp_path tmp_path_factory tmpdir tmpdir_factory".split()
+)
+
+
+def fixture_names(sources: Iterable[bytes]) -> frozenset[str]:
+    """Names of the fixtures defined in ``sources``, as pytest knows them.
+
+    A module that binds one, also by importing it, replaces it for every test
+    of the module, and an ``autouse`` one then runs for every test.
+    """
+
+    names = set(_PYTEST_FIXTURES)
+    for source in sources:
+        if b"fixture" not in source:
+            continue
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                made_by, bound = node.decorator_list, [node.name]
+            elif isinstance(node, ast.Assign):
+                made_by = [node.value]
+                bound = [item.id for item in node.targets if isinstance(item, ast.Name)]
+            else:
+                continue
+            for maker in made_by:
+                text = ast.dump(maker)
+                if "fixture" in text:
+                    names.update(bound)
+                    names.update(
+                        re.findall(r"arg='name', value=Constant\(value='(\w+)'", text)
+                    )
+    return frozenset(names)
+
+
 def _may_affect_baseline(
-    baseline: list[ast.stmt], before: list[ast.stmt], after: list[ast.stmt]
+    baseline: list[ast.stmt],
+    before: list[ast.stmt],
+    after: list[ast.stmt],
+    fixtures: frozenset[str],
 ) -> bool:
     """Whether a changed top-level statement could reach a baseline test.
 
     An existing function, class or assignment may change in place. A new
-    import, function or class may only bind names the baseline never mentions.
+    import, function or class may only bind names the baseline never mentions
+    and that are no fixture: pytest applies those without a mention.
     """
 
     def identity(node: ast.stmt) -> tuple[Any, ...]:
@@ -285,6 +336,7 @@ def _may_affect_baseline(
         return (ast.dump(node),)
 
     known = {identity(node) for node in before}
+    unchanged = {ast.dump(node) for node in before}
     mentioned = {
         str(value)
         for statement in baseline
@@ -293,23 +345,30 @@ def _may_affect_baseline(
         if isinstance(value := getattr(node, field, None), str)
     }
     for node in after:
+        if ast.dump(node) in unchanged:
+            continue
+        # An autouse fixture runs for baseline tests too.
+        if "autouse" in ast.dump(node):
+            return True
         if identity(node) in known:
             continue
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = {
                 alias.asname or alias.name.partition(".")[0] for alias in node.names
             }
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            # An autouse fixture runs for baseline tests too.
-            if "autouse" in ast.dump(node):
+            if any(alias.name in fixtures for alias in node.names):
                 return True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names = {node.name}
         else:
             return True
         if any(
             name == "*"
             or name in mentioned
-            or name.startswith(("pytest_", "pytestmark", "setup", "teardown", "__"))
+            or name in fixtures
+            or name.lower().startswith(
+                ("pytest_", "pytestmark", "setup", "teardown", "__")
+            )
             for name in names
         ):
             return True

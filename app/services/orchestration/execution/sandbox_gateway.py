@@ -68,12 +68,11 @@ from app.services.sandbox_bridge.contract import (
 )
 from app.services.sandbox_bridge.transport import RequestNotSubmitted, SandboxClient
 from app.services.orchestration.execution.sandbox_dependencies import (
-    COMMANDS_PLUGIN,
+    DEPENDENCY_DIR,
     SnapshotRules,
-    dependency_entries,
-    dependency_pytest_arguments,
-    project_command_entries,
+    project_environment,
     runner_option_override,
+    unavailable_dependency,
 )
 from app.services.orchestration.worker_boundary import (
     normal_product_contained_execution_mode,
@@ -414,6 +413,8 @@ def execute_candidate_command_in_sandbox(
 # The Sandbox's working directory, where a test that changes directory makes
 # pytest report absolute paths. They name files of the project.
 _CONTAINED_SOURCE_PATH = re.compile(r"(?<![\w./-])/ws/src/(?=[\w.])")
+# Where the project's installed packages are unpacked for one run.
+_UNPACKED_PACKAGE_PATH = re.compile(r"(?<![\w.-])(?:/[\w.-]+)*/sandbox-packages/")
 
 
 # pytest's own report of a test that is still running (faulthandler_timeout).
@@ -473,6 +474,7 @@ def contained_output(result: ExecutionResult) -> str:
     )
     if result.execution_status == "TIMEOUT" and (hanging := _hanging_test(output)):
         output = hanging
+    output = _UNPACKED_PACKAGE_PATH.sub(f"{DEPENDENCY_DIR}/", output)
     return _CONTAINED_SOURCE_PATH.sub("", output)
 
 
@@ -934,8 +936,14 @@ def src_layout_pytest_arguments(
     return [_SRC_LAYOUT_OPTION]
 
 
-def _dependency_path_admitted(path: str) -> bool:
-    if _credential_like(path.rpartition("/")[2]):
+def _dependency_admitted(path: str, data: bytes) -> bool:
+    # A list of public certificates, which HTTP clients load, is no credential.
+    certificates = (
+        path.endswith(".pem")
+        and b"BEGIN CERTIFICATE" in data
+        and b"PRIVATE KEY" not in data
+    )
+    if _credential_like(path.rpartition("/")[2]) and not certificates:
         return False
     try:
         validate_snapshot_path(path)
@@ -948,7 +956,7 @@ DEPENDENCY_RULES = SnapshotRules(
     MAX_SNAPSHOT_FILES,
     MAX_SNAPSHOT_BYTES,
     MAX_SNAPSHOT_FILE_BYTES,
-    _dependency_path_admitted,
+    _dependency_admitted,
 )
 
 
@@ -959,8 +967,26 @@ def _with_project_dependencies(
     *,
     src_layout: bool,
 ) -> tuple[list[dict[str, object]], str, list[str]]:
-    """Add the project virtualenv's imported packages and declared commands."""
+    """Add the project's installed environment, when it has and needs one."""
 
+    entries, options = project_environment(
+        snapshot,
+        _project_root(context),
+        DEPENDENCY_RULES,
+        image_modules=_SANDBOX_IMAGE_MODULES,
+        src_layout=src_layout,
+    )
+    if not entries:
+        return snapshot, digest, []
+    combined = sorted([*snapshot, *entries], key=lambda entry: str(entry["path"]))
+    try:
+        _files, combined_digest = decode_workspace_snapshot(combined)
+    except RequestRejected:
+        return snapshot, digest, []
+    return combined, combined_digest, options
+
+
+def _project_root(context: SandboxExecutionContext) -> Path | None:
     from app.models import Project, Task
     from app.services.workspace.project_isolation_service import (
         resolve_project_workspace_path,
@@ -973,30 +999,22 @@ def _with_project_dependencies(
         .first()
     )
     if project is None:
-        return snapshot, digest, []
-    root = resolve_project_workspace_path(
+        return None
+    return resolve_project_workspace_path(
         project.workspace_path, project.name, db=context.db
     )
-    entries = dependency_entries(
-        snapshot, root, DEPENDENCY_RULES, image_modules=_SANDBOX_IMAGE_MODULES
+
+
+def explain_unavailable_modules(
+    context: SandboxExecutionContext, names: list[str]
+) -> str:
+    """For the operator: why each module or option is missing in the Sandbox."""
+
+    root = _project_root(context)
+    return "; ".join(
+        f"{name}: {unavailable_dependency(root, name, DEPENDENCY_RULES)}"
+        for name in names[:5]
     )
-    option = dependency_pytest_arguments(snapshot, src_layout=src_layout)
-    if option is None:
-        entries = []
-    commands = project_command_entries(snapshot, entries, root, src_layout=src_layout)
-    for added in ([*entries, *commands], entries):
-        if not added:
-            break
-        combined = sorted([*snapshot, *added], key=lambda entry: str(entry["path"]))
-        try:
-            _files, combined_digest = decode_workspace_snapshot(combined)
-        except RequestRejected:
-            continue
-        options = list(option or []) if entries else []
-        if commands and added is not entries:
-            options += ["-p", COMMANDS_PLUGIN]
-        return combined, combined_digest, options
-    return snapshot, digest, []
 
 
 def _current_worker_identity() -> tuple[int, str, str | None]:
@@ -1369,6 +1387,7 @@ def generated_code_execution_unavailable_reason() -> str | None:
 
 
 __all__ = [
+    "explain_unavailable_modules",
     "generated_code_execution_unavailable_reason",
     "bound_sandbox_execution_context",
     "current_sandbox_execution_context",
