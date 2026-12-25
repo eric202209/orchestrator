@@ -1574,8 +1574,6 @@ def _report_undelivered_work(
 
     if error is None and attempt < 2:
         return
-    from app.services.orchestration.state.persistence import set_session_alert
-
     session = db.get(SessionModel, execution.session_id)
     if (
         session is None
@@ -1588,12 +1586,12 @@ def _report_undelivered_work(
         if error
         else "was handed over, but no Worker has started it yet"
     )
-    set_session_alert(
-        session,
-        "warning",
+    session.last_alert_level = "warning"
+    session.last_alert_message = (
         f"Queued work {problem}. Delivery is retried automatically; "
-        "Stop ends the attempt.",
+        "Stop ends the attempt."
     )
+    session.last_alert_at = datetime.now(timezone.utc)
 
 
 def _publish_one_task_execution_dispatch(
