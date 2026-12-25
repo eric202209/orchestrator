@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -559,6 +561,16 @@ def test_flag_defaults_off():
     )
 
 
+def _without_pytest_duration(run):
+    """Mask pytest's wall-clock time, the one value that varies between runs."""
+    result = dict(run.focused_pytest_result)
+    result["output"], masked = re.subn(
+        r" in \d+\.\d+s\b", " in <duration>", result["output"]
+    )
+    assert masked == 1
+    return replace(run, focused_pytest_result=result)
+
+
 def test_flag_off_preserves_existing_results(tmp_path):
     root = _task31_project(tmp_path)
     _apply_candidate_c(root)
@@ -574,7 +586,7 @@ def test_flag_off_preserves_existing_results(tmp_path):
         enabled=False,
     )
 
-    assert with_section == plain
+    assert _without_pytest_duration(with_section) == _without_pytest_duration(plain)
     assert with_section.task_acceptance is None
 
 
