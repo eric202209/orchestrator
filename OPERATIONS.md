@@ -195,6 +195,10 @@ served, with a throwaway container. It sends no model request.
 **The application is stopped from `quiesce` until you start it again.** It must
 already be checked out at the approved commit, and CI must have passed for it.
 
+If `/root/p50` exists from an earlier replacement, keep it: rename it first, for
+example `mv /root/p50 /root/p50-<its commit>`. It holds that operation's backup,
+whose `rollback` works only under the name `/root/p50`.
+
 Get the source yourself, as root on the Host. Never run a copy from the
 application's own folder, which the application can write:
 

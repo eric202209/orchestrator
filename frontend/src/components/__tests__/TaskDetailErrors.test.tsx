@@ -53,6 +53,7 @@ describe('TaskDetail Run feedback', () => {
     ['existing_tests_only', 'Existing checks passed, but the requested behavior has not been fully verified'],
     ['baseline_failure_resolved', 'An existing baseline test failure was resolved; full Task acceptance remains unverified'],
     ['model_declared_regression_test_passed', 'Model-supplied checks passed; full Task acceptance remains unverified'],
+    ['generated_tests_failing', 'Some tests written for this change still fail'],
   ])('shows %s evidence without hiding the primary hold reason', async (status, message) => {
     vi.mocked(tasksAPI.getById).mockResolvedValue({ data: {
       id: 1, project_id: 1, title: 'Update value', description: 'Set VALUE to 2',

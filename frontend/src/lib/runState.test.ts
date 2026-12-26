@@ -246,6 +246,16 @@ describe('describeVerificationEvidence', () => {
     expect(line.tests).toEqual(['tests/t.py::test_speed']);
   });
 
+  it('names new tests that still fail and claims no pass', () => {
+    const lines = describeBehavior({
+      status: 'generated_tests_failing',
+      own_failing_tests: ['tests/t.py::test_new'],
+    });
+    expect(lines[0].result).toContain('fail');
+    const line = lines.find((item) => item.label === 'New tests that still fail');
+    expect(line?.tests).toEqual(['tests/t.py::test_new']);
+  });
+
   it('claims nothing when nothing was recorded', () => {
     expect(describeVerificationEvidence(null)).toEqual([]);
     expect(describeBehavior({ status: 'task_specific_evidence_unavailable' }, false)).toEqual([]);

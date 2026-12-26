@@ -8,6 +8,7 @@ import json
 import logging
 import uuid
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional
@@ -60,6 +61,9 @@ from app.services.orchestration.diagnostics.signature_guard import (
     signature_violation_event_details,
 )
 from app.services.orchestration.execution import ExecutorService
+from app.services.orchestration.execution.baseline_comparison import (
+    describe_established,
+)
 from app.services.agents.agent_backends import ExecutionTopology
 from app.services.agents.runtime_invocation import debug_repair_invocation_options
 from app.services.orchestration.execution.sandbox_gateway import (
@@ -204,7 +208,10 @@ from app.services.orchestration.phases.execution_debug_repair import (
     debug_repair_contract_issues,
     derive_bounded_debug_repair_appended_tests,
     derive_bounded_debug_repair_generated_test_paths,
+    candidate_left_to_review,
+    files_before_repair,
     only_added_tests_fail,
+    put_files_back,
 )
 from app.services.orchestration.prompt_templates import OrchestrationStatus, StepResult
 from app.schemas.knowledge import KnowledgeContext
@@ -990,6 +997,67 @@ def execute_step_loop(
             "session_id": session_id,
             "reason": f"session_{session_status}",
         }
+
+    # What the last repair replaced, by step. Not kept across a resume: then the
+    # present candidate is the only one that is asked about.
+    replaced_by_repair: dict[int, dict[str, Optional[bytes]]] = {}
+
+    def _left_to_review(step_index: int, step_record: StepResult, why: str) -> bool:
+        """Go on with a candidate that only fails tests this attempt added.
+
+        No check has passed by this: the record keeps the failing tests, and
+        Completion holds the change for review with their names.
+        """
+
+        def _replace_files(files: Mapping[str, Optional[bytes]]) -> bool:
+            if _reserve_mutation_authority(db, session_id, task_id):
+                db.rollback()
+                return False
+            put_files_back(Path(orchestration_state.project_dir), files)
+            db.commit()
+            return True
+
+        accepted = accepted_plan_snapshot[step_index : step_index + 1]
+        comparison = candidate_left_to_review(
+            _sandbox_execution_context(db, ctx, session, session_id, task_id),
+            project_dir=Path(orchestration_state.project_dir),
+            command=str((accepted or [{}])[0].get("verification") or ""),
+            before_repair=replaced_by_repair.get(step_index, {}),
+            replace_files=_replace_files,
+        )
+        if comparison is None:
+            return False
+        summary = describe_established(comparison)
+        if _restore_authority_bound_step(
+            orchestration_state.plan, accepted_plan_snapshot, step_index=step_index
+        ):
+            task.steps = json.dumps(orchestration_state.plan)
+        orchestration_state.record_success(
+            replace(
+                step_record,
+                status="success",
+                error_message="",
+                verification_output=f"{summary}\n{step_record.verification_output}",
+                baseline_comparison=comparison.to_dict(),
+            )
+        )
+        emit_live(
+            "WARN",
+            f"[ORCHESTRATION] Repair ended ({why}). The change is kept for review: "
+            f"{summary}",
+            metadata={
+                "phase": "debugging",
+                "step_index": step_index + 1,
+                "reason": "own_tests_left_to_review",
+                "repair_ended": why,
+                "own_failures": list(comparison.own_failures[:20]),
+            },
+        )
+        save_orchestration_checkpoint(
+            db, session_id, task_id, prompt, orchestration_state
+        )
+        db.commit()
+        return True
 
     while orchestration_state.current_step_index < len(orchestration_state.plan):
         step_index = orchestration_state.current_step_index
@@ -2463,6 +2531,11 @@ def execute_step_loop(
             )
             max_attempts = MAX_STEP_ATTEMPTS + 1
 
+        if current_attempt >= max_attempts and _left_to_review(
+            step_index, step_record, "attempt limit"
+        ):
+            continue
+
         if current_attempt >= max_attempts:
             # Independent Execution Recovery patches are retired. Existing
             # bounded Debug Repair remains the only repair route for a failed
@@ -2631,6 +2704,8 @@ def execute_step_loop(
             and debug_feedback_envelope.eligible_for_debug_repair
             and debug_repair_exhausted
         ):
+            if _left_to_review(step_index, step_record, "no further progress"):
+                continue
             terminal_message = (
                 "Phase 7F debug repair budget exhausted for this TaskExecution"
             )
@@ -3934,6 +4009,10 @@ def execute_step_loop(
                         "Debug repair was not actionable for structured file operations",
                         {"structured_ops_present": True},
                     )
+                if refused_repair and _left_to_review(
+                    step_index, step_record, refused_repair[0]
+                ):
+                    continue
                 if refused_repair:
                     # The repair is refused before it changes anything; the
                     # candidate stays as the last verified step left it.
@@ -4022,6 +4101,14 @@ def execute_step_loop(
                 if fix_type == "ops_fix" and isinstance(debug_data.get("ops"), list):
                     step["ops"] = debug_data.get("ops", [])
                     step["commands"] = []
+                    replaced_by_repair[step_index] = files_before_repair(
+                        Path(orchestration_state.project_dir),
+                        [
+                            operation.get("path")
+                            for operation in step["ops"]
+                            if isinstance(operation, dict)
+                        ],
+                    )
                     step_updated = True
                 if fix_type == "command_fix" and debug_data.get("fix"):
                     if not is_runnable_shell_command_fix(str(debug_data.get("fix"))):
@@ -4209,6 +4296,12 @@ def execute_step_loop(
                 if authority_refused
                 else TerminalReason.DEBUG_PARSE_ERROR
             )
+            # A refused or unreadable answer changed nothing. Other errors say
+            # nothing about the candidate and end the attempt as before.
+            if isinstance(exc, ValueError) and _left_to_review(
+                step_index, step_record, str(exc)[:200]
+            ):
+                continue
             logger.error("[ORCHESTRATION] Debug repair failed: %s", exc)
             orchestration_state.status = OrchestrationStatus.ABORTED
             orchestration_state.abort_reason = (

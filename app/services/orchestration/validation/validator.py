@@ -1422,7 +1422,13 @@ def _task_behavior_verification_continuity(
         for finding in getattr(candidate_checks, "findings", ()) or ()
     ]
     unsteady: dict[str, None] = {}
+    own_failures: list[str] = []
     for comparison in filter(None, comparisons):
+        # A record from before this field has none. The last run applies.
+        own_failures = [
+            f"{path}::{name}"
+            for path, name, _error in comparison.get("own_failures") or ()
+        ] or own_failures
         unsteady.update(
             (f"{path}::{name}", None) for path, name, _error in comparison["unsteady"]
         )
@@ -1435,6 +1441,8 @@ def _task_behavior_verification_continuity(
             }
     if unsteady:
         base["unsteady_tests"] = list(unsteady)
+    if own_failures:
+        base["own_failing_tests"] = own_failures
     # P50-CORE-13: product-source mutation, not the wording-derived profile,
     # decides applicability. The verification profile has no source mutation.
     if not requirement_present or not candidate_source_mutation:
@@ -1533,6 +1541,18 @@ def _task_behavior_verification_continuity(
                 "evidence_source": "task_acceptance",
                 "task_specific": True,
             }
+
+    if own_failures:
+        return {
+            **base,
+            "status": "generated_tests_failing",
+            "evidence_source": "candidate_changed_test_and_plan_verification",
+            "model_declared": True,
+            "limitation": (
+                "tests this attempt added still fail; the tests or the change "
+                "may be wrong"
+            ),
+        }
 
     if baseline_transition:
         return {
@@ -4802,6 +4822,7 @@ class ValidatorService:
                 "checks_not_executed",
                 "failures_before_task",
                 "unsteady_tests",
+                "own_failing_tests",
                 "changed_test_support",
             )
         ):

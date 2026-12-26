@@ -317,8 +317,9 @@ def test_strict_debug_repair_rejects_empty_command_extra_prose_and_extra_schema(
             "missing_command",
         ),
         (
-            'Here is the fix: [{"diagnosis":"Scripted.","title":"Retry","command":"python -m pytest -q","verification_command":"python -m pytest -q"}]',
-            "json_parse_failed",
+            # A sentence around it is no defect; the command is judged as usual.
+            'Here is the fix: [{"diagnosis":"Scripted.","title":"Retry","command":"","verification_command":"python -m pytest -q"}]',
+            "missing_command",
         ),
         (
             '[{"diagnosis":"Scripted.","title":"Retry","command":"python -m pytest -q","verification_command":"python -m pytest -q","reason":"extra"}]',

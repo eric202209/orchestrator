@@ -120,6 +120,9 @@ class BaselineComparison:
     # In files the attempt did not change: failed, and passed when the same check
     # was repeated on the same candidate. The changed code may still be the cause.
     unsteady: tuple[str, ...] = ()
+    # Added by this attempt and still failing when nothing repairs it any more,
+    # while every test the original project has gives its earlier result.
+    own_failures: tuple[str, ...] = ()
 
     @property
     def no_regression(self) -> bool:
@@ -129,9 +132,9 @@ class BaselineComparison:
 
     @property
     def may_continue(self) -> bool:
-        """The attempt goes on, to a review: neither case is a passed check."""
+        """The attempt goes on, to a review: no case is a passed check."""
 
-        return self.no_regression or bool(self.unsteady)
+        return self.no_regression or bool(self.unsteady or self.own_failures)
 
     def to_dict(self) -> dict[str, Any]:
         def rows(tests: Iterable[str]) -> list[list[str]]:
@@ -152,6 +155,7 @@ class BaselineComparison:
             "added_passed": rows(self.added_passed),
             "passed_alone": rows(self.passed_alone),
             "unsteady": rows(self.unsteady),
+            "own_failures": rows(self.own_failures),
         }
 
 
@@ -386,8 +390,51 @@ def _failures_now_pass(before: str, exit_code: int | None, after: str) -> bool:
     return all(expected.get(name, 0) == observed.get(name, 0) for name in cases)
 
 
+def _only_own_tests_fail(
+    comparison: BaselineComparison,
+    before: PytestReport,
+    after: PytestReport,
+    *,
+    original: Path,
+    project_dir: Path,
+) -> bool:
+    """Whether every new failure is a test this attempt added.
+
+    An added test is evidence of the candidate, not an authority on the Task:
+    it or the change may be wrong. That is left to a review only when all else
+    is settled: each original test has its earlier result, and at least one
+    added test passes.
+    """
+
+    from app.services.orchestration.validation.integrity import generated_tests
+
+    known = before.passed | before.other | set(before.failures)
+    if (
+        not comparison.new
+        or not comparison.added_passed
+        or comparison.relevant
+        or comparison.not_run
+        or not before.other <= after.passed | after.other
+        or not before.passed <= after.passed
+        or known & set(comparison.new)
+    ):
+        return False
+    failed = {
+        (path, name.partition("[")[0].replace("::", "."))
+        for path, _, name in (test.partition("::") for test in comparison.new)
+    }
+    return failed <= generated_tests(
+        project_dir, original, {path for path, _name in failed}
+    )
+
+
 def compare_with_original_project(
-    context: Any, *, project_dir: Path, pytest_args: Iterable[str], output: str = ""
+    context: Any,
+    *,
+    project_dir: Path,
+    pytest_args: Iterable[str],
+    output: str = "",
+    repair_is_over: bool = False,
 ) -> Optional[BaselineComparison]:
     """Compare a failed contained check with the attempt's original project.
 
@@ -395,8 +442,11 @@ def compare_with_original_project(
     tests in unchanged files failed, the check is repeated once. Passing then
     shows an inconsistent result, not that the change is unrelated to it.
 
+    With ``repair_is_over`` failures of only the attempt's own tests are left to
+    the review too. Before that they are what Debug Repair corrects.
+
     None when the attempt has no original snapshot or a contained run was
-    refused. At most two runs.
+    refused. At most two runs, and one more when repair is over.
     """
 
     from app.models import Task
@@ -458,8 +508,24 @@ def compare_with_original_project(
         failed = _failed_in_unchanged_files(original, root, output)
         repeated = contained(root, pytest_args) if failed else None
         passed_now = repeated is not None and _failures_now_pass(output, *repeated)
-        return BaselineComparison(
+        result = BaselineComparison(
             "baseline_passed", unsteady=tuple(failed) if passed_now else ()
+        )
+        if passed_now or not repair_is_over or before is None:
+            return result
+        exit_code, after = run(root, targets) or (None, None)
+        if exit_code != 1 or after is None:
+            return result
+        compared = compare_reports(before, after)
+        if not _only_own_tests_fail(
+            compared, before, after, original=original, project_dir=root
+        ):
+            return result
+        return replace(
+            compared,
+            relation="baseline_passed",
+            new=(),
+            own_failures=compared.new,
         )
     if exit_code != 1:
         # Not collected, not started or out of time: it says nothing.
@@ -497,9 +563,16 @@ def compare_with_original_project(
     )
     alone = _broken_by_older_failures(comparison, before, after)
     result = run(root, alone) if alone else None
-    if result is None or result[0] != 0 or result[1] is None:
-        return comparison
-    if result[1].passed != set(alone):
+    if (
+        result is None
+        or result[0] != 0
+        or result[1] is None
+        or result[1].passed != set(alone)
+    ):
+        if repair_is_over and _only_own_tests_fail(
+            comparison, before, after, original=original, project_dir=root
+        ):
+            return replace(comparison, new=(), own_failures=comparison.new)
         return comparison
     return replace(
         comparison,
@@ -766,6 +839,20 @@ def describe_established(comparison: BaselineComparison) -> str:
             "same check was repeated. The test files are unchanged, but the changed "
             f"code may be the cause: {', '.join(comparison.unsteady[:5])}"
         )
+    if comparison.own_failures:
+        count = len(comparison.own_failures)
+        more = f" and {count - 5} more" if count > 5 else ""
+        line = (
+            f"{count} test(s) this attempt added still fail, while the project's "
+            "own tests in this run give their earlier results. The test or the "
+            f"change may be wrong: {', '.join(comparison.own_failures[:5])}{more}"
+        )
+        if comparison.established:
+            line += (
+                f". {len(comparison.established)} other test(s) failed the same "
+                "way before this Task"
+            )
+        return line
     count = len(comparison.established)
     shown = ", ".join(comparison.established[:5])
     more = f" and {count - 5} more" if count > 5 else ""

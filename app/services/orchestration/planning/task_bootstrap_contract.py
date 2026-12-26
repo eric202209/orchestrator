@@ -661,6 +661,13 @@ _EXTEND_SUITE_RE = re.compile(
     r"\bextend\s+(?:the\s+)?(?:existing\s+|current\s+)?(?:[a-z-]+\s+)?"
     r"(?:test\s+suite|test\s+files?|tests)\b"
 )
+# "Add a docstring, a changelog line and tests to tests/test_x.py": the tests
+# are a later item of the list, so the file they go to has to be named.
+_LISTED_TESTS_RE = re.compile(
+    r"\b(?P<verb>add|write|create|provide|include)\s+[^;\n]{1,200}?(?:,|\band)\s+"
+    r"(?:(?:new|some|more|additional|unit|regression)\s+)?tests?\s+"
+    r"(?:to|in|under)\s+(?=\S*(?:test|spec))\S*[/.]\w"
+)
 # Modifiers that make the noun phrase refer to tests that already exist.
 _EXISTING_TEST_MODIFIERS = frozenset(
     {"the", "existing", "current", "failing", "old", "original", "acceptance"}
@@ -737,6 +744,11 @@ def _clause_requires_new_tests(clause: str) -> bool:
             continue
         if _HYPOTHETICAL_RE.search(text[max(0, match.start() - 40) : match.start()]):
             continue
+        return True
+    listed = _LISTED_TESTS_RE.search(text)
+    if listed and not _HYPOTHETICAL_RE.search(
+        text[max(0, listed.start() - 40) : listed.start()]
+    ):
         return True
     return bool(
         _TEST_WITH_RE.search(text)

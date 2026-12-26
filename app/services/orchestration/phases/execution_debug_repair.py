@@ -752,6 +752,90 @@ def only_added_tests_fail(
     )
 
 
+def files_before_repair(
+    project_dir: Path, paths: Iterable[Any]
+) -> dict[str, Optional[bytes]]:
+    """What a repair is about to replace; None for a file that does not exist.
+
+    Empty when one of them is not an ordinary file of the project: then the
+    candidate from before the repair cannot be put back.
+    """
+
+    root = Path(project_dir).resolve()
+    found: dict[str, Optional[bytes]] = {}
+    for raw in paths:
+        path = _safe_relative_op_path(raw)
+        target = root / path
+        if not path or target.resolve() != target or target.is_dir():
+            return {}
+        found[path] = target.read_bytes() if target.is_file() else None
+    return found
+
+
+def put_files_back(project_dir: Path, files: Mapping[str, Optional[bytes]]) -> None:
+    root = Path(project_dir).resolve()
+    for path, content in files.items():
+        if content is None:
+            (root / path).unlink(missing_ok=True)
+        else:
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_bytes(content)
+
+
+def candidate_left_to_review(
+    context: Any,
+    *,
+    project_dir: Path,
+    command: str,
+    before_repair: Mapping[str, Optional[bytes]],
+    replace_files: Callable[[Mapping[str, Optional[bytes]]], bool],
+) -> Optional[Any]:
+    """The comparison of a candidate that only fails tests the attempt added.
+
+    Asked when nothing repairs the attempt any more. A repair that did not help
+    may have changed the part that was right, so the candidate from before it
+    comes first, and the present one second. ``replace_files`` writes under the
+    attempt's mutation authority and says whether it still had it. Without a
+    result the workspace is as it was.
+    """
+
+    from app.services.orchestration.execution.baseline_comparison import (
+        compare_with_original_project,
+    )
+    from app.services.orchestration.execution.sandbox_gateway import (
+        SandboxLateResult,
+        sandbox_c2_mode_enabled,
+        sandbox_pytest_arguments,
+    )
+
+    arguments = sandbox_pytest_arguments(command, project_dir)
+    if context is None or not arguments or not sandbox_c2_mode_enabled():
+        return None
+
+    def compared() -> Optional[Any]:
+        try:
+            comparison = compare_with_original_project(
+                context,
+                project_dir=project_dir,
+                pytest_args=arguments,
+                repair_is_over=True,
+            )
+        except SandboxLateResult:
+            return None
+        return comparison if comparison and comparison.own_failures else None
+
+    present = files_before_repair(project_dir, before_repair)
+    if present != before_repair and set(present) == set(before_repair):
+        if not replace_files(before_repair):
+            return None
+        comparison = compared()
+        if comparison is not None:
+            return comparison
+        if not replace_files(present):
+            return None
+    return compared()
+
+
 def _bounded_debug_repair_stale_replace_issues(
     ops: Any,
     project_dir: Path,

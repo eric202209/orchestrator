@@ -1165,6 +1165,34 @@ def _direct_import_error_target(context: str, project_dir: Path) -> Optional[str
     return path.as_posix()
 
 
+def _without_surrounding_prose(text: str) -> str:
+    """The one JSON array of an answer that also has a sentence around it.
+
+    ``text`` unchanged unless exactly one place in it reads as a repair, so
+    nothing is chosen between two answers and nothing is completed.
+    """
+
+    decoder = json.JSONDecoder()
+    found: list[str] = []
+    position = text.find("[")
+    while position >= 0:
+        try:
+            value, end = decoder.raw_decode(text, position)
+        except json.JSONDecodeError:
+            end = position + 1
+        else:
+            # Not a list inside an answer that is itself incomplete.
+            if (
+                isinstance(value, list)
+                and value
+                and isinstance(value[0], dict)
+                and "diagnosis" in value[0]
+            ):
+                found.append(text[position:end])
+        position = text.find("[", end)
+    return found[0] if len(found) == 1 else text
+
+
 def parse_bounded_debug_repair_output_strict(
     raw_output: str,
     *,
@@ -1178,6 +1206,8 @@ def parse_bounded_debug_repair_output_strict(
     text = str(raw_output or "")
     # The reader of every Plan answer; what it cannot read says why.
     document = parse_planning_json_document(text)
+    if document.failure_category in {"invalid_value", "extra_data"}:
+        document = parse_planning_json_document(_without_surrounding_prose(text))
     if not document.success:
         rejected = _debug_repair_normalization_rejected(text, "json_parse_failed")
         rejected.parsed_shape["parse_failure"] = document.failure_category

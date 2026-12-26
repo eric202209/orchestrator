@@ -65,8 +65,14 @@ def test_the_second_repair_still_protects_the_original_tests(attempt):
         c4._repair(c4._replace(c4.BASE_ASSERT, "    assert True\n")),
         added=TWO_WRONG,
     )
-    assert facts.status is TaskStatus.FAILED
     assert "protected_baseline_content" in facts.rejections
+    assert all(c4.BASE_ASSERT in run.files[c4.TEST] for run in facts.pytest_runs)
+    # P51-CORE-55: the first repair helped, so the change goes to review with
+    # the test that still fails.
+    assert facts.status is TaskStatus.DONE, facts.error
+    assert facts.review["outcome"] == "hold_for_review"
+    behavior = facts.review["task_behavior_verification"]
+    assert behavior["own_failing_tests"] == [f"{c4.TEST}::test_other"]
 
 
 def test_a_repair_without_progress_is_the_last_one(attempt):

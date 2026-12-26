@@ -283,6 +283,7 @@ const CANDIDATE_TEST_RESULT: Record<string, string> = {
   model_declared_behavioral_check_passed: 'Passed a check written by the model',
   explicit_acceptance_passed: 'Passed the acceptance checks of the Task',
   verification_failed: 'Failed',
+  generated_tests_failing: 'Some tests written by the model fail; the original tests in the same run pass as before',
   environment_blocked: 'Could not complete',
 };
 
@@ -336,6 +337,15 @@ export function describeVerificationEvidence(
       label: 'Tests with changing results',
       result: 'Failed, then passed when repeated. The test files are unchanged, but the changed code may be the cause',
       tests: unsteady,
+    });
+  }
+
+  const ownFailing = behavior?.own_failing_tests || [];
+  if (ownFailing.length > 0) {
+    lines.push({
+      label: 'New tests that still fail',
+      result: 'Repair ended without correcting these. Either the test or the change is wrong',
+      tests: ownFailing,
     });
   }
 

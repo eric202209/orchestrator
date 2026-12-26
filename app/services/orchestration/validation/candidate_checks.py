@@ -790,11 +790,12 @@ def _execute_command(
 def _failures_left_to_review(
     project_dir: Path, command: str, output: str
 ) -> dict[str, Any] | None:
-    """The comparison, when every failure is older or did not happen again.
+    """The comparison, when every failure is older, the attempt's own or gone.
 
-    The absence of new failures is not evidence for the change, so beside older
-    failures at least one test the candidate added must pass. Otherwise None: the
-    run failed.
+    Nothing is repaired after Completion, so a failing test the candidate added
+    is left to the review here. The absence of new failures is not evidence for
+    the change, so beside other failures at least one test the candidate added
+    must pass. Otherwise None: the run failed.
     """
 
     from app.services.orchestration.execution.baseline_comparison import (
@@ -812,7 +813,11 @@ def _failures_left_to_review(
     if context is None or not arguments or not sandbox_c2_mode_enabled():
         return None
     comparison = compare_with_original_project(
-        context, project_dir=project_dir, pytest_args=arguments, output=output
+        context,
+        project_dir=project_dir,
+        pytest_args=arguments,
+        output=output,
+        repair_is_over=True,
     )
     if (
         comparison is None
@@ -1943,17 +1948,22 @@ def validate_candidate_delta(
         ):
             left_to_review = True
             unsteady = bool(compared["baseline_comparison"]["unsteady"])
+            own = bool(compared["baseline_comparison"]["own_failures"])
             findings.append(
                 CandidateFinding(
                     rule_id=(
                         "focused_pytest_results_inconsistent"
                         if unsteady
-                        else "focused_pytest_failures_predate_candidate"
+                        else (
+                            "focused_pytest_added_tests_fail"
+                            if own
+                            else "focused_pytest_failures_predate_candidate"
+                        )
                     ),
                     source="pytest",
                     category="test",
                     severity="warning",
-                    attribution="unknown" if unsteady else "pre_existing",
+                    attribution="unknown" if unsteady or own else "pre_existing",
                     repairable=False,
                     message=f"Focused candidate pytest: {compared['summary']}",
                     evidence={

@@ -335,6 +335,8 @@ function TaskDetail() {
       ? 'Task-specific verification was blocked by the execution environment.'
       : verificationStatus === 'verification_failed'
         ? 'Task-specific verification failed.'
+      : verificationStatus === 'generated_tests_failing'
+        ? 'Some tests written for this change still fail. Either the tests or the change is wrong.'
         : 'Task-specific behavioral verification is insufficient.';
   const heldForReview = Boolean(
     task?.workspace_status === 'ready' &&
