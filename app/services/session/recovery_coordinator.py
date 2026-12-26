@@ -12,6 +12,7 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
@@ -324,6 +325,46 @@ def _restore_interrupted_workspace(db: Session, graph: RecoveryGraph) -> dict[st
     )
     result["snapshot_key"] = snapshot_key
     return result
+
+
+def _keep_interrupted_changes(db: Session, graph: RecoveryGraph) -> int:
+    """Record what a killed Worker had already changed; return the file count.
+
+    P51-CORE-55: a finished attempt does this itself. The Runtime Workspace of a
+    killed one is still there, so its changes can be corrected instead of being
+    made again. Nothing is accepted by it: there is no Completion verdict.
+    """
+
+    from app.services.tasks.service import TaskService
+    from app.services.workspace.system_settings import get_effective_runtime_root
+    from app.services.workspace.task_sandbox_allocator import runtime_task_dir
+
+    task, execution = graph.task, graph.execution
+    project = db.query(Project).filter(Project.id == task.project_id).first()
+    if project is None:
+        return 0
+    workspace = runtime_task_dir(
+        Path(get_effective_runtime_root(db=db)), project.id, execution.id
+    )
+    key = workspace_snapshot_key(task.id, execution.id)
+    tasks = TaskService(db)
+    if (
+        not (workspace / ".agent" / "auto-snapshots" / key).is_dir()
+        or tasks.get_task_execution_change_set(task_execution_id=execution.id)
+        is not None
+    ):
+        return 0
+    change = tasks.persist_task_execution_change_set(
+        project,
+        task,
+        session_id=graph.session.id,
+        task_execution_id=execution.id,
+        snapshot_key=key,
+        target_dir=workspace,
+        preserve_project_root_rules=True,
+        status=TaskStatus.CANCELLED.value,
+    )
+    return int(change.get("changed_count") or 0)
 
 
 def _event(
@@ -920,6 +961,15 @@ def recover_stale_execution(
         except SQLAlchemyError:
             db.rollback()
         return result
+
+    try:
+        result["kept_changed_files"] = _keep_interrupted_changes(db, graph)
+    except Exception:
+        db.rollback()
+        logger.exception(
+            "Changes of the interrupted attempt were not recorded: execution_id=%s",
+            graph.execution.id,
+        )
 
     try:
         workspace_restoration = _restore_interrupted_workspace(db, graph)

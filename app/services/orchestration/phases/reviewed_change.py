@@ -129,8 +129,7 @@ def _steps(
         steps.append({"ops": edit_operations(path, before, after), "path": path})
     tests = [step["path"] for step in steps if is_python_test_path(step["path"])]
     tests = [path for path in tests if (files / path).is_file()]
-    if not steps or not tests:
-        # What to run would have to be guessed.
+    if not steps:
         return None
     return [
         *(
@@ -145,18 +144,56 @@ def _steps(
             }
             for step in steps
         ),
-        {
-            "description": "Run the tests of the change",
-            "ops": [],
-            "commands": [],
-            "verification": f"python -m pytest -q {shlex.join(tests)}",
-            "expected_files": [],
-        },
+        *(
+            {
+                "description": "Run the tests of the change",
+                "ops": [],
+                "commands": [],
+                "verification": f"python -m pytest -q {shlex.join(tests)}",
+                "expected_files": [],
+            }
+            for _ in tests[:1]
+        ),
     ]
 
 
-def _problems(note: str, change: dict) -> list[str]:
+def _unfinished(ctx: OrchestrationRunContext, execution_id: int) -> list[str]:
+    """What an attempt that did not complete may have left out, and why it ended."""
+
+    from app.models import TaskCheckpoint, TaskExecution, TaskStatus
+
+    source = ctx.db.get(TaskExecution, execution_id)
+    if source is None or source.status is TaskStatus.DONE:
+        return []
+    last = (
+        ctx.db.query(TaskCheckpoint)
+        .filter(
+            TaskCheckpoint.task_id == source.task_id,
+            TaskCheckpoint.session_id == source.session_id,
+            TaskCheckpoint.created_at >= source.created_at,
+            TaskCheckpoint.checkpoint_type.in_(
+                ("validation_step_completion", "validation_task_completion")
+            ),
+        )
+        .order_by(TaskCheckpoint.id.desc())
+        .first()
+    )
+    verdict = json.loads(last.state_snapshot or "{}") if last else {}
+    refused = verdict.get("status") in {"repair_required", "rejected"}
+    return [
+        "The attempt ended before it was complete, so later steps may be missing. "
+        "Compare the Plan with the Task and add what it still needs as new steps.",
+        *(str(reason) for reason in (verdict.get("reasons") or [])[:4] if refused),
+    ]
+
+
+def _problems(note: str, change: dict, steps: list[dict[str, Any]]) -> list[str]:
     problems = [f"The reviewer asks for this correction: {note}"]
+    if not any(step["verification"] for step in steps):
+        problems.append(
+            "No step checks the change. Add one at the end with the verification "
+            "that fits it, for example the existing tests that cover it."
+        )
     behavior = (change.get("review_decision") or {}).get(
         "task_behavior_verification"
     ) or {}
@@ -209,7 +246,10 @@ def reviewed_change(ctx: OrchestrationRunContext) -> ReviewedChange | None:
     return ReviewedChange(
         witness.source_task_execution_id,
         steps,
-        _problems(str(ctx.task.promotion_note or "").strip(), change),
+        [
+            *_problems(str(ctx.task.promotion_note or "").strip(), change, steps),
+            *_unfinished(ctx, witness.source_task_execution_id),
+        ],
     )
 
 

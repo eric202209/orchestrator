@@ -24,6 +24,7 @@ from app.services.orchestration.planning.plan_correction import (
     leading_steps,
     fold_edits_of_own_text,
     merge_plan_correction,
+    named_paths,
     numbered_plan,
     replace_mismatch_reasons,
 )
@@ -109,7 +110,7 @@ def _correction_prompt(
             without_bodies=without_bodies,
             reviewed=reviewed,
         )
-        if reviewed and without_bodies:
+        if reviewed and without_bodies and not named_paths(plan, reasons):
             # Text that is not shown cannot be corrected.
             break
         if fits_provider_request(prompt):

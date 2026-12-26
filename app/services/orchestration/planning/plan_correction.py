@@ -83,9 +83,9 @@ def numbered_plan(plan: Iterable[Any]) -> list[dict[str, Any]]:
 
 
 def _shown_plan(
-    plan: list[dict[str, Any]], *, without_bodies: bool
+    plan: list[dict[str, Any]], *, without_bodies: bool, except_paths: Iterable[str]
 ) -> list[dict[str, Any]]:
-    shown = []
+    shown, complete = [], set(except_paths)
     for step in numbered_plan(plan):
         step["ops"] = [
             {
@@ -94,6 +94,7 @@ def _shown_plan(
                     key: (
                         f"[{len(value)} characters, unchanged unless you replace it]"
                         if without_bodies
+                        and operation.get("path") not in complete
                         and key in _BODY_KEYS
                         and isinstance(value, str)
                         and len(value) > 200
@@ -109,6 +110,24 @@ def _shown_plan(
     return shown
 
 
+def named_paths(plan: Iterable[Any] | None, reasons: Iterable[str]) -> list[str]:
+    """The files of the Plan that a problem names by path or file name."""
+
+    text = "\n".join(str(reason) for reason in reasons)
+    words = set(re.findall(r"[\w./-]+", text))
+    words |= {word.rstrip(".") for word in words}
+    return [
+        path
+        for path in dict.fromkeys(
+            str(operation.get("path") or "")
+            for step in plan or []
+            for operation in step.get("ops") or []
+            if isinstance(operation, dict)
+        )
+        if path and (path in words or path.rpartition("/")[2] in words)
+    ]
+
+
 def build_plan_correction_prompt(
     *,
     task: str,
@@ -121,13 +140,19 @@ def build_plan_correction_prompt(
 ) -> str:
     """Render one correction request; ``context`` carries source and contracts."""
 
+    reasons = list(reasons)
     problems = "\n".join(
         f"- {str(reason).strip()[:_MAX_REASON_CHARS]}"
         for reason in list(dict.fromkeys(reasons))[:_MAX_REASONS]
     )
     if plan:
         previous = json.dumps(
-            _shown_plan(plan, without_bodies=without_bodies), ensure_ascii=False
+            _shown_plan(
+                plan,
+                without_bodies=without_bodies,
+                except_paths=named_paths(plan, reasons) if reviewed else (),
+            ),
+            ensure_ascii=False,
         )
         title, answer = "## YOUR PLAN", _STEP_ANSWER
     else:
@@ -251,7 +276,7 @@ def fold_edits_of_own_text(
                 writer, key = next(w for w in known if old in str(w[0].get(w[1]) or ""))
                 writer[key] = writer[key].replace(old, operation["new"], 1)
                 continue
-            if kind == "write_file":
+            if kind in {"write_file", "delete_file"}:
                 known.clear()
             if kind in {"write_file", "append_file", "replace_in_file"}:
                 known.append(

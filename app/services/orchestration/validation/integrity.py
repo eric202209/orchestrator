@@ -53,6 +53,20 @@ class IntegrityFinding:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    def describe(self, project_dir: str | Path) -> str:
+        """The message with its place and the line itself, so it can be corrected."""
+
+        if not self.path:
+            return self.message
+        if not self.line:
+            return f"{self.message} ({self.path})"
+        try:
+            lines = (Path(project_dir) / self.path).read_text("utf-8").splitlines()
+            source = f": {lines[self.line - 1].strip()[:200]}"
+        except (OSError, UnicodeDecodeError, IndexError):
+            source = ""
+        return f"{self.message} ({self.path}:{self.line}{source})"
+
 
 def is_python_test_path(path: str | Path) -> bool:
     normalized = str(path).replace("\\", "/").lstrip("./")

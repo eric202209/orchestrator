@@ -138,7 +138,8 @@ export interface ReviewActions {
  * Mirrors POST /tasks/{id}/accept, /request-changes and /change-set/reject.
  * A recorded candidate (changed_count > 0) is the review boundary whether or
  * not the Task has a task_subfolder; a legacy subfolder without a recorded
- * candidate keeps its existing workspace actions. The backend stays
+ * candidate keeps its existing workspace actions. An attempt that failed or was
+ * stopped can be corrected from the changes it kept, never accepted. The backend stays
  * authoritative and repeats every check.
  */
 export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
@@ -147,6 +148,8 @@ export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
     return { canAccept: false, canRequestChanges: false, canReject: false };
   }
   const done = normalize(task.status) === 'done';
+  // Pending: the attempt was killed with its Worker and its changes were recovered.
+  const ended = ['failed', 'cancelled', 'pending'].includes(normalize(task.status));
   const published = normalize(task.workspace_status) === 'promoted';
   const hasChanges = Number(changeSet?.changed_count || 0) > 0;
   const disposition = normalize(changeSet?.disposition);
@@ -169,9 +172,9 @@ export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
       !withdrawn &&
       ((candidateOpen && !reviewDecision?.evaluator_pending && !ownTestsFail) || legacyWorkspace),
     canRequestChanges:
-      done &&
       !published &&
-      ((candidateOpen && changeSet?.snapshot_exists === true) || legacyWorkspace),
+      ((candidateOpen && changeSet?.snapshot_exists === true && (done || ended)) ||
+        (done && legacyWorkspace)),
     canReject: candidateOpen && !published && normalize(task.status) !== 'running',
   };
 }

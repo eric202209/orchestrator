@@ -372,9 +372,15 @@ def known_endless_run(
         digest = build_workspace_snapshot(Path(project_dir))[1]
     except (SandboxSnapshotRejected, OSError):
         return ""
-    files = {argument.partition("::")[0] for argument in pytest_args}
+    arguments = list(pytest_args)
+    if any(re.match(r"-[km]|--(?:deselect|ignore)", value) for value in arguments):
+        # Whether the run includes that test is for pytest to decide.
+        return ""
     for test, record in _known_unfinished(context, digest).items():
-        if test.partition("::")[0] in files:
+        if any(
+            test == value or test.startswith((f"{value}::", f"{value}["))
+            for value in arguments
+        ):
             return record
     return ""
 

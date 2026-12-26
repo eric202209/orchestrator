@@ -65,6 +65,8 @@ class MobileTaskPositionBody(BaseModel):
 class MobileWorkspaceReviewBody(BaseModel):
     action: str  # "promote" or "request_changes"
     note: Optional[str] = None
+    # The inspected Candidate; required to promote a recorded change set.
+    task_execution_id: Optional[int] = None
 
 
 class MobileInterventionReplyBody(BaseModel):
@@ -99,6 +101,8 @@ from app.services.observability.streaming_health import (
     unregister_stream_connection,
 )
 from app.services.workspace.system_settings import get_effective_mobile_gateway_key
+from app.schemas import TaskPromotionRequest
+from app.services.project.lifecycle import assert_project_launch_eligible
 from app.services.tasks.service import TaskService
 from app.services.planning.task_position_integrity import (
     RetryableTaskPositionLockError,
@@ -925,6 +929,21 @@ async def resume_mobile_session(
     return await resume_session_lifecycle(db, session_id)
 
 
+def _mobile_active_task(db: Session, task_id: int) -> Task:
+    """A Task the shared gateway key may act on, as the operator routes require."""
+
+    task = (
+        db.query(Task)
+        .join(Project, Project.id == Task.project_id)
+        .filter(Task.id == task_id, Project.deleted_at.is_(None))
+        .first()
+    )
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    assert_project_launch_eligible(task.project)
+    return task
+
+
 @router.post("/mobile/tasks/{task_id}/retry")
 def retry_mobile_task(
     task_id: int,
@@ -933,9 +952,9 @@ def retry_mobile_task(
 ):
     """Retry a failed or timed-out task through the mobile API."""
     _log_mobile_request(request, "retry_task", task_id=task_id)
-    from app.api.v1.endpoints.tasks import retry_task
+    from app.api.v1.endpoints.tasks import retry_authorized_task
 
-    return retry_task(task_id=task_id, db=db)
+    return retry_authorized_task(db, _mobile_active_task(db, task_id))
 
 
 # ── Tasks ─────────────────────────────────────────────────────
@@ -1449,24 +1468,31 @@ def submit_mobile_workspace_review(
 ):
     """Submit workspace review (promote / request_changes) for a task (T037)."""
     _log_mobile_request(
-        request, "workspace_review", task_id=task_id, action=body.action
+        request, "workspace_review", task_id=task_id, decision=body.action
     )
-    from app.services.tasks.service import TaskService
+    from app.api.v1.endpoints.tasks import (
+        accept_task_candidate,
+        request_candidate_changes,
+    )
 
-    task = db.query(Task).filter(Task.id == task_id).first()
-    if not task:
-        raise HTTPException(status_code=404, detail="Task not found")
     if body.action not in ("promote", "request_changes"):
         raise HTTPException(
             status_code=400, detail="action must be 'promote' or 'request_changes'"
         )
-
-    task_service = TaskService(db)
+    task = _mobile_active_task(db, task_id)
     if body.action == "promote":
-        task_service.promote_task(task, note=body.note)
+        # The gateway key names no user, so it cannot authorize deletions.
+        task = accept_task_candidate(
+            db,
+            task,
+            TaskPromotionRequest(
+                note=body.note, task_execution_id=body.task_execution_id
+            ),
+            current_user=None,
+            operator="mobile",
+        )
     else:
-        task_service.request_changes(task, note=body.note)
-    db.commit()
+        task = request_candidate_changes(db, task, note=body.note)
 
     return {
         "task_id": task_id,
@@ -1525,64 +1551,15 @@ def reject_mobile_latest_task_change_set(
 ):
     """Archive candidate files and restore the pre-run snapshot using mobile auth."""
     _log_mobile_request(request, "reject_task_change_set", task_id=task_id)
-    from app.services.orchestration.execution.runtime import workspace_snapshot_key
-    from app.services.tasks.service import ChangeSetRejectRefused
-    from app.services.workspace.project_mutation_lock import ProjectMutationLockError
+    from app.api.v1.endpoints.tasks import reject_task_candidate
 
-    task = db.query(Task).filter(Task.id == task_id).first()
-    if not task:
-        raise HTTPException(status_code=404, detail="Task not found")
-    project = (
-        db.query(Project)
-        .filter(Project.id == task.project_id, Project.deleted_at.is_(None))
-        .first()
+    return reject_task_candidate(
+        db,
+        _mobile_active_task(db, task_id),
+        task_execution_id=body.task_execution_id,
+        note=body.note or "mobile_rejected_change_set",
+        operator="mobile",
     )
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-    if body.task_execution_id is None:
-        raise HTTPException(
-            status_code=400,
-            detail="task_execution_id is required to reject and restore a change set",
-        )
-    task_execution = (
-        db.query(TaskExecution)
-        .filter(TaskExecution.id == body.task_execution_id)
-        .first()
-    )
-    if not task_execution:
-        raise HTTPException(status_code=404, detail="Task execution not found")
-    if task_execution.task_id != task.id:
-        raise HTTPException(
-            status_code=409,
-            detail="Task execution belongs to a different task",
-        )
-
-    task_service = TaskService(db)
-    change_set = task_service.get_task_execution_change_set(
-        task_execution_id=body.task_execution_id
-    )
-    if not change_set:
-        raise HTTPException(
-            status_code=404,
-            detail="No change set recorded for task_execution_id",
-        )
-    snapshot_key = (
-        str(change_set.get("snapshot_key"))
-        if change_set and change_set.get("snapshot_key")
-        else workspace_snapshot_key(task_id, body.task_execution_id)
-    )
-    try:
-        return task_service.reject_task_execution_change_set(
-            project,
-            task,
-            task_execution_id=body.task_execution_id,
-            snapshot_key=snapshot_key,
-            reason=(body.note or "mobile_rejected_change_set").strip()
-            or "mobile_rejected_change_set",
-            operator="mobile",
-        )
-    except (ProjectMutationLockError, ChangeSetRejectRefused) as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 # ── US4: Checkpoint Load / Delete ─────────────────────────────

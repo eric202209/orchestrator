@@ -178,8 +178,20 @@ def _string_list(value: Any) -> list[str]:
 def own_failing_tests(change_set: Optional[Mapping[str, Any]]) -> list[str]:
     """Tests a held candidate added that still fail; it cannot be published."""
 
-    decision = _contract_mapping((change_set or {}).get("review_decision"))
-    behavior = _contract_mapping(decision.get("task_behavior_verification"))
+    return _own_failing_tests((change_set or {}).get("review_decision"))
+
+
+def own_failing_tests_of_verdict(verdict: Optional[Mapping[str, Any]]) -> list[str]:
+    """The same from the Completion verdict that names the candidate itself."""
+
+    details = _contract_mapping((verdict or {}).get("details"))
+    return _own_failing_tests(details.get("validation_evidence"))
+
+
+def _own_failing_tests(evidence: Any) -> list[str]:
+    behavior = _contract_mapping(
+        _contract_mapping(evidence).get("task_behavior_verification")
+    )
     return _string_list(behavior.get("own_failing_tests"))
 
 

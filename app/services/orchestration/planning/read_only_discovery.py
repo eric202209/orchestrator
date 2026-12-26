@@ -93,6 +93,7 @@ DISCOVERY_ADMISSION_REQUIRED = "REQUIRED_MISSING_GROUNDING"
 DISCOVERY_ADMISSION_NOT_REQUIRED = "SKIPPED_SOURCE_NOT_REQUIRED"
 DISCOVERY_ADMISSION_TERMINAL = "TERMINAL_SOURCE_NOT_ACQUIRED"
 PARTIAL_SOURCE_SHOWN = "partial_source_shown"
+CURRENT_SOURCE_INCOMPLETE = "current_source_is_missing_or_truncated"
 
 OBSERVATION_FAILED = "failed"
 DISCOVERY_PATH_MISSING = "discovery_path_missing"
@@ -231,7 +232,9 @@ def merge_discovery_observations(
         reason=second.reason,
         query=second.query,
         query_history=tuple(dict.fromkeys(queries)),
-        history=observations,
+        history=tuple(
+            step for item in observations for step in _observation_items(item)
+        ),
     )
 
 
@@ -406,7 +409,7 @@ def assess_discovery_admission(
         for item in existing
     ):
         return DiscoveryAdmission(
-            DISCOVERY_ADMISSION_REQUIRED, "current_source_is_missing_or_truncated"
+            DISCOVERY_ADMISSION_REQUIRED, CURRENT_SOURCE_INCOMPLETE
         )
 
     if direct_imports is not None:
@@ -798,6 +801,45 @@ def _unshown_test_contract_target(
     return tuple(path for path in targets if path not in shown)
 
 
+def _read_named_source(
+    project_dir: Path, materialization: PlannerSourceMaterialization
+) -> DiscoveryObservation | None:
+    """The beginning of the one long file the Task names.
+
+    A model asked for a first action almost always reads just this, so it is
+    read without asking and the first request can already search the file.
+    """
+
+    named = [
+        str(item.relative_path)
+        for item in materialization.files
+        if item.expected
+        and item.status == SOURCE_STATUS_EXISTING
+        and (item.truncated or item.content is None)
+        and Path(str(item.relative_path)).suffix.lower()
+        in IMPLEMENTATION_SOURCE_EXTENSIONS
+        and not is_test_path(str(item.relative_path))
+    ]
+    if len(named) != 1:
+        return None
+    try:
+        return execute_discovery_request(
+            project_dir, DiscoveryRequest("read_file", path=named[0])
+        )
+    except (DiscoveryContractError, OSError):
+        return None
+
+
+def _adds_source(
+    observation: DiscoveryObservation, shown: DiscoveryObservation
+) -> bool:
+    """Whether an action found anything besides what was shown before it."""
+
+    return observation.has_evidence and not (
+        observation.action == "read_file" and observation.paths == shown.paths
+    )
+
+
 def prepare_discovery_context(
     *,
     ctx: Any,
@@ -885,22 +927,32 @@ def prepare_discovery_context(
         source_locations = _existing_source_locations(project_dir)
         outcomes: list[DiscoveryObservation] = []
         decision = admission
-        for sequence in range(1, MAX_DISCOVERY_ACTIONS + 1):
+        named_source = (
+            _read_named_source(project_dir, materialization)
+            if admission.reason == CURRENT_SOURCE_INCOMPLETE
+            else None
+        )
+        # Action 0 is the product's own read; the model has its two as before.
+        for sequence in range(0 if named_source else 1, MAX_DISCOVERY_ACTIONS + 1):
             recovery_context = (
-                _recovery_prompt_context(outcomes[0], decision, source_locations)
+                _recovery_prompt_context(outcomes[-1], decision, source_locations)
                 if outcomes
                 else ""
             )
             try:
-                observation = run_discovery_stage(
-                    ctx=ctx,
-                    planning_timeout_seconds=planning_timeout_seconds,
-                    extract_structured_text=extract_structured_text,
-                    planner_service=planner_service,
-                    emit_phase_event=emit_phase_event,
-                    explicit_paths=explicit_paths,
-                    action_sequence=sequence,
-                    recovery_context=recovery_context,
+                observation = (
+                    named_source
+                    if sequence == 0
+                    else run_discovery_stage(
+                        ctx=ctx,
+                        planning_timeout_seconds=planning_timeout_seconds,
+                        extract_structured_text=extract_structured_text,
+                        planner_service=planner_service,
+                        emit_phase_event=emit_phase_event,
+                        explicit_paths=explicit_paths,
+                        action_sequence=sequence,
+                        recovery_context=recovery_context,
+                    )
                 )
             except DiscoveryUnproductiveError as exc:
                 observation = _unproductive_observation(exc)
@@ -926,11 +978,9 @@ def prepare_discovery_context(
                     DiscoveryUnproductiveError(str(exc))
                 )
             outcomes.append(observation)
-            merged = (
-                observation
-                if sequence == 1
-                else merge_discovery_observations(outcomes[0], observation)
-            )
+            merged = outcomes[0]
+            for later in outcomes[1:]:
+                merged = merge_discovery_observations(merged, later)
             ctx.read_only_observation = merged
             ctx.read_only_observations = tuple(outcomes)
             observation_source = partial(
@@ -943,7 +993,8 @@ def prepare_discovery_context(
                 source_cache=source_cache,
                 implementation_paths=(
                     implementation.resolved
-                    if sequence > 1 or admission.reason == IMPLEMENTATION_NOT_GROUNDED
+                    if len(outcomes) > 1
+                    or admission.reason == IMPLEMENTATION_NOT_GROUNDED
                     else ()
                 ),
             )
@@ -963,6 +1014,16 @@ def prepare_discovery_context(
                 ),
                 existing_source_available=bool(source_locations),
             )
+            if (
+                named_source
+                and sequence == 1
+                and decision.status == DISCOVERY_ADMISSION_SKIPPED
+                and observation.status != "stopped"
+                and not _adds_source(observation, named_source)
+            ):
+                decision = DiscoveryAdmission(
+                    DISCOVERY_ADMISSION_REQUIRED, PARTIAL_SOURCE_SHOWN
+                )
             if sequence == MAX_DISCOVERY_ACTIONS and (
                 decision.status == DISCOVERY_ADMISSION_REQUIRED
             ):

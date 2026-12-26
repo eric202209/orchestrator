@@ -325,11 +325,23 @@ def _build(
     failures = envelope.pytest_excerpt or "\n".join(
         part for part in (envelope.stdout_excerpt, envelope.stderr_excerpt) if part
     )
-    reasons = "\n".join(envelope.validator_reasons[:8])
+    reasons = "\n".join(
+        reason for reason in envelope.validator_reasons[:8] if reason not in failures
+    )
+    refused = (
+        envelope.failure_phase == "step_validation"
+        and envelope.failure_class
+        in {"completion_validation_failed", "source_step_validation"}
+    )
     task = str(task_description or "").strip()
     parts = [
-        "You changed a software project for the Task below. Its tests were run and "
-        "failed. Correct the change.",
+        "You changed a software project for the Task below. "
+        + (
+            "A check refused the change."
+            if refused
+            else "Its tests were run and failed."
+        )
+        + " Correct the change.",
         f"## TASK\n{task_as_written(task)}",
         f"## FAILURES\n{envelope.failed_command}\n"
         + _model_visible_workspace_relative_paths(failures, envelope)

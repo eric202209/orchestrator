@@ -299,8 +299,20 @@ change, your note and any of its tests that still fail, and answers with the
 correction only. The result is planned, checked and reviewed as a new Change Set
 against the project.
 
-If an affected file has changed in the project since then, or the change has no
-Python test file, the Task is planned anew with your note.
+This also works for a Task that failed or was cancelled, if its latest attempt
+kept changes. They cannot be accepted, but they can be corrected and completed.
+When a Worker was killed, the changes appear once the recovery sweep has found
+the attempt, after about 35 minutes.
+
+If an affected file has changed in the project since then, or the change is too
+large to show, the Task is planned anew with your note. For a large change, name
+the files to correct.
+
+### Reviewing through the mobile API
+
+`POST /api/v1/mobile/tasks/{id}/review` follows the same rules as the dashboard.
+To promote a recorded Change Set, send its `task_execution_id`. A change that
+deletes files can only be accepted in the dashboard.
 
 ### Deleting files
 

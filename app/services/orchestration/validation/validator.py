@@ -3873,9 +3873,7 @@ class ValidatorService:
             ]
             details["test_integrity_findings"] = serialized_findings
             for finding in integrity_findings:
-                message = finding.message
-                if finding.path:
-                    message = f"{message} ({finding.path})"
+                message = finding.describe(project_dir)
                 if finding.severity == "error":
                     repairable.append(message)
                 else:

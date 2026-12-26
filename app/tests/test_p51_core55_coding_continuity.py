@@ -14,7 +14,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.v1.endpoints import tasks as tasks_api
-from app.models import Task, TaskExecution, TaskStatus, User
+from app.models import Task, TaskExecution, TaskExecutionChangeSet, TaskStatus, User
 from app.services.agents import agent_runtime
 from app.services.orchestration.phases.reviewed_change import edit_operations
 from app.services.orchestration.diagnostics.debug_feedback import (
@@ -175,9 +175,15 @@ def send_back(attempt, monkeypatch, db_session_factory):
 
     plan_for_real = worker._execute_planning_phase
 
-    def run(*answers, before_retry=None, note="test_wrong expects a value nobody set"):
-        first = attempt(UNREADABLE, added=ONE_WRONG)
-        _assert_left_to_review(first)
+    def run(
+        *answers,
+        before_retry=None,
+        note="test_wrong expects a value nobody set",
+        first=None,
+    ):
+        kept = attempt(UNREADABLE, **(first or {"added": ONE_WRONG}))
+        if first is None:
+            _assert_left_to_review(kept)
         db = db_session_factory()
         try:
             task = db.query(Task).one()
@@ -189,8 +195,9 @@ def send_back(attempt, monkeypatch, db_session_factory):
             with pytest.raises(HTTPException) as refused:
                 _accept(db, task.id, source.id)
             assert refused.value.status_code == 409
-            assert "publication_verification_unresolved" in refused.value.detail
-            assert WRONG_ID in refused.value.detail
+            if first is None:
+                assert "publication_verification_unresolved" in refused.value.detail
+                assert WRONG_ID in refused.value.detail
             for path, content in untouched.items():
                 assert (project / path).read_bytes() == content
             user = db.query(User).one()
@@ -286,6 +293,106 @@ def test_request_changes_continues_the_reviewed_change(send_back):
     published = (facts.project / c4.TEST).read_text()
     assert published.startswith(c4.BASE_TEST + c4.ADDED_TEST)
     assert "is None" in published and "nothing" not in published
+
+
+def _correct(*steps):
+    return {"output": json.dumps(list(steps))}
+
+
+def test_a_failed_attempt_is_corrected_from_the_changes_it_kept(send_back):
+    """The code is right and the only added test is wrong: nothing was accepted."""
+
+    replaced = c4._replace(WRONG_TEST.strip(), c4.ADDED_TEST.strip())
+    facts = send_back(
+        _correct({"step_number": 2, "ops": [{"keep": 1}, replaced]}),
+        first={"added": WRONG_TEST},
+    )
+    assert facts.source.status is TaskStatus.FAILED
+    assert facts.execution.status is TaskStatus.DONE, facts.task.error_message
+    assert len(facts.prompts) == 1
+    assert "ended before it was complete" in facts.prompts[0]
+
+    _accept(facts.db, facts.task.id, facts.execution.id)
+    assert (facts.project / c4.SOURCE).read_text() == c4.FIXED_TALLY
+
+
+def test_a_refused_step_says_which_line_and_repair_sees_the_file(attempt):
+    vacuous = c4.ADDED_TEST + "    assert transfer or True\n"
+    facts = attempt(UNREADABLE, added=vacuous)
+    assert facts.status is TaskStatus.FAILED
+    line = (c4.BASE_TEST + vacuous).splitlines().index("    assert transfer or True")
+    prompt = facts.prompts[0]
+    assert f"({c4.TEST}:{line + 1}: assert transfer or True)" in prompt
+    assert "A check refused the change" in prompt
+    assert f"### {c4.TEST} (the complete file)" in prompt
+
+
+@pytest.mark.parametrize("command", ["", "python -m pytest -q tests/test_a.py"])
+def test_a_refused_line_is_not_taken_for_a_failed_test(command):
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        build_debug_feedback_envelope,
+    )
+
+    envelope = build_debug_feedback_envelope(
+        task_execution_id=1,
+        task_id=1,
+        step_index=2,
+        failure_phase="step_validation",
+        failed_command=command,
+        return_code=0,
+        validator_reasons=[
+            "Test contains an assertion that cannot fail meaningfully "
+            "(tests/test_a.py:7: assert c.next_event() is NEED_DATA or True)"
+        ],
+    )
+    assert envelope.failure_class == "completion_validation_failed"
+    assert envelope.eligible_for_debug_repair
+
+
+def test_a_change_without_a_test_is_continued_with_a_check(
+    send_back, db_session_factory
+):
+    def only_source_was_changed(_project):
+        with db_session_factory() as db:
+            db.query(TaskExecutionChangeSet).one().modified_files = [c4.SOURCE]
+            db.commit()
+
+    check = {
+        "step_number": 2,
+        "description": "Test the change",
+        "ops": [{"op": "append_file", "path": c4.TEST, "content": c4.ADDED_TEST}],
+        "commands": [],
+        "verification": "python -m pytest -q tests",
+        "expected_files": [c4.TEST],
+    }
+    facts = send_back(_correct(check), before_retry=only_source_was_changed)
+    assert len(facts.prompts) == 1 and "No step checks the change" in facts.prompts[0]
+    assert facts.execution.status is TaskStatus.DONE, facts.task.error_message
+
+
+def test_a_large_change_shows_the_files_the_problems_name():
+    from app.services.orchestration.planning import plan_correction
+
+    plan = [
+        {"ops": [{"op": "write_file", "path": f"pkg/{name}.py", "content": name * 300}]}
+        for name in "ab"
+    ]
+
+    def prompt(reason):
+        return plan_correction.build_plan_correction_prompt(
+            task="t",
+            context="",
+            plan=plan,
+            reasons=[reason],
+            without_bodies=True,
+            reviewed=True,
+        )
+
+    text = prompt("The loop in pkg/b.py is wrong.")
+    assert "b" * 300 in text and "a" * 300 not in text
+    assert "a" * 300 not in prompt("Something is wrong")
+    assert plan_correction.named_paths(plan, ["See a.py."]) == ["pkg/a.py"]
+    assert plan_correction.named_paths(plan, ["Something is wrong"]) == []
 
 
 def test_a_correction_is_judged_like_any_other_plan(send_back):
@@ -386,6 +493,8 @@ def test_an_edit_of_planned_text_is_applied_to_the_operation_writing_it(tmp_path
         (replace("a = 1", "a = 1\nb = 2"), replace("b = 2", "b = 3")),
         (append, replace(" = 3", " = 4")),
         (replace("c = 3", "c = 4"), append),
+        # Text of a file the Plan deletes afterwards is no longer there.
+        (append, {"op": "delete_file", "path": "m.py"}, replace("c = 3", "c = 4")),
     ):
         assert fold(*untouched) == list(untouched)
 
@@ -424,6 +533,37 @@ def test_an_own_test_that_never_ends_is_named(tmp_path):
 
 ENDLESS_TEST = "\n\ndef test_endless():\n    while True:\n        pass\n"
 ENDLESS_ID = f"{c4.TEST}::test_endless"
+
+
+def test_only_a_run_of_the_endless_test_is_not_repeated(tmp_path, monkeypatch):
+    from app.services.orchestration.execution import baseline_comparison
+
+    monkeypatch.setattr(
+        baseline_comparison,
+        "_known_unfinished",
+        lambda *_: {"tests/test_a.py::TestNew::test_endless": "record"},
+    )
+
+    (tmp_path / "m.py").write_text("a = 1\n")
+
+    def known(*arguments):
+        return baseline_comparison.known_endless_run(
+            None, project_dir=tmp_path, pytest_args=["-q", *arguments]
+        )
+
+    for arguments in (
+        ["tests/test_a.py"],
+        ["tests/test_a.py::TestNew"],
+        ["tests/test_a.py::TestNew::test_endless"],
+    ):
+        assert known(*arguments) == "record"
+    for arguments in (
+        ["tests/test_a.py::test_old"],
+        ["tests/test_a.py::TestNe"],
+        ["tests/test_a.py", "-k", "old"],
+        ["tests/test_a.py", "--deselect=tests/test_a.py::TestNew::test_endless"],
+    ):
+        assert known(*arguments) == ""
 
 
 @pytest.fixture

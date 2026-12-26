@@ -741,6 +741,29 @@ def build_debug_feedback_envelope(
     stderr_excerpt = _excerpt(stderr)
     combined_output = "\n".join(part for part in [stdout, stderr, *reasons] if part)
     failure_excerpt = pytest_failure_excerpt(stdout, stderr)
+    failure_class = (
+        f"verification_refused_{verification_refusal.get('refusal_class')}"
+        if verification_refusal
+        else classify_debug_failure(
+            failed_command=failed_command,
+            stdout=stdout_excerpt,
+            # The start of a long run shows no failure at all.
+            stderr=f"{stderr_excerpt}\n{failure_excerpt}",
+            validator_reasons=reasons,
+            return_code=return_code,
+        )
+    )
+    if (
+        failure_phase == "step_validation"
+        and reasons
+        and not return_code
+        and not failure_excerpt
+        and failure_class in {"unknown", "pytest_failure", "runtime_assertion_failure"}
+    ):
+        # P51-CORE-55: no run failed, the validator refused the change and says
+        # why. Words of the refused line do not make it a test failure. Repair
+        # needs the changed files for it, which the general prompt lacks.
+        failure_class = "completion_validation_failed"
     return DebugFeedbackEnvelope(
         task_execution_id=task_execution_id,
         task_id=task_id,
@@ -755,18 +778,7 @@ def build_debug_feedback_envelope(
         changed_files=[str(path) for path in (changed_files or []) if str(path)][:20],
         expected_files=[str(path) for path in (expected_files or []) if str(path)][:20],
         workspace_path=str(workspace_path or ""),
-        failure_class=(
-            f"verification_refused_{verification_refusal.get('refusal_class')}"
-            if verification_refusal
-            else classify_debug_failure(
-                failed_command=failed_command,
-                stdout=stdout_excerpt,
-                # The start of a long run shows no failure at all.
-                stderr=f"{stderr_excerpt}\n{failure_excerpt}",
-                validator_reasons=reasons,
-                return_code=return_code,
-            )
-        ),
+        failure_class=failure_class,
         baseline_comparison=(
             None
             if verification_refusal or not baseline_comparison

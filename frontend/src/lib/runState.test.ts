@@ -96,6 +96,19 @@ describe('deriveReviewActions', () => {
     expect(actions.canRequestChanges).toBe(false);
   });
 
+  it.each(['failed', 'cancelled', 'pending'] as const)(
+    'lets a %s attempt be corrected from its kept changes, never accepted',
+    (status) => {
+      expect(
+        deriveReviewActions({
+          task: { ...canonicalTask, status },
+          changeSet: captured,
+          taskExecutionId: 7,
+        })
+      ).toEqual({ canAccept: false, canRequestChanges: true, canReject: true });
+    }
+  );
+
   it('withholds Accept while the evaluator is pending and Request Changes without a snapshot', () => {
     expect(
       deriveReviewActions({

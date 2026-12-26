@@ -110,7 +110,7 @@ def test_a_refused_repair_keeps_the_change_and_its_content(attempt):
     )
     with open(f"{kept['artifact_path']}/money.py") as handle:
         assert handle.read() == "X = 2\n"
-    assert "can be inspected but not accepted" in attempt.log[0]
+    assert "Request Changes, but not accepted" in attempt.log[0]
     decision = kept["review_decision"]
     assert decision["outcome"] == "execution_not_completed"
     assert decision["publication_eligible"] is False

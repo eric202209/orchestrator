@@ -19,6 +19,7 @@ from app.models import (
     TaskExecution,
     TaskStatus,
 )
+from app.services.orchestration.execution.runtime import workspace_snapshot_key
 from app.services.session.orphan_ownership import ProcessObservation
 from app.services.session.recovery_coordinator import (
     EXECUTION_PROGRESS_METADATA_KEY,
@@ -159,6 +160,61 @@ def test_periodic_recovery_owns_mutation_and_is_idempotent(db_session, monkeypat
     )
     assert any("RECOVERY_COMPLETED" in (event.log_metadata or "") for event in events)
     assert any("already_recovered" in (event.log_metadata or "") for event in events)
+
+
+def test_changes_of_a_killed_attempt_are_recorded_and_can_be_corrected(
+    db_session, monkeypatch, tmp_path
+):
+    from app.api.v1.endpoints import tasks as tasks_api
+    from app.models import TaskExecutionChangeSet
+
+    _dead_owner(monkeypatch)
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "m.py").write_text("a = 1\n")
+    project, _session, task, _link, execution = _graph(
+        db_session, workspace_path=str(root)
+    )
+    monkeypatch.setattr(
+        "app.services.workspace.system_settings.get_effective_runtime_root",
+        lambda *_a, **_k: tmp_path / "runtime",
+    )
+    workspace = tmp_path / "runtime/tasks" / str(project.id) / str(execution.id)
+    key = workspace_snapshot_key(task.id, execution.id)
+    before = workspace / ".agent/auto-snapshots" / key
+    before.mkdir(parents=True)
+    (before / "m.py").write_text("a = 1\n")
+    (workspace / "m.py").write_text("a = 2\n")
+
+    recovered = recover_stale_execution(
+        db_session,
+        execution.id,
+        stale_after_seconds=0,
+        now=datetime(2026, 7, 28, tzinfo=UTC),
+        knowledge_recorder=lambda *_args, **_kwargs: False,
+    )
+
+    assert recovered["outcome"] == "recovered"
+    assert recovered["kept_changed_files"] == 1
+    change = db_session.query(TaskExecutionChangeSet).one()
+    assert (change.task_execution_id, change.modified_files) == (execution.id, ["m.py"])
+    assert change.disposition == "captured"
+    assert (root / "m.py").read_text() == "a = 1\n"
+    db_session.refresh(task)
+    assert task.status == TaskStatus.PENDING
+    assert tasks_api._can_be_sent_back(db_session, task)
+
+    # Once another attempt is queued, that one is the Task's present work.
+    db_session.add(
+        TaskExecution(
+            session_id=execution.session_id,
+            task_id=task.id,
+            attempt_number=2,
+            status=TaskStatus.PENDING,
+        )
+    )
+    db_session.commit()
+    assert not tasks_api._can_be_sent_back(db_session, task)
 
 
 def test_duplicate_delivery_preserves_live_original_execution(db_session, monkeypatch):

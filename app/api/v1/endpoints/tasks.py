@@ -481,6 +481,41 @@ def _change_set_has_changes(change_set: Optional[dict]) -> bool:
     return int(payload.get("changed_count") or 0) > 0
 
 
+def _can_be_sent_back(db: Session, task: Task) -> bool:
+    """Whether Request Changes has a Candidate to work on.
+
+    P51-CORE-55: an attempt that failed or was stopped after it changed files
+    kept them. They can be corrected like a completed Candidate; accepting them
+    still needs a completed attempt.
+    """
+
+    if task.status == TaskStatus.DONE:
+        return True
+    latest = TaskService(db).get_latest_task_change_set_for_task(task.id)
+    if task.status == TaskStatus.PENDING:
+        # Recovery of a killed attempt: nothing was queued since it ended.
+        last = (
+            db.query(TaskExecution)
+            .filter(TaskExecution.task_id == task.id)
+            .order_by(TaskExecution.id.desc())
+            .first()
+        )
+        if (
+            last is None
+            or last.status != TaskStatus.CANCELLED
+            or (latest or {}).get("task_execution_id") != last.id
+        ):
+            return False
+    elif task.status not in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
+        return False
+    payload = (latest or {}).get("change_set") or {}
+    return (
+        _change_set_has_changes(latest)
+        and payload.get("snapshot_exists") is True
+        and payload.get("disposition") in (None, "", "captured")
+    )
+
+
 def _validate_task_execution_for_change_set(
     db: Session,
     *,
@@ -1027,7 +1062,7 @@ def _begin_request_changes_issuance(db: Session, task: Task) -> None:
         ) from exc
     db.refresh(task)
     if (
-        task.status != TaskStatus.DONE
+        not _can_be_sent_back(db, task)
         or getattr(task, "workspace_status", None) != "changes_requested"
         or not isinstance(task.promotion_note, str)
         or not task.promotion_note.strip()
@@ -1075,7 +1110,7 @@ def _queue_task_retry(
                 ),
             )
         if (
-            task.status != TaskStatus.DONE
+            not _can_be_sent_back(db, task)
             or not isinstance(task.promotion_note, str)
             or not task.promotion_note.strip()
             or not isinstance(task.description, str)
@@ -2076,27 +2111,35 @@ def reject_latest_task_change_set(
 ):
     """Archive candidate files and restore the pre-run snapshot for a task execution."""
     task = require_task_runtime_eligibility(db, task_id, current_user)
-    project = (
-        db.query(Project)
-        .filter(
-            Project.id == task.project_id,
-            Project.deleted_at.is_(None),
-            project_access_filter(db, current_user),
-        )
-        .first()
-    )
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-
     payload = payload or TaskChangeSetRejectRequest()
-    task_execution_id = payload.task_execution_id
+    return reject_task_candidate(
+        db,
+        task,
+        task_execution_id=payload.task_execution_id,
+        note=payload.note,
+        operator=_operator_identifier(current_user),
+    )
+
+
+def reject_task_candidate(
+    db: Session,
+    task: Task,
+    *,
+    task_execution_id: Optional[int],
+    note: Optional[str],
+    operator: Optional[str],
+) -> dict:
+    """Reject the Candidate of a Task the caller was authorized for."""
+
+    task_id = task.id
+    project = task.project
     if task_execution_id is None:
         raise HTTPException(
             status_code=400,
             detail="task_execution_id is required to reject and restore a change set",
         )
 
-    reason = (payload.note or "operator_rejected_change_set").strip()
+    reason = (note or "operator_rejected_change_set").strip()
 
     def _decide_and_reject():
         _validate_task_execution_for_change_set(
@@ -2139,7 +2182,7 @@ def reject_latest_task_change_set(
                 task_execution_id=task_execution_id,
                 snapshot_key=snapshot_key,
                 reason=reason or "operator_rejected_change_set",
-                operator=_operator_identifier(current_user),
+                operator=operator,
                 lock_already_held=True,
             )
         except ChangeSetRejectRefused as exc:
@@ -2371,6 +2414,13 @@ def retry_task(
 ):
     """Queue a fresh execution for a failed or timed-out task."""
     task = require_task_runtime_eligibility(db, task_id, current_user)
+    return retry_authorized_task(db, task, retry_request=retry_request)
+
+
+def retry_authorized_task(
+    db: Session, task: Task, *, retry_request: Optional[TaskRetryRequest] = None
+):
+    """Queue a fresh execution of a Task the caller was authorized for."""
 
     if task.status == TaskStatus.RUNNING:
         raise HTTPException(
@@ -2406,6 +2456,30 @@ def accept_task_workspace(
 ):
     """Accept a reviewed task workspace into the project baseline."""
     task = require_task_runtime_eligibility(db, task_id, current_user)
+    return accept_task_candidate(
+        db,
+        task,
+        payload,
+        current_user=current_user,
+        operator=_operator_identifier(current_user),
+    )
+
+
+def accept_task_candidate(
+    db: Session,
+    task: Task,
+    payload: TaskPromotionRequest,
+    *,
+    current_user,
+    operator: Optional[str],
+) -> Task:
+    """Accept the Candidate of a Task the caller was authorized for.
+
+    Without a user there is nobody who could authorize a deletion, so a
+    Candidate that deletes files is refused.
+    """
+
+    task_id = task.id
     project = db.query(Project).filter(Project.id == task.project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -2467,7 +2541,7 @@ def accept_task_workspace(
                         reason=accept_reason,
                         task_execution_id=task_execution_id,
                         change_set=change_set,
-                        operator=_operator_identifier(current_user),
+                        operator=operator,
                         extra=_acceptance_audit(result, deletion_consent),
                     ),
                     commit=False,
@@ -2588,7 +2662,13 @@ def request_task_workspace_changes(
 ):
     """Mark a completed task workspace as needing follow-up before promotion."""
     task = require_task_runtime_eligibility(db, task_id, current_user)
-    note = (payload.note or "").strip()
+    return request_candidate_changes(db, task, note=payload.note)
+
+
+def request_candidate_changes(db: Session, task: Task, *, note: Optional[str]) -> Task:
+    """Send back the Candidate of a Task the caller was authorized for."""
+
+    note = (note or "").strip()
     if not note:
         raise HTTPException(
             status_code=400, detail="A review note is required when requesting changes"
@@ -2598,10 +2678,13 @@ def request_task_workspace_changes(
         raise HTTPException(status_code=404, detail="Project not found")
 
     def _decide():
-        if task.status != TaskStatus.DONE:
+        if not _can_be_sent_back(db, task):
             raise HTTPException(
                 status_code=409,
-                detail="Only a completed Task can enter request-changes review",
+                detail=(
+                    "Only a completed Task, or one whose last attempt kept its "
+                    "changes, can enter request-changes review"
+                ),
             )
         if task.workspace_status == "promoted":
             raise HTTPException(

@@ -122,17 +122,21 @@ class _SequencedPlanner:
     def __init__(self, outputs: list[str]):
         self.outputs = outputs
         self.calls = 0
+        self.prompts: list[str] = []
 
-    async def _execute_task_with_planning_lock(self, *args, **kwargs):
-        del args, kwargs
+    async def _execute_task_with_planning_lock(self, runtime, prompt, **kwargs):
+        del runtime, kwargs
+        self.prompts.append(prompt)
         output = self.outputs[self.calls]
         self.calls += 1
         return {"status": "completed", "output": output}
 
 
-def _prepare_with_provider(root: Path, outputs: list[str]):
+def _prepare_with_provider(
+    root: Path, outputs: list[str], task: str = "Fix the implementation behavior."
+):
     planner = _SequencedPlanner(outputs)
-    ctx = _lifecycle_context(root, "Fix the implementation behavior.")
+    ctx = _lifecycle_context(root, task)
     prepare_discovery_context(
         ctx=ctx,
         planning_timeout_seconds=1,
@@ -291,3 +295,45 @@ def test_capture_retains_first_and_recovery_actions_separately(tmp_path: Path):
     assert document["actions"][0]["parser"]["action"] == "search_text"
     assert document["actions"][1]["parser"]["action"] == "read_file"
     assert document["request"]["user_prompt"]["value"] == "second"
+
+
+def _search(query: str) -> str:
+    return json.dumps(
+        {"action": "search_text", "query": query, "paths": ["src/pkg/core.py"]}
+    )
+
+
+_READ_AGAIN = '{"action":"read_file","path":"src/pkg/core.py"}'
+
+
+@pytest.mark.parametrize(
+    ("outputs", "calls"),
+    [
+        ([_search("def target_func")], 1),
+        (['{"action":"stop"}'], 1),
+        # An action that shows nothing new does not use up the last one.
+        ([_search("no_such_name"), _search("def target_func")], 2),
+        ([_READ_AGAIN, _search("def target_func")], 2),
+        (["no JSON", _search("def target_func")], 2),
+    ],
+)
+def test_the_beginning_of_a_named_long_file_costs_no_request(
+    tmp_path: Path, outputs: list[str], calls: int
+):
+    filler = "".join(
+        f"def helper_{n}(x):\n    return x + {n}\n\n\n" for n in range(1500)
+    )
+    _write(
+        tmp_path,
+        "src/pkg/core.py",
+        filler + "def target_func(value):\n    return value\n",
+    )
+    ctx, planner = _prepare_with_provider(
+        tmp_path, outputs, "Fix the result in src/pkg/core.py."
+    )
+    assert planner.calls == calls
+    # The first request already knows that the beginning was read.
+    assert "read only the beginning of the file" in planner.prompts[0]
+    assert ctx.read_only_observations[0].action == "read_file"
+    source = ctx.planner_source_materialization.file_map()["src/pkg/core.py"].content
+    assert ("def target_func" in source) is ("target_func" in outputs[-1])

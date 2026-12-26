@@ -1054,3 +1054,179 @@ def test_b1_admission_for_another_identity_is_not_forwarded(
         db_session, tmp_path, monkeypatch, identity=identity
     )
     assert admission is None
+
+
+# ------------------------------------------------- P51-CORE-55: one authority
+
+MOBILE_HEADERS = {"X-OpenClaw-API-Key": "test-mobile-key-core55"}
+OWN_TEST = "tests/test_new.py::test_wrong"
+
+
+@pytest.fixture
+def mobile(client, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(
+        settings, "MOBILE_GATEWAY_API_KEY", MOBILE_HEADERS["X-OpenClaw-API-Key"]
+    )
+
+    def review(task_id: int, headers=MOBILE_HEADERS, **body):
+        return client.post(
+            f"/api/v1/mobile/tasks/{task_id}/review", json=body, headers=headers
+        )
+
+    return review
+
+
+def _verdict(db, execution, change: dict) -> None:
+    """A later Completion verdict on the same candidate."""
+
+    from app.models import TaskCheckpoint
+
+    last = (
+        db.query(TaskCheckpoint)
+        .filter_by(
+            task_id=execution.task_id, checkpoint_type="validation_task_completion"
+        )
+        .order_by(TaskCheckpoint.id.desc())
+        .first()
+    )
+    db.add(
+        TaskCheckpoint(
+            task_id=execution.task_id,
+            session_id=execution.session_id,
+            checkpoint_type="validation_task_completion",
+            state_snapshot=json.dumps({**json.loads(last.state_snapshot), **change}),
+        )
+    )
+    db.commit()
+
+
+FAILING = {
+    "status": "warning",
+    "details": {
+        "validation_evidence": {
+            "task_behavior_verification": {"own_failing_tests": [OWN_TEST]}
+        }
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("verdict", "code"),
+    [
+        ({"status": "rejected"}, "publication_candidate_identity_unvalidated"),
+        # The review record does not name it; the verdict on the candidate does.
+        (FAILING, "publication_verification_unresolved"),
+    ],
+)
+def test_the_last_verdict_on_the_candidate_decides_on_every_route(
+    client, mobile, actor, db_session_factory, tmp_path, verdict, code
+):
+    _owner(db_session_factory, actor)
+    with db_session_factory() as db:
+        _, task, execution, root = _candidate(db, tmp_path, "x")
+        _verdict(db, execution, verdict)
+    before = _tree(root)
+    answers = [_accept(client, route, task.id, execution.id) for route in ROUTES]
+    answers.append(mobile(task.id, action="promote", task_execution_id=execution.id))
+    for response in answers:
+        assert response.status_code == 409, response.text
+        assert code in response.text
+    assert _tree(root) == before
+    assert _disposition(db_session_factory, execution.id) == "captured"
+
+
+def test_a_later_verdict_can_settle_the_candidate(
+    client, actor, db_session_factory, tmp_path
+):
+    _owner(db_session_factory, actor)
+    with db_session_factory() as db:
+        _, task, execution, root = _candidate(db, tmp_path, "x")
+        _verdict(db, execution, FAILING)
+        _verdict(db, execution, {"status": "accepted", "details": {}})
+    response = _accept(client, ROUTES[1], task.id, execution.id)
+    assert response.status_code == 200, response.text
+    assert (root / "new.py").read_text() == NEW
+
+
+def test_mobile_review_uses_the_operator_decisions(
+    mobile, db_session_factory, tmp_path
+):
+    with db_session_factory() as db:
+        project, task, execution, root = _candidate(db, tmp_path, "x")
+        _, other, other_execution, _ = _candidate(
+            db, tmp_path, "y", project=project, modify=None, add="y_new.py"
+        )
+    before = _tree(root)
+    wrong_key = {"X-OpenClaw-API-Key": "wrong"}
+    refused = {
+        (401, 403): mobile(
+            task.id, wrong_key, action="promote", task_execution_id=execution.id
+        ),
+        (400,): mobile(task.id, action="publish"),
+        # Which candidate was inspected has to be named, as for the operator.
+        (400, 400): mobile(task.id, action="promote"),
+        (409,): mobile(task.id, action="promote", task_execution_id=other_execution.id),
+        (400, 400, 400): mobile(task.id, action="request_changes", note=" "),
+        (404,): mobile(10_000, action="promote", task_execution_id=execution.id),
+    }
+    for expected, response in refused.items():
+        assert response.status_code in expected, response.text
+    assert _tree(root) == before
+
+    accepted = mobile(task.id, action="promote", task_execution_id=execution.id)
+    assert accepted.status_code == 200, accepted.text
+    assert set(accepted.json()) == {"task_id", "workspace_status", "promoted_at"}
+    assert accepted.json()["workspace_status"] == "promoted"
+    assert (root / "new.py").read_text() == NEW
+    assert _disposition(db_session_factory, execution.id) == "promoted"
+
+    sent_back = mobile(other.id, action="request_changes", note="handle tags")
+    assert sent_back.status_code == 200, sent_back.text
+    assert sent_back.json()["workspace_status"] == "changes_requested"
+    withdrawn = mobile(other.id, action="promote", task_execution_id=other_execution.id)
+    assert withdrawn.status_code == 409 and "CANDIDATE_WITHDRAWN" in withdrawn.text
+    assert not (root / "y_new.py").exists()
+
+
+def test_the_mobile_key_cannot_authorize_deletions(
+    mobile, db_session_factory, tmp_path
+):
+    with db_session_factory() as db:
+        _, task, execution, root = _candidate(db, tmp_path, "x", delete=True)
+    before = _tree(root)
+    response = mobile(task.id, action="promote", task_execution_id=execution.id)
+    assert response.status_code == 403, response.text
+    assert _tree(root) == before
+
+
+def test_mobile_reject_and_retry_reach_the_operator_decisions(
+    client, mobile, db_session_factory, tmp_path, monkeypatch
+):
+    from app.api.v1.endpoints import tasks as tasks_api
+
+    with db_session_factory() as db:
+        project, task, execution, root = _candidate(db, tmp_path, "x")
+    before = _tree(root)
+    rejected = client.post(
+        f"/api/v1/mobile/tasks/{task.id}/change-set/reject",
+        json={"task_execution_id": execution.id},
+        headers=MOBILE_HEADERS,
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert _tree(root) == before
+    assert _disposition(db_session_factory, execution.id) == "rejected"
+
+    queued = []
+    monkeypatch.setattr(
+        tasks_api,
+        "_queue_task_retry",
+        lambda db, task, retry_request=None: queued.append(task.id) or {"queued": True},
+    )
+    url = f"/api/v1/mobile/tasks/{task.id}/retry"
+    assert client.post(url, headers=MOBILE_HEADERS).status_code == 200
+    assert queued == [task.id]
+    write_publication_attempt(root, {"task_execution_id": execution.id})
+    assert client.post(url, headers=MOBILE_HEADERS).status_code == 409
+    assert queued == [task.id]

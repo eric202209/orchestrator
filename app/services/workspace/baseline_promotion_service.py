@@ -30,7 +30,10 @@ from app.services.auth.authorization import destructive_publication_authority_ba
 from app.services.orchestration.lifecycle.transitions import (
     autonomous_continuation_owns_generation,
 )
-from app.services.orchestration.review_policy.change_sets import own_failing_tests
+from app.services.orchestration.review_policy.change_sets import (
+    own_failing_tests,
+    own_failing_tests_of_verdict,
+)
 from app.services.orchestration.state.persistence import load_accepted_path_authority
 from app.services.orchestration.validation.candidate_checks import (
     candidate_delta_identity,
@@ -574,36 +577,8 @@ class BaselinePromotionService:
         candidate_identity = candidate_delta_identity(
             change_set, project_dir=source_dir
         )
-        checkpoints = (
-            self.db.query(TaskCheckpoint)
-            .filter(
-                TaskCheckpoint.task_id == task.id,
-                TaskCheckpoint.session_id == int(execution.session_id),
-                TaskCheckpoint.checkpoint_type == "validation_task_completion",
-            )
-            .order_by(TaskCheckpoint.id.asc())
-            .all()
-        )
-        validated = False
-        for checkpoint in checkpoints:
-            if (
-                execution.created_at is not None
-                and checkpoint.created_at is not None
-                and checkpoint.created_at < execution.created_at
-            ):
-                continue
-            try:
-                verdict = json.loads(checkpoint.state_snapshot or "")
-            except (TypeError, ValueError):
-                continue
-            if (
-                isinstance(verdict, dict)
-                and verdict.get("status") in {"accepted", "warning"}
-                and verdict.get("candidate_identity") == candidate_identity
-            ):
-                validated = True
-                break
-        if not validated:
+        verdict = self._latest_completion_verdict(execution, candidate_identity)
+        if verdict is None or verdict.get("status") not in {"accepted", "warning"}:
             raise PathAuthorityError(
                 "publication_candidate_identity_unvalidated",
                 json.dumps(
@@ -615,6 +590,7 @@ class BaselinePromotionService:
                     sort_keys=True,
                 ),
             )
+        self._require_no_failing_own_tests(own_failing_tests_of_verdict(verdict))
         return {
             "_authority": authority,
             "authority_identity": authority.authority_identity,
@@ -623,6 +599,42 @@ class BaselinePromotionService:
             "task_execution_id": task_execution_id,
             "session_id": int(execution.session_id),
         }
+
+    def _latest_completion_verdict(
+        self, execution: TaskExecution, candidate_identity: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
+        """The last Completion verdict of this execution, on this candidate if given.
+
+        P51-CORE-55: the last one decides. An earlier acceptance of the same
+        content does not outlive a later refusal of it.
+        """
+
+        checkpoints = (
+            self.db.query(TaskCheckpoint)
+            .filter(
+                TaskCheckpoint.task_id == execution.task_id,
+                TaskCheckpoint.session_id == int(execution.session_id),
+                TaskCheckpoint.checkpoint_type == "validation_task_completion",
+            )
+            .order_by(TaskCheckpoint.id.desc())
+        )
+        for checkpoint in checkpoints:
+            if (
+                execution.created_at is not None
+                and checkpoint.created_at is not None
+                and checkpoint.created_at < execution.created_at
+            ):
+                continue
+            try:
+                verdict = json.loads(checkpoint.state_snapshot or "")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(verdict, dict) and (
+                candidate_identity is None
+                or verdict.get("candidate_identity") == candidate_identity
+            ):
+                return verdict
+        return None
 
     def _load_task_workspace_publication_authority(
         self,
@@ -671,6 +683,9 @@ class BaselinePromotionService:
             source_dir=source_dir,
             require_candidate_identity=False,
         )
+        self._require_no_failing_own_tests(
+            own_failing_tests_of_verdict(self._latest_completion_verdict(execution))
+        )
         authority = authority_metadata["_authority"]
         added: list[str] = []
         modified: list[str] = []
@@ -705,14 +720,13 @@ class BaselinePromotionService:
         return authority_metadata
 
     @staticmethod
-    def _require_no_failing_own_tests(change_set: dict[str, Any]) -> None:
+    def _require_no_failing_own_tests(failing: list[str]) -> None:
         """Refuse a candidate kept although tests it added still fail.
 
         P51-CORE-55: it was kept to be inspected and corrected. The test or the
         change is wrong, and publishing would put both into the project.
         """
 
-        failing = own_failing_tests(change_set)
         if failing:
             raise PathAuthorityError(
                 "publication_verification_unresolved",
@@ -867,7 +881,7 @@ class BaselinePromotionService:
             change_set=change_set,
             source_dir=source_dir,
         )
-        self._require_no_failing_own_tests(change_set)
+        self._require_no_failing_own_tests(own_failing_tests(change_set))
         baseline_dir = self.get_project_baseline_dir(project)
 
         # Preflight every destination before the first copy/delete so one
