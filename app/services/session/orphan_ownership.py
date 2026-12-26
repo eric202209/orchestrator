@@ -44,6 +44,12 @@ class OwnershipEvaluation:
     signals: tuple[str, ...]
     observed_at: datetime
 
+    @property
+    def owner_ended(self) -> bool:
+        """The recorded process is gone for certain, however recent its heartbeat."""
+
+        return "OWNER_PROCESS_ENDED" in self.signals
+
     def to_dict(self) -> dict[str, Any]:
         def _iso(value: datetime | None) -> str | None:
             return value.isoformat() if value is not None else None
@@ -287,7 +293,19 @@ def evaluate_execution_ownership(
             observed_at,
         )
 
-    if heartbeat_fresh:
+    # The Worker records itself when it claims the attempt. Boot id and start time
+    # tell its process from any later one with the same PID, so on this host its
+    # absence is a fact and no heartbeat has to run out first. A lease keeps its
+    # own expiry.
+    if (
+        not lease_present
+        and recorded_hostname == probe_hostname
+        and recorded_pid
+        and recorded_identity
+        and (process_missing or identity_match is False)
+    ):
+        signals.append("OWNER_PROCESS_ENDED")
+    elif heartbeat_fresh:
         if identity_match is True:
             classification = "LIVE_OWNER_CONFIRMED"
             reason = "fresh legacy heartbeat and matching process identity"
@@ -333,7 +351,7 @@ def evaluate_execution_ownership(
             stale_after_seconds,
             probe.state,
             "RECOVERY_ELIGIBLE",
-            "execution is stale and the recorded owner is absent or has a different process identity",
+            "the recorded owner is absent or has a different process identity",
             True,
             tuple(dict.fromkeys(signals)),
             observed_at,

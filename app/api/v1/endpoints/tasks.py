@@ -491,22 +491,27 @@ def _can_be_sent_back(db: Session, task: Task) -> bool:
 
     if task.status == TaskStatus.DONE:
         return True
+    if task.status not in {
+        TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+        # Recovery of a killed attempt leaves the Task here.
+        TaskStatus.PENDING,
+    }:
+        return False
+    # The changes must be those of the last attempt, and it must have ended:
+    # earlier ones are not what the reviewer was shown as its result.
+    last = (
+        db.query(TaskExecution)
+        .filter(TaskExecution.task_id == task.id)
+        .order_by(TaskExecution.id.desc())
+        .first()
+    )
     latest = TaskService(db).get_latest_task_change_set_for_task(task.id)
-    if task.status == TaskStatus.PENDING:
-        # Recovery of a killed attempt: nothing was queued since it ended.
-        last = (
-            db.query(TaskExecution)
-            .filter(TaskExecution.task_id == task.id)
-            .order_by(TaskExecution.id.desc())
-            .first()
-        )
-        if (
-            last is None
-            or last.status != TaskStatus.CANCELLED
-            or (latest or {}).get("task_execution_id") != last.id
-        ):
-            return False
-    elif task.status not in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
+    if (
+        last is None
+        or last.status not in {TaskStatus.FAILED, TaskStatus.CANCELLED}
+        or (latest or {}).get("task_execution_id") != last.id
+    ):
         return False
     payload = (latest or {}).get("change_set") or {}
     return (
@@ -2706,6 +2711,10 @@ def request_candidate_changes(db: Session, task: Task, *, note: Optional[str]) -
                 raise HTTPException(
                     status_code=409, detail="Task has no workspace folder to review"
                 )
+        if task.status == TaskStatus.PENDING:
+            # An automatic Session would start a pending Task by itself, without
+            # the note. The attempt was cancelled; only an explicit retry goes on.
+            task.status = TaskStatus.CANCELLED
         task.workspace_status = "changes_requested"
         task.promoted_at = None
         task.promotion_note = note

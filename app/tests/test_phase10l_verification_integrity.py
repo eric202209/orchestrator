@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from app.services.orchestration.validation.integrity import (
+    scan_test_file_changes,
     check_test_preservation,
     classify_verification_command,
     pre_existing_python_test_files,
@@ -1286,3 +1287,34 @@ def test_comparing_equal_calls_or_an_unseen_name_does_not_refuse_the_work():
         ("self_derived_expected_value", "warning"),
         ("undefined_test_name", "warning"),
     }
+
+
+def test_a_test_appended_after_the_main_guard_is_reported(tmp_path):
+    """P51-CORE-55: pytest never sees it, and the file's other tests pass."""
+
+    guard = '\n\nif __name__ == "__main__":\n    unittest.main()\n'
+    test = "    def test_{0}(self):\n        self.assertEqual(f({0}), {0})\n"
+    head = "import unittest\nfrom m import f\n\n\nclass T(unittest.TestCase):\n"
+    old = head + test.format(1) + guard + "\n" + test.format(2)
+    before, after = tmp_path / "before", tmp_path / "after"
+    before.mkdir()
+    after.mkdir()
+    (before / "test_m.py").write_text(old)
+
+    def reported(text):
+        (after / "test_m.py").write_text(text)
+        return [
+            (item.severity, item.line, item.message.split()[0])
+            for item in scan_test_file_changes(
+                ["test_m.py"], after, {"snapshot_path": str(before)}
+            )
+            if item.code == "test_never_runs"
+        ]
+
+    # One that was there before is the project's own.
+    assert reported(old) == []
+    added = old + "\n" + test.format(3)
+    line = added.splitlines().index("    def test_3(self):") + 1
+    assert reported(added) == [("error", line, "test_3")]
+    in_class = head + test.format(1) + "\n" + test.format(3) + guard
+    assert reported(in_class + "\n" + test.format(2)) == []

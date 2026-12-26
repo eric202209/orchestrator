@@ -276,6 +276,8 @@ class TestReconciliation:
 
     def test_fresh_heartbeat_without_identity_match_is_ambiguous(self, db_session):
         session, execution = _graph(db_session, alive=False, heartbeat_age=0)
+        execution.worker_process_start_identity = None
+        db_session.commit()
         redis = FakeRedis()
         _acquire(redis, session.id, execution_id=execution.id, alive_owner=False)
 
@@ -385,6 +387,8 @@ class TestCapacityAdmission:
 
     def test_ambiguous_ownership_fails_closed(self, db_session):
         session, execution = _graph(db_session, alive=False, heartbeat_age=0)
+        execution.worker_process_start_identity = None
+        db_session.commit()
         redis = FakeRedis()
         _acquire(redis, session.id, execution_id=execution.id, alive_owner=False)
 

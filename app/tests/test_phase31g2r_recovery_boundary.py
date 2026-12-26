@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from sqlalchemy.exc import OperationalError
 
 from app.models import (
@@ -29,6 +31,10 @@ from app.services.session.recovery_coordinator import (
     inspect_startup_running_executions,
     recover_stale_execution,
 )
+from app.services.session.session_runtime_service import (
+    reopen_failed_ordered_task_if_needed,
+)
+from app.services.tasks.service import TaskService
 
 
 STALE_AT = datetime(2026, 1, 1, 0, 0, 0)
@@ -172,7 +178,7 @@ def test_changes_of_a_killed_attempt_are_recorded_and_can_be_corrected(
     root = tmp_path / "project"
     root.mkdir()
     (root / "m.py").write_text("a = 1\n")
-    project, _session, task, _link, execution = _graph(
+    project, session, task, _link, execution = _graph(
         db_session, workspace_path=str(root)
     )
     monkeypatch.setattr(
@@ -204,6 +210,18 @@ def test_changes_of_a_killed_attempt_are_recorded_and_can_be_corrected(
     assert task.status == TaskStatus.PENDING
     assert tasks_api._can_be_sent_back(db_session, task)
 
+    # Recording them starts nothing: an automatic Session leaves the Task alone
+    # once it was sent back, and only an explicit retry goes on.
+    tasks_api.request_candidate_changes(db_session, task, note="finish it")
+    assert task.status == TaskStatus.CANCELLED
+    assert task.workspace_status == "changes_requested"
+    assert TaskService(db_session).get_next_pending_task(project.id) is None
+    session.execution_mode = "automatic"
+    db_session.commit()
+    assert reopen_failed_ordered_task_if_needed(db_session, session) is None
+    assert task.status == TaskStatus.CANCELLED
+    assert tasks_api._can_be_sent_back(db_session, task)
+
     # Once another attempt is queued, that one is the Task's present work.
     db_session.add(
         TaskExecution(
@@ -215,6 +233,88 @@ def test_changes_of_a_killed_attempt_are_recorded_and_can_be_corrected(
     )
     db_session.commit()
     assert not tasks_api._can_be_sent_back(db_session, task)
+
+
+@pytest.mark.parametrize("status", [TaskStatus.FAILED, TaskStatus.CANCELLED])
+def test_changes_of_an_earlier_attempt_are_not_taken_for_the_last_ones(
+    db_session, status
+):
+    from app.api.v1.endpoints import tasks as tasks_api
+    from app.models import TaskExecutionChangeSet
+
+    project, session, task, _link, execution = _graph(db_session)
+    execution.status = task.status = status
+    db_session.add(
+        TaskExecutionChangeSet(
+            project_id=project.id,
+            task_id=task.id,
+            session_id=session.id,
+            task_execution_id=execution.id,
+            base_snapshot_key="k",
+            snapshot_exists=True,
+            added_files=["m.py"],
+            modified_files=[],
+            deleted_files=[],
+            disposition="captured",
+        )
+    )
+    db_session.commit()
+    assert tasks_api._can_be_sent_back(db_session, task)
+
+    # A later attempt that recorded nothing, or that is still being stopped.
+    later = TaskExecution(
+        session_id=session.id, task_id=task.id, attempt_number=2, status=status
+    )
+    db_session.add(later)
+    db_session.commit()
+    assert not tasks_api._can_be_sent_back(db_session, task)
+
+
+def test_a_worker_that_is_gone_is_recovered_without_waiting(
+    db_session, monkeypatch, tmp_path
+):
+    """A real process, killed: its heartbeat is seconds old."""
+
+    from app.services.execution.process_identity import current_process_start_identity
+
+    monkeypatch.setattr(
+        "app.services.workspace.system_settings.get_effective_runtime_root",
+        lambda *_a, **_k: tmp_path / "runtime",
+    )
+    project, _session, _task, _link, execution = _graph(db_session)
+    workspace = tmp_path / "runtime/tasks" / str(project.id) / str(execution.id)
+    workspace.mkdir(parents=True)
+    worker = subprocess.Popen(["sleep", "60"])
+    command = subprocess.Popen(["sleep", "60"], cwd=workspace)
+    try:
+        execution.worker_pid = worker.pid
+        execution.worker_process_start_identity = current_process_start_identity(
+            worker.pid
+        )
+        execution.heartbeat_at = datetime.now(UTC)
+        db_session.commit()
+
+        def sweep():
+            return recover_stale_execution(
+                db_session, execution.id, stale_after_seconds=2100
+            )["outcome"]
+
+        assert sweep() == "skipped_live_or_ambiguous"
+        worker.kill()
+        worker.wait()
+        # What it started may still write into the candidate.
+        assert sweep() == "skipped_live_or_ambiguous"
+        command.kill()
+        command.wait()
+        observed = inspect_startup_running_executions(
+            db_session, stale_after_seconds=60
+        )
+        assert [item["outcome"] for item in observed] == ["recovery_requested"]
+        assert sweep() == "recovered"
+    finally:
+        for process in (worker, command):
+            process.kill()
+            process.wait()
 
 
 def test_duplicate_delivery_preserves_live_original_execution(db_session, monkeypatch):
@@ -598,6 +698,8 @@ def test_repeated_skipped_periodic_sweeps_reach_eligibility(db_session, monkeypa
     first_now = datetime.now(UTC)
     genuine_progress_at = first_now - timedelta(seconds=2090)
     execution.heartbeat_at = genuine_progress_at
+    # Without its start identity the owner is not proven to be gone.
+    execution.worker_process_start_identity = None
     db_session.commit()
 
     first = recover_stale_execution(
@@ -702,6 +804,7 @@ def test_recovery_evidence_is_retained_as_non_progress(db_session, monkeypatch):
     _project, session, task, link, execution = _graph(db_session)
     session.created_at = STALE_AT
     execution.heartbeat_at = datetime.now(UTC) - timedelta(seconds=10)
+    execution.worker_process_start_identity = None
     db_session.commit()
 
     result = recover_stale_execution(

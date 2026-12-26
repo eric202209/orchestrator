@@ -1653,6 +1653,9 @@ def test_auto_completion_stamps_change_set_metadata_on_trivial_publish(
             profile="implementation",
             reasons=[],
             details={"expected_core_files": ["src/app.py"]},
+            candidate_identity=candidate_delta_identity(
+                {"added_files": ["src/app.py"]}, project_dir=workspace_dir
+            ),
         ),
     )
     monkeypatch.setattr(

@@ -327,6 +327,53 @@ def _restore_interrupted_workspace(db: Session, graph: RecoveryGraph) -> dict[st
     return result
 
 
+def _interrupted_workspace(db: Session, graph: RecoveryGraph) -> Path:
+    from app.services.workspace.system_settings import get_effective_runtime_root
+    from app.services.workspace.task_sandbox_allocator import runtime_task_dir
+
+    return runtime_task_dir(
+        Path(get_effective_runtime_root(db=db)),
+        graph.task.project_id,
+        graph.execution.id,
+    )
+
+
+def _workspace_in_use(workspace: Path) -> bool:
+    """Whether a command the dead Worker started still runs in its workspace."""
+
+    root = workspace.resolve()
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            if (process / "cwd").resolve(strict=True).is_relative_to(root):
+                return True
+        except OSError:
+            # Ended meanwhile, or of another user and so not the Worker's.
+            continue
+    return False
+
+
+def _execution_has_ended(
+    db: Session,
+    graph: RecoveryGraph,
+    ownership: OwnershipEvaluation,
+    age_seconds: float | None,
+    stale_after_seconds: int,
+) -> bool:
+    """Whether nothing can still work on the attempt.
+
+    P51-CORE-55: a Worker process that is gone for certain needs no waiting time,
+    unless a command it started is still running. Every other owner has to be
+    silent for the whole stale period as before.
+    """
+
+    if not ownership.recovery_eligible or age_seconds is None:
+        return False
+    return age_seconds >= stale_after_seconds or (
+        ownership.owner_ended
+        and not _workspace_in_use(_interrupted_workspace(db, graph))
+    )
+
+
 def _keep_interrupted_changes(db: Session, graph: RecoveryGraph) -> int:
     """Record what a killed Worker had already changed; return the file count.
 
@@ -336,16 +383,12 @@ def _keep_interrupted_changes(db: Session, graph: RecoveryGraph) -> int:
     """
 
     from app.services.tasks.service import TaskService
-    from app.services.workspace.system_settings import get_effective_runtime_root
-    from app.services.workspace.task_sandbox_allocator import runtime_task_dir
 
     task, execution = graph.task, graph.execution
     project = db.query(Project).filter(Project.id == task.project_id).first()
     if project is None:
         return 0
-    workspace = runtime_task_dir(
-        Path(get_effective_runtime_root(db=db)), project.id, execution.id
-    )
+    workspace = _interrupted_workspace(db, graph)
     key = workspace_snapshot_key(task.id, execution.id)
     tasks = TaskService(db)
     if (
@@ -493,10 +536,8 @@ def inspect_running_claim(
     age_seconds = (
         (observed_at - _utc(progress_at)).total_seconds() if progress_at else None
     )
-    eligible = bool(
-        ownership.recovery_eligible
-        and age_seconds is not None
-        and age_seconds >= stale_after_seconds
+    eligible = _execution_has_ended(
+        db, graph, ownership, age_seconds, stale_after_seconds
     )
     result = _result(
         outcome="recovery_requested" if eligible else "duplicate_delivery_ignored",
@@ -551,10 +592,8 @@ def inspect_startup_running_executions(
         age_seconds = (
             (observed_at - _utc(progress_at)).total_seconds() if progress_at else None
         )
-        eligible = bool(
-            ownership.recovery_eligible
-            and age_seconds is not None
-            and age_seconds >= stale_after_seconds
+        eligible = _execution_has_ended(
+            db, graph, ownership, age_seconds, stale_after_seconds
         )
         result = _result(
             outcome="recovery_requested" if eligible else "startup_observed",
@@ -827,11 +866,7 @@ def recover_stale_execution(
         "age_seconds": age_seconds,
         "pre_mutation_graph": before,
     }
-    if (
-        not ownership.recovery_eligible
-        or age_seconds is None
-        or age_seconds < stale_after_seconds
-    ):
+    if not _execution_has_ended(db, graph, ownership, age_seconds, stale_after_seconds):
         result = _result(
             outcome="skipped_live_or_ambiguous",
             source=source,

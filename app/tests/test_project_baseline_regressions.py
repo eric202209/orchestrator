@@ -211,6 +211,33 @@ def _seed_whole_workspace_evidence(
             ),
         )
     )
+    source = project_root / task.task_subfolder
+    db_session.add(
+        TaskCheckpoint(
+            task_id=task.id,
+            session_id=session.id,
+            checkpoint_type="validation_task_completion",
+            state_snapshot=json.dumps(
+                {
+                    "stage": "task_completion",
+                    "status": "accepted",
+                    "candidate_identity": candidate_delta_identity(
+                        {
+                            "added_files": [
+                                path
+                                for path in paths
+                                if not (project_root / path).exists()
+                            ],
+                            "modified_files": [
+                                path for path in paths if (project_root / path).exists()
+                            ],
+                        },
+                        project_dir=source,
+                    ),
+                }
+            ),
+        )
+    )
     db_session.commit()
 
 

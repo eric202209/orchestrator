@@ -577,6 +577,21 @@ class BaselinePromotionService:
         candidate_identity = candidate_delta_identity(
             change_set, project_dir=source_dir
         )
+        self._require_validated_candidate(execution, candidate_identity, authority)
+        return {
+            "_authority": authority,
+            "authority_identity": authority.authority_identity,
+            "accepted_plan_identity": authority.accepted_plan_identity,
+            "candidate_delta_identity": candidate_identity,
+            "task_execution_id": task_execution_id,
+            "session_id": int(execution.session_id),
+        }
+
+    def _require_validated_candidate(
+        self, execution: TaskExecution, candidate_identity: str, authority: Any
+    ) -> None:
+        """Refuse a candidate without a passing verdict on exactly its content."""
+
         verdict = self._latest_completion_verdict(execution, candidate_identity)
         if verdict is None or verdict.get("status") not in {"accepted", "warning"}:
             raise PathAuthorityError(
@@ -591,19 +606,11 @@ class BaselinePromotionService:
                 ),
             )
         self._require_no_failing_own_tests(own_failing_tests_of_verdict(verdict))
-        return {
-            "_authority": authority,
-            "authority_identity": authority.authority_identity,
-            "accepted_plan_identity": authority.accepted_plan_identity,
-            "candidate_delta_identity": candidate_identity,
-            "task_execution_id": task_execution_id,
-            "session_id": int(execution.session_id),
-        }
 
     def _latest_completion_verdict(
-        self, execution: TaskExecution, candidate_identity: Optional[str] = None
+        self, execution: TaskExecution, candidate_identity: str
     ) -> Optional[dict[str, Any]]:
-        """The last Completion verdict of this execution, on this candidate if given.
+        """The last Completion verdict of this execution on this candidate.
 
         P51-CORE-55: the last one decides. An earlier acceptance of the same
         content does not outlive a later refusal of it.
@@ -629,10 +636,16 @@ class BaselinePromotionService:
                 verdict = json.loads(checkpoint.state_snapshot or "")
             except (TypeError, ValueError):
                 continue
-            if isinstance(verdict, dict) and (
-                candidate_identity is None
-                or verdict.get("candidate_identity") == candidate_identity
+            if (
+                not isinstance(verdict, dict)
+                or verdict.get("candidate_identity") != candidate_identity
             ):
+                continue
+            # A cancelled attempt can still be finishing when the next one of the
+            # same Session has begun; its verdicts name it.
+            evidence = (verdict.get("details") or {}).get("task_acceptance_evidence")
+            judged = (evidence or {}).get("task_execution_id")
+            if judged in (None, execution.id):
                 return verdict
         return None
 
@@ -646,11 +659,11 @@ class BaselinePromotionService:
     ) -> dict[str, Any] | None:
         """Bind legacy whole-task publication to one unambiguous execution.
 
-        Whole-task promotion predates the captured Change Set route and has no
-        candidate-delta identity.  Its durable continuity proof is therefore
-        the sole TaskExecution for the task, its accepted Plan, and the APA;
-        multiple or missing executions fail closed rather than selecting an
-        unfenced latest record.  Baseline rebuilds intentionally bypass this
+        Whole-task promotion predates the captured Change Set route.  Its durable
+        continuity proof is the sole TaskExecution for the task, its accepted
+        Plan, the APA and a passing Completion verdict on exactly the files it
+        would write; multiple or missing executions fail closed rather than
+        selecting an unfenced latest record.  Baseline rebuilds intentionally bypass this
         candidate gate because they reconstitute already-promoted workspaces.
         """
 
@@ -683,22 +696,23 @@ class BaselinePromotionService:
             source_dir=source_dir,
             require_candidate_identity=False,
         )
-        self._require_no_failing_own_tests(
-            own_failing_tests_of_verdict(self._latest_completion_verdict(execution))
-        )
         authority = authority_metadata["_authority"]
         added: list[str] = []
         modified: list[str] = []
-        for relative, _source_path in self._iter_copy_candidates(project, source_dir):
+        changed: list[str] = []
+        for relative, source_path in self._iter_copy_candidates(project, source_dir):
             if not self._destination_is_containable(target_dir, relative):
                 raise PathAuthorityError(
                     "publication_destination_symlink",
                     f"unsafe destination contains a symlink: {relative.as_posix()}",
                 )
-            if (target_dir / relative).exists():
-                modified.append(relative.as_posix())
-            else:
+            target = target_dir / relative
+            if not target.exists():
                 added.append(relative.as_posix())
+                continue
+            modified.append(relative.as_posix())
+            if not target.is_file() or target.read_bytes() != source_path.read_bytes():
+                changed.append(relative.as_posix())
         violations = publication_scope_violations(
             # The loader always returns a publication authority for production
             # calls; the conditional keeps the db-free unit seam typed.
@@ -716,6 +730,15 @@ class BaselinePromotionService:
                     },
                     sort_keys=True,
                 ),
+            )
+        if added or changed:
+            self._require_validated_candidate(
+                execution,
+                candidate_delta_identity(
+                    {"added_files": added, "modified_files": changed},
+                    project_dir=source_dir,
+                ),
+                authority,
             )
         return authority_metadata
 

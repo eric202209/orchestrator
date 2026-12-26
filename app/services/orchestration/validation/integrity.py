@@ -655,6 +655,20 @@ def _scan_test_evidence(
                 severity="warning",
                 confidence="low",
             )
+    from .rules.contract_python import _is_main_guard
+
+    # What is appended to a file that ends with ``unittest.main()`` lands inside
+    # that block. pytest never sees it, and the other tests still pass.
+    for guard in tree.body:
+        for node in ast.walk(guard) if _is_main_guard(guard) else ():
+            if node in test_functions:
+                report(
+                    "test_never_runs",
+                    f'{node.name} is inside `if __name__ == "__main__":` and never '
+                    "runs; it belongs before that line",
+                    [ast.dump(node)],
+                    line=node.lineno,
+                )
     undefined: dict[str, list[int]] = {}
     for name, line in undefined_test_names(
         tree, unresolved_python_names(tree) or frozenset()

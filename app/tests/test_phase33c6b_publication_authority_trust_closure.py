@@ -649,20 +649,77 @@ def test_whole_workspace_copy_is_normal_and_excluded_content_stays_excluded(tmp_
     assert not (target / "venv" / "bin" / "python3").exists()
 
 
-def test_whole_workspace_publication_uses_persisted_apa(db_session, tmp_path):
-    plan = _plan("app/new.py")
-    project, task, _, _, _, _ = _seed_publication(
+def _whole_workspace(db_session, tmp_path, verdict: dict | None):
+    project, task, execution, _, _, _ = _seed_publication(
         db_session,
         tmp_path,
-        plan=plan,
+        plan=_plan("app/new.py"),
         grants=[("app/new.py", GrantClass.CREATION_AUTHORIZED)],
         change_set={"added_files": [], "modified_files": [], "deleted_files": []},
     )
     task.task_subfolder = "task-work"
-    source = Path(project.workspace_path) / task.task_subfolder / "app"
-    source.mkdir(parents=True)
-    (source / "new.py").write_text("print('new')\n", encoding="utf-8")
+    source = Path(project.workspace_path) / task.task_subfolder
+    (source / "app").mkdir(parents=True)
+    (source / "app/new.py").write_text("print('new')\n", encoding="utf-8")
+    if verdict is not None:
+        identity = candidate_delta_identity(
+            {"added_files": ["app/new.py"]}, project_dir=source
+        )
+        db_session.add(
+            TaskCheckpoint(
+                task_id=task.id,
+                session_id=execution.session_id,
+                checkpoint_type="validation_task_completion",
+                state_snapshot=json.dumps(
+                    {"status": "accepted", "candidate_identity": identity, **verdict}
+                ),
+            )
+        )
     db_session.commit()
+    return project, task, source
+
+
+@pytest.mark.parametrize(
+    ("verdict", "code"),
+    [
+        # _seed_publication left an accepted verdict, but on other content.
+        (None, "publication_candidate_identity_unvalidated"),
+        ({"status": "rejected"}, "publication_candidate_identity_unvalidated"),
+        (
+            {"details": {"task_acceptance_evidence": {"task_execution_id": 10**6}}},
+            "publication_candidate_identity_unvalidated",
+        ),
+        (
+            {
+                "details": {
+                    "validation_evidence": {
+                        "task_behavior_verification": {"own_failing_tests": ["t::x"]}
+                    }
+                }
+            },
+            "publication_verification_unresolved",
+        ),
+    ],
+)
+def test_whole_workspace_publication_needs_a_verdict_on_its_files(
+    db_session, tmp_path, verdict, code
+):
+    project, task, _source = _whole_workspace(db_session, tmp_path, verdict)
+    with pytest.raises(PathAuthorityError, match=code):
+        BaselinePromotionService(db_session).promote_task_into_baseline(project, task)
+    assert not (Path(project.workspace_path) / "app" / "new.py").exists()
+
+
+def test_whole_workspace_changed_after_its_verdict_is_refused(db_session, tmp_path):
+    project, task, source = _whole_workspace(db_session, tmp_path, {})
+    (source / "app/new.py").write_text("print('other')\n", encoding="utf-8")
+    with pytest.raises(PathAuthorityError, match="identity_unvalidated"):
+        BaselinePromotionService(db_session).promote_task_into_baseline(project, task)
+    assert not (Path(project.workspace_path) / "app" / "new.py").exists()
+
+
+def test_whole_workspace_publication_uses_persisted_apa(db_session, tmp_path):
+    project, task, _source = _whole_workspace(db_session, tmp_path, {})
 
     result = BaselinePromotionService(db_session).promote_task_into_baseline(
         project, task

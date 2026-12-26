@@ -653,6 +653,7 @@ def on_worker_ready(sender, **kwargs):
                     len(requested),
                     [r.get("execution_id") for r in requested],
                 )
+                _request_recovery_sweep()
             else:
                 logger.info("Worker boot reconciliation: no stale executions found.")
 
@@ -665,6 +666,16 @@ def on_worker_ready(sender, **kwargs):
     except Exception as exc:
         logger.error("Worker boot recovery scan failed: %s", exc)
     report_openclaw_binding_residue_on_boot()
+
+
+def _request_recovery_sweep() -> None:
+    """Run the periodic sweep now; it alone decides and changes anything."""
+
+    try:
+        # Later than the rejection of a duplicate delivery that noticed it.
+        sweep_orphaned_running_sessions.apply_async(countdown=5)
+    except Exception as exc:  # noqa: BLE001 - the periodic sweep still comes
+        logger.warning("Recovery sweep was not requested: %s", exc)
 
 
 def report_openclaw_binding_residue_on_boot() -> Optional[Dict[str, Any]]:
@@ -2072,13 +2083,15 @@ def execute_orchestration_task(
                     inspect_running_claim,
                 )
 
-                inspect_running_claim(
+                observed_claim = inspect_running_claim(
                     db,
                     session_id=session_id,
                     task_id=task_id,
                     execution_id=task_execution.id,
                     stale_after_seconds=2100,
                 )
+                if observed_claim["outcome"] == "recovery_requested":
+                    _request_recovery_sweep()
             elif (
                 task_execution is not None
                 and claim_reason.startswith("workflow_identity_refused:")

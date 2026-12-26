@@ -1222,11 +1222,15 @@ def test_mobile_reject_and_retry_reach_the_operator_decisions(
     monkeypatch.setattr(
         tasks_api,
         "_queue_task_retry",
-        lambda db, task, retry_request=None: queued.append(task.id) or {"queued": True},
+        lambda db, task, retry_request=None: queued.append(retry_request.retry_intent)
+        or {"queued": True},
     )
     url = f"/api/v1/mobile/tasks/{task.id}/retry"
     assert client.post(url, headers=MOBILE_HEADERS).status_code == 200
-    assert queued == [task.id]
+    # A Candidate that was sent back is continued, as from the dashboard.
+    intent = {"retry_intent": "request_changes"}
+    assert client.post(url, json=intent, headers=MOBILE_HEADERS).status_code == 200
+    assert queued == [None, "request_changes"]
     write_publication_attempt(root, {"task_execution_id": execution.id})
     assert client.post(url, headers=MOBILE_HEADERS).status_code == 409
-    assert queued == [task.id]
+    assert len(queued) == 2

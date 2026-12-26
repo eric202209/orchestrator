@@ -73,6 +73,7 @@ from app.services.execution.workflow_lifecycle import (
     close_task_workflow,
     configure_task_execution_dispatch,
     enforcement_enabled,
+    has_active_operator_request_changes_review,
     publish_task_execution_dispatch,
     publisher_from_task,
     require_binding_outcome,
@@ -169,6 +170,9 @@ def prepare_task_for_fresh_execution(
 
 
 def _task_failure_requires_operator_review(task: Task) -> bool:
+    if has_active_operator_request_changes_review(task):
+        # The reviewer's correction starts with an explicit retry only.
+        return True
     failure_text = str(getattr(task, "error_message", "") or "").strip().lower()
     if not failure_text:
         return False

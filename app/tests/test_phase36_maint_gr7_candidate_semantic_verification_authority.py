@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -184,7 +185,10 @@ def _seed_auto_publish(
     if template_id is not None:
         ctx.task.template_id = template_id
         db_session.flush()
-    (workspace_dir / "README.md").write_text("before\n", encoding="utf-8")
+    if "README.md" in existing_mutable_paths:
+        # The file the workspace started from is the project's own.
+        for root in (project_root, workspace_dir):
+            (root / "README.md").write_text("before\n", encoding="utf-8")
     ctx.task_service.create_workspace_snapshot(
         ctx.project,
         workspace_dir,
@@ -198,7 +202,14 @@ def _seed_auto_publish(
     )
     monkeypatch.setattr(
         "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
-        lambda **kwargs: verdict,
+        # As the validator does: a verdict names the exact candidate it judged.
+        lambda **kwargs: replace(
+            verdict,
+            candidate_identity=candidate_checks.candidate_delta_identity(
+                kwargs["completion_evidence"]["change_set"],
+                project_dir=kwargs["project_dir"],
+            ),
+        ),
     )
     monkeypatch.setattr(
         "app.services.orchestration.validation.validator.ValidatorService.validate_baseline_publish",

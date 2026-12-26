@@ -12,7 +12,7 @@ import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import (
     APIRouter,
@@ -67,6 +67,11 @@ class MobileWorkspaceReviewBody(BaseModel):
     note: Optional[str] = None
     # The inspected Candidate; required to promote a recorded change set.
     task_execution_id: Optional[int] = None
+
+
+class MobileTaskRetryBody(BaseModel):
+    # Continuing a Candidate that was sent back has to be asked for explicitly.
+    retry_intent: Optional[Literal["request_changes"]] = None
 
 
 class MobileInterventionReplyBody(BaseModel):
@@ -948,13 +953,20 @@ def _mobile_active_task(db: Session, task_id: int) -> Task:
 def retry_mobile_task(
     task_id: int,
     request: Request,
+    body: Optional[MobileTaskRetryBody] = None,
     db: Session = Depends(get_db),
 ):
     """Retry a failed or timed-out task through the mobile API."""
     _log_mobile_request(request, "retry_task", task_id=task_id)
-    from app.api.v1.endpoints.tasks import retry_authorized_task
+    from app.api.v1.endpoints.tasks import TaskRetryRequest, retry_authorized_task
 
-    return retry_authorized_task(db, _mobile_active_task(db, task_id))
+    return retry_authorized_task(
+        db,
+        _mobile_active_task(db, task_id),
+        retry_request=TaskRetryRequest(
+            retry_intent=body.retry_intent if body else None
+        ),
+    )
 
 
 # ── Tasks ─────────────────────────────────────────────────────
