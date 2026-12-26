@@ -1,7 +1,6 @@
 from pathlib import Path
 
 from app.services.orchestration.validation.integrity import (
-    scan_test_file_changes,
     check_test_preservation,
     classify_verification_command,
     pre_existing_python_test_files,
