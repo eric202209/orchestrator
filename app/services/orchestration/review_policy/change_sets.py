@@ -175,6 +175,14 @@ def _string_list(value: Any) -> list[str]:
     return [str(value)]
 
 
+def own_failing_tests(change_set: Optional[Mapping[str, Any]]) -> list[str]:
+    """Tests a held candidate added that still fail; it cannot be published."""
+
+    decision = _contract_mapping((change_set or {}).get("review_decision"))
+    behavior = _contract_mapping(decision.get("task_behavior_verification"))
+    return _string_list(behavior.get("own_failing_tests"))
+
+
 def _normalize_workspace_review_policy(value: str) -> str:
     policy = str(value or "").strip() or "hold_nontrivial"
     if policy not in _SUPPORTED_WORKSPACE_REVIEW_POLICIES:

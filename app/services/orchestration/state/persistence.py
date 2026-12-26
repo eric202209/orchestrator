@@ -1804,6 +1804,43 @@ def load_accepted_path_authority(
     return matching[0]
 
 
+def recorded_original_hashes(
+    db: Session, *, task_id: int, session_id: int, workspace_identity: str
+) -> dict[str, str]:
+    """SHA-256 of the files one attempt's accepted Plans were grounded on.
+
+    Evidence of what the project held then, and no authority: ``workspace_identity``
+    names the attempt, and each of its Plans was made for the same project files.
+    """
+
+    from app.services.orchestration.validation.accepted_path_authority import (
+        ACCEPTED_PLAN_STATUSES,
+        accepted_path_authority_from_verdict,
+    )
+
+    hashes: dict[str, str] = {}
+    for (snapshot,) in (
+        db.query(TaskCheckpoint.state_snapshot)
+        .filter(
+            TaskCheckpoint.task_id == task_id,
+            TaskCheckpoint.session_id == session_id,
+            TaskCheckpoint.checkpoint_type == "validation_plan",
+        )
+        .order_by(TaskCheckpoint.id.asc())
+    ):
+        verdict = json.loads(snapshot or "{}")
+        if verdict.get("status") not in ACCEPTED_PLAN_STATUSES:
+            continue
+        authority = accepted_path_authority_from_verdict(verdict)
+        if authority and authority.workspace_identity == workspace_identity:
+            hashes.update(
+                (grant.path.value, grant.baseline_content_hash)
+                for grant in authority.grants
+                if grant.baseline_content_hash
+            )
+    return hashes
+
+
 def load_accepted_path_authority_for_execution(
     db: Session,
     *,

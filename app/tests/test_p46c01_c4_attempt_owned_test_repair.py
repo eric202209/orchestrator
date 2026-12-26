@@ -110,14 +110,21 @@ def _run_contained(request) -> ExecutionResult:
         argv = [sys.executable, "-m", tool, *args]
         if tool == "pytest":
             argv += ["-p", "no:cacheprovider", "--rootdir", root]
-        script = 'cd "$1" && shift && exec "$@" > .out 2>&1'
+        script = 'cd "$1" && shift && exec timeout -k 1 "$@" > .out 2> .err'
+        seconds = str(request.timeout_seconds)
         pid = os.posix_spawn(
-            "/bin/sh", ["/bin/sh", "-c", script, "sh", root, *argv], dict(os.environ)
+            "/bin/sh",
+            ["/bin/sh", "-c", script, "sh", root, seconds, *argv],
+            dict(os.environ),
         )
         code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
         text = output.read_text(encoding="utf-8")
-    status = "SUCCESS" if code == 0 else "EXECUTION_FAILED"
-    return ExecutionResult(request.request_id, status, code, text, "", duration=0.1)
+        errors = Path(root, ".err").read_text(encoding="utf-8")
+    status = {0: "SUCCESS", 124: "TIMEOUT"}.get(code, "EXECUTION_FAILED")
+    if status == "TIMEOUT":
+        # The hang report names files by the place the Sandbox runs them in.
+        code, errors = None, errors.replace(root, "/ws/src")
+    return ExecutionResult(request.request_id, status, code, text, errors, duration=0.1)
 
 
 @pytest.fixture

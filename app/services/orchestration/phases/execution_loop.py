@@ -1028,6 +1028,8 @@ def execute_step_loop(
         if comparison is None:
             return False
         summary = describe_established(comparison)
+        # The record of this candidate; the last repair's is of another.
+        reported = comparison.own_report or step_record.verification_output
         if _restore_authority_bound_step(
             orchestration_state.plan, accepted_plan_snapshot, step_index=step_index
         ):
@@ -1037,7 +1039,7 @@ def execute_step_loop(
                 step_record,
                 status="success",
                 error_message="",
-                verification_output=f"{summary}\n{step_record.verification_output}",
+                verification_output=f"{summary}\n{reported}",
                 baseline_comparison=comparison.to_dict(),
             )
         )

@@ -7,13 +7,16 @@ import difflib
 from dataclasses import dataclass, field, replace
 import errno
 import hashlib
+from functools import partial
 import json
+import math
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -785,6 +788,26 @@ def _execute_command(
         except subprocess.TimeoutExpired as exc:
             return None, _combined_output(exc.stdout, exc.stderr)
     return completed.returncode, _combined_output(completed.stdout, completed.stderr)
+
+
+def _known_endless_run(project_dir: Path, command: str) -> tuple[None, str] | None:
+    """The stopped run, when a Step saw it end so on this very candidate."""
+
+    from app.services.orchestration.execution.baseline_comparison import (
+        known_endless_run,
+    )
+    from app.services.orchestration.execution.sandbox_gateway import (
+        current_sandbox_execution_context,
+        sandbox_c2_mode_enabled,
+        sandbox_pytest_arguments,
+    )
+
+    context = current_sandbox_execution_context()
+    arguments = sandbox_pytest_arguments(command, project_dir)
+    if context is None or not arguments or not sandbox_c2_mode_enabled():
+        return None
+    record = known_endless_run(context, project_dir=project_dir, pytest_args=arguments)
+    return (None, record) if record else None
 
 
 def _failures_left_to_review(
@@ -1822,7 +1845,7 @@ def validate_candidate_delta(
     observed_scope: Sequence[str] | None = None,
     verification_scope: Sequence[str] | None = None,
     task_acceptance_enabled: bool = False,
-    results_cache: dict[tuple[str, str], tuple[int, str]] | None = None,
+    results_cache: dict[tuple[str, str], tuple[int | None, str]] | None = None,
 ) -> CandidateCheckRun:
     """Run candidate-owned checks and return typed, attributed findings.
 
@@ -1853,7 +1876,9 @@ def validate_candidate_delta(
             results_cache[key] = (returncode, output)
         return returncode, output
 
-    def run_on_baseline(command: str, root: Path) -> tuple[int | None, str]:
+    def run_on_baseline(
+        command: str, root: Path, seconds: int = timeout_seconds
+    ) -> tuple[int | None, str]:
         # Keyed by the baseline copy's own content, never the candidate's; the
         # complete output is kept because pytest's totals come last.
         digest = _contained_snapshot_digest(root) if results_cache is not None else None
@@ -1862,9 +1887,10 @@ def validate_candidate_delta(
             return results_cache[key]
         with _baseline_observation_context():
             returncode, output = _execute_command(
-                project_dir=root, command=command, timeout_seconds=timeout_seconds
+                project_dir=root, command=command, timeout_seconds=seconds
             )
-        if digest and results_cache is not None and returncode is not None:
+        if digest and results_cache is not None:
+            # Only an observation: one that never ended is not waited for again.
             results_cache[key] = (returncode, output)
         return returncode, output
 
@@ -1894,14 +1920,19 @@ def validate_candidate_delta(
     focused_returncode: int | None = None
     focused_pytest_result: dict[str, Any] | None = None
     start_error: OSError | None = None
+    focused_seconds = 0.0
     left_to_review = False
     if selection.command:
         commands_run.append(selection.command)
+        started = time.monotonic()
         try:
-            returncode, output = run_check(selection.command)
+            returncode, output = _known_endless_run(
+                project_dir, selection.command
+            ) or run_check(selection.command)
         except OSError as exc:
             start_error, returncode, output = exc, None, ""
         focused_returncode = returncode
+        focused_seconds = time.monotonic() - started
         # Retain only the observed outcome needed to compare this contained
         # candidate run with the already recorded baseline admission.
         if start_error is None:
@@ -1926,7 +1957,14 @@ def validate_candidate_delta(
                     },
                 )
             )
-        elif returncode is None:
+        elif returncode is None and not (
+            (
+                compared := _failures_left_to_review(
+                    project_dir, selection.command, output
+                )
+            )
+            and compared["baseline_comparison"]["own_failures"]
+        ):
             findings.append(
                 CandidateFinding(
                     rule_id="focused_pytest_infrastructure_failure",
@@ -1943,8 +1981,13 @@ def validate_candidate_delta(
                     },
                 )
             )
-        elif returncode == 1 and (
-            compared := _failures_left_to_review(project_dir, selection.command, output)
+        elif returncode is None or (
+            returncode == 1
+            and (
+                compared := _failures_left_to_review(
+                    project_dir, selection.command, output
+                )
+            )
         ):
             left_to_review = True
             unsteady = bool(compared["baseline_comparison"]["unsteady"])
@@ -2068,7 +2111,19 @@ def validate_candidate_delta(
             project_dir=project_dir,
             change_set=change_set,
             selection=selection,
-            run=run_on_baseline,
+            # Tests of something the original lacks may wait for it forever. A
+            # few times what they needed here is enough to observe them.
+            run=partial(
+                run_on_baseline,
+                seconds=min(
+                    timeout_seconds,
+                    (
+                        15
+                        if focused_returncode is None
+                        else max(15, 4 * math.ceil(focused_seconds))
+                    ),
+                ),
+            ),
         )
 
     task_acceptance = None

@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from app.services.orchestration.execution import sandbox_gateway
+from app.services.orchestration.validation import candidate_checks
 from app.services.orchestration.validation.validator import ValidatorService
 from app.services.sandbox_bridge.contract import (
     ExecutionResult,
@@ -256,6 +257,37 @@ def test_contained_checks_are_reused_only_for_an_identical_candidate(
     assert complete()[0] == ran
 
 
+def test_new_tests_that_wait_forever_on_the_original_are_observed_once(
+    contained, tmp_path, monkeypatch
+):
+    context, _seen = contained
+    root, snapshot = _git_backed_candidate(tmp_path)
+    (root / "pkg" / "tally.py").write_text(FIXED_TALLY)
+    (root / "tests" / "test_tally.py").write_text(BASE_TEST + ADDED_TEST)
+    execute, waited = candidate_checks._execute_command, []
+
+    def never_ends_there(*, project_dir, command, timeout_seconds):
+        if command.endswith("-vv --tb=no"):
+            waited.append(timeout_seconds)
+            return None, ""
+        return execute(
+            project_dir=project_dir, command=command, timeout_seconds=timeout_seconds
+        )
+
+    monkeypatch.setattr(candidate_checks, "_execute_command", never_ends_there)
+    cache: dict = {}
+    with sandbox_gateway.bound_sandbox_execution_context(context):
+        for _validation in range(2):
+            _completion(
+                root,
+                snapshot,
+                ["pkg/tally.py", "tests/test_tally.py"],
+                candidate_results_cache=cache,
+            )
+    # Once for both validations, and not for the whole limit of a check.
+    assert waited == [15]
+
+
 def test_contained_new_trailing_whitespace_is_an_advisory_finding(
     contained, tmp_path, monkeypatch
 ):
@@ -454,7 +486,6 @@ def test_git_backed_contained_candidate_reaches_review_hold(
 
 # --- Semantics: git's default ``diff --check`` rules on inert bytes ----------
 
-from app.services.orchestration.validation import candidate_checks  # noqa: E402
 from app.services.orchestration.validation import path_authority  # noqa: E402
 
 # (before, after, expected git 2.43 ``diff --check -- f`` output lines)

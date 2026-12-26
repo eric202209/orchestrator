@@ -36,6 +36,7 @@ _RESULT_LINE = re.compile(
 )
 _SUMMARY_LINE = re.compile(r"^(FAILED|ERROR) (.+)$")
 _LISTED_TESTS = 20
+_OWN_REPORT_CHARS = 2000
 
 
 @dataclass(frozen=True)
@@ -123,6 +124,8 @@ class BaselineComparison:
     # Added by this attempt and still failing when nothing repairs it any more,
     # while every test the original project has gives its earlier result.
     own_failures: tuple[str, ...] = ()
+    # What those tests report on this very candidate.
+    own_report: str = ""
 
     @property
     def no_regression(self) -> bool:
@@ -156,6 +159,7 @@ class BaselineComparison:
             "passed_alone": rows(self.passed_alone),
             "unsteady": rows(self.unsteady),
             "own_failures": rows(self.own_failures),
+            "own_failure_report": self.own_report,
         }
 
 
@@ -345,6 +349,36 @@ def tests_reaching_changes(
 _CACHE: "OrderedDict[tuple, Any]" = OrderedDict()
 
 
+def _known_unfinished(context: Any, digest: str) -> dict[str, str]:
+    """Own tests that never finished on this very candidate, with their record.
+
+    Waiting for them again could only cost the whole time limit once more.
+    """
+
+    return _remembered((context.task_execution_id, digest, "unfinished"), dict)
+
+
+def known_endless_run(
+    context: Any, *, project_dir: Path, pytest_args: Iterable[str]
+) -> str:
+    """The record of an own test in this run that is known never to finish."""
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        SandboxSnapshotRejected,
+        build_workspace_snapshot,
+    )
+
+    try:
+        digest = build_workspace_snapshot(Path(project_dir))[1]
+    except (SandboxSnapshotRejected, OSError):
+        return ""
+    files = {argument.partition("::")[0] for argument in pytest_args}
+    for test, record in _known_unfinished(context, digest).items():
+        if test.partition("::")[0] in files:
+            return record
+    return ""
+
+
 def _remembered(key: tuple, produce: Any) -> Any:
     """Completion repeats the last Step's check on an unchanged candidate."""
 
@@ -388,6 +422,85 @@ def _failures_now_pass(before: str, exit_code: int | None, after: str) -> bool:
     # Warnings and subtests are not test cases.
     cases = ("passed", "skipped", "deselected", "xfailed", "xpassed")
     return all(expected.get(name, 0) == observed.get(name, 0) for name in cases)
+
+
+# The failure record the Gateway writes for the test a stopped run was in.
+_HANGING_TEST = re.compile(
+    r"^=== FAILURES ===\n____ (\w+) ____\n(\S+?):\d+: in \w+$", re.MULTILINE
+)
+
+
+def hanging_own_test(output: str, original: Path, project_dir: Path) -> str:
+    """The test this attempt added that never finished, or an empty string."""
+
+    from app.services.orchestration.validation.integrity import generated_tests
+
+    found = _HANGING_TEST.search(output)
+    if found is None:
+        return ""
+    name, path = found.groups()
+    own = [
+        test
+        for _path, test in generated_tests(project_dir, original, [path])
+        if test.rpartition(".")[2] == name
+    ]
+    return f"{path}::{own[0].replace('.', '::')}" if len(own) == 1 else ""
+
+
+def failures_beside_hanging_test(
+    context: Any, *, project_dir: Path, pytest_args: Iterable[str], output: str
+) -> Optional[tuple[str, Any]]:
+    """What the run reports beside the attempt's own test that never finished.
+
+    The run ended at that test, so Repair would learn of the other failures only
+    after using a round on it. None when it is no such test or a second one hangs.
+    """
+
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        RepairProgress,
+        repair_progress,
+    )
+    from app.services.orchestration.execution.runtime import pre_run_baseline
+    from app.services.orchestration.execution.sandbox_gateway import (
+        C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+        SandboxSnapshotRejected,
+        build_workspace_snapshot,
+        run_contained_tool,
+    )
+
+    recorded = pre_run_baseline(project_dir, context.task_id, context.task_execution_id)
+    if not recorded or not Path(recorded["snapshot_path"]).is_dir():
+        return None
+    original = Path(recorded["snapshot_path"]).resolve()
+    hanging = hanging_own_test(output, original, Path(project_dir))
+    if not hanging:
+        return None
+    try:
+        digest = build_workspace_snapshot(Path(project_dir))[1]
+        _known_unfinished(context, digest)[hanging] = output
+        exit_code, others = run_contained_tool(
+            replace(context, verification_stage="baseline_comparison"),
+            "pytest",
+            [*pytest_args, f"--deselect={hanging}"],
+            Path(project_dir),
+            C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+        )
+    except (SandboxSnapshotRejected, OSError):
+        return None
+    if exit_code == 0:
+        note = f"[Every other test of this run passes; only {hanging} never ends]"
+        return f"{output}\n{note}", RepairProgress(
+            True, frozenset({hanging}), frozenset({hanging})
+        )
+    progress = repair_progress(others) if exit_code == 1 else None
+    if progress is None or not progress.collected:
+        return None
+    unreached = progress.unreached
+    return f"{output}\n{others}", RepairProgress(
+        True,
+        progress.failing | {hanging},
+        None if unreached is None else unreached | {hanging},
+    )
 
 
 def _only_own_tests_fail(
@@ -446,7 +559,8 @@ def compare_with_original_project(
     the review too. Before that they are what Debug Repair corrects.
 
     None when the attempt has no original snapshot or a contained run was
-    refused. At most two runs, and one more when repair is over.
+    refused. At most two runs. When repair is over, one more for the report of
+    those tests and one past each of at most two that never finish.
     """
 
     from app.models import Task
@@ -493,12 +607,60 @@ def compare_with_original_project(
             return None
 
     def run(place: Path, selected: list[str]) -> Optional[tuple[int | None, Any]]:
-        def produce() -> Optional[tuple[int | None, Any]]:
+        ran = run_and_name(place, selected)
+        return None if ran is None else ran[:2]
+
+    def run_and_name(place: Path, selected: list[str]) -> Optional[tuple]:
+        def produce() -> Optional[tuple]:
             ran = contained(place, [*_REPORT_FLAGS, *selected])
-            return None if ran is None else (ran[0], parse_report(ran[1]))
+            if ran is None:
+                return None
+            stopped = ran[0] is None
+            hanging = hanging_own_test(ran[1], original, root) if stopped else ""
+            return ran[0], parse_report(ran[1]), hanging, ran[1] if hanging else ""
 
         key = (context.task_execution_id, entries[place][1], tuple(selected))
         return _remembered(key, produce)
+
+    unfinished = _known_unfinished(context, entries[root][1]) if repair_is_over else {}
+
+    def run_candidate() -> Optional[tuple[int | None, Any]]:
+        """The candidate's run; when repair is over, past own tests that hang."""
+
+        while True:
+            ran = run_and_name(
+                root, [*targets, *(f"--deselect={t}" for t in unfinished)]
+            )
+            if ran is None:
+                return None
+            exit_code, report, hanging, reported = ran
+            if not (repair_is_over and hanging) or len(unfinished) >= 2:
+                break
+            unfinished[hanging] = reported
+        # What is left may pass; the tests that never finished did not.
+        return (1 if unfinished and exit_code == 0 else exit_code), report
+
+    def left_to_review(compared: BaselineComparison) -> Optional[BaselineComparison]:
+        from app.services.orchestration.diagnostics.debug_feedback import (
+            pytest_failure_excerpt,
+        )
+
+        compared = replace(compared, new=tuple(sorted({*compared.new, *unfinished})))
+        if not repair_is_over or not _only_own_tests_fail(
+            compared, before, after, original=original, project_dir=root
+        ):
+            return None
+        reports = list(unfinished.values())
+        others = _one_by_one(test for test in compared.new if test not in unfinished)
+        shown = contained(root, ["-q", "--tb=short", *others]) if others else None
+        if shown is not None:
+            reports.append(shown[1])
+        return replace(
+            compared,
+            new=(),
+            own_failures=compared.new,
+            own_report=pytest_failure_excerpt(*reports)[:_OWN_REPORT_CHARS],
+        )
 
     baseline = run(original, known_targets)
     if baseline is None:
@@ -513,26 +675,17 @@ def compare_with_original_project(
         )
         if passed_now or not repair_is_over or before is None:
             return result
-        exit_code, after = run(root, targets) or (None, None)
+        exit_code, after = run_candidate() or (None, None)
         if exit_code != 1 or after is None:
             return result
-        compared = compare_reports(before, after)
-        if not _only_own_tests_fail(
-            compared, before, after, original=original, project_dir=root
-        ):
-            return result
-        return replace(
-            compared,
-            relation="baseline_passed",
-            new=(),
-            own_failures=compared.new,
-        )
+        reviewed = left_to_review(compare_reports(before, after))
+        return replace(reviewed, relation="baseline_passed") if reviewed else result
     if exit_code != 1:
         # Not collected, not started or out of time: it says nothing.
         return BaselineComparison("no_comparable_baseline")
     if before is None or not before.passed:
         return BaselineComparison("indeterminate")
-    candidate = run(root, targets)
+    candidate = run_candidate()
     if candidate is None:
         return None
     exit_code, after = candidate
@@ -569,14 +722,12 @@ def compare_with_original_project(
         or result[1] is None
         or result[1].passed != set(alone)
     ):
-        if repair_is_over and _only_own_tests_fail(
-            comparison, before, after, original=original, project_dir=root
-        ):
-            return replace(comparison, new=(), own_failures=comparison.new)
-        return comparison
+        return left_to_review(comparison) or replace(
+            comparison, new=tuple(sorted({*comparison.new, *unfinished}))
+        )
     return replace(
         comparison,
-        new=(),
+        new=tuple(sorted(unfinished)),
         added_passed=tuple(sorted({*comparison.added_passed, *alone})),
         passed_alone=tuple(alone),
     )

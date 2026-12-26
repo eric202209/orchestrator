@@ -287,8 +287,20 @@ Acceptance returns `409` in these cases:
 | The execution did not complete, or a newer Change Set exists | Review the latest completed attempt |
 | `publication_baseline_conflict` | An affected file was changed, removed or created in the project. Inspect it, then reconcile it or rerun the Task |
 | `publication_baseline_evidence_missing` | The original state of an affected file was not recorded. Rerun the Task |
+| `publication_verification_unresolved` | A test that the change added still fails. Use Request Changes, or reject the change |
 
 Do not copy files by hand to bypass a conflict.
+
+### Requesting changes
+
+Write in the note what to correct, and run the Task again, at once or later from
+its page. The new attempt continues from the reviewed change: the model sees the
+change, your note and any of its tests that still fail, and answers with the
+correction only. The result is planned, checked and reviewed as a new Change Set
+against the project.
+
+If an affected file has changed in the project since then, or the change has no
+Python test file, the Task is planned anew with your note.
 
 ### Deleting files
 

@@ -30,6 +30,7 @@ from app.services.auth.authorization import destructive_publication_authority_ba
 from app.services.orchestration.lifecycle.transitions import (
     autonomous_continuation_owns_generation,
 )
+from app.services.orchestration.review_policy.change_sets import own_failing_tests
 from app.services.orchestration.state.persistence import load_accepted_path_authority
 from app.services.orchestration.validation.candidate_checks import (
     candidate_delta_identity,
@@ -704,6 +705,23 @@ class BaselinePromotionService:
         return authority_metadata
 
     @staticmethod
+    def _require_no_failing_own_tests(change_set: dict[str, Any]) -> None:
+        """Refuse a candidate kept although tests it added still fail.
+
+        P51-CORE-55: it was kept to be inspected and corrected. The test or the
+        change is wrong, and publishing would put both into the project.
+        """
+
+        failing = own_failing_tests(change_set)
+        if failing:
+            raise PathAuthorityError(
+                "publication_verification_unresolved",
+                f"{len(failing)} test(s) this change added still fail: "
+                f"{', '.join(failing[:5])}. Use Request Changes to have the test or "
+                "the change corrected",
+            )
+
+    @staticmethod
     def deletion_scope(change_set: dict[str, Any]) -> list[str]:
         """The complete, normalized deletion scope of one Change Set."""
 
@@ -849,6 +867,7 @@ class BaselinePromotionService:
             change_set=change_set,
             source_dir=source_dir,
         )
+        self._require_no_failing_own_tests(change_set)
         baseline_dir = self.get_project_baseline_dir(project)
 
         # Preflight every destination before the first copy/delete so one

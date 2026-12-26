@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from typing import Any, Callable, Dict
 
 from celery.exceptions import SoftTimeLimitExceeded
@@ -65,6 +66,11 @@ from app.services.orchestration.phases.planning_judgement import (
     read_plan,
     reject_verdict,
     validate_plan,
+)
+from app.services.orchestration.phases.reviewed_change import (
+    request_reviewed_correction,
+    reviewed_change,
+    show_known_source,
 )
 from app.services.orchestration.planning.repair_evidence import (
     write_failed_planning_repair_triplet,
@@ -523,6 +529,7 @@ def execute_planning_phase(
     ctx.workflow_phases = get_workflow_phases(ctx.workflow_profile)
     ctx.workspace_has_existing_files = bool(workspace_review.get("has_existing_files"))
     planning_timeout_seconds = clamp_planning_timeout(ctx.timeout_seconds)
+    reviewed = reviewed_change(ctx)
     source_preparation_failure = _prepare_planning_source_context(
         ctx=ctx,
         planning_timeout_seconds=planning_timeout_seconds,
@@ -531,7 +538,12 @@ def execute_planning_phase(
         emit_phase_event=emit_phase_event,
         materialize=materialize_planner_source_context,
         finalize_failure=_finalize_planning_terminal_failure,
-        prepare_discovery=prepare_discovery_context,
+        # The files of a reviewed change are known; nothing has to be searched.
+        prepare_discovery=(
+            partial(show_known_source, reviewed)
+            if reviewed is not None
+            else prepare_discovery_context
+        ),
     )
     if source_preparation_failure is not None:
         return source_preparation_failure
@@ -584,11 +596,28 @@ def execute_planning_phase(
             "model_capability_label": model_capability_label,
         },
     )
-    planning_result = request_plan(
-        ctx,
-        timeout_seconds=planning_timeout_seconds,
-        knowledge_context=usable_knowledge,
-    )
+    planning_result = None
+    if reviewed is not None:
+        try:
+            planning_result = request_reviewed_correction(
+                ctx, reviewed, timeout_seconds=planning_timeout_seconds
+            )
+        except PlanningRepairBudgetExceeded:
+            # Too large to show in one request: planned anew from its files.
+            ctx.orchestration_state.plan = []
+        except (PlanningRepairOutputContractViolation, TimeoutError) as exc:
+            return _abort_planning(
+                ctx,
+                failure_type="reviewed_change_correction_failed",
+                failure_reason=str(exc),
+                summarize=True,
+            )
+    if planning_result is None:
+        planning_result = request_plan(
+            ctx,
+            timeout_seconds=planning_timeout_seconds,
+            knowledge_context=usable_knowledge,
+        )
     emit_phase_event(
         ctx.orchestration_state,
         ctx.emit_live,

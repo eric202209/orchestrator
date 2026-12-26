@@ -117,7 +117,10 @@ export interface ReviewActionInput {
   > | null;
   taskExecutionId?: number | null;
   reviewDecision?: Partial<
-    Pick<ChangeSetReviewDecision, 'held_for_review' | 'evaluator_pending'>
+    Pick<
+      ChangeSetReviewDecision,
+      'held_for_review' | 'evaluator_pending' | 'task_behavior_verification'
+    >
   > | null;
   /** An unresolved publication blocks every review decision (backend 409). */
   publicationUnresolved?: boolean;
@@ -151,6 +154,9 @@ export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
     hasChanges &&
     taskExecutionId != null &&
     (disposition === '' || disposition === 'captured');
+  // Kept to be corrected, not to be published (backend 409).
+  const ownTestsFail =
+    (reviewDecision?.task_behavior_verification?.own_failing_tests || []).length > 0;
   const legacyWorkspace = !hasChanges && Boolean(task.task_subfolder);
 
   // Request Changes withdraws the candidate from acceptance (backend 409).
@@ -161,7 +167,7 @@ export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
       done &&
       !published &&
       !withdrawn &&
-      ((candidateOpen && !reviewDecision?.evaluator_pending) || legacyWorkspace),
+      ((candidateOpen && !reviewDecision?.evaluator_pending && !ownTestsFail) || legacyWorkspace),
     canRequestChanges:
       done &&
       !published &&
@@ -274,6 +280,7 @@ export interface VerificationEvidenceLine {
   label: string;
   result: string;
   tests?: string[];
+  report?: string;
 }
 
 const CANDIDATE_TEST_RESULT: Record<string, string> = {
@@ -344,8 +351,9 @@ export function describeVerificationEvidence(
   if (ownFailing.length > 0) {
     lines.push({
       label: 'New tests that still fail',
-      result: 'Repair ended without correcting these. Either the test or the change is wrong',
+      result: 'Repair ended without correcting these. Either the test or the change is wrong, so it cannot be accepted. Use Request Changes to have it corrected',
       tests: ownFailing,
+      ...(behavior?.own_failure_report ? { report: behavior.own_failure_report } : {}),
     });
   }
 

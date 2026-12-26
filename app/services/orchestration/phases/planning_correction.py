@@ -22,6 +22,7 @@ from app.services.orchestration.planning.plan_correction import (
     build_plan_correction_prompt,
     dropped_change_paths,
     leading_steps,
+    fold_edits_of_own_text,
     merge_plan_correction,
     numbered_plan,
     replace_mismatch_reasons,
@@ -76,7 +77,12 @@ def correction_problems(ctx: OrchestrationRunContext, rejected: Any) -> list[str
 
 
 def _correction_prompt(
-    ctx: OrchestrationRunContext, plan: Any, previous_output: str, reasons: list[str]
+    ctx: OrchestrationRunContext,
+    plan: Any,
+    previous_output: str,
+    reasons: list[str],
+    *,
+    reviewed: bool = False,
 ) -> str:
     """The most informative correction request the provider accepts."""
 
@@ -101,7 +107,11 @@ def _correction_prompt(
             unreadable_answer=previous_output,
             reasons=reasons,
             without_bodies=without_bodies,
+            reviewed=reviewed,
         )
+        if reviewed and without_bodies:
+            # Text that is not shown cannot be corrected.
+            break
         if fits_provider_request(prompt):
             return prompt
     raise PlanningRepairBudgetExceeded("plan_correction_exceeds_provider_request_bound")
@@ -114,11 +124,13 @@ def request_plan_correction(
     reasons: Iterable[str],
     timeout_seconds: int,
     refused_correction: str = "",
+    reviewed: bool = False,
 ) -> dict[str, Any]:
     """Spend one request on the named problems; return the complete merged Plan.
 
     ``refused_correction`` tells the model why its last answer was not used. It
     is no reason to drop anything, so it is kept apart from ``reasons``.
+    ``reviewed`` says that the Plan was carried out and a reviewer sent it back.
 
     The result has the shape of a provider result, so the merged Plan is parsed,
     grounded and validated exactly like a first one.
@@ -153,7 +165,7 @@ def request_plan_correction(
         listed = mismatches + objections
     if refused_correction:
         listed = [*listed, refused_correction]
-    prompt = _correction_prompt(ctx, plan, previous_output, listed)
+    prompt = _correction_prompt(ctx, plan, previous_output, listed, reviewed=reviewed)
     emit_phase_event(
         ctx.orchestration_state,
         ctx.emit_live,
@@ -202,6 +214,7 @@ def request_plan_correction(
                 else "the answer is not a JSON array of steps"
             )
         corrected, changed = merge_plan_correction(plan or [], answer)
+        corrected = fold_edits_of_own_text(corrected, project_dir)
     except PlanCorrectionError as exc:
         raise PlanningRepairOutputContractViolation(
             f"Plan correction is not usable: {exc}",

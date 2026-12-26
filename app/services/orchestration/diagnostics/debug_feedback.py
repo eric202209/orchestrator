@@ -255,7 +255,7 @@ def failure_reports(output: str) -> dict[str, tuple[str, ...]]:
     }
 
 
-def _pytest_failure_excerpt(*outputs: str) -> str:
+def pytest_failure_excerpt(*outputs: str) -> str:
     """Every captured pytest failure within the excerpt limit, else ``""``.
 
     Identity and location of each failure are placed before any detail, then
@@ -740,7 +740,7 @@ def build_debug_feedback_envelope(
     stdout_excerpt = _excerpt(stdout)
     stderr_excerpt = _excerpt(stderr)
     combined_output = "\n".join(part for part in [stdout, stderr, *reasons] if part)
-    failure_excerpt = _pytest_failure_excerpt(stdout, stderr)
+    failure_excerpt = pytest_failure_excerpt(stdout, stderr)
     return DebugFeedbackEnvelope(
         task_execution_id=task_execution_id,
         task_id=task_id,

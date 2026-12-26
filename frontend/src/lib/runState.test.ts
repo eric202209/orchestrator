@@ -246,6 +246,19 @@ describe('describeVerificationEvidence', () => {
     expect(line.tests).toEqual(['tests/t.py::test_speed']);
   });
 
+  it('does not offer to publish a change whose own tests fail', () => {
+    const actions = deriveReviewActions({
+      task: { status: 'done', workspace_status: 'ready', task_subfolder: null },
+      changeSet: { changed_count: 1, snapshot_exists: true, disposition: 'captured' },
+      taskExecutionId: 7,
+      reviewDecision: {
+        held_for_review: true,
+        task_behavior_verification: { own_failing_tests: ['tests/t.py::test_new'] },
+      },
+    });
+    expect(actions).toEqual({ canAccept: false, canRequestChanges: true, canReject: true });
+  });
+
   it('names new tests that still fail and claims no pass', () => {
     const lines = describeBehavior({
       status: 'generated_tests_failing',

@@ -35,8 +35,9 @@ _BODY_KEYS = ("content", "old", "new")
 _STEP_ANSWER = """Return ONLY a JSON array with the steps you change. Every step you leave out is kept exactly as it is.
 - Identify a step by its `step_number` and give only the keys that change; other keys keep their value.
 - When you give `ops`, list every operation of that step in order. Write {"keep": n} for its operation number n that stays the same.
+- To change a few lines that an operation of the Plan writes, keep it and give a replace_in_file after it with those lines as `old`.
 - To remove a step: {"step_number": n, "remove": true}. To add one at the end, use the next number and give description, ops, commands, verification and expected_files.
-- `old` must be copied exactly from the current source above and occur once in the file."""
+- Any other `old` must be copied exactly from the current source above and occur once in the file."""
 
 _PLAN_ANSWER = """Return ONLY one complete JSON array of steps, without prose or markdown fences.
 Each step has description, ops, commands, verification and expected_files. Put file changes in `ops`."""
@@ -116,6 +117,7 @@ def build_plan_correction_prompt(
     unreadable_answer: str = "",
     reasons: Iterable[str],
     without_bodies: bool = False,
+    reviewed: bool = False,
 ) -> str:
     """Render one correction request; ``context`` carries source and contracts."""
 
@@ -132,8 +134,14 @@ def build_plan_correction_prompt(
         previous = str(unreadable_answer or "")[:2000]
         title, answer = "## YOUR PREVIOUS ANSWER (not a usable Plan)", _PLAN_ANSWER
     parts = [
-        "You wrote a Plan of file operations for the Task below. It cannot run as "
-        "written. Correct only what is listed under PROBLEMS.",
+        (
+            "This Plan of file operations was carried out for the Task below, and its "
+            "result was reviewed. It is applied again with your correction. Correct only "
+            "what is listed under PROBLEMS and leave the rest as it is."
+            if reviewed
+            else "You wrote a Plan of file operations for the Task below. It cannot run "
+            "as written. Correct only what is listed under PROBLEMS."
+        ),
         f"## TASK\n{task.strip()}",
         context.strip(),
         f"{title}\n{previous}",
@@ -207,6 +215,64 @@ def merge_plan_correction(
         merged[number] = {**(original or {}), **update}
     steps = [merged[number] for number in sorted(merged)]
     return numbered_plan(step for step in steps if step is not None), sorted(changed)
+
+
+def fold_edits_of_own_text(
+    plan: list[dict[str, Any]], project_dir: Path
+) -> list[dict[str, Any]]:
+    """Apply an edit of text the Plan itself writes to the operation writing it.
+
+    Such an edit names lines the project does not have yet, so it can only mean
+    the earlier operation. Anything less certain is left as it is.
+    """
+
+    root = Path(project_dir).resolve()
+    writers: dict[str, list[tuple[dict[str, Any], str]]] = {}
+    folded = []
+    for step in copy.deepcopy(plan):
+        operations = []
+        for operation in step.get("ops") or []:
+            path = strip_current_directory_prefix(
+                str(operation.get("path") or "") if isinstance(operation, dict) else ""
+            )
+            if not path:
+                operations.append(operation)
+                continue
+            kind, old = operation.get("op"), operation.get("old")
+            known = writers.setdefault(path, [])
+            if (
+                kind == "replace_in_file"
+                and isinstance(old, str)
+                and old.strip()
+                and isinstance(operation.get("new"), str)
+                and sum(str(op.get(key) or "").count(old) for op, key in known) == 1
+                and (known[0][0].get("op") == "write_file" or not _has(root, path, old))
+            ):
+                writer, key = next(w for w in known if old in str(w[0].get(w[1]) or ""))
+                writer[key] = writer[key].replace(old, operation["new"], 1)
+                continue
+            if kind == "write_file":
+                known.clear()
+            if kind in {"write_file", "append_file", "replace_in_file"}:
+                known.append(
+                    (operation, "new" if kind == "replace_in_file" else "content")
+                )
+            operations.append(operation)
+        emptied = bool(step.get("ops")) and not operations
+        step["ops"] = operations
+        if not emptied or step.get("commands") or step.get("verification"):
+            folded.append(step)
+    return numbered_plan(folded)
+
+
+def _has(root: Path, path: str, text: str) -> bool:
+    target = (root / path).resolve()
+    if not target.is_relative_to(root):
+        return True
+    try:
+        return target.is_file() and text in target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return True
 
 
 _CHANGES = ("write_file", "append_file", "replace_in_file", "delete_file")

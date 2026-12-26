@@ -77,6 +77,7 @@ export interface ChangeSetReviewDecision {
     failures_before_task?: { count: number; tests: string[] };
     unsteady_tests?: string[];
     own_failing_tests?: string[];
+    own_failure_report?: string;
     changed_test_support?: { status: 'hidden' | 'not_established'; paths: string[]; tests: string[] };
     retired_tests?: string[];
     generated_test_baseline?: {

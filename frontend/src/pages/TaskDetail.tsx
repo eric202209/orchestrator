@@ -676,12 +676,17 @@ function TaskDetail() {
                     <div className="mt-3 text-xs text-amber-100/80">
                       <p className="font-medium text-amber-200">Verification evidence</p>
                       <dl className="mt-1 space-y-1">
-                        {verificationEvidence.map(({ label, result, tests }) => (
+                        {verificationEvidence.map(({ label, result, tests, report }) => (
                           <div key={label}>
                             <dt className="inline font-medium">{label}: </dt>
                             <dd className="inline">{result}</dd>
                             {tests && tests.length > 0 && (
                               <dd className="break-all font-mono text-amber-100/60">{tests.join(', ')}</dd>
+                            )}
+                            {report && (
+                              <dd>
+                                <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-amber-100/60">{report}</pre>
+                              </dd>
                             )}
                           </div>
                         ))}

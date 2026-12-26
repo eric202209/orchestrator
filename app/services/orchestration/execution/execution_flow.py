@@ -1029,6 +1029,10 @@ def _execute_verification_in_sandbox(
     evidence = contained_verification_evidence(
         raw_command, result, started_at=started_at, ended_at=ended_at, output=output
     )
+    if pytest_args is not None and result.execution_status == "TIMEOUT":
+        output = _with_other_failures(
+            sandbox_context, Path(project_dir), pytest_args, output, evidence
+        )
     if pytest_args is not None and result.exit_code == 1:
         success, output = _judge_against_original_project(
             sandbox_context, Path(project_dir), pytest_args, output, evidence
@@ -1043,6 +1047,30 @@ def _execute_verification_in_sandbox(
         },
         evidence,
     )
+
+
+def _with_other_failures(
+    context: Any,
+    project_dir: Path,
+    pytest_args: List[str],
+    output: str,
+    evidence: Dict[str, Any],
+) -> str:
+    from app.services.orchestration.execution.baseline_comparison import (
+        failures_beside_hanging_test,
+    )
+    from app.services.orchestration.execution.sandbox_gateway import SandboxLateResult
+
+    try:
+        beside = failures_beside_hanging_test(
+            context, project_dir=project_dir, pytest_args=pytest_args, output=output
+        )
+    except SandboxLateResult:
+        return output
+    if beside is None:
+        return output
+    evidence["repair_progress"] = beside[1].to_dict()
+    return beside[0]
 
 
 def _judge_against_original_project(

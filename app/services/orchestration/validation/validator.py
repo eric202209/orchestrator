@@ -1423,12 +1423,14 @@ def _task_behavior_verification_continuity(
     ]
     unsteady: dict[str, None] = {}
     own_failures: list[str] = []
+    own_report = ""
     for comparison in filter(None, comparisons):
         # A record from before this field has none. The last run applies.
         own_failures = [
             f"{path}::{name}"
             for path, name, _error in comparison.get("own_failures") or ()
         ] or own_failures
+        own_report = comparison.get("own_failure_report") or own_report
         unsteady.update(
             (f"{path}::{name}", None) for path, name, _error in comparison["unsteady"]
         )
@@ -1443,6 +1445,7 @@ def _task_behavior_verification_continuity(
         base["unsteady_tests"] = list(unsteady)
     if own_failures:
         base["own_failing_tests"] = own_failures
+        base["own_failure_report"] = own_report
     # P50-CORE-13: product-source mutation, not the wording-derived profile,
     # decides applicability. The verification profile has no source mutation.
     if not requirement_present or not candidate_source_mutation:
