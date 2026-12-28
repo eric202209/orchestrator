@@ -437,10 +437,22 @@ const getDecisionEventEvidence = (event: SessionDecisionEvent): OperatorEvidence
   };
 };
 
+/** When the present run ended; null while it goes on. A time from an earlier run is not used. */
+const runEndedAt = (session: Session): string | null => {
+  const ended =
+    session.status === 'paused'
+      ? session.paused_at
+      : ['running', 'pending', 'awaiting_input'].includes(session.status)
+        ? null
+        : session.stopped_at;
+  if (!ended || !session.started_at) return ended ?? null;
+  return apiDate(ended) < apiDate(session.started_at) ? null : ended;
+};
+
 const formatRunDuration = (session: Session): string => {
   if (!session.started_at) return 'Not started';
   const startedAt = apiDate(session.started_at);
-  const ended = session.stopped_at || (session.status === 'paused' ? session.paused_at : null);
+  const ended = runEndedAt(session);
   const endedAt = ended ? apiDate(ended) : new Date();
 
   if (Number.isNaN(startedAt.getTime()) || Number.isNaN(endedAt.getTime())) {
@@ -624,7 +636,9 @@ export function SessionConnectionNotice({
         </span>
       </div>
 
-      {session.status === 'stopped' && checkpointCount > 0 && (
+      {session.status === 'stopped' &&
+        checkpointCount > 0 &&
+        session.orchestration_state?.allowed_actions.includes('resume_session') && (
         <div className="rounded-lg border border-emerald-700/50 bg-emerald-900/20 p-4">
           <p className="text-sm text-emerald-300">
             Resume is available for this stopped session. {checkpointCount}{' '}
@@ -671,11 +685,11 @@ export function SessionStats({
         <p className="text-sm font-medium text-white font-mono">
           {session.started_at ? formatDateTime(session.started_at) : 'N/A'}
         </p>
-        {session.stopped_at && (
+        {runEndedAt(session) && (
           <>
-            <p className="mt-2 mb-1 text-xs text-slate-400">Stopped</p>
+            <p className="mt-2 mb-1 text-xs text-slate-400">{session.status === 'paused' ? 'Paused' : 'Ended'}</p>
             <p className="text-sm font-medium text-slate-300 font-mono">
-              {formatDateTime(session.stopped_at)}
+              {formatDateTime(runEndedAt(session))}
             </p>
           </>
         )}
@@ -914,17 +928,6 @@ interface SessionTimelinePanelProps {
   repairGenealogy?: RepairGenealogyNode[];
 }
 
-interface SessionDiagnosticsPanelProps {
-  anomalyEvents?: Array<{ title: string; detail: string; at: string }>;
-  compareMatches?: SessionDivergenceCompareResponse | null;
-  dispatchWatchdog?: SessionDispatchWatchdogResponse | null;
-  formatDateTime: (value?: string | null) => string;
-  healthEvents?: Array<{ timestamp: string; score: number; slope?: number | null }>;
-  decisionEvents?: SessionDecisionEvent[];
-  replayInvestigation?: SessionReplayResponse | null;
-  stateDiff?: SessionStateDiffResponse | null;
-}
-
 export function SessionLogsPanel({
   displayLogs,
   handleRefreshLogs,
@@ -987,333 +990,6 @@ export function SessionLogsPanel({
         </div>
       </div>
     </div>
-  );
-}
-
-export function SessionDiagnosticsPanel({
-  anomalyEvents = [],
-  compareMatches,
-  dispatchWatchdog,
-  formatDateTime,
-  healthEvents = [],
-  replayInvestigation,
-  stateDiff,
-}: SessionDiagnosticsPanelProps) {
-  const latestHealth = healthEvents[healthEvents.length - 1] || null;
-  const staleDispatch = dispatchWatchdog?.stale_tasks?.[0] || null;
-  const queuedDispatches =
-    dispatchWatchdog?.tasks?.filter((task) => task.dispatch_state === 'queued') || [];
-  const visibleMatches = (compareMatches?.matches || []).filter(
-    (match) => match.similarity_score > 0
-  );
-
-  return (
-    <details className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface-deep)] p-4">
-      <summary className="cursor-pointer text-sm font-semibold text-slate-200 hover:text-white">
-        Diagnostics
-      </summary>
-      <div className="mt-4 space-y-4">
-        <div className="grid gap-3 lg:grid-cols-2">
-          <div
-          className={cn(
-            'rounded-lg border p-4',
-            staleDispatch
-              ? 'border-amber-800/60 bg-amber-950/20'
-              : 'border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)]'
-          )}
-          >
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-medium text-slate-200">Dispatch Watchdog</h3>
-            <span
-              className={cn(
-                'text-xs font-medium',
-                staleDispatch ? 'text-amber-300' : 'text-emerald-400'
-              )}
-            >
-              {dispatchWatchdog
-                ? staleDispatch
-                  ? `${dispatchWatchdog.stale_task_count} stale`
-                  : 'healthy'
-                : 'Unavailable'}
-            </span>
-          </div>
-          {!dispatchWatchdog ? (
-            <p className="text-sm text-slate-400">
-              Queue/claim watchdog data appears after session events are indexed.
-            </p>
-          ) : (
-            <div className="space-y-2 text-sm">
-              <p className="text-slate-300">
-                SLA: <span className="font-medium text-white">{dispatchWatchdog.sla_seconds}s</span>
-              </p>
-              <p className="text-slate-300">
-                Queued now: <span className="font-medium text-white">{queuedDispatches.length}</span>
-              </p>
-              {staleDispatch ? (
-                <>
-                  <p className="text-amber-200">
-                    Stalled: <span className="font-medium">{staleDispatch.task_title}</span>
-                  </p>
-                  <p className="text-slate-300">
-                    Queue age:{' '}
-                    <span className="font-medium text-white">
-                      {(staleDispatch.queue_age_seconds || 0).toFixed(1)}s
-                    </span>
-                  </p>
-                  {staleDispatch.failure_root_cause && (
-                    <p className="text-slate-300">
-                      Last root cause:{' '}
-                      <span className="font-medium text-white">
-                        {staleDispatch.failure_root_cause}
-                      </span>
-                    </p>
-                  )}
-                </>
-              ) : (
-                <p className="text-sm text-slate-400">
-                  No queued dispatch has exceeded the watchdog SLA.
-                </p>
-              )}
-            </div>
-          )}
-          </div>
-
-          <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-medium text-slate-200">Health Score</h3>
-            {latestHealth ? (
-              <span
-                className={cn(
-                  'text-xs font-medium',
-                  latestHealth.score >= 80
-                    ? 'text-emerald-400'
-                    : latestHealth.score >= 50
-                      ? 'text-amber-400'
-                      : 'text-red-400'
-                )}
-              >
-                {latestHealth.score}/100
-              </span>
-            ) : (
-              <span className="text-xs text-slate-400">No score yet</span>
-            )}
-          </div>
-          {healthEvents.length === 0 ? (
-            <p className="text-sm text-slate-400">
-              Health history appears after orchestration events start landing.
-            </p>
-          ) : (
-            <div className="max-h-56 space-y-2 overflow-y-auto">
-              {healthEvents.slice(-5).reverse().map((event) => (
-                <div
-                  key={`${event.timestamp}-${event.score}`}
-                  className="flex items-center justify-between rounded-md border border-[color:var(--oc-border-soft)] px-3 py-2 text-sm"
-                >
-                  <div>
-                    <p className="font-medium text-slate-200">{event.score}/100</p>
-                    <p className="text-xs text-slate-400">{formatDateTime(event.timestamp)}</p>
-                  </div>
-                  <span
-                    className={cn(
-                      'text-xs font-medium',
-                      typeof event.slope !== 'number' || event.slope === 0
-                        ? 'text-slate-400'
-                        : event.slope > 0
-                          ? 'text-emerald-400'
-                          : 'text-red-400'
-                    )}
-                  >
-                    {typeof event.slope === 'number'
-                      ? `${event.slope > 0 ? '+' : ''}${event.slope}`
-                      : 'stable'}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-          </div>
-
-          <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-medium text-slate-200">Latest State Diff</h3>
-            <span className="text-xs text-slate-400">
-              {stateDiff
-                ? `Snapshots ${stateDiff.from_checkpoint} → ${stateDiff.to_checkpoint}`
-                : 'Unavailable'}
-            </span>
-          </div>
-          {!stateDiff || !stateDiff.delta ? (
-            <p className="text-sm text-slate-400">
-              Diff data appears after at least two state snapshots exist.
-            </p>
-          ) : (
-            <div className="space-y-2 text-sm">
-              <p className="text-slate-300">
-                Step index change: <span className="font-medium text-white">{stateDiff.delta.current_step_index?.change ?? 'N/A'}</span>
-              </p>
-              <p className="text-slate-300">
-                Retry budget: <span className="font-medium text-white">{stateDiff.delta.retry_budget_remaining.from}</span> →{' '}
-                <span className="font-medium text-white">{stateDiff.delta.retry_budget_remaining.to}</span>
-              </p>
-              <p className="text-slate-300">
-                Files added: <span className="font-medium text-white">{stateDiff.delta.files_touched.added.length}</span>
-                {stateDiff.delta.files_touched.added.length > 0
-                  ? ` • ${stateDiff.delta.files_touched.added.slice(0, 3).join(', ')}`
-                  : ''}
-              </p>
-              <p className="text-slate-300">
-                New validations: <span className="font-medium text-white">{stateDiff.delta.validation_verdicts.new_entries.length}</span>
-              </p>
-              <p className="text-slate-300">
-                Workspace hash changed:{' '}
-                <span className={cn('font-medium', stateDiff.delta.workspace_hash_changed ? 'text-amber-300' : 'text-emerald-400')}>
-                  {stateDiff.delta.workspace_hash_changed ? 'yes' : 'no'}
-                </span>
-              </p>
-            </div>
-          )}
-          </div>
-      </div>
-
-      {anomalyEvents.length > 0 && (
-        <div className="rounded-lg border border-amber-800/70 bg-amber-950/20 p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-amber-200">Anomaly Pins</h3>
-            <span className="text-xs text-amber-300">{anomalyEvents.length}</span>
-          </div>
-          <div className="space-y-2">
-            {anomalyEvents.slice(-3).reverse().map((event) => (
-              <div key={`${event.at}-${event.title}`} className="rounded-md border border-amber-900/60 px-3 py-2">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="text-xs font-medium uppercase text-amber-300">{event.title}</span>
-                  <span className="text-xs text-slate-400">{formatDateTime(event.at)}</span>
-                </div>
-                <p className="mt-1 text-sm text-slate-200">{event.detail}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-sm font-medium text-slate-200">Replay Investigation</h3>
-          <span className="text-xs text-slate-400">
-            {replayInvestigation
-              ? replayInvestigation.compatibility_version
-              : 'Unavailable'}
-          </span>
-        </div>
-        {!replayInvestigation ? (
-          <p className="text-sm text-slate-400">
-            Replay reconstruction appears after orchestration evidence exists.
-          </p>
-        ) : (
-          <div className="space-y-3 text-sm">
-            <div className="grid gap-2 sm:grid-cols-3">
-              <div>
-                <p className="text-xs text-slate-500">Integrity</p>
-                <p
-                  className={cn(
-                    'font-medium capitalize',
-                    replayInvestigation.integrity.confidence === 'high' &&
-                      'text-emerald-400',
-                    replayInvestigation.integrity.confidence === 'medium' &&
-                      'text-amber-300',
-                    replayInvestigation.integrity.confidence !== 'high' &&
-                      replayInvestigation.integrity.confidence !== 'medium' &&
-                      'text-red-400'
-                  )}
-                >
-                  {replayInvestigation.integrity.confidence}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500">Determinism</p>
-                <p className="font-medium capitalize text-slate-200">
-                  {replayInvestigation.determinism.level}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500">Boundary</p>
-                <p className="font-medium text-slate-200">
-                  {String(replayInvestigation.boundary.mode || 'full')}
-                </p>
-              </div>
-            </div>
-            <div className="grid gap-2 sm:grid-cols-3">
-              <p className="text-slate-300">
-                Phase:{' '}
-                <span className="font-medium text-white">
-                  {replayInvestigation.state.phase || 'unknown'}
-                </span>
-              </p>
-              <p className="text-slate-300">
-                Status:{' '}
-                <span className="font-medium text-white">
-                  {replayInvestigation.state.status || 'unknown'}
-                </span>
-              </p>
-              <p className="text-slate-300">
-                Step:{' '}
-                <span className="font-medium text-white">
-                  {replayInvestigation.state.current_step_index ?? 0}
-                </span>
-              </p>
-            </div>
-            <p className="text-xs text-slate-400">
-              Events applied: {replayInvestigation.integrity.event_count_applied} /{' '}
-              {replayInvestigation.integrity.event_count_read} • Workspace:{' '}
-              {replayInvestigation.workspace_evidence.status}
-            </p>
-            {replayInvestigation.drift_findings.length > 0 && (
-              <div className="space-y-1">
-                {replayInvestigation.drift_findings.slice(0, 3).map((finding, idx) => (
-                  <p
-                    key={`${String(finding.type || 'finding')}-${idx}`}
-                    className="rounded-md border border-[color:var(--oc-border-soft)] px-2 py-1 text-xs text-slate-300"
-                  >
-                    {String(finding.type || 'finding')}: {String(finding.summary || '')}
-                  </p>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {visibleMatches.length > 0 && (
-        <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-medium text-slate-300">Similar Failed Runs</h3>
-            <span className="text-xs text-slate-400">{visibleMatches.length} matches</span>
-          </div>
-          <div className="space-y-2">
-            {visibleMatches.slice(0, 3).map((match) => (
-              <div key={match.session_id} className="rounded-md border border-[color:var(--oc-border-soft)] p-3">
-                <div className="flex items-center justify-between gap-3">
-                  <p className="text-sm font-medium text-slate-200">
-                    #{match.session_id} {match.session_name}
-                  </p>
-                  <span className="text-xs text-primary-300">
-                    {(match.similarity_score * 100).toFixed(0)}% similar
-                  </span>
-                </div>
-                <p className="mt-1 text-xs text-slate-400">
-                  Retries {match.retry_count} • Tool failures {match.tool_failure_count} • Intent gaps {match.intent_gap_count}
-                </p>
-                {match.shared_tags.length > 0 && (
-                  <p className="mt-1 text-xs text-slate-400">
-                    Shared: {match.shared_tags.slice(0, 4).join(', ')}
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-      </div>
-    </details>
   );
 }
 

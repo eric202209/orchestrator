@@ -1,10 +1,10 @@
 import { describeSessionRuntime } from '@/lib/attemptFacts';
 import { apiDate } from '@/lib/apiDate';
 import { useState, useEffect, useCallback } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { sessionsAPI, projectsAPI } from '../api/client';
 import type { Session, Project, Page } from '../types/api';
-import { deriveRunStateFromSession, getRunStateDisplay } from '../lib/runState';
+import { deriveRunStateFromSession, getRunStateDisplay, type ProductRunState } from '../lib/runState';
 import {
   Terminal,
   Clock,
@@ -15,21 +15,13 @@ import { formatDistanceToNow } from 'date-fns';
 import { EmptyState, LoadFailed, Skeleton } from '../components/ui';
 import { PaginationControls } from '../components/PaginationControls';
 
-const sessionAccentClasses: Record<string, string> = {
-  done: 'border-l-emerald-500/80',
+const accentClasses: Partial<Record<ProductRunState, string>> = {
   completed: 'border-l-emerald-500/80',
   failed: 'border-l-red-500/80',
-  error: 'border-l-red-500/80',
   paused: 'border-l-amber-500/80',
-  awaiting_input: 'border-l-amber-500/80',
-  stopped: 'border-l-slate-600',
-  cancelled: 'border-l-slate-600',
-  canceled: 'border-l-slate-600',
+  waiting_for_user: 'border-l-amber-500/80',
   running: 'border-l-primary-500/80',
-  pending: 'border-l-slate-500',
 };
-
-const mutedSessionStatuses = new Set(['stopped', 'cancelled', 'canceled']);
 
 type SessionFilter = 'all' | 'active' | 'needs_attention' | 'completed' | 'stopped';
 
@@ -68,7 +60,9 @@ function SessionsList() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [projects, setProjects] = useState<Record<number, Project>>({});
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState<SessionFilter>('all');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requested = searchParams.get('filter');
+  const filter = sessionFilterLabels.find((item) => item.key === requested)?.key ?? 'all';
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
   const [pageData, setPageData] = useState<Omit<Page<Session>, 'items'>>({
@@ -139,8 +133,8 @@ function SessionsList() {
   }, [page, filter, query, fetchSessions]);
 
   const handleFilterChange = (newFilter: SessionFilter) => {
-    setFilter(newFilter);
     // page reset happens via the effect above
+    setSearchParams(newFilter === 'all' ? {} : { filter: newFilter });
   };
 
   return (
@@ -236,10 +230,10 @@ function SessionsList() {
           <div className="overflow-hidden rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] divide-y divide-[color:var(--oc-border-soft)]">
             {sessions.map((session) => {
               const project = projects[session.project_id || 0];
-              const statusKey = session.status?.toLowerCase() || '';
-              const accentClass = sessionAccentClasses[statusKey] || 'border-l-slate-600';
-              const isMuted = mutedSessionStatuses.has(statusKey);
-              const runDisplay = getRunStateDisplay(deriveRunStateFromSession(session));
+              const runState = deriveRunStateFromSession(session);
+              const accentClass = accentClasses[runState] || 'border-l-slate-600';
+              const isMuted = runState === 'stopped';
+              const runDisplay = getRunStateDisplay(runState);
               return (
                 <Link
                   key={session.id}

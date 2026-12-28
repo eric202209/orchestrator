@@ -364,6 +364,14 @@ def model_lane_snapshot(db: Optional[Session] = None) -> Dict[str, Any]:
     )
 
 
+def record_model_lane(db: Session, session: Any) -> None:
+    """Record on a new Session the runtime its Tasks will use."""
+
+    lane = model_lane_snapshot(db)
+    session.model_lane_label = lane.get("label")
+    session.model_lane_metadata = lane
+
+
 def diagnose_runtime_lane(db: Optional[Session] = None) -> Dict[str, Any]:
     """Return a structured health verdict for the current runtime lane.
 

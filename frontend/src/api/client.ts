@@ -10,15 +10,10 @@ import type {
   PlanningSession,
   PlanningSessionSummary,
   LogEntry,
-  SessionStatistics,
   User,
-  SortedLogsResponse,
-  TaskSortedLogsResponse,
   TaskExecutionChangeSetResponse,
   ChangeSetDiffResponse,
   DeletionConfirmation,
-  ProjectLogsResponse,
-  WorkspaceInfo,
   SessionFilters,
   TaskFilters,
   Page,
@@ -50,8 +45,6 @@ import type {
   ExecutionAnalytics,
   OperatorAnalytics,
   DecisionAnalytics,
-  DecisionDrilldown,
-  AnalyticsWindow,
   KnowledgeLibraryItem,
   KnowledgeLibraryPage,
   KnowledgeUsageSummary,
@@ -164,16 +157,6 @@ export const authAPI = {
     apiClient.post("/auth/register", { email, password }),
 
   getMe: () => apiClient.get<User>("/auth/me"),
-
-  createApiKey: (name: string) => apiClient.post("/auth/api-keys", { name }),
-
-  getApiKeys: () =>
-    apiClient.get<Array<{ id: number; name: string; created_at: string }>>(
-      "/auth/api-keys",
-    ),
-
-  revokeApiKey: (id: number) => apiClient.delete(`/auth/api-keys/${id}`),
-
   getWsTicket: () =>
     apiClient.post<{ ticket: string; expires_at: string }>("/auth/ws-ticket"),
 };
@@ -219,8 +202,6 @@ export const projectsAPI = {
 
   delete: (id: number) => apiClient.delete(`/projects/${id}`),
 
-  getSessions: (projectId: number, params?: SessionFilters) =>
-    apiClient.get<Session[] | Page<Session>>(`/projects/${projectId}/sessions`, { params }),
   getPlans: (projectId: number) =>
     apiClient.get<Plan[]>(`/projects/${projectId}/plans`),
   getWorkspaceOverview: (projectId: number) =>
@@ -343,25 +324,6 @@ export const projectsAPI = {
       task_subfolder: string;
       workspace_status: string;
     }>(`/projects/${projectId}/workspace-archive/restore`, data),
-
-  // Get logs for a project (filters by project_id, not session_id)
-  getLogs: (
-    projectId: number,
-    limit?: number,
-    level?: string,
-    search?: string,
-    order: "asc" | "desc" = "desc",
-  ) => {
-    const params = new URLSearchParams();
-    if (limit) params.append("limit", limit.toString());
-    if (level) params.append("level", level);
-    if (search) params.append("search", search);
-    params.append("order", order);
-
-    return apiClient.get<ProjectLogsResponse>(
-      `/projects/${projectId}/logs?${params.toString()}`,
-    );
-  },
 };
 
 export const plannerAPI = {
@@ -509,32 +471,6 @@ export const tasksAPI = {
     id: number,
     data?: { task_execution_id?: number; note?: string },
   ) => apiClient.post(`/tasks/${id}/change-set/reject`, data || {}),
-
-
-
-  // Get sorted logs for a task
-  getSortedLogs: (
-    id: number,
-    order: "asc" | "desc" = "desc",
-    deduplicate: boolean = true,
-    level?: string,
-    limit?: number,
-    offset: number = 0,
-  ) => {
-    const params = new URLSearchParams();
-    params.append("order", order);
-    params.append("deduplicate", deduplicate.toString());
-    if (level) params.append("level", level);
-    if (limit) params.append("limit", limit.toString());
-    params.append("offset", offset.toString());
-
-    return apiClient.get<TaskSortedLogsResponse>(
-      `/tasks/${id}/logs/sorted?${params.toString()}`,
-      {
-        timeout: 60000, // 1 minute - much faster with database sorting + pagination
-      },
-    );
-  },
 };
 
 // Sessions API
@@ -573,25 +509,6 @@ export const sessionsAPI = {
 
   resume: (id: number) => apiClient.post(`/sessions/${id}/resume`),
 
-  refreshTasks: (id: number) =>
-    apiClient.post<{
-      session_id: number;
-      execution_mode: "automatic" | "manual";
-      counts: {
-        total: number;
-        pending: number;
-        running: number;
-        done: number;
-        failed: number;
-      };
-      queued_task?: {
-        task_id: number;
-        task_name: string;
-        celery_id: string;
-        plan_position?: number | null;
-      } | null;
-    }>(`/sessions/${id}/refresh-tasks`),
-
   runTask: (sessionId: number, taskId: number) =>
     apiClient.post<{
       status: string;
@@ -605,43 +522,6 @@ export const sessionsAPI = {
       };
     }>(`/sessions/${sessionId}/tasks/${taskId}/run`),
 
-  // Overwrite protection endpoints
-  checkOverwrites: (
-    sessionId: number,
-    data: {
-      project_id: number;
-      task_subfolder: string;
-      planned_files?: string[];
-    },
-  ) =>
-    apiClient.post<{
-      safe_to_proceed: boolean;
-      workspace_exists: boolean;
-      file_count: number;
-      would_overwrite: boolean;
-      warning_message?: string;
-      conflicting_files: string[];
-    }>(`/sessions/${sessionId}/check-overwrites`, data),
-
-  createBackup: (sessionId: number) =>
-    apiClient.post<{
-      success: boolean;
-      backup_path?: string;
-      files_backed_up?: number;
-      error?: string;
-    }>(`/sessions/${sessionId}/create-backup`),
-
-  getWorkspaceInfo: (sessionId: number) =>
-    apiClient.get<WorkspaceInfo>(`/sessions/${sessionId}/workspace-info`),
-
-  // Checkpoint management endpoints
-  saveCheckpoint: (sessionId: number) =>
-    apiClient.post<{
-      success: boolean;
-      session_id: number;
-      message: string;
-    }>(`/sessions/${sessionId}/checkpoint/save`),
-
   listCheckpoints: (sessionId: number) =>
     apiClient.get<{
       session_id: number;
@@ -649,16 +529,6 @@ export const sessionsAPI = {
       recommended_checkpoint_name?: string | null;
       checkpoints: Checkpoint[];
     }>(`/sessions/${sessionId}/checkpoints`),
-
-  loadCheckpoint: (sessionId: number, checkpointName?: string) =>
-    apiClient.post<{
-      success: boolean;
-      session_key: string;
-      message: string;
-      session_id: number;
-    }>(`/sessions/${sessionId}/checkpoint/load`, undefined, {
-      params: { checkpoint_name: checkpointName || "" },
-    }),
 
   inspectCheckpoint: (sessionId: number, checkpointName: string) =>
     apiClient.get<CheckpointInspection>(
@@ -756,39 +626,6 @@ export const sessionsAPI = {
       `/sessions/${sessionId}/checkpoints/${encodeURIComponent(checkpointName)}/replay`,
     ),
 
-  deleteCheckpoint: (sessionId: number, checkpointName: string) =>
-    apiClient.delete<{
-      success: boolean;
-      message: string;
-    }>(
-      `/sessions/${sessionId}/checkpoints/${encodeURIComponent(checkpointName)}`,
-    ),
-
-  cleanupCheckpoints: (
-    sessionId: number,
-    keepLatest?: number,
-    maxAgeHours?: number,
-  ) =>
-    apiClient.post<{
-      success: boolean;
-      deleted_count: number;
-      kept_count: number;
-    }>(`/sessions/${sessionId}/checkpoint/cleanup`, undefined, {
-      params: {
-        keep_latest: keepLatest || 3,
-        max_age_hours: maxAgeHours || 24,
-      },
-    }),
-
-  startSession: (id: number, taskDescription: string) =>
-    apiClient.post(`/sessions/${id}/start`, {
-      task_description: taskDescription,
-    }),
-  startOpenClaw: (id: number, taskDescription: string) =>
-    apiClient.post(`/sessions/${id}/start`, {
-      task_description: taskDescription,
-    }),
-
   generateSteps: (data: { task_name: string; description: string }) =>
     apiClient.post<Array<{ title: string; description: string }>>(
       "/generate-steps",
@@ -797,40 +634,6 @@ export const sessionsAPI = {
 
   getLogs: (id: number) =>
     apiClient.get<{ logs: LogEntry[]; total: number }>(`/sessions/${id}/logs`),
-
-  getTools: (id: number) =>
-    apiClient.get<
-      Array<{
-        id: number;
-        tool_name: string;
-        parameters: string;
-        result: string;
-        executed_at: string;
-      }>
-    >(`/sessions/${id}/tools`),
-
-  getStatistics: (id: number) =>
-    apiClient.get<SessionStatistics>(`/sessions/${id}/statistics`),
-
-  trackTool: (
-    id: number,
-    data: { tool_name: string; parameters: string; result: string },
-  ) => apiClient.post(`/sessions/${id}/tools/track`, data),
-
-  getPromptTemplate: (id: number, templateName: string) =>
-    apiClient.get<{ template: string; variables: string[] }>(
-      `/sessions/${id}/prompts/${templateName}`,
-    ),
-
-  // WebSocket status stream — fetches a short-lived ticket first
-  getStatusStream: async (id: number) => {
-    const { data } = await authAPI.getWsTicket();
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const apiHost = getWebSocketHost();
-    return new WebSocket(
-      `${protocol}//${apiHost}/api/v1/sessions/${id}/status?ticket=${data.ticket}`,
-    );
-  },
 
   // WebSocket logs stream — fetches a short-lived ticket first
   getLogsStream: async (id: number) => {
@@ -841,22 +644,6 @@ export const sessionsAPI = {
       `${protocol}//${apiHost}/api/v1/sessions/${id}/logs/stream?ticket=${data.ticket}`,
     );
   },
-
-  // Human-in-the-loop intervention endpoints
-  requestIntervention: (
-    sessionId: number,
-    data: {
-      intervention_type: string;
-      prompt: string;
-      task_id?: number;
-      context_snapshot?: Record<string, unknown>;
-      expires_in_minutes?: number;
-    },
-  ) =>
-    apiClient.post<InterventionRequest>(
-      `/sessions/${sessionId}/request-intervention`,
-      data,
-    ),
 
   addOperatorGuidance: (
     sessionId: number,
@@ -931,30 +718,6 @@ export const sessionsAPI = {
     apiClient.get<KnowledgeUsageResponse>(
       `/sessions/${sessionId}/knowledge-usage`,
     ),
-
-  // Get sorted logs (with sorting and deduplication options)
-  getSortedLogs: (
-    id: number,
-    order: "asc" | "desc" = "desc",
-    deduplicate: boolean = true,
-    level?: string,
-    limit?: number,
-    offset: number = 0,
-  ) => {
-    const params = new URLSearchParams();
-    params.append("order", order);
-    params.append("deduplicate", deduplicate.toString());
-    if (level) params.append("level", level);
-    if (limit) params.append("limit", limit.toString());
-    params.append("offset", offset.toString());
-
-    return apiClient.get<SortedLogsResponse>(
-      `/sessions/${id}/logs/sorted?${params.toString()}`,
-      {
-        timeout: 60000, // 1 minute - much faster with database sorting + pagination
-      },
-    );
-  },
 };
 
 export const dashboardAPI = {
@@ -962,26 +725,6 @@ export const dashboardAPI = {
 };
 
 export const adminAPI = {
-  getOutcomeRates: (limit = 50) =>
-    apiClient.get<{
-      computed_at: string;
-      sessions_analyzed: number;
-      classified_sessions?: number;
-      outcome_rates: Record<string, number>;
-      outcome_counts: Record<string, number>;
-      task_outcomes?: {
-        total: number;
-        counts: Record<string, number>;
-        rates: Record<string, number>;
-        execution_attempts: number;
-        execution_attempts_done: number;
-        first_pass_task_ids: number[];
-        recovered_task_ids: number[];
-      };
-      operator_review_count: number;
-      gate_pass: boolean;
-      stuck_sessions: Array<{ session_id: number; status: string; terminal_class: string }>;
-    }>(`/admin/outcome-rates?limit=${limit}`),
 };
 
 export const guidanceAPI = {
@@ -1059,18 +802,6 @@ export const guidanceAPI = {
       archived_at: string | null;
       message: string;
     }>(`/guidance/${guidanceId}`),
-
-  getHistory: (guidanceId: number) =>
-    apiClient.get<{
-      id: number;
-      revisions: Array<{
-        revision: number;
-        message: string;
-        changed_by: string | null;
-        changed_at: string | null;
-        change_reason: string | null;
-      }>;
-    }>(`/guidance/${guidanceId}/history`),
 
   getRendered: (
     projectId: number,
@@ -1243,11 +974,6 @@ export const analyticsAPI = {
   getExecution: () => apiClient.get<ExecutionAnalytics>('/analytics/execution'),
   getOperators: () => apiClient.get<OperatorAnalytics>('/analytics/operators'),
   getDecision: () => apiClient.get<DecisionAnalytics>('/analytics/decision'),
-  getDecisionDrilldown: (params: {
-    kind: string;
-    target: string;
-    window?: AnalyticsWindow;
-  }) => apiClient.get<DecisionDrilldown>('/analytics/decision/drilldown', { params }),
 };
 
 export const knowledgeLibraryAPI = {

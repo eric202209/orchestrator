@@ -30,6 +30,10 @@ _FAILURE_EXPLANATIONS = {
         "The Task reached its limit of model requests or running time."
     ),
     "backend_capacity_limit": "The model server had no free capacity.",
+    "backend_transport_error": (
+        "The model server could not be reached, or its settings are wrong."
+    ),
+    "backend_timeout": "The model did not answer in time.",
 }
 _ENVIRONMENT_UNSUPPORTED = "Verification environment unsupported"
 
@@ -77,12 +81,26 @@ def _model_requests(db: Session, execution: TaskExecution) -> Optional[int]:
     return sent if recorded else None
 
 
+def _failing_tests(db: Session, execution: TaskExecution) -> Optional[dict[str, Any]]:
+    from app.services.orchestration.state.persistence import last_failing_tests
+
+    try:
+        return last_failing_tests(db, execution)
+    except (OSError, SQLAlchemyError, ValueError):
+        # Missing evidence must not hide the attempt itself.
+        return None
+
+
 def attempt_facts(
     db: Session, execution: Optional[TaskExecution], error_message: Optional[str]
 ) -> Optional[dict[str, Any]]:
     if execution is None:
         return None
     failed = execution.status == TaskStatus.FAILED
+    stopped_by_user = (
+        execution.status == TaskStatus.CANCELLED
+        and execution.failure_category == "manual_stop"
+    )
     return {
         "task_execution_id": execution.id,
         "status": execution.status.value,
@@ -97,4 +115,6 @@ def attempt_facts(
             if failed
             else None
         ),
+        "failing_tests": _failing_tests(db, execution) if failed else None,
+        "stopped_by_user": stopped_by_user,
     }

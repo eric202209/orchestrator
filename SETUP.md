@@ -92,7 +92,8 @@ curl -fsS http://127.0.0.1:8080/health
 | API documentation | http://localhost:8080/docs |
 
 Open the dashboard and register with the address from `ADMIN_EMAILS`. Then check
-the model roles and code execution in
+**Settings > Used by your Tasks**. It names the model for each kind of work, or the
+setting that is missing. For more detail, see
 [Health and Readiness](OPERATIONS.md#health-and-readiness).
 
 To stop, run `./stop_all.sh`.

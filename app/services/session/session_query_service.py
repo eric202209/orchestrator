@@ -24,6 +24,7 @@ from app.services.auth.authorization import get_session_for_user
 from app.services.orchestration.reporting.decision_timeline import (
     event_project_dir_candidates,
 )
+from app.services.query.attention_query_service import session_needs_attention
 
 MAX_TOOL_TRACK_JSON_CHARS = 20_000
 
@@ -34,8 +35,6 @@ _SESSION_ORDER_COLUMNS = {
     "name": SessionModel.name,
     "started_at": SessionModel.started_at,
 }
-
-_SESSION_ATTENTION_STATUSES = ("failed", "awaiting_input", "stopped")
 
 
 def require_session_access(
@@ -113,7 +112,7 @@ def apply_session_filters(
     if status:
         query = query.filter(SessionModel.status == status)
     if needs_attention is True:
-        query = query.filter(SessionModel.status.in_(_SESSION_ATTENTION_STATUSES))
+        query = query.filter(session_needs_attention())
     if search:
         query = query.filter(SessionModel.name.ilike(f"%{search}%"))
     if created_after:

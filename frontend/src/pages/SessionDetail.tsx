@@ -100,6 +100,7 @@ const MAX_TIMELINE_EVENTS = 150;
 const MAX_LOG_MESSAGE_PARSE_CHARS = 1_000_000;
 const MAX_BUFFERED_LOGS = 300;
 const TERMINAL_SESSION_STATUSES = new Set(['stopped', 'failed', 'cancelled', 'canceled']);
+const RECOVERY_SESSION_STATUSES = new Set([...TERMINAL_SESSION_STATUSES, 'paused', 'awaiting_input']);
 
 const pageItems = <T,>(data: Page<T> | T[] | null | undefined): T[] =>
   Array.isArray(data) ? data : data?.items ?? [];
@@ -1337,11 +1338,7 @@ export default function SessionDetail() {
         if (action.task_id != null) {
           void sessionsAPI.runTask(id, action.task_id)
             .then(() => sessionsAPI.getById(id))
-            .then((r) => setSession(r.data))
-            .then(() => {
-              void loadRecoveryContext(id);
-              void loadSessionDigest(id);
-            });
+            .then((r) => setSession(r.data));
         }
         break;
       case 'diagnostics':
@@ -1367,8 +1364,6 @@ export default function SessionDetail() {
           .then((r) => setSession(r.data))
           .then(() => {
             setActiveTab('timeline');
-            void loadRecoveryContext(id);
-            void loadSessionDigest(id);
             void loadDecisionTimeline(id);
           })
           .catch((error) => {
@@ -1379,7 +1374,21 @@ export default function SessionDetail() {
       default:
         break;
     }
-  }, [loadDecisionTimeline, loadRecoveryContext, loadSessionDigest, navigate, pendingAgentInterventions.length, session, sessionId]);
+  }, [loadDecisionTimeline, navigate, pendingAgentInterventions.length, session, sessionId]);
+
+  // The recovery advice belongs to the present state, whoever changed it.
+  const recoverySessionId = session?.id;
+  const recoveryStatus = session?.status;
+  const lastTransitionAt = session?.orchestration_state?.last_transition_at;
+  useEffect(() => {
+    if (!recoverySessionId || !recoveryStatus) return;
+    if (RECOVERY_SESSION_STATUSES.has(recoveryStatus)) {
+      void loadRecoveryContext(recoverySessionId);
+      void loadSessionDigest(recoverySessionId);
+    } else {
+      setRecoveryContext(null);
+    }
+  }, [lastTransitionAt, loadRecoveryContext, loadSessionDigest, recoverySessionId, recoveryStatus]);
 
   const handleSubmitReply = useCallback(async (interventionId: number, reply: string) => {
     if (!sessionId) return;
@@ -1717,11 +1726,6 @@ export default function SessionDetail() {
         if (sessionRes.data.status === 'stopped') {
           void loadFailureSummary(sessionRes.data.id);
         }
-        const recoveryStatuses = new Set(['paused', 'stopped', 'failed', 'cancelled', 'canceled', 'awaiting_input']);
-        if (recoveryStatuses.has(sessionRes.data.status)) {
-          void loadRecoveryContext(sessionRes.data.id);
-          void loadSessionDigest(sessionRes.data.id);
-        }
       } catch (err) {
         if (abortController.signal.aborted) return;
         console.error('Failed to load session:', err);
@@ -1868,7 +1872,6 @@ export default function SessionDetail() {
         }
       }
       pushTimelineEvent(`Session started with status: ${updated.data.status}`, 'INFO');
-      alert(`Session ${session.name} started successfully!`);
     } catch (error: unknown) {
       setSession(previousSession);
       const apiError = error as ApiErrorLike;

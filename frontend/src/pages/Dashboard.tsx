@@ -10,7 +10,7 @@ import {
   GitBranch,
   FileText,
 } from 'lucide-react';
-import { Skeleton } from '../components/ui';
+import { LoadFailed, Skeleton } from '../components/ui';
 
 const truncatePrompt = (prompt: string, max = 70): string =>
   prompt.length > max ? `${prompt.slice(0, max - 1)}…` : prompt;
@@ -19,6 +19,7 @@ function Dashboard() {
   const navigate = useNavigate();
   const [user, setUser] = useState<User | null>(null);
   const [attention, setAttention] = useState<DashboardAttention | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [isAuthChecked, setIsAuthChecked] = useState(false);
 
@@ -34,8 +35,10 @@ function Dashboard() {
     try {
       const res = await dashboardAPI.getAttention();
       setAttention(res.data);
+      setLoadFailed(false);
     } catch {
-      // ignore — keep last known state
+      // The last known state stays, marked as possibly outdated.
+      setLoadFailed(true);
     } finally {
       setLoading(false);
     }
@@ -72,13 +75,17 @@ function Dashboard() {
     );
   }
 
-  const pendingInterventions = attention?.pending_interventions ?? [];
-  const totalProjects = attention?.total_projects ?? 0;
-  const totalTasks = attention?.total_tasks ?? 0;
-  const runningSessions = attention?.running_sessions ?? 0;
-  const completedTasks = attention?.completed_tasks ?? 0;
-  const sessionsNeedingAttention = attention?.sessions_needing_attention ?? 0;
-  const tasksPendingReview = attention?.tasks_pending_review ?? 0;
+  if (!attention) {
+    return <LoadFailed what="The Dashboard" onRetry={fetchAttentionData} />;
+  }
+
+  const pendingInterventions = attention.pending_interventions;
+  const totalProjects = attention.total_projects;
+  const totalTasks = attention.total_tasks;
+  const runningSessions = attention.running_sessions;
+  const completedTasks = attention.completed_tasks;
+  const sessionsNeedingAttention = attention.sessions_needing_attention;
+  const tasksPendingReview = attention.tasks_pending_review;
 
   const hasNothingToShow =
     pendingInterventions.length === 0 &&
@@ -105,6 +112,12 @@ function Dashboard() {
           Sign out
         </button>
       </div>
+
+      {loadFailed && (
+        <p className="mb-4 text-xs text-amber-300">
+          The latest update failed. These numbers may be out of date.
+        </p>
+      )}
 
       {/* System overview counts */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
@@ -142,11 +155,28 @@ function Dashboard() {
       </div>
 
       {/* Action sections */}
-      {hasNothingToShow ? (
+      {totalProjects === 0 ? (
+        <div className="bg-[color:var(--oc-surface)] rounded-lg border border-[color:var(--oc-border-soft)] px-6 py-8">
+          <h2 className="text-sm font-medium text-white">Get started</h2>
+          <ol className="mt-3 list-decimal space-y-2 pl-5 text-sm text-slate-300">
+            <li>
+              <Link to="/settings" className="text-primary-400 hover:text-primary-300">
+                Check which model your Tasks will use
+              </Link>
+            </li>
+            <li>
+              <Link to="/projects" className="text-primary-400 hover:text-primary-300">
+                Create a project
+              </Link>
+            </li>
+            <li>Open the project, add a Task and select Run.</li>
+          </ol>
+        </div>
+      ) : hasNothingToShow ? (
         <div className="bg-[color:var(--oc-surface)] rounded-lg border border-[color:var(--oc-border-soft)] px-6 py-12 text-center">
           <CheckCircle2 className="h-8 w-8 mx-auto mb-3 text-emerald-500/50" />
           <p className="text-sm font-medium text-slate-300">Nothing requires attention.</p>
-          <p className="text-xs text-slate-500 mt-1">All sessions are healthy.</p>
+          <p className="text-xs text-slate-500 mt-1">No failed work, open questions or reviews are waiting for you.</p>
         </div>
       ) : (
         <div className="space-y-4">
@@ -186,7 +216,7 @@ function Dashboard() {
 
           {sessionsNeedingAttention > 0 && (
             <Link
-              to="/sessions"
+              to="/sessions?filter=needs_attention"
               className="flex items-center justify-between bg-[color:var(--oc-surface)] rounded-lg border border-[color:var(--oc-border-soft)] px-5 py-4 hover:bg-[color:var(--oc-surface-raised)] transition-colors group"
             >
               <div className="flex items-center gap-2">
@@ -203,7 +233,7 @@ function Dashboard() {
 
           {tasksPendingReview > 0 && (
             <Link
-              to="/tasks"
+              to="/tasks?filter=review"
               className="flex items-center justify-between bg-[color:var(--oc-surface)] rounded-lg border border-[color:var(--oc-border-soft)] px-5 py-4 hover:bg-[color:var(--oc-surface-raised)] transition-colors group"
             >
               <div className="flex items-center gap-2">

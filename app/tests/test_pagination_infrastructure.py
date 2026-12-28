@@ -30,12 +30,12 @@ from app.models import (
     Project,
     Session as SessionModel,
     Task,
+    TaskExecution,
     TaskStatus,
     User,
 )
 from app.schemas.pagination import Page, QueryOptions, paginate
 from app.services.query.attention_query_service import (
-    ATTENTION_STATUSES,
     AttentionQueryService,
 )
 
@@ -866,6 +866,27 @@ def _make_user_and_project(db, uid: int, email: str, name: str = "Project") -> t
     return user, project
 
 
+def _attempt(db, session, task, status) -> None:
+    number = db.query(TaskExecution).filter_by(task_id=task.id).count() + 1
+    db.add(
+        TaskExecution(
+            session_id=session.id,
+            task_id=task.id,
+            attempt_number=number,
+            status=status,
+        )
+    )
+    db.commit()
+
+
+def _attention_ids(client, project) -> list[int]:
+    response = client.get(
+        f"/api/v1/projects/{project.id}/sessions?page=1&needs_attention=true"
+    )
+    assert response.status_code == 200
+    return [item["id"] for item in response.json()["items"]]
+
+
 class TestAttentionQueryService:
     def test_get_pending_interventions_empty(self, db):
         user, _ = _make_user_and_project(db, 10, "u10@x.com")
@@ -892,11 +913,57 @@ class TestAttentionQueryService:
         assert len(result) == 1
         assert result[0]["status"] == "pending"
 
-    def test_attention_statuses_constant(self):
-        assert "failed" in ATTENTION_STATUSES
-        assert "awaiting_input" in ATTENTION_STATUSES
-        assert "stopped" in ATTENTION_STATUSES
-        assert "running" not in ATTENTION_STATUSES
+    @pytest.mark.parametrize("session_status", ["failed", "paused", "stopped"])
+    def test_unresolved_failure_needs_attention(self, client, db, session_status):
+        """The status a failure leaves behind does not decide."""
+        project = _make_project(db)
+        task = _make_task(db, project, title="t", status=TaskStatus.FAILED)
+        session = _make_session(db, project, name="s", status=session_status)
+        _attempt(db, session, task, TaskStatus.FAILED)
+        assert _attention_ids(client, project) == [session.id]
+
+    @pytest.mark.parametrize(
+        "task_status", [TaskStatus.DONE, TaskStatus.CANCELLED], ids=str
+    )
+    def test_settled_task_needs_no_attention(self, client, db, task_status):
+        project = _make_project(db)
+        task = _make_task(db, project, title="t", status=task_status)
+        session = _make_session(db, project, name="s", status="failed")
+        _attempt(db, session, task, TaskStatus.FAILED)
+        assert _attention_ids(client, project) == []
+
+    def test_only_the_session_of_the_newest_attempt_counts(self, client, db):
+        project = _make_project(db)
+        task = _make_task(db, project, title="t", status=TaskStatus.FAILED)
+        first = _make_session(db, project, name="first", status="failed")
+        second = _make_session(db, project, name="second", status="paused")
+        _attempt(db, first, task, TaskStatus.FAILED)
+        _attempt(db, second, task, TaskStatus.FAILED)
+        assert _attention_ids(client, project) == [second.id]
+        _attempt(db, second, task, TaskStatus.RUNNING)
+        assert _attention_ids(client, project) == []
+
+    def test_stop_by_the_user_needs_no_attention(self, client, db):
+        project = _make_project(db)
+        task = _make_task(db, project, title="t", status=TaskStatus.PENDING)
+        session = _make_session(db, project, name="s", status="stopped")
+        _attempt(db, session, task, TaskStatus.CANCELLED)
+        assert _attention_ids(client, project) == []
+
+    def test_dashboard_count_equals_the_filtered_list(self, client, db):
+        project = _make_project(db)
+        for index, status in enumerate(["failed", "paused", "stopped", "completed"]):
+            task = _make_task(db, project, title=f"t{index}", status=TaskStatus.FAILED)
+            session = _make_session(db, project, name=f"s{index}", status=status)
+            if index % 2 == 0:
+                _attempt(db, session, task, TaskStatus.FAILED)
+        _make_session(db, project, name="waiting", status="awaiting_input")
+        count = client.get("/api/v1/dashboard/attention").json()
+        assert (
+            count["sessions_needing_attention"]
+            == len(_attention_ids(client, project))
+            == 3
+        )
 
     def test_get_sessions_needing_attention_count(self, db):
         user, project = _make_user_and_project(db, 13, "u13@x.com")
@@ -925,23 +992,6 @@ class TestAttentionQueryService:
         svc = AttentionQueryService(db)
         count = svc.get_review_queue_count(user)
         assert count == 1
-
-    def test_get_attention_sessions(self, db):
-        user, project = _make_user_and_project(db, 15, "u15@x.com")
-        _make_session(db, project, name="running", status="running")
-        _make_session(db, project, name="failed", status="failed")
-        svc = AttentionQueryService(db)
-        sessions = svc.get_attention_sessions(user)
-        assert all(s.status in ATTENTION_STATUSES for s in sessions)
-
-    def test_get_review_queue_tasks(self, db):
-        user, project = _make_user_and_project(db, 16, "u16@x.com")
-        _make_task(db, project, title="ready", workspace_status="ready")
-        _make_task(db, project, title="isolated", workspace_status="isolated")
-        svc = AttentionQueryService(db)
-        tasks = svc.get_review_queue_tasks(user)
-        assert all(t.workspace_status == "ready" for t in tasks)
-        assert len(tasks) == 1
 
 
 # ===========================================================================

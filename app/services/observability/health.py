@@ -46,7 +46,7 @@ def _contained_execution_evidence() -> dict:
     return evidence
 
 
-def _execution_capability_payload() -> dict:
+def execution_capability_payload() -> dict:
     """Describe control-plane readiness separately from generated-code safety.
 
     ``status`` is configuration only. ``evidence`` says what is known beyond
@@ -72,14 +72,14 @@ def _execution_capability_payload() -> dict:
         return {
             "status": "configured",
             "reason": "normal_product_contained_execution_configured",
-            "action": "Verify the authenticated C2 Gateway and Host Launcher containment before accepting coding work.",
+            "action": "Run one small Task that uses pytest to confirm that the sandbox answers.",
             "evidence": _contained_execution_evidence(),
         }
 
     return {
         "status": "unavailable",
         "reason": "protected_execution_boundary_unavailable",
-        "action": "Provision or connect the existing authenticated C2 Gateway and protected Worker; local generated-code fallback is not permitted.",
+        "action": "Install the code-execution sandbox as described in SETUP.md. Without it, code written by the model is never run.",
     }
 
 
@@ -106,7 +106,7 @@ def health_payload() -> tuple[dict, int]:
         "agent_backend": settings.AGENT_BACKEND,
         "capabilities": {
             "control_plane": {"status": "ready"},
-            "generated_code_execution": _execution_capability_payload(),
+            "generated_code_execution": execution_capability_payload(),
         },
     }
     overall_status = "healthy"

@@ -39,8 +39,18 @@ describe('deriveRunState', () => {
     ).toBe('rollback_available');
   });
 
-  it('maps active sessions to running', () => {
-    expect(deriveRunStateFromSession({ status: 'awaiting_input' })).toBe('running');
+  it('names each Session state for what it is', () => {
+    const state = (status: string, attempt_status?: string) =>
+      deriveRunStateFromSession({
+        status,
+        orchestration_state: { attempt_status },
+      } as Parameters<typeof deriveRunStateFromSession>[0]);
+    expect(state('running')).toBe('running');
+    expect(state('awaiting_input')).toBe('waiting_for_user');
+    expect(state('paused', 'pending')).toBe('paused');
+    expect(state('paused', 'failed')).toBe('failed');
+    expect(state('stopped', 'cancelled')).toBe('stopped');
+    expect(state('stopped', 'failed')).toBe('failed');
   });
 
   it('tells work that waits from work that runs', () => {
@@ -50,13 +60,11 @@ describe('deriveRunState', () => {
   });
 
   it('does not map stopped sessions to running', () => {
-    expect(deriveRunStateFromSession({ status: 'stopped' })).toBe('failed');
-    expect(deriveRunState({ sessionStatus: 'stop' })).toBe('failed');
+    expect(deriveRunStateFromSession({ status: 'stopped' })).toBe('stopped');
   });
 
   it('does not map completed sessions to running', () => {
     expect(deriveRunStateFromSession({ status: 'completed' })).toBe('completed');
-    expect(deriveRunState({ sessionStatus: 'done' })).toBe('completed');
     expect(getRunStateDisplay('completed').label).toBe('Completed');
   });
 

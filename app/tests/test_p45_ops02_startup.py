@@ -497,7 +497,7 @@ def test_health_reports_missing_generated_code_containment_without_hiding_contro
     capability = payload["details"]["capabilities"]["generated_code_execution"]
     assert capability["status"] == "unavailable"
     assert capability["reason"] == "protected_execution_boundary_unavailable"
-    assert "authenticated C2 Gateway" in capability["action"]
+    assert "sandbox as described in SETUP.md" in capability["action"]
 
 
 def test_startup_failure_cleanup_is_explicitly_owned_by_startup():

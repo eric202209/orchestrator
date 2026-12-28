@@ -1102,6 +1102,75 @@ def _verification_evidence_name(
     )
 
 
+def _verification_records(
+    db: Session,
+    runtime_root: Path,
+    *,
+    project_id: int,
+    session_id: int,
+    task_id: int,
+    task_execution_id: int,
+) -> list[Dict[str, Any]]:
+    """The retained verification records of one attempt, newest first."""
+
+    events_dir = control_state_family_dir(
+        project_control_state_location(runtime_root, project_id, db=db),
+        FAMILY_EVENTS,
+        project_id=project_id,
+    )
+    path = events_dir / _verification_evidence_name(
+        session_id, task_id, task_execution_id
+    )
+    if not path.is_file():
+        return []
+    records = []
+    for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            continue
+    return records
+
+
+def last_failing_tests(
+    db: Session, execution: TaskExecution
+) -> Optional[Dict[str, Any]]:
+    """The tests that failed in the last check of an attempt, as recorded.
+
+    ``check_passed_before`` is true only when the same check was observed to
+    pass on the project without the change. Why they fail is not judged here.
+    """
+
+    from app.services.workspace.system_settings import get_effective_runtime_root
+
+    task = db.get(Task, execution.task_id)
+    if task is None:
+        return None
+    records = _verification_records(
+        db,
+        get_effective_runtime_root(db),
+        project_id=task.project_id,
+        session_id=execution.session_id,
+        task_id=execution.task_id,
+        task_execution_id=execution.id,
+    )
+    # Other stages run on the original project, not on the changed files.
+    last = next(
+        (r for r in records if r.get("verification_stage") in {None, "completion"}),
+        None,
+    )
+    if last is None or last.get("verification_status") != "failed":
+        return None
+    failing = (last.get("repair_progress") or {}).get("failing")
+    if not failing:
+        return None
+    relation = (last.get("baseline_comparison") or {}).get("relation")
+    return {
+        "tests": list(failing),
+        "check_passed_before": relation == "baseline_passed",
+    }
+
+
 def latest_contained_execution(
     db: Session, *, executions: int = 5
 ) -> Optional[Dict[str, Any]]:
@@ -1122,21 +1191,14 @@ def latest_contained_execution(
         .limit(executions)
     )
     for execution_id, session_id, task_id, project_id in rows:
-        events_dir = control_state_family_dir(
-            project_control_state_location(runtime_root, project_id, db=db),
-            FAMILY_EVENTS,
+        for record in _verification_records(
+            db,
+            runtime_root,
             project_id=project_id,
-        )
-        path = events_dir / _verification_evidence_name(
-            session_id, task_id, execution_id
-        )
-        if not path.is_file():
-            continue
-        for line in reversed(path.read_text(encoding="utf-8").splitlines()):
-            try:
-                record = json.loads(line)
-            except ValueError:
-                continue
+            session_id=session_id,
+            task_id=task_id,
+            task_execution_id=execution_id,
+        ):
             if record.get("execution_kind") == "host_sandbox":
                 return {
                     "task_execution_id": execution_id,

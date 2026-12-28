@@ -27,11 +27,13 @@ from app.services.agents.agent_runtime import (
     UnsupportedRuntimeProfileError,
     resolve_backend_name_for_role,
     resolve_planning_runtime_configuration,
+    runtime_roles_for_settings,
 )
 from app.services.model_adaptation import (
     get_adaptation_profile,
     list_adaptation_profiles,
 )
+from app.services.observability.health import execution_capability_payload
 from app.services.orchestration.policy import (
     get_policy_profile,
     list_policy_profiles,
@@ -232,6 +234,8 @@ def get_app_settings(
             "available_adaptation_profiles": [
                 profile.to_dict() for profile in list_adaptation_profiles()
             ],
+            "runtime_roles": runtime_roles_for_settings(db),
+            "generated_code_execution": execution_capability_payload(),
         },
     }
 

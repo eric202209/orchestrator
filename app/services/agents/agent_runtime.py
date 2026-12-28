@@ -180,6 +180,14 @@ def _configured_context_tokens(role: BackendRole) -> Optional[int]:
         ) from exc
 
 
+def _context_setting_name(role: BackendRole) -> str:
+    return (
+        "EXECUTION_CONTEXT_TOKENS"
+        if role is BackendRole.EXECUTION
+        else "PLANNING_REPAIR_CONTEXT_TOKENS"
+    )
+
+
 def _role_provider_configuration_errors(
     role: BackendRole, *, backend_name: str | None = None
 ) -> list[str]:
@@ -313,7 +321,8 @@ def validate_runtime_capabilities(
         if resolved_context is None:
             raise RuntimeCapabilityError(
                 f"Runtime role '{role.value}' has no verified effective context capacity; "
-                f"at least {required} tokens are required.",
+                f"at least {required} tokens are required. Set {_context_setting_name(role)} to the context size "
+                "of the model server.",
                 code="provider_context_insufficient",
             )
     if role_requires_context:
@@ -747,6 +756,40 @@ def runtime_provider_role_matrix(db: Session) -> dict[str, dict[str, Any]]:
                 "error": str(exc),
             }
     return matrix
+
+
+_SETTINGS_ROLES = (
+    (BackendRole.PLANNING, "Planning"),
+    (BackendRole.EXECUTION, "Execution"),
+    (BackendRole.DEBUG_REPAIR, "Correction"),
+)
+
+
+def runtime_roles_for_settings(db: Session) -> list[dict[str, Any]]:
+    """What each kind of Task work will use, or why it cannot run.
+
+    Configuration only: the model server is not contacted.
+    """
+
+    matrix = runtime_provider_role_matrix(db)
+    roles = []
+    for role, label in _SETTINGS_ROLES:
+        entry = matrix[role.value]
+        backend = entry.get("backend")
+        roles.append(
+            {
+                "label": label,
+                "backend": (
+                    require_backend_descriptor(backend).display_name
+                    if backend and not _is_test_runtime_backend(backend)
+                    else backend
+                ),
+                "model": entry.get("model"),
+                "configured": "error_code" not in entry,
+                "problem": entry.get("error"),
+            }
+        )
+    return roles
 
 
 def _test_runtime_backends_enabled() -> bool:

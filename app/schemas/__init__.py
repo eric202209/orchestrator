@@ -582,6 +582,8 @@ class SystemSettingsResponse(BaseModel):
     workspace_review_policy: str
     available_policy_profiles: list[dict[str, Any]] = []
     available_adaptation_profiles: list[dict[str, Any]] = []
+    runtime_roles: list[dict[str, Any]] = []
+    generated_code_execution: dict[str, Any] = {}
 
 
 class AppSettingsResponse(BaseModel):

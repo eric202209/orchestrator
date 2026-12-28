@@ -8,17 +8,57 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from sqlalchemy.orm import Session as DbSession
+from sqlalchemy import and_, exists, or_
+from sqlalchemy.orm import Session as DbSession, aliased
 
 from app.models import (
     InterventionRequest,
     Project,
     Session as SessionModel,
     Task,
+    TaskExecution,
+    TaskStatus,
 )
 from app.services.auth.authorization import project_access_filter
 
-ATTENTION_STATUSES: frozenset[str] = frozenset({"failed", "awaiting_input", "stopped"})
+
+def session_needs_attention():
+    """SQL condition: only the user can move this Session forward.
+
+    It waits for an answer, or work in it failed and is still unresolved. A
+    failure is resolved once its Task was tried again, finished or cancelled.
+    The Session's own status cannot tell: a failure can leave it failed, paused
+    or stopped, and a user's Stop leaves it stopped as well.
+    """
+
+    newer = aliased(TaskExecution)
+    unresolved_failure = (
+        exists()
+        .where(
+            TaskExecution.session_id == SessionModel.id,
+            TaskExecution.status == TaskStatus.FAILED,
+            Task.id == TaskExecution.task_id,
+            Task.status.notin_([TaskStatus.DONE, TaskStatus.CANCELLED]),
+            ~exists()
+            .where(
+                newer.task_id == TaskExecution.task_id,
+                newer.id > TaskExecution.id,
+            )
+            .correlate(TaskExecution),
+        )
+        .correlate(SessionModel)
+    )
+    failed_before_any_attempt = and_(
+        SessionModel.status == "failed",
+        ~exists()
+        .where(TaskExecution.session_id == SessionModel.id)
+        .correlate(SessionModel),
+    )
+    return or_(
+        SessionModel.status == "awaiting_input",
+        and_(SessionModel.status != "running", unresolved_failure),
+        failed_before_any_attempt,
+    )
 
 
 class AttentionQueryService:
@@ -70,7 +110,7 @@ class AttentionQueryService:
     # ------------------------------------------------------------------
 
     def get_sessions_needing_attention_count(self, current_user) -> int:
-        """Count of non-deleted sessions in a status that requires operator action."""
+        """Count of non-deleted sessions that need the user."""
         return (
             self.db.query(SessionModel)
             .join(Project, Project.id == SessionModel.project_id)
@@ -78,29 +118,10 @@ class AttentionQueryService:
                 SessionModel.deleted_at.is_(None),
                 Project.deleted_at.is_(None),
                 Project.retired_at.is_(None),
-                SessionModel.status.in_(ATTENTION_STATUSES),
+                session_needs_attention(),
                 project_access_filter(self.db, current_user),
             )
             .count()
-        )
-
-    def get_attention_sessions(
-        self, current_user, *, limit: int = 25
-    ) -> List[SessionModel]:
-        """Sessions requiring operator action, newest first."""
-        return (
-            self.db.query(SessionModel)
-            .join(Project, Project.id == SessionModel.project_id)
-            .filter(
-                SessionModel.deleted_at.is_(None),
-                Project.deleted_at.is_(None),
-                Project.retired_at.is_(None),
-                SessionModel.status.in_(ATTENTION_STATUSES),
-                project_access_filter(self.db, current_user),
-            )
-            .order_by(SessionModel.created_at.desc())
-            .limit(limit)
-            .all()
         )
 
     # ------------------------------------------------------------------
@@ -119,22 +140,6 @@ class AttentionQueryService:
                 project_access_filter(self.db, current_user),
             )
             .count()
-        )
-
-    def get_review_queue_tasks(self, current_user, *, limit: int = 25) -> List[Task]:
-        """Tasks with workspace_status == 'ready', newest first."""
-        return (
-            self.db.query(Task)
-            .join(Project, Project.id == Task.project_id)
-            .filter(
-                Project.deleted_at.is_(None),
-                Project.retired_at.is_(None),
-                Task.workspace_status == "ready",
-                project_access_filter(self.db, current_user),
-            )
-            .order_by(Task.created_at.desc())
-            .limit(limit)
-            .all()
         )
 
     # ------------------------------------------------------------------

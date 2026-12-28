@@ -36,6 +36,7 @@ type AttentionOverride = {
   }>;
   sessions_needing_attention?: number;
   tasks_pending_review?: number;
+  total_projects?: number;
 };
 
 function makeAttention(overrides: AttentionOverride = {}) {
@@ -227,7 +228,7 @@ describe('Dashboard (Action Center)', () => {
     it('links to /sessions for the attention section', async () => {
       setupMocks(makeAttention({ sessions_needing_attention: 2 }));
       await render();
-      const link = container.querySelector('a[href="/sessions"]');
+      const link = container.querySelector('a[href="/sessions?filter=needs_attention"]');
       expect(link).not.toBeNull();
     });
 
@@ -254,7 +255,7 @@ describe('Dashboard (Action Center)', () => {
     it('links to /tasks for the review queue', async () => {
       setupMocks(makeAttention({ tasks_pending_review: 5 }));
       await render();
-      const link = container.querySelector('a[href="/tasks"]');
+      const link = container.querySelector('a[href="/tasks?filter=review"]');
       expect(link).not.toBeNull();
     });
 
@@ -324,5 +325,23 @@ describe('Dashboard (Action Center)', () => {
       await render();
       expect(container.textContent).toContain('Sign out');
     });
+  });
+});
+
+describe('Dashboard — honest empty and failed states', () => {
+  it('does not claim that all is well when nothing could be loaded', async () => {
+    (authAPI.getMe as Mock).mockResolvedValue({ data: mockUser });
+    (dashboardAPI.getAttention as Mock).mockRejectedValue(new Error('down'));
+    await render();
+    expect(container.textContent).toContain('could not be loaded');
+    expect(container.textContent).not.toContain('Nothing requires attention');
+  });
+
+  it('guides a new installation to its first Task', async () => {
+    setupMocks(makeAttention({ total_projects: 0 }));
+    await render();
+    expect(container.textContent).toContain('Get started');
+    expect(container.querySelector('a[href="/settings"]')).not.toBeNull();
+    expect(container.querySelector('a[href="/projects"]')).not.toBeNull();
   });
 });

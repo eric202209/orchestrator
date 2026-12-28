@@ -39,9 +39,9 @@ describe('development API routing', () => {
     expect((await proxy()).target).toBe('http://127.0.0.1:18740');
     const socket = vi.fn();
     vi.stubGlobal('WebSocket', socket);
-    await sessionsAPI.getStatusStream(7);
+    await sessionsAPI.getLogsStream(7);
     const expectedHost = window.location.host.replace(/^localhost(?=:|$)/, '127.0.0.1');
-    expect(socket).toHaveBeenCalledWith(`ws://${expectedHost}/api/v1/sessions/7/status?ticket=fixture-ticket`);
+    expect(socket).toHaveBeenCalledWith(`ws://${expectedHost}/api/v1/sessions/7/logs/stream?ticket=fixture-ticket`);
     expect(requests[1]).toEqual({ baseURL: '/api/v1', url: '/auth/ws-ticket' });
   });
 
@@ -54,8 +54,8 @@ describe('development API routing', () => {
     api.defaults.adapter = async config => ({ data: { ticket: 'fixture' }, status: 200, statusText: 'OK', headers: {}, config });
     const socket = vi.fn();
     vi.stubGlobal('WebSocket', socket);
-    await sessionsAPI.getStatusStream(7);
-    expect(socket).toHaveBeenCalledWith('ws://127.0.0.1:19000/api/v1/sessions/7/status?ticket=fixture');
+    await sessionsAPI.getLogsStream(7);
+    expect(socket).toHaveBeenCalledWith('ws://127.0.0.1:19000/api/v1/sessions/7/logs/stream?ticket=fixture');
   });
 
   it('rejects a missing backend instead of returning an authenticated result', async () => {

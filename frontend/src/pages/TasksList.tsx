@@ -1,6 +1,6 @@
 import { apiDate } from '@/lib/apiDate';
 import { useState, useEffect, useCallback } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { tasksAPI, projectsAPI } from '@/api/client';
 import type { Task, Project, Page } from '@/types/api';
 import {
@@ -46,7 +46,9 @@ function TasksList() {
   const [projects, setProjects] = useState<Record<number, Project>>({});
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>('all');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requested = searchParams.get('filter');
+  const statusFilter = statusFilters.find((item) => item.key === requested)?.key ?? 'all';
   const [page, setPage] = useState(1);
   const [loadFailed, setLoadFailed] = useState(false);
   const [pageData, setPageData] = useState<Omit<Page<Task>, 'items'>>({
@@ -112,7 +114,8 @@ function TasksList() {
     load();
   }, [page, statusFilter, searchQuery, fetchTasks]);
 
-  const handleFilterChange = (f: TaskStatusFilter) => setStatusFilter(f);
+  const handleFilterChange = (f: TaskStatusFilter) =>
+    setSearchParams(f === 'all' ? {} : { filter: f });
   const handleSearchChange = (q: string) => setSearchQuery(q);
 
   if (loading) {

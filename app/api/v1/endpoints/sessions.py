@@ -126,7 +126,7 @@ from app.services.workspace.control_state_paths import (
 from app.services.workspace.project_isolation_service import (
     resolve_project_workspace_path,
 )
-from app.services.workspace.system_settings import model_lane_snapshot
+from app.services.workspace.system_settings import record_model_lane
 from app.services.session.session_lifecycle_service import (
     reconcile_terminal_running_sessions,
 )
@@ -223,9 +223,7 @@ def create_session(
     db_session.instance_id = str(
         uuid.uuid4()
     )  # Generate unique instance ID immediately
-    lane = model_lane_snapshot(db)
-    db_session.model_lane_label = lane.get("label")
-    db_session.model_lane_metadata = lane
+    record_model_lane(db, db_session)
     db.add(db_session)
     db.flush()
     if target_task is not None:

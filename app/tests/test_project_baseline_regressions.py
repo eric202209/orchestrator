@@ -2975,3 +2975,8 @@ def test_changes_requested_new_session_retry_archives_old_workspace(
     assert task.workspace_status == "changes_requested"
     assert payload["execution_scope"] == "isolated_session"
     assert captured_kwargs["task_id"] == task.id
+    # A Session created by Retry records its runtime like any other.
+    created = db_session.get(SessionModel, payload["session_id"])
+    assert created.id != workflow_session.id
+    assert created.model_lane_label
+    assert created.model_lane_metadata["backend"]

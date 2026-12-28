@@ -139,11 +139,13 @@ function setupMocks({
   sessions = [makeSession()],
   tasks = [makeTask()],
   workspace = makeWorkspaceOverview(),
+  needingAttention = 0,
 }: {
   project?: ReturnType<typeof makeProject>;
   sessions?: ReturnType<typeof makeSession>[];
   tasks?: ReturnType<typeof makeTask>[];
   workspace?: ReturnType<typeof makeWorkspaceOverview>;
+  needingAttention?: number;
 } = {}) {
   (projectsAPI.getById as Mock).mockResolvedValue({ data: project });
   (tasksAPI.getByProject as Mock).mockResolvedValue({ data: makeTaskPage(tasks) });
@@ -151,7 +153,15 @@ function setupMocks({
     const task = tasks.find((item) => item.id === taskId) || makeTask({ id: taskId });
     return Promise.resolve({ data: task });
   });
-  (sessionsAPI.getByProject as Mock).mockResolvedValue({ data: makeSessionPage(sessions) });
+  // The backend alone decides which Sessions need attention.
+  (sessionsAPI.getByProject as Mock).mockImplementation(
+    (_id: number, params?: { needs_attention?: boolean }) =>
+      Promise.resolve({
+        data: params?.needs_attention
+          ? { ...makeSessionPage([]), total: needingAttention }
+          : makeSessionPage(sessions),
+      }),
+  );
   (projectsAPI.getWorkspaceOverview as Mock).mockResolvedValue({ data: workspace });
 }
 
@@ -237,11 +247,12 @@ describe('ProjectDetail — Project Overview section', () => {
         makeSession({ id: 2, status: 'stopped' }),
         makeSession({ id: 3, status: 'completed' }),
       ],
+      needingAttention: 31,
     });
     await render();
     const link = container.querySelector('[data-testid="needs-attention-link"]');
     expect(link).not.toBeNull();
-    expect(link?.textContent).toContain('2');
+    expect(link?.textContent).toContain('31');
   });
 
   it('shows 0 (green) when no sessions need attention', async () => {
@@ -634,13 +645,11 @@ describe('ProjectDetail — empty project', () => {
 // ── Navigation links ──────────────────────────────────────────────────────────
 
 describe('ProjectDetail — navigation links', () => {
-  it('sessions-needing-attention links to /sessions', async () => {
-    setupMocks({
-      sessions: [makeSession({ id: 1, status: 'failed' })],
-    });
+  it('sessions-needing-attention opens exactly those Sessions', async () => {
+    setupMocks({ needingAttention: 1 });
     await render();
     const link = container.querySelector('[data-testid="needs-attention-link"]') as HTMLAnchorElement;
-    expect(link?.getAttribute('href')).toBe('/sessions');
+    expect(link?.getAttribute('href')).toBe('/sessions?filter=needs_attention');
   });
 
   it('latest session link goes to /sessions/:id', async () => {

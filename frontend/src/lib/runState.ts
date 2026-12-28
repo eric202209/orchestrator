@@ -23,6 +23,9 @@ export function reviewerNote(note?: string | null): string {
 export type ProductRunState =
   | 'waiting'
   | 'running'
+  | 'paused'
+  | 'waiting_for_user'
+  | 'stopped'
   | 'completed'
   | 'failed'
   | 'needs_review'
@@ -31,7 +34,6 @@ export type ProductRunState =
   | 'rollback_available';
 
 export interface RunStateInput {
-  sessionStatus?: string | null;
   taskStatus?: string | null;
   workspaceStatus?: string | null;
   reviewDecision?: Pick<ChangeSetReviewDecision, 'held_for_review'> | null;
@@ -70,7 +72,6 @@ export function deriveRunState(input: RunStateInput): ProductRunState {
   const workspaceStatus = normalize(input.workspaceStatus);
   const changeDisposition = normalize(input.changeDisposition);
   const taskStatus = normalize(input.taskStatus);
-  const sessionStatus = normalize(input.sessionStatus);
 
   if (workspaceStatus === 'promoted' || acceptedDispositions.has(changeDisposition)) {
     return 'accepted';
@@ -90,11 +91,11 @@ export function deriveRunState(input: RunStateInput): ProductRunState {
     return 'needs_review';
   }
 
-  if (runningStatuses.has(taskStatus) || runningStatuses.has(sessionStatus)) {
+  if (runningStatuses.has(taskStatus)) {
     return 'running';
   }
 
-  if (waitingStatuses.has(taskStatus) || waitingStatuses.has(sessionStatus)) {
+  if (waitingStatuses.has(taskStatus)) {
     return 'waiting';
   }
 
@@ -102,13 +103,13 @@ export function deriveRunState(input: RunStateInput): ProductRunState {
     return 'rollback_available';
   }
 
-  if (failedStatuses.has(taskStatus) || failedStatuses.has(sessionStatus)) {
+  if (failedStatuses.has(taskStatus)) {
     return 'failed';
   }
 
   // DONE is lifecycle completion, not acceptance: only 'promoted' or an
   // accepted disposition (handled above) is shown as Accepted.
-  if (completedStatuses.has(taskStatus) || completedStatuses.has(sessionStatus)) {
+  if (completedStatuses.has(taskStatus)) {
     return 'completed';
   }
 
@@ -243,9 +244,25 @@ export function deriveDeletionReview(diff: ChangeSetDiffResponse | null): Deleti
 }
 
 export function deriveRunStateFromSession(
-  session: Pick<Session, 'status'>
+  session: Pick<Session, 'status' | 'orchestration_state'>
 ): ProductRunState {
-  return deriveRunState({ sessionStatus: session.status });
+  const status = normalize(session.status);
+  switch (status) {
+    case 'running':
+      return 'running';
+    case 'awaiting_input':
+      return 'waiting_for_user';
+    case 'pending':
+      return 'waiting';
+    case 'completed':
+      return 'completed';
+    case 'paused':
+    case 'stopped':
+      // A failure can leave a Session paused or stopped as well.
+      return session.orchestration_state?.attempt_status === 'failed' ? 'failed' : status;
+    default:
+      return 'failed';
+  }
 }
 
 export function getRunStateDisplay(state: ProductRunState): ProductRunStateDisplay {
@@ -285,6 +302,24 @@ export function getRunStateDisplay(state: ProductRunState): ProductRunStateDispl
         label: 'Failed',
         description: 'The run stopped without accepted changes.',
         badgeClass: 'border-red-500/30 bg-red-500/10 text-red-300',
+      };
+    case 'waiting_for_user':
+      return {
+        label: 'Waiting for You',
+        description: 'The run needs your answer to continue.',
+        badgeClass: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
+      };
+    case 'paused':
+      return {
+        label: 'Paused',
+        description: 'The run is paused.',
+        badgeClass: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
+      };
+    case 'stopped':
+      return {
+        label: 'Stopped',
+        description: 'The run was stopped before it finished.',
+        badgeClass: 'border-slate-500/30 bg-slate-500/10 text-slate-300',
       };
     case 'waiting':
       return {

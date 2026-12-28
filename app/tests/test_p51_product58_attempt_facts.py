@@ -107,6 +107,76 @@ def test_a_running_attempt_has_a_duration_and_no_failure(db_session, tmp_path):
     assert facts["failure_explanation"] is None
 
 
+def _record(status, *, stage=None, failing=(), relation=None):
+    record = {"verification_status": status, "verification_stage": stage}
+    if failing:
+        record["repair_progress"] = {"collected": True, "failing": list(failing)}
+    if relation:
+        record["baseline_comparison"] = {"relation": relation}
+    return record
+
+
+@pytest.mark.parametrize(
+    "records, expected",
+    [
+        ([_record("failed", failing=["t.py::a"], relation="baseline_passed")], True),
+        ([_record("failed", failing=["t.py::a"], relation="changed_failures")], False),
+        # A later pass of the changed files settles the earlier failure.
+        ([_record("failed", failing=["t.py::a"]), _record("passed")], None),
+        # Checks of the original project say nothing about the change.
+        ([_record("failed", stage="planning_baseline", failing=["t.py::a"])], None),
+        ([_record("failed")], None),
+        ([], None),
+    ],
+)
+def test_failing_tests_are_the_recorded_ones(
+    db_session, tmp_path, monkeypatch, records, expected
+):
+    from app.services.orchestration.state import persistence
+
+    _, _, execution = _failed_attempt(db_session, tmp_path, kept=True)
+    monkeypatch.setattr(
+        persistence, "_verification_records", lambda *_a, **_k: records[::-1]
+    )
+
+    observed = attempt_facts(db_session, execution, ERROR)["failing_tests"]
+
+    if expected is None:
+        assert observed is None
+    else:
+        assert observed == {"tests": ["t.py::a"], "check_passed_before": expected}
+
+
+def test_a_stop_by_the_user_is_no_failure(db_session, tmp_path):
+    _, _, execution = _failed_attempt(db_session, tmp_path, kept=False)
+    assert attempt_facts(db_session, execution, ERROR)["stopped_by_user"] is False
+    execution.status = TaskStatus.CANCELLED
+    execution.failure_category = "manual_stop"
+
+    facts = attempt_facts(db_session, execution, "Operator requested stop")
+
+    assert facts["stopped_by_user"] is True
+    assert facts["failure_explanation"] is None
+
+
+def test_settings_show_what_each_role_uses_or_why_it_cannot_run(
+    authenticated_client, monkeypatch
+):
+    monkeypatch.setattr(settings, "EXECUTION_BACKEND", "local_openclaw")
+
+    system = authenticated_client.get("/api/v1/settings").json()["system"]
+
+    roles = {role["label"]: role for role in system["runtime_roles"]}
+    assert list(roles) == ["Planning", "Execution", "Correction"]
+    assert roles["Execution"]["configured"] is False
+    assert roles["Execution"]["problem"]
+    assert system["generated_code_execution"]["status"] in {
+        "configured",
+        "unavailable",
+        "disabled",
+    }
+
+
 def test_an_unknown_failure_is_left_to_its_recorded_message():
     assert explain_failure("runtime_error", "boom") is None
     assert "cannot run" in explain_failure(

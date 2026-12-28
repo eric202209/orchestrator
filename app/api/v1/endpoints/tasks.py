@@ -84,6 +84,7 @@ from app.services.workspace.system_settings import (
     get_effective_agent_backend,
     get_effective_agent_model_family,
     get_effective_workspace_review_policy,
+    record_model_lane,
 )
 from app.services.workspace.project_mutation_lock import (
     ProjectMutationLockError,
@@ -1279,6 +1280,7 @@ def _queue_task_retry(
             is_active=False,
             instance_id=f"orchestrator-task-{task.id}-{int(time.time())}",
         )
+        record_model_lane(db, selected_session)
         db.add(selected_session)
     elif retry_request.session_id is not None:
         selected_session = (
@@ -1348,6 +1350,7 @@ def _queue_task_retry(
                 is_active=False,
                 instance_id=str(uuid.uuid4()),
             )
+            record_model_lane(db, selected_session)
             db.add(selected_session)
 
     if not selected_session.instance_id:

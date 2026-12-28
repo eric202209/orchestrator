@@ -165,6 +165,8 @@ export interface AttemptFacts {
   tokens_in: number | null;
   tokens_out: number | null;
   failure_explanation: string | null;
+  failing_tests: { tests: string[]; check_passed_before: boolean } | null;
+  stopped_by_user: boolean;
 }
 
 export type TaskStatus =
@@ -304,8 +306,10 @@ export type SessionStatus =
 export interface OrchestrationState {
   current_phase: string | null;
   terminal_reason: string | null;
+  attempt_status?: string | null;
   coordinator: string | null;
   is_terminal: boolean;
+  last_transition_at?: string | null;
   allowed_actions: string[];
 }
 
@@ -393,16 +397,6 @@ export interface LogEntry {
   session_instance_id?: string | null;
 }
 
-export interface SessionStatistics {
-  total_tools: number;
-  total_time: number;
-  tool_stats: Array<{
-    tool_name: string;
-    usage_count: number;
-    total_time: number;
-  }>;
-}
-
 export interface AuthTokens {
   access_token: string;
   refresh_token: string;
@@ -418,46 +412,7 @@ export interface User {
 }
 
 // API Response Types
-export interface SortedLogsResponse {
-  session_id: number;
-  session_instance_id?: string | null;
-  total_logs: number;
-  returned_logs: number;
-  offset?: number;
-  limit?: number;
-  sort_order: "asc" | "desc";
-  deduplicated: boolean;
-  logs: LogEntry[];
-  has_more?: boolean;
-}
-
-export interface TaskSortedLogsResponse {
-  task_id: number;
-  total_logs: number;
-  returned_logs: number;
-  sort_order: "asc" | "desc";
-  deduplicated: boolean;
-  logs: LogEntry[];
-}
-
-export interface ProjectLogsResponse {
-  project_id: number;
-  project_name: string;
-  total_logs: number;
-  returned_logs: number;
-  by_level: Record<string, number>;
-  logs: LogEntry[];
-}
-
 // Overwrite Protection Types
-export interface WorkspaceInfo {
-  exists: boolean;
-  path?: string;
-  file_count: number;
-  last_modified?: string;
-  would_overwrite: boolean;
-}
-
 export interface OverwriteCheckResult {
   safe_to_proceed: boolean;
   workspace_exists: boolean;
@@ -836,6 +791,18 @@ export interface AppSettings {
       prompt_format: string;
       description: string;
     }>;
+    runtime_roles: Array<{
+      label: string;
+      backend: string | null;
+      model: string | null;
+      configured: boolean;
+      problem: string | null;
+    }>;
+    generated_code_execution: {
+      status: 'configured' | 'unavailable' | 'disabled';
+      action: string;
+      evidence?: { last_observed_execution: { observed_at: string | null } | null };
+    };
   };
 }
 
@@ -1333,15 +1300,6 @@ export interface DecisionImprovementOpportunity {
   recommendation: string;
   rationale: string;
   severity: 'high' | 'medium' | 'low' | string;
-  evidence: DecisionEvidence;
-}
-
-export interface DecisionDrilldown {
-  kind: string;
-  target: string;
-  window: AnalyticsWindow;
-  found: boolean;
-  item: Record<string, unknown> | null;
   evidence: DecisionEvidence;
 }
 

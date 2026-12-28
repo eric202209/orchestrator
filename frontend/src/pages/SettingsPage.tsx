@@ -9,6 +9,7 @@ import {
   UserCircle2,
 } from "lucide-react";
 import { settingsAPI } from "../api/client";
+import { RuntimeForTasks } from "../components/RuntimeForTasks";
 import type { AppSettings } from "../types/api";
 
 export default function SettingsPage() {
@@ -193,12 +194,10 @@ export default function SettingsPage() {
     settings.system.supported_backends.find(
       (backend) => backend.name === agentBackend,
     ) || settings.system.supported_backends[0];
-  const activeBackendCapabilities =
-    selectedBackendDescriptor?.capabilities ||
-    settings.system.backend_capabilities;
   const activeBackendHealth =
     selectedBackendDescriptor?.health || settings.system.backend_health;
-  const activeBackendConfig = selectedBackendDescriptor?.config;
+  const requiredEnvVars =
+    selectedBackendDescriptor?.config.required_env_vars ?? [];
   const modelSuggestions = Array.from(
     new Set(
       [
@@ -214,8 +213,8 @@ export default function SettingsPage() {
       <div>
         <h1 className="text-lg font-semibold text-white">Settings</h1>
         <p className="text-sm text-slate-400 mt-0.5">
-          Manage your account, workspace path, and ClawMobile/OpenClaw
-          connection details.
+          Manage your account, the models your Tasks use, and the mobile
+          connection.
         </p>
       </div>
 
@@ -265,6 +264,8 @@ export default function SettingsPage() {
         </button>
       </section>
 
+      <RuntimeForTasks system={settings.system} />
+
       <section className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-6">
         <div className="flex items-center gap-3 mb-4">
           <FolderCog className="h-5 w-5 text-primary-300" />
@@ -305,7 +306,7 @@ export default function SettingsPage() {
           </div>
           <div>
             <label className="block text-sm text-slate-400 mb-2">
-              Planning Model Family
+              Planning Model
             </label>
             <input
               value={planningModelFamily}
@@ -314,14 +315,13 @@ export default function SettingsPage() {
               className="w-full rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface-deep)] px-3 py-2 text-white"
             />
             <p className="mt-2 text-xs text-slate-400">
-              Persistent planning-only model. The PLANNER_MODEL environment
-              override takes precedence when configured.
+              PLANNER_MODEL in .env takes precedence when it is set.
             </p>
           </div>
           <div className="grid gap-4 md:grid-cols-2">
             <div>
               <label className="block text-sm text-slate-400 mb-2">
-                Agent Backend
+                Default Backend
               </label>
               <select
                 value={agentBackend}
@@ -350,7 +350,7 @@ export default function SettingsPage() {
             </div>
             <div>
               <label className="block text-sm text-slate-400 mb-2">
-                Model Family
+                Default Model
               </label>
               <input
                 value={agentModelFamily}
@@ -365,8 +365,9 @@ export default function SettingsPage() {
                 ))}
               </datalist>
               <p className="mt-2 text-xs text-slate-400">
-                Type any model available to the selected backend. For
-                direct_ollama, this should match a local Ollama model name.
+                The name must be one that the model server offers. The default
+                applies only where .env sets nothing for a kind of work; the
+                list above shows the result.
               </p>
             </div>
           </div>
@@ -453,66 +454,21 @@ export default function SettingsPage() {
               project baseline automatically or held for review.
             </p>
           </div>
-          <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface-deep)] p-4">
-            <div className="text-sm text-slate-400">Backend Capabilities</div>
-            <div className="mt-2 text-xs text-slate-300">
-              {Object.entries(activeBackendCapabilities)
-                .filter(([, value]) => value === true)
-                .map(([key]) =>
-                  key.replace(/^supports_/, "").replace(/_/g, " "),
-                )
-                .join(" • ") || "No capabilities reported"}
-            </div>
-            <div className="mt-2 text-xs text-slate-400">
-              MCP support:{" "}
-              {activeBackendCapabilities.mcp_capable
-                ? "supported by descriptor"
-                : "not declared"}
-            </div>
-          </div>
-          {activeBackendConfig && (
-            <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface-deep)] p-4">
-              <div className="text-sm text-slate-400">
-                Backend Configuration
-              </div>
-              <div className="mt-2 space-y-1 text-xs text-slate-300">
-                <div>Transport: {activeBackendConfig.transport_mode}</div>
-                <div>Auth: {activeBackendConfig.auth_mode}</div>
-                <div>
-                  Prompt format: {activeBackendConfig.supported_prompt_format}
-                </div>
-                <div>Streaming: {activeBackendConfig.streaming_mode}</div>
-                <div>
-                  Required env vars:{" "}
-                  {activeBackendConfig.required_env_vars.length > 0
-                    ? activeBackendConfig.required_env_vars.join(", ")
-                    : "None"}
-                </div>
-              </div>
-            </div>
+          {activeBackendHealth.errors.length > 0 && (
+            <p className="text-xs text-red-300">
+              {activeBackendHealth.errors.join(" ")}
+            </p>
           )}
-          <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface-deep)] p-4">
-            <div className="text-sm text-slate-400">Backend Readiness</div>
-            <div className="mt-2 text-sm text-white">
-              {activeBackendHealth.ready ? "Ready" : "Unavailable"} (
-              {activeBackendHealth.status})
-            </div>
-            <div className="mt-2 text-xs text-slate-400">
-              {selectedBackendDescriptor?.implemented
-                ? "This backend has a runtime adapter in the codebase."
-                : "This backend is listed for architecture planning only and cannot be selected for live execution yet."}
-            </div>
-            {activeBackendHealth.errors.length > 0 && (
-              <div className="mt-2 text-xs text-red-300">
-                {activeBackendHealth.errors.join(" ")}
-              </div>
-            )}
-            {activeBackendHealth.warnings.length > 0 && (
-              <div className="mt-2 text-xs text-amber-300">
-                {activeBackendHealth.warnings.join(" ")}
-              </div>
-            )}
-          </div>
+          {activeBackendHealth.warnings.length > 0 && (
+            <p className="text-xs text-amber-300">
+              {activeBackendHealth.warnings.join(" ")}
+            </p>
+          )}
+          {requiredEnvVars.length > 0 && (
+            <p className="text-xs text-slate-400">
+              This backend also needs in .env: {requiredEnvVars.join(", ")}
+            </p>
+          )}
         </div>
         <button
           onClick={() => handleSystemSave(false)}

@@ -58,6 +58,7 @@ function ProjectDetail() {
   const [reviewTaskDetails, setReviewTaskDetails] = useState<Record<number, Task>>({});
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionTotal, setSessionTotal] = useState(0);
+  const [sessionsNeedingAttentionCount, setSessionsNeedingAttentionCount] = useState(0);
   const [workspaceOverview, setWorkspaceOverview] = useState<{
     counts: Record<string, number>;
     baseline: {
@@ -224,10 +225,11 @@ function ProjectDetail() {
 
     const loadProjectData = async () => {
       try {
-        const [projectRes, tasksRes, sessionsRes] = await Promise.all([
+        const [projectRes, tasksRes, sessionsRes, attentionRes] = await Promise.all([
           projectsAPI.getById(Number(id)),
           tasksAPI.getByProject(Number(id), taskPageParams(1)),
           sessionsAPI.getByProject(Number(id), { page: 1, per_page: 25, order_by: 'created_at', order_dir: 'desc' }),
+          sessionsAPI.getByProject(Number(id), { page: 1, per_page: 1, needs_attention: true }),
         ]);
 
         setProject(projectRes.data);
@@ -237,6 +239,7 @@ function ProjectDetail() {
         const sessionsData = sessionsRes.data as Page<Session>;
         setSessions(sessionsData.items ?? []);
         setSessionTotal(sessionsData.total ?? 0);
+        setSessionsNeedingAttentionCount((attentionRes.data as Page<Session>).total ?? 0);
         setLoading(false);
 
         try {
@@ -377,9 +380,6 @@ function ProjectDetail() {
   );
   const latestSession = sortedSessions[0] ?? null;
   const recentSessions = sortedSessions.slice(0, 5);
-  const sessionsNeedingAttentionCount = sessions.filter((s) =>
-    ['failed', 'stopped', 'awaiting_input'].includes(s.status)
-  ).length;
   const reviewCount = Math.max(
     workspaceOverview?.counts?.ready ?? 0,
     reviewItems.length,
@@ -1094,7 +1094,7 @@ function ProjectDetail() {
           <p className="mb-1 text-xs text-slate-500">Needs attention</p>
           {sessionsNeedingAttentionCount > 0 ? (
             <Link
-              to="/sessions"
+              to="/sessions?filter=needs_attention"
               data-testid="needs-attention-link"
               className="text-lg font-semibold text-amber-300 hover:text-amber-200"
             >

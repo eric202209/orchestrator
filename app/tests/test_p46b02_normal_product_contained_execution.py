@@ -224,11 +224,11 @@ def test_health_separates_configuration_from_observed_execution(
     admitted_env, db_session, monkeypatch, tmp_path
 ):
     from app.config import settings
-    from app.services.observability.health import _execution_capability_payload
+    from app.services.observability.health import execution_capability_payload
 
     admitted_env.setattr(settings, "EXECUTION_ENABLED", True)
 
-    payload = _execution_capability_payload()
+    payload = execution_capability_payload()
 
     assert payload["status"] == "configured"
     assert payload["reason"] == "normal_product_contained_execution_configured"
@@ -287,10 +287,10 @@ def test_health_separates_configuration_from_observed_execution(
 
 def test_health_without_admission_is_unchanged(clean_env):
     from app.config import settings
-    from app.services.observability.health import _execution_capability_payload
+    from app.services.observability.health import execution_capability_payload
 
     clean_env.setattr(settings, "EXECUTION_ENABLED", True)
 
-    assert _execution_capability_payload()["reason"] == (
+    assert execution_capability_payload()["reason"] == (
         "protected_execution_boundary_unavailable"
     )

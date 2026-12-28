@@ -27,6 +27,7 @@ import {
   RotateCcw
 } from 'lucide-react';
 import { LoadingSpinner, Button, TextArea, Alert, LoadFailed } from '@/components/ui';
+import { FailingTests } from '@/components/FailingTests';
 import type {
   ChangeSetDiffResponse,
   DeletionConfirmation,
@@ -652,7 +653,13 @@ function TaskDetail() {
               </div>
             )}
 
-            {task.error_message && (
+            {task.latest_attempt?.stopped_by_user && (
+              <p className="rounded-lg border border-[color:var(--oc-border)] bg-[color:var(--oc-surface-raised)] p-4 text-sm text-slate-300">
+                This attempt was stopped by the user.
+              </p>
+            )}
+
+            {task.error_message && !task.latest_attempt?.stopped_by_user && (
               <div className="flex items-start gap-3 p-4 bg-red-500/10 border border-red-500/20 rounded-lg">
                 <AlertCircle className="h-5 w-5 text-red-400 mt-0.5" />
                 <div>
@@ -663,6 +670,9 @@ function TaskDetail() {
                     {failureExplanation && 'Recorded detail: '}
                     {task.error_message}
                   </p>
+                  {task.latest_attempt?.failing_tests && (
+                    <FailingTests failing={task.latest_attempt.failing_tests} />
+                  )}
                 </div>
               </div>
             )}
