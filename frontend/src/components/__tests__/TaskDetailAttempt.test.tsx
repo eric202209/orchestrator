@@ -116,4 +116,17 @@ describe('SessionRecoveryCard after a failure', () => {
       } finally { await view.unmount(); }
     }
   );
+
+  it.each([[true, 'not finished · changes kept'], [false, 'not finished']] as const)(
+    'does not call interrupted work "not started" (%s)',
+    async (kept, words) => {
+      const interrupted = context(kept);
+      interrupted.tasks[0] = { ...interrupted.tasks[0], status: 'not_started', ended_early: true };
+      const view = await mount(<SessionRecoveryCard context={interrupted} loading={false} onAction={() => undefined} />);
+      try {
+        expect(view.container.textContent).toContain(words);
+        expect(view.container.textContent).not.toContain('not started');
+      } finally { await view.unmount(); }
+    }
+  );
 });

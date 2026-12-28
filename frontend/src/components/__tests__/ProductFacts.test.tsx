@@ -1,6 +1,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { settingsAPI } from '@/api/client';
 import { FailingTests } from '@/components/FailingTests';
 import { RuntimeForTasks } from '@/components/RuntimeForTasks';
 import { SessionConnectionNotice, SessionStats } from '@/components/SessionDetailSections';
@@ -39,6 +40,29 @@ describe('RuntimeForTasks', () => {
     expect(shown).toContain('Cannot run: EXECUTION_MODEL is missing');
     expect(shown).toContain('Not set up');
     expect(shown).toContain('Connect it.');
+  });
+
+  it('asks the servers only when the user wants it, and says what was observed', async () => {
+    const check = vi.spyOn(settingsAPI, 'checkModelServers').mockResolvedValue({
+      data: { roles: [{ label: 'Planning', status: 'model_missing' }] },
+    } as never);
+    text(
+      <RuntimeForTasks
+        system={{
+          runtime_roles: roles,
+          generated_code_execution: { status: 'configured', action: '' },
+        } as unknown as AppSettings['system']}
+      />
+    );
+    expect(check).not.toHaveBeenCalled();
+    const button = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Check servers');
+    await act(async () => { button!.click(); });
+    expect(container.textContent).toContain('does not offer this model');
+    expect(container.textContent).not.toMatch(/ready/i);
+    check.mockRejectedValue(new Error('no'));
+    await act(async () => { button!.click(); });
+    expect(container.textContent).toContain('The check could not be made');
+    expect(container.textContent).not.toContain('does not offer this model');
   });
 });
 

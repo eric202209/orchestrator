@@ -866,7 +866,7 @@ def _make_user_and_project(db, uid: int, email: str, name: str = "Project") -> t
     return user, project
 
 
-def _attempt(db, session, task, status) -> None:
+def _attempt(db, session, task, status, failure_category=None) -> None:
     number = db.query(TaskExecution).filter_by(task_id=task.id).count() + 1
     db.add(
         TaskExecution(
@@ -874,6 +874,7 @@ def _attempt(db, session, task, status) -> None:
             task_id=task.id,
             attempt_number=number,
             status=status,
+            failure_category=failure_category,
         )
     )
     db.commit()
@@ -947,7 +948,27 @@ class TestAttentionQueryService:
         project = _make_project(db)
         task = _make_task(db, project, title="t", status=TaskStatus.PENDING)
         session = _make_session(db, project, name="s", status="stopped")
-        _attempt(db, session, task, TaskStatus.CANCELLED)
+        _attempt(db, session, task, TaskStatus.CANCELLED, "manual_stop")
+        assert _attention_ids(client, project) == []
+
+    @pytest.mark.parametrize(
+        "session_status, category, expected",
+        [
+            ("stopped", None, True),
+            ("stopped", "execution_failure", True),
+            # A user's Pause can keep a category that was recorded before it.
+            ("paused", "execution_failure", False),
+        ],
+    )
+    def test_interrupted_work_needs_attention_until_it_is_run_again(
+        self, client, db, session_status, category, expected
+    ):
+        project = _make_project(db)
+        task = _make_task(db, project, title="t", status=TaskStatus.PENDING)
+        session = _make_session(db, project, name="s", status=session_status)
+        _attempt(db, session, task, TaskStatus.CANCELLED, category)
+        assert _attention_ids(client, project) == ([session.id] if expected else [])
+        _attempt(db, session, task, TaskStatus.DONE)
         assert _attention_ids(client, project) == []
 
     def test_dashboard_count_equals_the_filtered_list(self, client, db):

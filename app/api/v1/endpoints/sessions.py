@@ -154,6 +154,16 @@ from app.services.project.lifecycle import assert_project_launch_eligible
 
 router = APIRouter()
 
+NEEDS_ATTENTION_QUERY = Query(
+    None,
+    description=(
+        "Only Sessions that need the user: waiting for an answer, or holding the "
+        "newest attempt of an open Task that failed or was interrupted. A Session "
+        "the user stopped, or whose Task was run again, finished or cancelled, is "
+        "not included."
+    ),
+)
+
 DEFAULT_ORCHESTRATION_TIMEOUT_SECONDS = 1800
 
 
@@ -264,7 +274,7 @@ def list_sessions(
     per_page: int = 25,
     # Filters
     status: Optional[str] = None,
-    needs_attention: Optional[bool] = None,
+    needs_attention: Optional[bool] = NEEDS_ATTENTION_QUERY,
     is_active: Optional[bool] = None,
     project_id: Optional[int] = None,
     search: Optional[str] = None,
@@ -424,7 +434,7 @@ def get_project_sessions(
     per_page: int = 25,
     # Filters
     status: Optional[str] = None,
-    needs_attention: Optional[bool] = None,
+    needs_attention: Optional[bool] = NEEDS_ATTENTION_QUERY,
     is_active: Optional[bool] = None,
     search: Optional[str] = None,
     created_before: Optional[str] = None,

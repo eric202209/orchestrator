@@ -76,10 +76,10 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function render() {
+async function render(address = '/sessions') {
   await act(async () => {
     root.render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[address]}>
         <SessionsList />
       </MemoryRouter>,
     );
@@ -103,6 +103,19 @@ describe('SessionsList — paginated API', () => {
     const calls = (sessionsAPI.getAll as Mock).mock.calls;
     const firstCall = calls[0][0];
     expect(firstCall).not.toHaveProperty('needs_attention');
+  });
+
+  it('keeps to the project in the address until the user leaves it', async () => {
+    setupMocks([makeSession()]);
+    await render('/sessions?filter=needs_attention&project_id=10');
+    expect(sessionsAPI.getAll).toHaveBeenLastCalledWith(
+      expect.objectContaining({ needs_attention: true, project_id: 10 }),
+    );
+    const all = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Show all projects');
+    await act(async () => { all!.click(); });
+    const last = (sessionsAPI.getAll as Mock).mock.lastCall![0];
+    expect(last).toHaveProperty('needs_attention', true);
+    expect(last).not.toHaveProperty('project_id');
   });
 
   it('does not call tasksAPI.getAll', async () => {

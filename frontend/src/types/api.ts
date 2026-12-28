@@ -806,6 +806,18 @@ export interface AppSettings {
   };
 }
 
+export interface ModelServerCheck {
+  label: string;
+  status:
+    | 'model_offered'
+    | 'model_missing'
+    | 'models_unknown'
+    | 'key_refused'
+    | 'unreachable'
+    | 'not_checked'
+    | 'not_configured';
+}
+
 export interface Page<T> {
   items: T[];
   page: number;
@@ -910,6 +922,8 @@ export interface RecoveryTaskInfo {
   repair_attempts: number;
   committed: boolean;
   changes_kept?: boolean;
+  /** It ran, but a Stop, a Pause or an interruption ended it. */
+  ended_early?: boolean;
   failure_explanation?: string | null;
   validation_evidence?: ValidationEvidence | null;
   model_lane_limitation?: string | null;

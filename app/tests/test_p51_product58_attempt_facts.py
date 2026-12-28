@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 
 from app.config import settings
@@ -226,3 +227,125 @@ def test_an_openai_compatible_endpoint_is_not_called_hosted():
 
     assert lane["label"] == "openai_compatible"
     assert lane["capability_tier"] == "unknown"
+
+
+def _interrupt(db, session, task, execution):
+    """What crash recovery leaves behind."""
+
+    execution.status = TaskStatus.CANCELLED
+    execution.failure_category = None
+    task.status = TaskStatus.PENDING
+    task.error_message = "Recovered stale running session"
+    session.status = "stopped"
+    db.commit()
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_an_interrupted_attempt_is_not_shown_as_never_started(
+    db_session, tmp_path, kept
+):
+    session, task, execution = _failed_attempt(db_session, tmp_path, kept=kept)
+    _interrupt(db_session, session, task, execution)
+
+    facts = attempt_facts(db_session, execution, task.error_message)
+    recovery = inspection.get_session_recovery_context_payload(db_session, session.id)
+
+    assert "interrupted" in facts["failure_explanation"]
+    assert facts["stopped_by_user"] is False
+    assert recovery["stop_reasons"][0] == facts["failure_explanation"]
+    entry = recovery["tasks"][0]
+    # The status keeps its published values; the new field tells the difference.
+    assert (entry["status"], entry["ended_early"]) == ("not_started", True)
+    assert entry["changes_kept"] is kept
+    assert entry["reviewable_candidate"] is False
+    assert recovery["preserved"]["failed_task_changes_kept"] is kept
+    assert recovery["preserved"]["remaining_plan_intact"] is False
+    offered = [action["action"] for action in recovery["recommended_actions"]]
+    assert ("review_task" in offered) is kept
+
+
+def test_a_stop_or_pause_by_the_user_is_no_interruption(db_session, tmp_path):
+    session, task, execution = _failed_attempt(db_session, tmp_path, kept=True)
+    # Stop keeps a category that was already recorded, and cancels the Task.
+    execution.status = TaskStatus.CANCELLED
+    task.status = TaskStatus.CANCELLED
+    session.status = "stopped"
+    db_session.commit()
+    assert attempt_facts(db_session, execution, ERROR)["failure_explanation"] is None
+
+    execution.failure_category = "manual_stop"
+    task.status = TaskStatus.PENDING
+    session.status = "paused"
+    db_session.commit()
+    recovery = inspection.get_session_recovery_context_payload(db_session, session.id)
+    assert recovery["tasks"][0]["failure_explanation"] is None
+    # A paused run continues with Resume, not from a review.
+    actions = [action["action"] for action in recovery["recommended_actions"]]
+    assert "review_task" not in actions
+
+
+class _ModelServer:
+    def __init__(self, status, body=None):
+        self.status_code, self._body = status, body
+
+    def json(self):
+        if self._body is None:
+            raise ValueError("no JSON")
+        return self._body
+
+
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        (_ModelServer(200, {"data": [{"id": "model-a"}]}), "model_offered"),
+        (_ModelServer(200, {"data": [{"id": "other"}]}), "model_missing"),
+        (_ModelServer(200), "models_unknown"),
+        (_ModelServer(404), "models_unknown"),
+        (_ModelServer(401), "key_refused"),
+        (_ModelServer(502), "unreachable"),
+        (httpx.ConnectError("no"), "unreachable"),
+    ],
+)
+def test_the_model_server_check_says_what_was_observed(
+    authenticated_client, monkeypatch, answer, expected
+):
+    from app.services.planning.providers import direct_openai_compatible as direct
+
+    asked = []
+
+    class Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def get(self, url, headers):
+            asked.append(url)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    monkeypatch.setattr(direct.httpx, "Client", Client)
+    for name, value in {
+        "PLANNING_BACKEND": "openai_chat_completions",
+        "PLANNING_DIRECT_BASE_URL": "http://models.test/v1",
+        "PLANNER_MODEL": "model-a",
+        "EXECUTION_BACKEND": "local_openclaw",
+        "DEBUG_REPAIR_BACKEND": "openai_chat_completions",
+        "DEBUG_REPAIR_BASE_URL": "http://models.test/v1",
+        "DEBUG_REPAIR_MODEL": "model-a",
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+
+    response = authenticated_client.get("/api/v1/settings/check-model-servers")
+
+    assert response.status_code == 200
+    roles = {role["label"]: role["status"] for role in response.json()["roles"]}
+    assert roles["Planning"] == expected
+    assert roles["Execution"] in {"not_checked", "not_configured"}
+    # Only the list of models was requested, once for each server.
+    assert asked == ["http://models.test/v1/models"]

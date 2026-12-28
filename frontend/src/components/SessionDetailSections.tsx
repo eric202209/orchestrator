@@ -2406,7 +2406,7 @@ export function FailureSummaryPanel({
           <div className="min-w-0">
             <div className="mb-1 flex flex-wrap items-center gap-2">
               <AlertTriangle className="h-5 w-5 text-orange-300" />
-              <span className="font-semibold text-slate-100">Recovery needed</span>
+              <span className="font-semibold text-slate-100">Plan this work again</span>
               {hasPriorReplan && (
                 <span className="rounded bg-primary-800/50 px-2 py-0.5 text-xs text-primary-300">
                   Replan {replanStatus ? replanStatus.replace(/_/g, ' ') : 'started'}
@@ -2414,8 +2414,8 @@ export function FailureSummaryPanel({
               )}
             </div>
             <p className="text-sm text-slate-300">
-              This session ended before all work completed. Review the summary only if
-              you need details, then send recovery guidance to Project Architect.
+              Optional. Project Architect can make a new plan from what happened here and
+              your guidance.
             </p>
           </div>
           <button
@@ -2479,13 +2479,9 @@ export function FailureSummaryPanel({
         )}
       </div>
 
-      <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-4">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <p className="text-sm font-semibold text-slate-200">Operator evidence</p>
-          <span className="rounded-sm border border-orange-400/40 bg-orange-400/10 px-2 py-0.5 text-xs text-orange-200">
-            {operatorEvidence.nextAction}
-          </span>
-        </div>
+      <details className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-4">
+        <summary className="cursor-pointer text-sm font-semibold text-slate-200">Operator evidence</summary>
+        <p className="mb-3 mt-3 text-xs text-orange-200">{operatorEvidence.nextAction}</p>
         <div className="grid gap-3 text-sm md:grid-cols-2">
           <div>
             <p className="text-xs text-slate-500">Boundary</p>
@@ -2531,7 +2527,7 @@ export function FailureSummaryPanel({
             {operatorEvidence.reason}
           </p>
         )}
-      </div>
+      </details>
 
       {summary.operator_feedback && (
         <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-4">
@@ -2840,7 +2836,11 @@ export function SessionRecoveryCard({
                       </span>
                     )}
                     {task.status === 'not_started' && (
-                      <span className="text-slate-500">not started</span>
+                      <span className="text-slate-500">
+                        {!task.ended_early
+                          ? 'not started'
+                          : task.changes_kept ? 'not finished · changes kept' : 'not finished'}
+                      </span>
                     )}
                   </div>
                 </div>
@@ -2866,13 +2866,13 @@ export function SessionRecoveryCard({
               ok={preserved.conversation_history_resumable}
             />
             <PreservedItem
-              label="Failed task changes"
-              sub={failedChangesText(preserved, 'no failed tasks')}
+              label="Unfinished changes"
+              sub={failedChangesText(preserved, 'none')}
               ok={!preserved.failed_task_rolled_back}
             />
             <PreservedItem
               label="Remaining plan"
-              sub={preserved.remaining_plan_intact ? 'intact, not started' : 'all tasks attempted'}
+              sub={preserved.remaining_plan_intact ? 'intact, not started' : 'no task left to start'}
               ok={preserved.remaining_plan_intact}
             />
           </div>
@@ -3170,7 +3170,7 @@ export function SessionDigestPanel({
                   ok={digest.preserved.conversation_history_resumable}
                 />
                 <PreservedItem
-                  label="Failed task changes"
+                  label="Unfinished changes"
                   sub={failedChangesText(digest.preserved, 'none recorded')}
                   ok={!digest.preserved.failed_task_rolled_back}
                 />
@@ -3236,7 +3236,7 @@ export function ReviewReadyBlock({ count }: ReviewReadyBlockProps) {
           </div>
         </div>
         <Link
-          to="/tasks"
+          to="/tasks?filter=review"
           className="flex-shrink-0 rounded-md border border-emerald-700/50 bg-emerald-900/30 px-3 py-1.5 text-xs font-medium text-emerald-400 hover:bg-emerald-900/50 transition-colors"
         >
           Open Review Queue →
@@ -3248,94 +3248,42 @@ export function ReviewReadyBlock({ count }: ReviewReadyBlockProps) {
 
 // ── SessionCompleteBlock ──────────────────────────────────────────────────────
 
-const SESSION_COMPLETE_HEADINGS: Record<string, string> = {
-  completed: 'Session complete',
-  stopped: 'Session stopped',
-  failed: 'Session failed',
-  cancelled: 'Session cancelled',
-  canceled: 'Session cancelled',
-};
-
-const SESSION_STATUS_LABELS: Record<string, string> = {
-  completed: 'Completed',
-  stopped: 'Stopped',
-  failed: 'Failed',
-  cancelled: 'Cancelled',
-  canceled: 'Cancelled',
-};
-
 interface SessionCompleteBlockProps {
   reviewCount: number;
   projectId?: number | null;
-  sessionStatus?: string | null;
-  onOpenLogs?: () => void;
 }
 
-export function SessionCompleteBlock({ reviewCount, projectId, sessionStatus, onOpenLogs }: SessionCompleteBlockProps) {
-  const status = sessionStatus ?? '';
-  const isCompleted = status === 'completed';
-  const heading = SESSION_COMPLETE_HEADINGS[status] ?? 'Session ended';
-  const statusLabel = SESSION_STATUS_LABELS[status] ?? null;
-
+/** Only for a completed Session. After a failure or Stop, the recovery card leads on. */
+export function SessionCompleteBlock({ reviewCount, projectId }: SessionCompleteBlockProps) {
   const linkClass =
     'flex items-center justify-between rounded-md border border-[color:var(--oc-border-soft)] px-3 py-2 text-sm text-slate-300 hover:text-white hover:border-[color:var(--oc-border)] transition-colors group';
   const arrowClass = 'h-3.5 w-3.5 text-slate-500 group-hover:text-slate-300 transition-colors';
 
   return (
     <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-4">
-      <div className="mb-3">
-        <p className="text-sm font-medium text-slate-200">{heading}</p>
-        {statusLabel && (
-          <p className="mt-0.5 text-xs text-slate-500">Status: {statusLabel}</p>
-        )}
-      </div>
+      <p className="mb-3 text-sm font-medium text-slate-200">Session complete</p>
       <p className="text-xs font-medium uppercase tracking-wider text-slate-500 mb-2">What next?</p>
       <div className="space-y-1.5">
-        {isCompleted ? (
-          <>
-            {reviewCount > 0 && (
-              <Link to="/tasks" className={linkClass}>
-                <span>Review Queue — {reviewCount} task {reviewCount === 1 ? 'output' : 'outputs'}</span>
-                <ArrowRight className={arrowClass} />
-              </Link>
-            )}
-            <Link to="/analytics" className={linkClass}>
-              <span>Check system health</span>
-              <ArrowRight className={arrowClass} />
-            </Link>
-            {projectId != null ? (
-              <Link to={`/projects/${projectId}`} className={linkClass}>
-                <span>Start next session</span>
-                <ArrowRight className={arrowClass} />
-              </Link>
-            ) : (
-              <Link to="/sessions" className={linkClass}>
-                <span>Return to Sessions</span>
-                <ArrowRight className={arrowClass} />
-              </Link>
-            )}
-          </>
+        {reviewCount > 0 && (
+          <Link to="/tasks?filter=review" className={linkClass}>
+            <span>Review Queue — {reviewCount} task {reviewCount === 1 ? 'output' : 'outputs'}</span>
+            <ArrowRight className={arrowClass} />
+          </Link>
+        )}
+        <Link to="/analytics" className={linkClass}>
+          <span>Check system health</span>
+          <ArrowRight className={arrowClass} />
+        </Link>
+        {projectId != null ? (
+          <Link to={`/projects/${projectId}`} className={linkClass}>
+            <span>Start next session</span>
+            <ArrowRight className={arrowClass} />
+          </Link>
         ) : (
-          <>
-            {onOpenLogs && (
-              <button
-                type="button"
-                onClick={onOpenLogs}
-                className={`${linkClass} w-full text-left`}
-              >
-                <span>Open logs</span>
-                <ArrowRight className={arrowClass} />
-              </button>
-            )}
-            <Link to="/analytics" className={linkClass}>
-              <span>Check system health</span>
-              <ArrowRight className={arrowClass} />
-            </Link>
-            <Link to="/sessions" className={linkClass}>
-              <span>Return to Sessions</span>
-              <ArrowRight className={arrowClass} />
-            </Link>
-          </>
+          <Link to="/sessions" className={linkClass}>
+            <span>Return to Sessions</span>
+            <ArrowRight className={arrowClass} />
+          </Link>
         )}
       </div>
     </div>

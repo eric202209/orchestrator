@@ -20,23 +20,31 @@ from app.models import (
     TaskStatus,
 )
 from app.services.auth.authorization import project_access_filter
+from app.services.tasks.attempt_facts import MANUAL_STOP
 
 
 def session_needs_attention():
     """SQL condition: only the user can move this Session forward.
 
-    It waits for an answer, or work in it failed and is still unresolved. A
-    failure is resolved once its Task was tried again, finished or cancelled.
-    The Session's own status cannot tell: a failure can leave it failed, paused
-    or stopped, and a user's Stop leaves it stopped as well.
+    It waits for an answer, or work in it failed or was interrupted and is
+    still unresolved. That is resolved once its Task was tried again, finished
+    or cancelled. The Session's own status cannot tell: a failure can leave it
+    failed, paused or stopped, and a user's Stop leaves it stopped as well.
     """
 
     newer = aliased(TaskExecution)
-    unresolved_failure = (
+    # A crash or restart ends the attempt and leaves its Task waiting. A user's
+    # Stop is recorded as such, and a user's Pause leaves the Session paused.
+    interrupted = and_(
+        TaskExecution.status == TaskStatus.CANCELLED,
+        TaskExecution.failure_category.is_distinct_from(MANUAL_STOP),
+        SessionModel.status != "paused",
+    )
+    unresolved_work = (
         exists()
         .where(
             TaskExecution.session_id == SessionModel.id,
-            TaskExecution.status == TaskStatus.FAILED,
+            or_(TaskExecution.status == TaskStatus.FAILED, interrupted),
             Task.id == TaskExecution.task_id,
             Task.status.notin_([TaskStatus.DONE, TaskStatus.CANCELLED]),
             ~exists()
@@ -56,7 +64,7 @@ def session_needs_attention():
     )
     return or_(
         SessionModel.status == "awaiting_input",
-        and_(SessionModel.status != "running", unresolved_failure),
+        and_(SessionModel.status != "running", unresolved_work),
         failed_before_any_attempt,
     )
 

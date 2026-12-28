@@ -27,6 +27,7 @@ import type {
   SessionStateDiffResponse,
   SessionDivergenceCompareResponse,
   AppSettings,
+  ModelServerCheck,
   InterventionRequest,
   ExecutionFailureSummary,
   KnowledgeUsageResponse,
@@ -163,6 +164,8 @@ export const authAPI = {
 
 export const settingsAPI = {
   get: () => apiClient.get<AppSettings>("/settings"),
+  checkModelServers: () =>
+    apiClient.get<{ roles: ModelServerCheck[] }>("/settings/check-model-servers"),
   updateProfile: (data: { name?: string | null }) =>
     apiClient.patch<AppSettings>("/settings/profile", data),
   changePassword: (data: { current_password: string; new_password: string }) =>

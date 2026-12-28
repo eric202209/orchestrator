@@ -14,6 +14,7 @@ import {
   REQUEST_CHANGES_EFFECT,
   reviewerNote,
   getRunStateDisplay,
+  taskNeedsReview,
   type DeletionReview,
 } from '../lib/runState';
 import {
@@ -329,11 +330,11 @@ function ProjectDetail() {
       )
     : 0;
   const pendingChangeSets = workspaceOverview?.pending_change_sets || [];
-  const taskNeedsReview = (task: Task): boolean =>
-    task.workspace_status === 'ready' || task.workspace_status === 'changes_requested';
+  const taskHasReviewHistory = (task: Task): boolean =>
+    taskNeedsReview(task) || task.workspace_status === 'changes_requested';
   const pendingChangeSetTaskIds = new Set(pendingChangeSets.map((item) => item.task_id));
   const taskOnlyReviewItems = tasks
-    .filter((task) => taskNeedsReview(task) && !pendingChangeSetTaskIds.has(task.id))
+    .filter((task) => taskHasReviewHistory(task) && !pendingChangeSetTaskIds.has(task.id))
     .map((task) => ({
       task_id: task.id,
       title: task.title,
@@ -360,7 +361,10 @@ function ProjectDetail() {
             }
           : undefined,
     }));
-  const reviewItems = [...pendingChangeSets, ...taskOnlyReviewItems];
+  // Work awaiting review first, then what was sent back or kept from unfinished runs.
+  const reviewItems = [...pendingChangeSets, ...taskOnlyReviewItems].sort(
+    (a, b) => Number(b.workspace_status === 'ready') - Number(a.workspace_status === 'ready')
+  );
   const pendingChangeSetFileCount = pendingChangeSets.reduce(
     (total, item) => total + (item.change_set?.changed_count || 0),
     0
@@ -380,44 +384,8 @@ function ProjectDetail() {
   );
   const latestSession = sortedSessions[0] ?? null;
   const recentSessions = sortedSessions.slice(0, 5);
-  const reviewCount = Math.max(
-    workspaceOverview?.counts?.ready ?? 0,
-    reviewItems.length,
-    knownTasks.filter(taskNeedsReview).length
-  );
+  const reviewCount = workspaceOverview?.counts?.ready ?? knownTasks.filter(taskNeedsReview).length;
   const lastActivityAt = latestSession?.updated_at ?? latestSession?.created_at ?? null;
-
-  // ── Readiness verdict (mirrors AdminPilotDashboard logic) ─────────────────
-  type ReadinessVerdict = 'READY' | 'CAUTION' | 'NOT_READY' | 'LOADING';
-  interface ReadinessCriterion { label: string; state: 'pass' | 'warn' | 'fail' | 'unknown' }
-
-  const { readinessVerdict, readinessCriteria }: { readinessVerdict: ReadinessVerdict; readinessCriteria: ReadinessCriterion[] } = (() => {
-    const criteria: ReadinessCriterion[] = [];
-    criteria.push({
-      label: sessionTotal > 0 ? `Runs recorded: ${sessionTotal}` : 'Runs recorded: none',
-      state: sessionTotal > 0 ? 'pass' : 'warn',
-    });
-    criteria.push({
-      label: reviewCount > 0 ? `Review queue: ${reviewCount} pending` : 'Review queue: clear',
-      state: reviewCount > 0 ? 'warn' : 'pass',
-    });
-    criteria.push({
-      label: activeProjectTask ? `Active task: ${activeProjectTask.title}` : 'Active task: none',
-      state: activeProjectTask ? 'warn' : 'pass',
-    });
-    criteria.push({
-      label: workspaceOverview?.baseline?.exists
-        ? `Baseline: ${workspaceOverview.baseline.file_count} files`
-        : 'Baseline: not built',
-      state: workspaceOverview?.baseline?.exists ? 'pass' : 'warn',
-    });
-    const hasNotReady = criteria.some((c) => c.state === 'fail');
-    const hasCaution = criteria.some((c) => c.state === 'warn' || c.state === 'unknown');
-    return {
-      readinessVerdict: hasNotReady ? 'NOT_READY' : hasCaution ? 'CAUTION' : 'READY',
-      readinessCriteria: criteria,
-    };
-  })();
 
   const getTaskIconColors = (status: string) => {
     switch (status) {
@@ -1064,7 +1032,7 @@ function ProjectDetail() {
         </span>
         <span className="flex items-center gap-1">
           <Terminal className="h-3 w-3" />
-          {sessions.length} runs
+          {sessionTotal} runs
         </span>
       </div>
 
@@ -1094,7 +1062,7 @@ function ProjectDetail() {
           <p className="mb-1 text-xs text-slate-500">Needs attention</p>
           {sessionsNeedingAttentionCount > 0 ? (
             <Link
-              to="/sessions?filter=needs_attention"
+              to={`/sessions?filter=needs_attention&project_id=${id}`}
               data-testid="needs-attention-link"
               className="text-lg font-semibold text-amber-300 hover:text-amber-200"
             >
@@ -1132,13 +1100,13 @@ function ProjectDetail() {
       </div>
 
       {/* Review summary notification */}
-      {reviewItems.length > 0 && (
+      {reviewCount > 0 && (
         <div
           data-testid="review-summary"
           className="flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3"
         >
           <p className="text-sm text-amber-200">
-            {reviewItems.length} task output{reviewItems.length !== 1 ? 's' : ''} awaiting review
+            {reviewCount} task output{reviewCount !== 1 ? 's' : ''} awaiting review
           </p>
           <button
             type="button"
@@ -1157,7 +1125,7 @@ function ProjectDetail() {
           { key: 'tasks', label: 'Tasks' },
           {
             key: 'review',
-            label: reviewItems.length > 0 ? `Review (${reviewItems.length})` : 'Review',
+            label: reviewCount > 0 ? `Review (${reviewCount})` : 'Review',
           },
           { key: 'planner', label: 'Project Architect' },
           { key: 'sessions', label: 'Runs' },
@@ -1228,60 +1196,9 @@ function ProjectDetail() {
                 onClick={() => setActiveTab('sessions')}
                 className="mt-2 text-xs text-slate-500 hover:text-slate-300 transition-colors"
               >
-                View all {sessions.length} runs →
+                View all {sessionTotal} runs →
               </button>
             )}
-          </div>
-
-          {/* Project Readiness */}
-          <div data-testid="readiness-section">
-            <h2 className="mb-3 text-sm font-medium text-white">Project Readiness</h2>
-            <div
-              className={`rounded-lg border p-4 ${
-                readinessVerdict === 'READY'
-                  ? 'border-emerald-500/30 bg-emerald-500/10'
-                  : readinessVerdict === 'CAUTION'
-                    ? 'border-amber-500/30 bg-amber-500/10'
-                    : readinessVerdict === 'NOT_READY'
-                      ? 'border-red-500/30 bg-red-500/10'
-                      : 'border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)]'
-              }`}
-            >
-              <p
-                data-testid="readiness-verdict"
-                className={`mb-3 text-sm font-semibold ${
-                  readinessVerdict === 'READY'
-                    ? 'text-emerald-400'
-                    : readinessVerdict === 'CAUTION'
-                      ? 'text-amber-400'
-                      : readinessVerdict === 'NOT_READY'
-                        ? 'text-red-400'
-                        : 'text-slate-400'
-                }`}
-              >
-                {readinessVerdict === 'READY' ? 'READY'
-                  : readinessVerdict === 'CAUTION' ? 'CAUTION'
-                  : readinessVerdict === 'NOT_READY' ? 'NOT READY'
-                  : 'LOADING'}
-              </p>
-              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2" data-testid="readiness-criteria">
-                {readinessCriteria.map((c) => (
-                  <div key={c.label} className="flex items-center gap-2 text-xs">
-                    <span
-                      className={
-                        c.state === 'pass' ? 'text-emerald-400'
-                          : c.state === 'warn' ? 'text-amber-400'
-                          : c.state === 'fail' ? 'text-red-400'
-                          : 'text-slate-500'
-                      }
-                    >
-                      {c.state === 'pass' ? 'OK' : c.state === 'warn' ? 'Watch' : c.state === 'fail' ? 'Block' : 'Unknown'}
-                    </span>
-                    <span className="text-slate-300">{c.label}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
           </div>
         </div>
       )}
@@ -1308,7 +1225,8 @@ function ProjectDetail() {
           <div>
             <h2 className="text-sm font-medium text-white">Review Queue</h2>
             <p className="mt-1 text-xs text-slate-500">
-              Runs with generated changes waiting for an operator decision.
+              Changes waiting for your decision. Changes that were sent back or kept from
+              unfinished runs follow.
             </p>
           </div>
           {reviewItems.length === 0 ? (
@@ -1619,7 +1537,7 @@ function ProjectDetail() {
                     <div className="mt-3 rounded-md border border-amber-500/20 bg-amber-500/10 px-3 py-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <p className="text-xs font-medium uppercase tracking-wide text-amber-200">
-                          Runs needing review
+                          Unpublished changes
                         </p>
                         <span className="text-xs text-amber-200/80">
                           {pendingChangeSetFileCount} changed file{pendingChangeSetFileCount === 1 ? '' : 's'}

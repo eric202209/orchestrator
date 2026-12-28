@@ -25,6 +25,7 @@ from app.services.agents.agent_backends import (
 from app.services.agents.agent_runtime import (
     BackendRole,
     UnsupportedRuntimeProfileError,
+    check_model_servers,
     resolve_backend_name_for_role,
     resolve_planning_runtime_configuration,
     runtime_roles_for_settings,
@@ -238,6 +239,16 @@ def get_app_settings(
             "generated_code_execution": execution_capability_payload(),
         },
     }
+
+
+@router.get("/check-model-servers")
+def check_configured_model_servers(
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """Ask the configured model servers for their models. No model is run."""
+
+    return {"roles": check_model_servers(db)}
 
 
 @router.patch("/profile", response_model=AppSettingsResponse)

@@ -91,7 +91,7 @@ from app.services.session.session_runtime_service import (
     get_session_task_subfolder,
     session_run_generations,
 )
-from app.services.tasks.attempt_facts import explain_failure
+from app.services.tasks.attempt_facts import explain_end, was_interrupted
 from .session_lookup import get_session_or_404
 
 QUEUE_WATCHDOG_SLA_SECONDS = 30
@@ -2004,15 +2004,27 @@ def get_session_timeline_payload(
         )
         if status_value not in {TaskStatus.FAILED.value, TaskStatus.CANCELLED.value}:
             continue
-        cause = str(execution.failure_category or "execution_failure")
+        cancelled = status_value == TaskStatus.CANCELLED.value
+        cause = str(
+            execution.failure_category
+            or ("interrupted" if cancelled else "execution_failure")
+        )
         _append_timeline_event(
             events,
             at=_timeline_iso(
                 execution.completed_at or execution.started_at or execution.created_at
             ),
             phase="failure",
-            kind="failure",
-            title="Execution failed",
+            kind="warning" if cancelled else "failure",
+            title=(
+                "Execution failed"
+                if not cancelled
+                else (
+                    "Execution interrupted"
+                    if was_interrupted(execution)
+                    else "Execution stopped"
+                )
+            ),
             detail=f"Attempt {execution.attempt_number}",
             task_id=execution.task_id,
             cause=cause,
@@ -2416,6 +2428,16 @@ def get_session_recovery_context_payload(
         else:
             resolved_status = "not_started"
 
+        # It ran, but a Stop, a Pause or an interruption ended it early.
+        ended_early = (
+            resolved_status == "not_started"
+            and latest_execution is not None
+            and latest_execution.status == TaskStatus.CANCELLED
+        )
+        unfinished = resolved_status == "failed" or (
+            ended_early and session.status != SessionStatus.PAUSED.value
+        )
+
         committed = resolved_status == "completed" and bool(files_changed or changeset)
         # The persisted retained-for-review state (canonical root or legacy
         # subfolder); DONE alone is not acceptance or publication.
@@ -2423,7 +2445,7 @@ def get_session_recovery_context_payload(
             resolved_status == "completed" and task.workspace_status == "ready"
         )
         changes_kept = (
-            resolved_status in {"completed", "failed"}
+            (resolved_status == "completed" or unfinished)
             and task.workspace_status != "promoted"
             and changeset is not None
             and changeset.disposition == "captured"
@@ -2447,11 +2469,10 @@ def get_session_recovery_context_payload(
                 "awaiting_review": awaiting_review,
                 "reviewable_candidate": reviewable_candidate,
                 "changes_kept": changes_kept,
+                "ended_early": ended_early,
                 "failure_explanation": (
-                    explain_failure(
-                        latest_execution.failure_category, task.error_message
-                    )
-                    if latest_execution and resolved_status == "failed"
+                    explain_end(latest_execution, task.error_message)
+                    if latest_execution and unfinished
                     else None
                 ),
                 "validation_evidence": validation_evidence,
@@ -2505,10 +2526,16 @@ def get_session_recovery_context_payload(
     # --- stop reasons ---
     stop_reasons, stop_category = _extract_stop_reasons(db, session)
 
-    failed_tasks = [t for t in task_progress if t["status"] == "failed"]
-    failed_changes_kept = any(t["changes_kept"] for t in failed_tasks)
+    unfinished_tasks = [
+        t for t in task_progress if t["status"] == "failed" or t["ended_early"]
+    ]
+    unfinished_changes_kept = any(t["changes_kept"] for t in unfinished_tasks)
     explanation = next(
-        (t["failure_explanation"] for t in failed_tasks if t["failure_explanation"]),
+        (
+            t["failure_explanation"]
+            for t in unfinished_tasks
+            if t["failure_explanation"]
+        ),
         None,
     )
     if explanation and session.status in {"failed", "stopped", "paused"}:
@@ -2537,7 +2564,7 @@ def get_session_recovery_context_payload(
             "variant": "primary",
             "task_id": t["task_id"],
         }
-        for t in failed_tasks
+        for t in unfinished_tasks
         if t["changes_kept"]
     ][:1] + actions
 
@@ -2620,9 +2647,12 @@ def get_session_recovery_context_payload(
         "preserved": {
             "completed_tasks_checkpointed": completed_count > 0 and bool(checkpoints),
             "conversation_history_resumable": has_conversation,
-            "failed_task_rolled_back": failed_count > 0 and not failed_changes_kept,
-            "failed_task_changes_kept": failed_changes_kept,
-            "remaining_plan_intact": not_started_count > 0,
+            "failed_task_rolled_back": failed_count > 0 and not unfinished_changes_kept,
+            "failed_task_changes_kept": unfinished_changes_kept,
+            "remaining_plan_intact": any(
+                t["status"] == "not_started" and not t["ended_early"]
+                for t in task_progress
+            ),
         },
         "recommended_actions": actions,
         "validation_evidence": latest_validation_evidence,

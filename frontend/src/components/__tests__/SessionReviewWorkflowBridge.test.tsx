@@ -100,9 +100,9 @@ describe('ReviewReadyBlock', () => {
     expect(container.textContent).toContain('These task outputs are waiting');
   });
 
-  it('renders an Open Review Queue link pointing to /tasks', () => {
+  it('renders an Open Review Queue link pointing to the review filter', () => {
     render(2);
-    const link = container.querySelector('a[href="/tasks"]');
+    const link = container.querySelector('a[href="/tasks?filter=review"]');
     expect(link).not.toBeNull();
     expect(link?.textContent).toContain('Open Review Queue');
   });
@@ -111,11 +111,11 @@ describe('ReviewReadyBlock', () => {
 // ── SessionCompleteBlock ──────────────────────────────────────────────────────
 
 describe('SessionCompleteBlock', () => {
-  const render = (reviewCount: number, projectId?: number | null, sessionStatus = 'completed') => {
+  const render = (reviewCount: number, projectId?: number | null) => {
     act(() => {
       root.render(
         <MemoryRouter>
-          <SessionCompleteBlock reviewCount={reviewCount} projectId={projectId} sessionStatus={sessionStatus} />
+          <SessionCompleteBlock reviewCount={reviewCount} projectId={projectId} />
         </MemoryRouter>,
       );
     });
@@ -135,7 +135,7 @@ describe('SessionCompleteBlock', () => {
 
   it('shows review link when reviewCount > 0', () => {
     render(3);
-    const links = Array.from(container.querySelectorAll('a[href="/tasks"]'));
+    const links = Array.from(container.querySelectorAll('a[href="/tasks?filter=review"]'));
     expect(links.length).toBeGreaterThan(0);
     expect(container.textContent).toContain('Review Queue');
     expect(container.textContent).toContain('3 task outputs');
@@ -151,7 +151,7 @@ describe('SessionCompleteBlock', () => {
   it('hides review link when reviewCount=0', () => {
     render(0);
     // /tasks link must not appear when nothing to review
-    const tasksLink = container.querySelector('a[href="/tasks"]');
+    const tasksLink = container.querySelector('a[href="/tasks?filter=review"]');
     expect(tasksLink).toBeNull();
   });
 

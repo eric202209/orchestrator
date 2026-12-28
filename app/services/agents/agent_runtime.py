@@ -792,6 +792,54 @@ def runtime_roles_for_settings(db: Session) -> list[dict[str, Any]]:
     return roles
 
 
+def check_model_servers(db: Session) -> list[dict[str, Any]]:
+    """Ask the server of each kind of work whether it offers the model.
+
+    Only on the user's request. No model is run, so a listed model is not proof
+    that it answers a Task.
+    """
+
+    from app.services.planning.providers.direct_openai_compatible import (
+        probe_models_endpoint,
+    )
+
+    probed: dict[tuple[str, str], tuple[str, set[str] | None]] = {}
+    checks = []
+    for role, label in _SETTINGS_ROLES:
+        try:
+            runtime = create_agent_runtime(db, None, role=role)
+            model_server = getattr(runtime, "model_server", None)
+            server = model_server() if model_server else None
+        except Exception:
+            # runtime_roles_for_settings names the problem.
+            checks.append({"label": label, "status": "not_configured"})
+            continue
+        if server is None:
+            # This backend has no server of its own that could be asked.
+            checks.append({"label": label, "status": "not_checked"})
+            continue
+        if server not in probed:
+            health, response = probe_models_endpoint(f"{server[0]}/models", server[1])
+            probed[server] = health.status, _offered_models(response)
+        status, offered = probed[server]
+        if status == "misconfigured":
+            status = "key_refused"
+        elif status == "unsupported" or (status == "reachable" and offered is None):
+            status = "models_unknown"
+        elif status == "reachable":
+            model = runtime.runtime_configuration.model_family
+            status = "model_offered" if model in offered else "model_missing"
+        checks.append({"label": label, "status": status})
+    return checks
+
+
+def _offered_models(response: Any) -> set[str] | None:
+    try:
+        return {str(item["id"]) for item in response.json()["data"]}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
 def _test_runtime_backends_enabled() -> bool:
     return bool(getattr(settings, "ENABLE_TEST_RUNTIME_BACKENDS", False))
 

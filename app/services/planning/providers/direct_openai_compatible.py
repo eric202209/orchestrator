@@ -159,66 +159,12 @@ class DirectOpenAICompatiblePlanningProvider:
         """Run only the bounded, non-generation /models probe."""
 
         configuration = self._configuration
-        started_at = time.monotonic()
-        try:
-            with httpx.Client(
-                timeout=min(HEALTH_TIMEOUT_SECONDS, configuration.timeout_seconds)
-            ) as client:
-                response = client.get(
-                    configuration.health_endpoint,
-                    headers=_headers(configuration.api_key),
-                )
-            status_code = int(response.status_code)
-        except httpx.TimeoutException:
-            return ProviderHealth(
-                available=False,
-                ready=False,
-                status="unreachable",
-                errors=("health probe timed out",),
-            )
-        except httpx.HTTPError as exc:
-            return ProviderHealth(
-                available=False,
-                ready=False,
-                status="unreachable",
-                errors=(f"{type(exc).__name__}: transport error",),
-            )
-        except Exception as exc:
-            return ProviderHealth(
-                available=False,
-                ready=False,
-                status="unreachable",
-                errors=(f"{type(exc).__name__}: unexpected health failure",),
-            )
-
-        latency = round(time.monotonic() - started_at, 3)
-        if 200 <= status_code < 300:
-            return ProviderHealth(
-                available=True,
-                ready=True,
-                status="reachable",
-                warnings=(f"health probe latency {latency}s",),
-            )
-        if status_code in {404, 405, 501}:
-            return ProviderHealth(
-                available=True,
-                ready=False,
-                status="unsupported",
-                errors=(f"health endpoint HTTP {status_code}",),
-            )
-        if status_code in {401, 403}:
-            return ProviderHealth(
-                available=True,
-                ready=False,
-                status="misconfigured",
-                errors=(f"health endpoint HTTP {status_code}",),
-            )
-        return ProviderHealth(
-            available=False,
-            ready=False,
-            status="unreachable",
-            errors=(f"health endpoint HTTP {status_code}",),
+        health, _ = probe_models_endpoint(
+            configuration.health_endpoint,
+            configuration.api_key,
+            timeout=min(HEALTH_TIMEOUT_SECONDS, configuration.timeout_seconds),
         )
+        return health
 
     def cancel(self) -> None:
         """Cancel the active request and close its client at the boundary."""
@@ -706,6 +652,50 @@ def _positive_setting(name: str, default: int, *, minimum: int) -> int:
     if str(value).strip() != str(normalized) or normalized < minimum:
         raise DirectProviderConfigurationError(f"{name} must be a positive integer")
     return normalized
+
+
+def probe_models_endpoint(
+    endpoint: str, api_key: str, *, timeout: float = HEALTH_TIMEOUT_SECONDS
+) -> tuple[ProviderHealth, httpx.Response | None]:
+    """Ask a server for its models. No model is run."""
+
+    def result(
+        status: str, *, errors: tuple[str, ...] = (), warnings: tuple[str, ...] = ()
+    ) -> ProviderHealth:
+        return ProviderHealth(
+            available=status != "unreachable",
+            ready=status == "reachable",
+            status=status,
+            errors=errors,
+            warnings=warnings,
+        )
+
+    started_at = time.monotonic()
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            response = client.get(endpoint, headers=_headers(api_key))
+        status_code = int(response.status_code)
+    except httpx.TimeoutException:
+        return result("unreachable", errors=("health probe timed out",)), None
+    except httpx.HTTPError as exc:
+        error = f"{type(exc).__name__}: transport error"
+        return result("unreachable", errors=(error,)), None
+    except Exception as exc:
+        error = f"{type(exc).__name__}: unexpected health failure"
+        return result("unreachable", errors=(error,)), None
+
+    if 200 <= status_code < 300:
+        latency = round(time.monotonic() - started_at, 3)
+        warnings = (f"health probe latency {latency}s",)
+        return result("reachable", warnings=warnings), response
+    status = {
+        404: "unsupported",
+        405: "unsupported",
+        501: "unsupported",
+        401: "misconfigured",
+        403: "misconfigured",
+    }.get(status_code, "unreachable")
+    return result(status, errors=(f"health endpoint HTTP {status_code}",)), response
 
 
 def _headers(api_key: str) -> dict[str, str]:

@@ -35,6 +35,11 @@ _FAILURE_EXPLANATIONS = {
     ),
     "backend_timeout": "The model did not answer in time.",
 }
+MANUAL_STOP = "manual_stop"
+_INTERRUPTED = (
+    "The run was interrupted before it finished, for example by a restart. "
+    "It does not continue by itself."
+)
 _ENVIRONMENT_UNSUPPORTED = "Verification environment unsupported"
 
 
@@ -46,6 +51,30 @@ def explain_failure(
     if str(error_message or "").startswith(_ENVIRONMENT_UNSUPPORTED):
         return "The checks of this project cannot run in the present environment."
     return _FAILURE_EXPLANATIONS.get(str(failure_category or ""))
+
+
+def was_interrupted(execution: TaskExecution) -> bool:
+    """The attempt ended early although the user did not stop or pause it.
+
+    A user's Stop also cancels the Task; an interruption leaves it open.
+    """
+
+    return (
+        execution.status == TaskStatus.CANCELLED
+        and execution.failure_category != MANUAL_STOP
+        and execution.task is not None
+        and execution.task.status != TaskStatus.CANCELLED
+    )
+
+
+def explain_end(
+    execution: TaskExecution, error_message: Optional[str]
+) -> Optional[str]:
+    """Why an attempt ended without a result, in one plain sentence."""
+
+    if execution.status == TaskStatus.FAILED:
+        return explain_failure(execution.failure_category, error_message)
+    return _INTERRUPTED if was_interrupted(execution) else None
 
 
 def _naive_utc(value: datetime) -> datetime:
@@ -99,7 +128,7 @@ def attempt_facts(
     failed = execution.status == TaskStatus.FAILED
     stopped_by_user = (
         execution.status == TaskStatus.CANCELLED
-        and execution.failure_category == "manual_stop"
+        and execution.failure_category == MANUAL_STOP
     )
     return {
         "task_execution_id": execution.id,
@@ -110,11 +139,7 @@ def attempt_facts(
         "model_requests": _model_requests(db, execution),
         "tokens_in": execution.tokens_in,
         "tokens_out": execution.tokens_out,
-        "failure_explanation": (
-            explain_failure(execution.failure_category, error_message)
-            if failed
-            else None
-        ),
+        "failure_explanation": explain_end(execution, error_message),
         "failing_tests": _failing_tests(db, execution) if failed else None,
         "stopped_by_user": stopped_by_user,
     }

@@ -128,6 +128,10 @@ export function deriveRunStateFromTask(
   });
 }
 
+/** The backend's rule for "awaiting review". Sent-back or unfinished work is not. */
+export const taskNeedsReview = (task: Pick<Task, 'workspace_status'>): boolean =>
+  task.workspace_status === 'ready';
+
 export interface ReviewActionInput {
   task: Pick<Task, 'status' | 'workspace_status' | 'task_subfolder'>;
   changeSet?: Partial<
@@ -331,7 +335,7 @@ export function getRunStateDisplay(state: ProductRunState): ProductRunStateDispl
     default:
       return {
         label: 'Active',
-        description: 'Running, paused, or waiting for your answer.',
+        description: 'The run is in progress.',
         badgeClass: 'border-sky-500/30 bg-sky-500/10 text-sky-300',
       };
   }

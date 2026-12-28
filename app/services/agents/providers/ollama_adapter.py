@@ -126,6 +126,17 @@ class OllamaRuntime:
             return float(max(base_timeout, self._planning_timeout))
         return float(base_timeout)
 
+    def model_server(self) -> tuple[str, str]:
+        """The base URL and key this role's requests use."""
+
+        base_url = self._request_base_url(True)
+        api_key = (
+            ""
+            if low_resource_single_model_enabled()
+            else configured_repair_endpoint(self.backend_role)[1]
+        )
+        return base_url if base_url.endswith("/v1") else f"{base_url}/v1", api_key
+
     def _request_base_url(self, exact_contract: bool) -> str:
         if not exact_contract:
             return self._base_url

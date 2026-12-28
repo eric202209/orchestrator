@@ -63,6 +63,7 @@ function SessionsList() {
   const [searchParams, setSearchParams] = useSearchParams();
   const requested = searchParams.get('filter');
   const filter = sessionFilterLabels.find((item) => item.key === requested)?.key ?? 'all';
+  const projectId = Number(searchParams.get('project_id')) || null;
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
   const [pageData, setPageData] = useState<Omit<Page<Session>, 'items'>>({
@@ -86,6 +87,7 @@ function SessionsList() {
         order_dir: 'desc',
         ...(currentQuery.trim() ? { search: currentQuery.trim() } : {}),
         ...filterParams,
+        ...(projectId ? { project_id: projectId } : {}),
       } as Record<string, unknown>);
       const data = res.data as Page<Session>;
       setSessions(data.items ?? []);
@@ -102,7 +104,7 @@ function SessionsList() {
       console.error('Failed to fetch sessions:', error);
       setLoadFailed(true);
     }
-  }, []);
+  }, [projectId]);
 
   // Initial projects fetch (small — used for project name display only)
   useEffect(() => {
@@ -118,7 +120,7 @@ function SessionsList() {
   // Re-fetch sessions when filter or search changes → reset to page 1
   useEffect(() => {
     setPage(1);
-  }, [filter, query]);
+  }, [filter, projectId, query]);
 
   // Fetch sessions when page, filter, or query changes
   useEffect(() => {
@@ -134,7 +136,10 @@ function SessionsList() {
 
   const handleFilterChange = (newFilter: SessionFilter) => {
     // page reset happens via the effect above
-    setSearchParams(newFilter === 'all' ? {} : { filter: newFilter });
+    setSearchParams({
+      ...(newFilter === 'all' ? {} : { filter: newFilter }),
+      ...(projectId ? { project_id: String(projectId) } : {}),
+    });
   };
 
   return (
@@ -144,6 +149,18 @@ function SessionsList() {
           <h1 className="text-lg font-semibold text-white">Runs</h1>
           <p className="mt-0.5 text-xs text-slate-400">
             {pageData.total} run{pageData.total !== 1 ? 's' : ''}
+            {projectId && (
+              <>
+                {` in ${projects[projectId]?.name ?? `Project ${projectId}`} · `}
+                <button
+                  type="button"
+                  onClick={() => setSearchParams(filter === 'all' ? {} : { filter })}
+                  className="text-primary-400 hover:text-primary-300"
+                >
+                  Show all projects
+                </button>
+              </>
+            )}
           </p>
         </div>
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">

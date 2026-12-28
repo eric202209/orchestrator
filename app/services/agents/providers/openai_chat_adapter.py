@@ -380,6 +380,11 @@ class OpenAIChatCompletionsRuntime:
             or "http://localhost:8001/v1"
         ).rstrip("/")
 
+    def model_server(self) -> tuple[str, str]:
+        """The base URL and key this role's requests use."""
+
+        return self._base_url, self._api_key()
+
     def _api_key(self) -> str:
         if low_resource_single_model_enabled():
             return canonical_generation_api_key(self.backend_descriptor.name)

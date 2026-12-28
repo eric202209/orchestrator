@@ -3,6 +3,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { tasksAPI, projectsAPI } from '@/api/client';
 import type { Task, Project, Page } from '@/types/api';
+import { taskNeedsReview } from '@/lib/runState';
 import {
   Search,
   ListTodo,
@@ -35,9 +36,6 @@ function filterToParams(filter: TaskStatusFilter): Record<string, unknown> {
     default: return {};
   }
 }
-
-const taskNeedsReview = (task: Task): boolean =>
-  task.workspace_status === 'ready' || task.workspace_status === 'changes_requested';
 
 const PER_PAGE = 25;
 

@@ -183,6 +183,12 @@ export default function SessionDetail() {
   const [allLogs, setAllLogs] = useState<TerminalLogEntry[]>([]);
   const [logViewMode, setLogViewMode] = useState<'newest' | 'oldest' | 'success' | 'errors' | 'all'>('newest');
   const [logVerbosity, setLogVerbosity] = useState<'clean' | 'verbose'>('clean');
+  // Read by the loaders and the live stream; changing the view must not restart them.
+  const logViewModeRef = useRef(logViewMode);
+  const logVerbosityRef = useRef(logVerbosity);
+  // Nothing outside the diagnostics panel shows its data, so it loads when opened.
+  const diagnosticsShown = activeTab === 'timeline' && advancedDiagnosticsOpen;
+  const diagnosticsShownRef = useRef(diagnosticsShown);
   const [timelineEvents, setTimelineEvents] = useState<TimelineEvent[]>([]);
   const [decisionEvents, setDecisionEvents] = useState<SessionDecisionEvent[]>([]);
   const [orchestrationEvents, setOrchestrationEvents] = useState<OrchestrationEvent[]>([]);
@@ -224,9 +230,9 @@ export default function SessionDetail() {
 
   const pendingInterventions = interventions.filter((i) => i.status === 'pending');
   const pendingAgentInterventions = pendingInterventions.filter((i) => i.initiated_by !== 'human');
-  const reviewableTasks = tasks.filter((t) => t.workspace_status === 'ready');
-  const isSessionComplete =
-    TERMINAL_SESSION_STATUSES.has(session?.status ?? '') || session?.status === 'completed';
+  const reviewableTasks = tasks.filter(
+    (t) => t.workspace_status === 'ready' && t.session_id === session?.id
+  );
   const agentInterventionTimeline = interventions
     .filter((i) => i.initiated_by !== 'human')
     .slice()
@@ -326,13 +332,13 @@ export default function SessionDetail() {
   }, [parseApiDate]);
 
   const toTerminalLogEntry = useCallback((log: SessionLogItem): TerminalLogEntry => ({
-    message: logVerbosity === 'clean' ? cleanJsonLogMessage(log.message) : log.message,
+    message: logVerbosityRef.current === 'clean' ? cleanJsonLogMessage(log.message) : log.message,
     timestamp: formatLogTimestamp(log.timestamp || log.created_at),
-  }), [formatLogTimestamp, logVerbosity]);
+  }), [formatLogTimestamp]);
 
   const visibleLogs = useCallback(
-    (logs: SessionLogItem[]) => selectRenderableSessionLogs(logs, logVerbosity),
-    [logVerbosity]
+    (logs: SessionLogItem[]) => selectRenderableSessionLogs(logs, logVerbosityRef.current),
+    []
   );
 
   const applyLogView = useCallback((sourceLogs: TerminalLogEntry[], mode: string) => {
@@ -817,7 +823,7 @@ export default function SessionDetail() {
   }, [buildOrchestrationTimelineKey, normalizeOrchestrationEvents, toTimelineEventFromOrchestrationEvent]);
 
   const loadStateDiff = useCallback(async (currentSessionId: number, sessionTasks: Task[] = []) => {
-    if (diffAvailableRef.current === false) return;
+    if (!diagnosticsShownRef.current || diffAvailableRef.current === false) return;
     try {
       const relevantTask = (sessionTasks || [])
         .filter((task) => task.session_id === currentSessionId)
@@ -860,6 +866,7 @@ export default function SessionDetail() {
   }, []);
 
   const loadDecisionTimeline = useCallback(async (currentSessionId: number) => {
+    if (!diagnosticsShownRef.current) return;
     try {
       const response = await sessionsAPI.getDecisionTimeline(currentSessionId);
       setDecisionEvents(response.data.events || []);
@@ -870,7 +877,7 @@ export default function SessionDetail() {
   }, []);
 
   const loadReplayInvestigation = useCallback(async (currentSessionId: number) => {
-    if (replayInvestigationUnavailableRef.current) {
+    if (!diagnosticsShownRef.current || replayInvestigationUnavailableRef.current) {
       return;
     }
     try {
@@ -1240,12 +1247,20 @@ export default function SessionDetail() {
       const events = responses.flatMap((response) => response.data.events || []);
       if (events.length > 0) {
         replaceTimelineWithOrchestrationEvents(events);
-        await loadDivergenceCompare(currentSessionId);
       }
     } catch (loadError) {
       console.error('Failed to load orchestration event timeline:', loadError);
     }
-  }, [loadDivergenceCompare, replaceTimelineWithOrchestrationEvents]);
+  }, [replaceTimelineWithOrchestrationEvents]);
+
+  const loadKnowledgeUsage = useCallback(async (id: number) => {
+    try {
+      const res = await sessionsAPI.getKnowledgeUsage(id);
+      setKnowledgeUsage(res.data.phases || {});
+    } catch {
+      setKnowledgeUsage({});
+    }
+  }, []);
 
   const loadCheckpointCount = useCallback(async (id: number) => {
     try {
@@ -1388,7 +1403,25 @@ export default function SessionDetail() {
     } else {
       setRecoveryContext(null);
     }
-  }, [lastTransitionAt, loadRecoveryContext, loadSessionDigest, recoverySessionId, recoveryStatus]);
+    if (recoveryStatus === 'stopped') void loadFailureSummary(recoverySessionId);
+  }, [lastTransitionAt, loadFailureSummary, loadRecoveryContext, loadSessionDigest, recoverySessionId, recoveryStatus]);
+
+  useEffect(() => {
+    diagnosticsShownRef.current = diagnosticsShown;
+    if (!recoverySessionId || !diagnosticsShown) return;
+    replayInvestigationUnavailableRef.current = false;
+    void loadDecisionTimeline(recoverySessionId);
+    void loadDivergenceCompare(recoverySessionId);
+    void loadReplayInvestigation(recoverySessionId);
+    void loadKnowledgeUsage(recoverySessionId);
+    void loadStateDiff(recoverySessionId, tasksRef.current);
+  }, [diagnosticsShown, lastTransitionAt, loadDecisionTimeline, loadDivergenceCompare, loadKnowledgeUsage, loadReplayInvestigation, loadStateDiff, recoverySessionId, recoveryStatus]);
+
+  // For a running Session this request also raises the alert for a Task nobody claimed.
+  const watchdogNeeded = recoveryStatus === 'running' || diagnosticsShown || activeTab === 'tasks';
+  useEffect(() => {
+    if (recoverySessionId && watchdogNeeded) void loadDispatchWatchdog(recoverySessionId);
+  }, [lastTransitionAt, loadDispatchWatchdog, recoverySessionId, watchdogNeeded]);
 
   const handleSubmitReply = useCallback(async (interventionId: number, reply: string) => {
     if (!sessionId) return;
@@ -1504,7 +1537,7 @@ export default function SessionDetail() {
 
           if (data.type === 'log') {
             const noisyMessage = isNoisySessionLogMessage(data.message);
-            if (logVerbosity === 'clean' && noisyMessage) {
+            if (logVerbosityRef.current === 'clean' && noisyMessage) {
               return;
             }
             console.log('✅ Received log message:', data.message);
@@ -1512,11 +1545,11 @@ export default function SessionDetail() {
               const next = [
                 ...prev.slice(-(MAX_BUFFERED_LOGS - 1)),
                 {
-                  message: logVerbosity === 'clean' ? cleanJsonLogMessage(data.message) : data.message,
+                  message: logVerbosityRef.current === 'clean' ? cleanJsonLogMessage(data.message) : data.message,
                   timestamp: formatLogTimestamp(data.timestamp),
                 },
               ];
-              applyLogView(next, logViewMode);
+              applyLogView(next, logViewModeRef.current);
               return next;
             });
           } else if (data.type === 'orchestration_event') {
@@ -1584,7 +1617,7 @@ export default function SessionDetail() {
           setupWebSocket(session_id);
         }, 3000);
       };
-  }, [appendOrchestrationTimelineEvent, applyLogView, formatLogTimestamp, loadDecisionTimeline, loadDispatchWatchdog, loadStateDiff, logVerbosity, logViewMode, sessionId]);
+  }, [appendOrchestrationTimelineEvent, applyLogView, formatLogTimestamp, loadDecisionTimeline, loadDispatchWatchdog, loadStateDiff, sessionId]);
 
   const scheduleWebSocketConnect = useCallback(
     (session_id: number, delayMs: number = 0) => {
@@ -1688,8 +1721,10 @@ export default function SessionDetail() {
     const loadSessionData = async () => {
       try {
         const sessionRes = await sessionsAPI.getById(Number(sessionId));
-        const tasksRes = await tasksAPI.getByProject(sessionRes.data.project_id || 0, SESSION_TASK_LOOKUP_PARAMS);
-        const projectRes = await projectsAPI.getById(sessionRes.data.project_id || 0);
+        const [tasksRes, projectRes] = await Promise.all([
+          tasksAPI.getByProject(sessionRes.data.project_id || 0, SESSION_TASK_LOOKUP_PARAMS),
+          projectsAPI.getById(sessionRes.data.project_id || 0),
+        ]);
 
         if (abortController.signal.aborted) return;
 
@@ -1697,21 +1732,11 @@ export default function SessionDetail() {
         const taskItems = pageItems<Task>(tasksRes.data);
         setTasks(taskItems);
         setProject(projectRes.data);
-        await loadCheckpointCount(Number(sessionId));
-        await loadTimelineEvents(sessionRes.data.id, taskItems);
-        await loadDecisionTimeline(sessionRes.data.id);
-        await loadNarrativeTimeline(sessionRes.data.id);
-        await loadReplayInvestigation(sessionRes.data.id);
-        await loadDispatchWatchdog(sessionRes.data.id);
-        try {
-          const kuRes = await sessionsAPI.getKnowledgeUsage(Number(sessionId));
-          setKnowledgeUsage(kuRes.data.phases || {});
-        } catch {
-          setKnowledgeUsage({});
-        }
-        if (sessionRes.data.status === 'running') {
-          await loadStateDiff(sessionRes.data.id, taskItems);
-        }
+        await Promise.all([
+          loadCheckpointCount(Number(sessionId)),
+          loadTimelineEvents(sessionRes.data.id, taskItems),
+          loadNarrativeTimeline(sessionRes.data.id),
+        ]);
 
         if (abortController.signal.aborted) return;
 
@@ -1722,9 +1747,6 @@ export default function SessionDetail() {
         }
         if (sessionRes.data.status === 'awaiting_input') {
           await loadInterventions(sessionRes.data.id);
-        }
-        if (sessionRes.data.status === 'stopped') {
-          void loadFailureSummary(sessionRes.data.id);
         }
       } catch (err) {
         if (abortController.signal.aborted) return;
@@ -1745,7 +1767,7 @@ export default function SessionDetail() {
         console.log(`Loaded ${loadedLogs.length} visible logs for session ${sessionId}`);
         const terminalLogs = loadedLogs.map(toTerminalLogEntry).slice(-MAX_BUFFERED_LOGS);
         setAllLogs(terminalLogs);
-        applyLogView(terminalLogs, logViewMode);
+        applyLogView(terminalLogs, logViewModeRef.current);
       } catch (err) {
         if (abortController.signal.aborted) return;
         console.error('Failed to load logs:', err);
@@ -1827,7 +1849,7 @@ export default function SessionDetail() {
       }
       clearInterval(statusPollInterval);
     };
-  }, [applyLogView, loadCheckpointCount, loadDecisionTimeline, loadDispatchWatchdog, loadFailureSummary, loadInterventions, loadNarrativeTimeline, loadRecoveryContext, loadSessionDigest, loadReplayInvestigation, loadStateDiff, loadTimelineEvents, logVerbosity, logViewMode, scheduleWebSocketConnect, sessionId, toTerminalLogEntry, visibleLogs]);
+  }, [applyLogView, loadCheckpointCount, loadDecisionTimeline, loadInterventions, loadNarrativeTimeline, loadReplayInvestigation, loadStateDiff, loadTimelineEvents, scheduleWebSocketConnect, sessionId, toTerminalLogEntry, visibleLogs]);
 
   const handleStartSessionFresh = async () => {
     if (executionAction) return;
@@ -2628,12 +2650,10 @@ export default function SessionDetail() {
                 onReplan={handleReplan}
               />
             )}
-            {isSessionComplete && (
+            {session.status === 'completed' && (
               <SessionCompleteBlock
                 reviewCount={reviewableTasks.length}
                 projectId={project?.id}
-                sessionStatus={session.status}
-                onOpenLogs={() => setActiveTab('logs')}
               />
             )}
           </div>
@@ -2645,8 +2665,13 @@ export default function SessionDetail() {
             handleRefreshLogs={handleRefreshLogs}
             logVerbosity={logVerbosity}
             logViewMode={logViewMode}
-            onLogVerbosityChange={setLogVerbosity}
+            onLogVerbosityChange={(verbosity) => {
+              logVerbosityRef.current = verbosity;
+              setLogVerbosity(verbosity);
+              void handleRefreshLogs();
+            }}
             onLogViewModeChange={(mode) => {
+              logViewModeRef.current = mode;
               setLogViewMode(mode);
               applyLogView(allLogs, mode);
             }}

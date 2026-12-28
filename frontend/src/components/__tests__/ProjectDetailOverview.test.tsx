@@ -297,6 +297,7 @@ describe('ProjectDetail — Review summary notification', () => {
   it('shows review summary when there are pending change sets', async () => {
     setupMocks({
       workspace: makeWorkspaceOverview({
+        counts: { ready: 1 },
         pending_change_sets: [{
           task_id: 1,
           title: 'Task One',
@@ -330,6 +331,7 @@ describe('ProjectDetail — Review summary notification', () => {
   it('shows "Open Review Queue →" in the review summary', async () => {
     setupMocks({
       workspace: makeWorkspaceOverview({
+        counts: { ready: 1 },
         pending_change_sets: [{
           task_id: 1,
           title: 'Task One',
@@ -356,6 +358,7 @@ describe('ProjectDetail — Review summary notification', () => {
         }),
       ],
       workspace: makeWorkspaceOverview({
+        counts: { ready: 1 },
         pending_change_sets: [{
           task_id: 7,
           title: 'Reviewable Task',
@@ -384,6 +387,7 @@ describe('ProjectDetail — Review summary notification', () => {
   it('offers a direct review queue action from the tasks tab review block', async () => {
     setupMocks({
       workspace: makeWorkspaceOverview({
+        counts: { ready: 1 },
         pending_change_sets: [{
           task_id: 1,
           title: 'Task One',
@@ -407,13 +411,30 @@ describe('ProjectDetail — Review summary notification', () => {
       (button) => button.textContent === 'Tasks',
     ) as HTMLButtonElement;
     await act(async () => { tasksTab.click(); });
-    expect(container.textContent).toContain('Runs needing review');
+    expect(container.textContent).toContain('Unpublished changes');
     const reviewButton = Array.from(container.querySelectorAll('button')).find(
       (button) => button.textContent === 'Open Review Queue',
     ) as HTMLButtonElement;
     expect(reviewButton).not.toBeNull();
     await act(async () => { reviewButton.click(); });
     expect(container.textContent).toContain('Review Queue');
+  });
+
+  it('lists changes kept from an unfinished run without calling them reviewable', async () => {
+    const change = { changed_count: 1, added_count: 1, modified_count: 0, deleted_count: 0, added_files: [], modified_files: [], deleted_files: [], warning_flags: [] };
+    setupMocks({
+      tasks: [makeTask({ id: 9, title: 'Interrupted Task', status: 'pending', workspace_status: 'not_created' })],
+      workspace: makeWorkspaceOverview({
+        counts: { not_created: 1 },
+        pending_change_sets: [{ task_id: 9, title: 'Interrupted Task', workspace_status: 'not_created', task_execution_id: 44, change_set: change }],
+      }),
+    });
+    await render();
+    expect(container.querySelector('[data-testid="review-summary"]')).toBeNull();
+    expect(container.querySelector('[data-testid="review-count-btn"]')).toBeNull();
+    const tab = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Review')!;
+    await act(async () => { tab.click(); });
+    expect(container.textContent).toContain('Interrupted Task');
   });
 
   it('falls back to ready tasks when workspace overview omits pending change sets', async () => {
@@ -428,7 +449,7 @@ describe('ProjectDetail — Review summary notification', () => {
         }),
       ],
       workspace: makeWorkspaceOverview({
-        counts: { ready: 0, promoted: 0, changes_requested: 0, blocked: 0 },
+        counts: { ready: 1 },
         pending_change_sets: [],
       }),
     });
@@ -570,63 +591,16 @@ describe('ProjectDetail — Tasks tab pagination', () => {
   });
 });
 
-// ── Readiness section ─────────────────────────────────────────────────────────
-
-describe('ProjectDetail — Readiness section', () => {
-  it('renders the readiness section', async () => {
-    setupMocks();
-    await render();
-    const section = container.querySelector('[data-testid="readiness-section"]');
-    expect(section).not.toBeNull();
-  });
-
-  it('shows READY verdict when local project criteria pass', async () => {
+describe('ProjectDetail — no verdict of its own', () => {
+  it('shows counts and states, never READY or CAUTION', async () => {
     setupMocks({
       sessions: [makeSession({ id: 1, status: 'completed' })],
-      tasks: [makeTask({ id: 1, status: 'done', workspace_status: 'promoted' })],
-      workspace: makeWorkspaceOverview({
-        counts: { ready: 0, promoted: 1, changes_requested: 0, blocked: 0 },
-        baseline: { exists: true, file_count: 4, promoted_task_count: 1, path: '/tmp/baseline' },
-      }),
-    });
-    await render();
-    const verdict = container.querySelector('[data-testid="readiness-verdict"]');
-    expect(verdict?.textContent).toContain('READY');
-  });
-
-  it('shows CAUTION verdict when review is pending', async () => {
-    setupMocks({
       tasks: [makeTask({ id: 1, status: 'done', workspace_status: 'ready', task_subfolder: 'tasks/task-1' })],
       workspace: makeWorkspaceOverview({ counts: { ready: 1, promoted: 0, changes_requested: 0, blocked: 0 } }),
     });
     await render();
-    const verdict = container.querySelector('[data-testid="readiness-verdict"]');
-    expect(verdict?.textContent).toContain('CAUTION');
-  });
-
-  it('shows criteria items', async () => {
-    setupMocks();
-    await render();
-    const criteria = container.querySelector('[data-testid="readiness-criteria"]');
-    expect(criteria).not.toBeNull();
-    expect((criteria?.querySelectorAll('div') ?? []).length).toBeGreaterThan(0);
-  });
-
-  it('shows a local runs criterion when no sessions are available', async () => {
-    setupMocks({ sessions: [] });
-    await render();
-    const overviewTab = container.querySelector('[data-testid="overview-tab"]');
-    expect(overviewTab?.textContent).toContain('Runs recorded: none');
-  });
-
-  it('shows local readiness information without pilot metrics', async () => {
-    setupMocks({
-      sessions: [makeSession({ id: 1, status: 'completed' })],
-    });
-    await render();
-    const section = container.querySelector('[data-testid="readiness-section"]');
-    expect(section?.textContent).toContain('Runs recorded');
-    expect(section?.textContent).toContain('Review queue');
+    expect(container.textContent).not.toMatch(/READY|CAUTION|Readiness/);
+    expect(container.querySelector('[data-testid="review-count-btn"]')?.textContent).toBe('1');
   });
 });
 
@@ -649,7 +623,7 @@ describe('ProjectDetail — navigation links', () => {
     setupMocks({ needingAttention: 1 });
     await render();
     const link = container.querySelector('[data-testid="needs-attention-link"]') as HTMLAnchorElement;
-    expect(link?.getAttribute('href')).toBe('/sessions?filter=needs_attention');
+    expect(link?.getAttribute('href')).toBe('/sessions?filter=needs_attention&project_id=1');
   });
 
   it('latest session link goes to /sessions/:id', async () => {

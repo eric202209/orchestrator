@@ -14,9 +14,6 @@ import {
 import { formatDistanceToNow } from 'date-fns';
 import { EmptyState, LoadFailed, Skeleton } from '../components/ui';
 
-const taskNeedsReview = (task: Task): boolean =>
-  task.workspace_status === 'ready' || task.workspace_status === 'changes_requested';
-
 const pageItems = <T,>(data: Page<T> | T[] | null | undefined): T[] =>
   Array.isArray(data) ? data : data?.items ?? [];
 
@@ -105,14 +102,13 @@ function ProjectsList() {
     try {
       const tasksResponse = await tasksAPI.getAll({
         page: 1,
-        per_page: 100,
+        per_page: 200,
         needs_review: true,
         order_by: 'created_at',
         order_dir: 'desc',
       });
       const counts: Record<number, number> = {};
       pageItems<Task>(tasksResponse.data).forEach((task) => {
-        if (!taskNeedsReview(task)) return;
         counts[task.project_id] = (counts[task.project_id] || 0) + 1;
       });
       setReviewCounts(counts);

@@ -43,149 +43,6 @@ function secsAgo(iso: string): string {
 const pageItems = <T,>(data: Page<T> | T[] | null | undefined): T[] =>
   Array.isArray(data) ? data : data?.items ?? [];
 
-// ── Decision Card ─────────────────────────────────────────────────────────────
-
-type Verdict = 'READY' | 'CAUTION' | 'NOT_READY' | 'LOADING';
-
-interface Criterion {
-  label: string;
-  state: 'pass' | 'warn' | 'fail' | 'unknown';
-}
-
-function computeVerdict(
-  summary: PilotSummary | null,
-  guidance: PilotGuidanceStats | null,
-  tokens: PilotTokenStats | null,
-  perms: PilotPermissionStats | null,
-  audit: AuditEventsResponse | null,
-): { verdict: Verdict; criteria: Criterion[] } {
-  if (!summary && !guidance && !tokens && !perms && !audit) {
-    return { verdict: 'LOADING', criteria: [] };
-  }
-
-  const criteria: Criterion[] = [];
-
-  const successRate = summary?.rates.success_rate ?? null;
-  criteria.push({
-    label: `Success rate: ${fmtPct(successRate)}`,
-    state:
-      successRate == null ? 'unknown'
-      : successRate >= 0.7 ? 'pass'
-      : successRate >= 0.5 ? 'warn'
-      : 'fail',
-  });
-
-  const conflictRate = guidance?.conflicts.conflict_rate ?? null;
-  criteria.push({
-    label: `Guidance conflict rate: ${fmtPct(conflictRate)}`,
-    state:
-      conflictRate == null ? 'unknown'
-      : conflictRate < 0.3 ? 'pass'
-      : conflictRate < 0.5 ? 'warn'
-      : 'fail',
-  });
-
-  const auditTotal = audit?.total ?? null;
-  criteria.push({
-    label: `Audit trail: ${auditTotal == null ? '—' : auditTotal > 0 ? `${auditTotal} events` : 'empty'}`,
-    state: auditTotal == null ? 'unknown' : auditTotal > 0 ? 'pass' : 'warn',
-  });
-
-  const tokenRate = tokens?.token_availability_rate ?? null;
-  criteria.push({
-    label: `Token data coverage: ${fmtPct(tokenRate)}`,
-    state:
-      tokenRate == null ? 'unknown'
-      : tokenRate >= 0.5 ? 'pass'
-      : 'warn',
-  });
-
-  const pending = perms?.pending ?? 0;
-  const maxResp = perms?.max_response_seconds ?? 0;
-  const permState =
-    perms == null ? 'unknown'
-    : pending > 0 && maxResp > 300 ? 'fail'
-    : 'pass';
-  criteria.push({
-    label: `Permission path: ${perms == null ? '—' : pending === 0 ? 'clear' : `${pending} pending`}`,
-    state: permState,
-  });
-
-  const hasNotReady = criteria.some((c) => c.state === 'fail');
-  const hasCaution = criteria.some((c) => c.state === 'warn' || c.state === 'unknown');
-
-  const verdict: Verdict =
-    hasNotReady ? 'NOT_READY'
-    : hasCaution ? 'CAUTION'
-    : 'READY';
-
-  return { verdict, criteria };
-}
-
-function DecisionCard({
-  summary, guidance, tokens, perms, audit, loading,
-}: {
-  summary: PilotSummary | null;
-  guidance: PilotGuidanceStats | null;
-  tokens: PilotTokenStats | null;
-  perms: PilotPermissionStats | null;
-  audit: AuditEventsResponse | null;
-  loading: boolean;
-}) {
-  if (loading) {
-    return <Skeleton className="h-28 w-full" />;
-  }
-
-  const { verdict, criteria } = computeVerdict(summary, guidance, tokens, perms, audit);
-
-  const colors: Record<Verdict, string> = {
-    READY: 'border-emerald-500/30 bg-emerald-500/10',
-    CAUTION: 'border-amber-500/30 bg-amber-500/10',
-    NOT_READY: 'border-red-500/30 bg-red-500/10',
-    LOADING: 'border-slate-500/30 bg-slate-500/10',
-  };
-  const textColors: Record<Verdict, string> = {
-    READY: 'text-emerald-400',
-    CAUTION: 'text-amber-400',
-    NOT_READY: 'text-red-400',
-    LOADING: 'text-slate-400',
-  };
-  const labels: Record<Verdict, string> = {
-    READY: '● READY',
-    CAUTION: '⚠ CAUTION',
-    NOT_READY: '✗ NOT READY',
-    LOADING: '… LOADING',
-  };
-
-  return (
-    <div
-      className={`rounded-lg border p-4 mb-5 ${colors[verdict]}`}
-    >
-      <p className={`text-base font-semibold mb-3 ${textColors[verdict]}`}>
-        {labels[verdict]}
-      </p>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-        {criteria.map((c) => (
-          <div key={c.label} className="flex items-center gap-2 text-xs">
-            <span className={
-              c.state === 'pass' ? 'text-emerald-400'
-              : c.state === 'warn' ? 'text-amber-400'
-              : c.state === 'fail' ? 'text-red-400'
-              : 'text-slate-500'
-            }>
-              {c.state === 'pass' ? '✓'
-               : c.state === 'warn' ? '⚠'
-               : c.state === 'fail' ? '✗'
-               : '—'}
-            </span>
-            <span className="text-slate-300">{c.label}</span>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
 // ── Card shell ────────────────────────────────────────────────────────────────
 
 function Card({ title, children }: { title: string; children: React.ReactNode }) {
@@ -321,7 +178,7 @@ function VerificationCard({ data, loading }: { data: PilotSummary | null; loadin
           </div>
           {data.symbol_verification.passed === null && (
             <p className="text-[11px] text-slate-500 italic">
-              Pass count unavailable — Gap 1 not yet resolved.
+              Passed checks are not counted.
             </p>
           )}
         </div>
@@ -578,7 +435,6 @@ export default function AdminPilotDashboard() {
   const [tokens, setTokens] = useState<PilotTokenStats | null>(null);
   const [perms, setPerms] = useState<PilotPermissionStats | null>(null);
   const [queue, setQueue] = useState<QueueLatencyStats | null>(null);
-  const [audit, setAudit] = useState<AuditEventsResponse | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -596,20 +452,18 @@ export default function AdminPilotDashboard() {
   const fetchAll = useCallback(async () => {
     if (!selectedProjectId) return;
     setLoading(true);
-    const [s, g, t, p, q, a] = await Promise.allSettled([
+    const [s, g, t, p, q] = await Promise.allSettled([
       pilotAPI.getSummary(selectedProjectId),
       pilotAPI.getGuidanceStats(selectedProjectId),
       pilotAPI.getTokenStats(selectedProjectId),
       pilotAPI.getPermissionStats(selectedProjectId),
       pilotAPI.getQueueLatency(7),
-      pilotAPI.getAuditEvents({ project_id: selectedProjectId, limit: 20, order: 'desc' }),
     ]);
     if (s.status === 'fulfilled') setSummary(s.value.data);
     if (g.status === 'fulfilled') setGuidance(g.value.data);
     if (t.status === 'fulfilled') setTokens(t.value.data);
     if (p.status === 'fulfilled') setPerms(p.value.data);
     if (q.status === 'fulfilled') setQueue(q.value.data);
-    if (a.status === 'fulfilled') setAudit(a.value.data);
     setLastRefreshed(new Date().toISOString());
     setLoading(false);
   }, [selectedProjectId]);
@@ -674,16 +528,6 @@ export default function AdminPilotDashboard() {
               </ul>
             </div>
           )}
-
-          {/* Decision Card */}
-          <DecisionCard
-            summary={summary}
-            guidance={guidance}
-            tokens={tokens}
-            perms={perms}
-            audit={audit}
-            loading={loading}
-          />
 
           {/* 2-column grid */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
