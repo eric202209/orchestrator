@@ -3,7 +3,8 @@
 Passing tests say nothing about code they never run. The candidate's selected
 tests are run once more on a copy, contained like every other run, while a
 recorder notes the executed lines. An observation only: it is no check, and
-that a statement ran does not show that its result was tested.
+that a statement ran does not show that its result was tested. The recorder runs
+beside the candidate's code, which could influence what it reports.
 """
 
 from __future__ import annotations
@@ -20,7 +21,9 @@ from typing import Any, Iterable, Iterator
 _RECORDER = "sandbox_line_recorder"
 _LISTED_PLACES = 10
 _MAX_STATEMENTS = 2000
-_MAX_SECONDS = 60
+# The extra run is for the reviewer only: slow tests are not run again for it.
+_SLOW_TESTS_SECONDS = 5
+_MAX_SECONDS = 15
 # What another process executes is not seen, so nothing could be concluded.
 _OTHER_PROCESS = re.compile(
     rb"^\s*(?:import|from)\s+(?:subprocess|multiprocessing)\b"
@@ -112,9 +115,13 @@ def untested_changes(
     sources: Iterable[str],
     tests: Iterable[str],
     pytest_args: Iterable[str],
-    seconds: int,
+    tests_seconds: float,
 ) -> dict[str, Any] | None:
-    """The changed places no test ran; None when that is not established."""
+    """The changed places no test ran, or why that is not established.
+
+    None when no Python statement changed. ``tests_seconds`` is what the same
+    tests just needed.
+    """
 
     from app.services.orchestration.execution.baseline_comparison import (
         original_with_tests,
@@ -134,13 +141,17 @@ def untested_changes(
             )
             if found:
                 statements[path] = found
+        total = sum(map(len, statements.values()))
+        if not total:
+            return None
+        if tests_seconds > _SLOW_TESTS_SECONDS:
+            return _not_established("tests_too_slow_to_repeat")
         seen = [*tests, *statements]
         seen += [str(p.relative_to(project_dir)) for p in _conftests(project_dir, seen)]
         if any(_OTHER_PROCESS.search((project_dir / p).read_bytes()) for p in seen):
-            return None
-        total = sum(map(len, statements.values()))
-        if not 0 < total <= _MAX_STATEMENTS or any(project_dir.glob(f"{_RECORDER}.*")):
-            return None
+            return _not_established("started_processes_are_not_seen")
+        if total > _MAX_STATEMENTS or any(project_dir.glob(f"{_RECORDER}.*")):
+            return _not_established("change_not_supported")
         marker = f"untested-changes-{secrets.token_hex(8)}:"
         with original_with_tests(project_dir, project_dir, ()) as root:
             recorder = Path(__file__).with_name(f"{_RECORDER}.py")
@@ -153,24 +164,35 @@ def untested_changes(
                 "pytest",
                 ["-p", _RECORDER, *pytest_args],
                 root,
-                min(seconds, _MAX_SECONDS),
+                _MAX_SECONDS,
             )
-        if exit_code != 0 or output.count(marker) != 1:
-            return None
+        if exit_code is None:
+            return _not_established("time_limit")
+        if exit_code != 0:
+            return _not_established("tests_fail_while_observed")
+        if output.count(marker) != 1:
+            return _not_established("tracing_not_available")
         missed = json.loads(output.partition(marker)[2].splitlines()[0])
+        for path, spans in statements.items():
+            if missed[path] != [n for n in range(len(spans)) if n in missed[path]]:
+                raise ValueError("not a list of the statements asked for")
         places = [
             place
             for path, spans in statements.items()
             for place in _places(path, texts[path], [spans[n] for n in missed[path]])
         ]
     except (OSError, ValueError, SyntaxError, RecursionError, LookupError, TypeError):
-        return None
+        return _not_established("observation_failed")
     return {
         "changed_statements": total,
         "untested_statements": sum(len(missed[path]) for path in statements),
         "places": places[:_LISTED_PLACES],
         "place_count": len(places),
     }
+
+
+def _not_established(cause: str) -> dict[str, Any]:
+    return {"status": "not_established", "cause": cause}
 
 
 def _conftests(project_dir: Path, paths: Iterable[str]) -> set[Path]:

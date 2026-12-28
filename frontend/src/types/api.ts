@@ -80,12 +80,15 @@ export interface ChangeSetReviewDecision {
     own_failure_report?: string;
     changed_test_support?: { status: 'hidden' | 'not_established'; paths: string[]; tests: string[] };
     retired_tests?: string[];
-    untested_changes?: {
-      changed_statements: number;
-      untested_statements: number;
-      places: { path: string; line: number; last_line: number; text: string }[];
-      place_count: number;
-    };
+    untested_changes?:
+      | { status: 'not_established'; cause: string }
+      | {
+          status?: undefined;
+          changed_statements: number;
+          untested_statements: number;
+          places: { path: string; line: number; last_line: number; text: string }[];
+          place_count: number;
+        };
     generated_test_baseline?: {
       status: 'fails_on_baseline' | 'passes_on_baseline' | 'not_established';
       generated_tests?: string[];

@@ -240,10 +240,15 @@ describe('describeVerificationEvidence', () => {
       })[1];
     const missed = line(2, [{ path: 'app.py', line: 7, last_line: 8, text: 'raise ValueError' }]);
     expect(missed.label).toBe('Changed code the tests run');
-    expect(missed.result).toContain('2 of 9 changed statements are never run');
+    expect(missed.result).toContain('2 of 9 changed Python statements are never run');
     expect(missed.tests).toEqual(['app.py:7 raise ValueError']);
     expect(line(0, []).result).toContain('does not show that the Task is complete');
     expect(line(0, []).tests).toBeUndefined();
+    const unknown = describeBehavior({
+      ...generated,
+      untested_changes: { status: 'not_established', cause: 'tests_too_slow_to_repeat' },
+    })[1];
+    expect(unknown.result).toBe('Not known (tests too slow to repeat)');
   });
 
   it('names the tests that failed before the Task and were not judged', () => {

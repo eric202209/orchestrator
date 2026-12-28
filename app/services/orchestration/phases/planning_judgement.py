@@ -54,6 +54,7 @@ from app.services.orchestration.phases.read_only_fallbacks import (
 )
 from app.services.orchestration.planning.normalization import (
     normalize_appends_after_main_guard,
+    normalize_insertions_below_decorators,
     normalize_existing_file_target_plan,
     normalize_stale_replace_ops_to_small_file_writes,
 )
@@ -272,6 +273,11 @@ def normalize_plan(
     steps, report = normalize_appends_after_main_guard(steps, project_dir=project_dir)
     if report.get("changed"):
         _note(ctx, "Placed added tests before the main guard of their file", report)
+    steps, report = normalize_insertions_below_decorators(
+        steps, project_dir=project_dir
+    )
+    if report.get("changed"):
+        _note(ctx, "Placed added code above the decorators below it", report)
     steps = apply_replace_anchor_realignment(ctx, steps)
     steps, report = normalize_stale_replace_ops_to_small_file_writes(
         steps, project_dir=project_dir

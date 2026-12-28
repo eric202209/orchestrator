@@ -966,7 +966,7 @@ def _observe_untested_changes(
     project_dir: Path,
     change_set: Mapping[str, Any],
     selection: CandidateVerificationSelection,
-    seconds: int,
+    tests_seconds: float,
 ) -> dict[str, Any] | None:
     """The changed statements the passing tests never ran, as an observation."""
 
@@ -997,7 +997,7 @@ def _observe_untested_changes(
         ],
         tests=selection.paths,
         pytest_args=arguments,
-        seconds=seconds,
+        tests_seconds=tests_seconds,
     )
 
 
@@ -2147,22 +2147,33 @@ def validate_candidate_delta(
         if support_finding is not None:
             findings.append(support_finding)
 
-    # Tests of something the original lacks may wait for it forever. A few times
-    # what they needed here is enough to observe them.
-    observation_seconds = min(
-        timeout_seconds,
-        15 if focused_returncode is None else max(15, 4 * math.ceil(focused_seconds)),
-    )
     generated_test_baseline = None
     if (focused_returncode == 0 or left_to_review) and sandbox_c2_mode_enabled():
         generated_test_baseline = _observe_generated_tests_on_baseline(
             project_dir=project_dir,
             change_set=change_set,
             selection=selection,
-            run=partial(run_on_baseline, seconds=observation_seconds),
+            # Tests of something the original lacks may wait for it forever. A
+            # few times what they needed here is enough to observe them.
+            run=partial(
+                run_on_baseline,
+                seconds=min(
+                    timeout_seconds,
+                    (
+                        15
+                        if focused_returncode is None
+                        else max(15, 4 * math.ceil(focused_seconds))
+                    ),
+                ),
+            ),
         )
     untested = None
-    if focused_returncode == 0 and sandbox_c2_mode_enabled():
+    # Only for a candidate that can reach a reviewer: not when it is refused.
+    if (
+        focused_returncode == 0
+        and sandbox_c2_mode_enabled()
+        and not any(finding.severity == "error" for finding in findings)
+    ):
         key = (snapshot_digest or "", "untested_changes")
         if snapshot_digest and results_cache is not None and key in results_cache:
             untested = results_cache[key]
@@ -2171,7 +2182,7 @@ def validate_candidate_delta(
                 project_dir=project_dir,
                 change_set=change_set,
                 selection=selection,
-                seconds=observation_seconds,
+                tests_seconds=focused_seconds,
             )
             if snapshot_digest and results_cache is not None:
                 results_cache[key] = untested

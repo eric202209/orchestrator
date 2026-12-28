@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import textwrap
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Tuple
 
@@ -531,6 +532,90 @@ def normalize_appends_after_main_guard(
                     }
                     sources[path] = source[: len(source) - len(old)] + new
                     moved.append(path)
+            ops.append(operation)
+        normalized.append({**step, "ops": ops})
+    return normalized, {"changed": bool(moved), "paths": moved}
+
+
+def _above_decorators(source: str, old: str, new: str) -> tuple[str, str] | None:
+    """``(old, new)`` that insert the same code above the decorators of ``old``."""
+
+    if "\r" in source or source.count(old) != 1 or not new.endswith(old):
+        return None
+    try:
+        nodes = list(ast.walk(ast.parse(source)))
+    except (SyntaxError, ValueError):
+        return None
+    at = source.index(old)
+    line_start = source.rfind("\n", 0, at) + 1
+    indent = source[line_start:at]
+    line = source.count("\n", 0, at) + 1
+    decorators = [
+        decorator.lineno
+        for node in nodes
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and node.lineno == line
+        for decorator in node.decorator_list
+    ]
+    added = indent + new[: len(new) - len(old)]
+    if not decorators or indent.strip() or not added.endswith("\n" + indent):
+        return None
+    try:
+        # Ending in a decorator of its own it does not parse, and stays.
+        body = ast.parse(textwrap.dedent(added)).body
+    except (SyntaxError, ValueError):
+        return None
+    if not body:
+        return None
+    lines = source.splitlines(keepends=True)
+    above = "".join(lines[min(decorators) - 1 : line - 1]) + indent + old
+    return above, added[: len(added) - len(indent)] + above
+
+
+def normalize_insertions_below_decorators(
+    plan: list[dict[str, Any]], *, project_dir: Path
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Insert new code above the decorators of the function it is put before.
+
+    With ``old`` being only the ``def`` line, the decorators above it would go to
+    the inserted code, and the project's own function would lose them.
+    """
+
+    root = Path(project_dir).resolve()
+    seen: set[str] = set()
+    moved: list[str] = []
+    normalized: list[dict[str, Any]] = []
+    for step in plan:
+        if not isinstance(step, dict) or not isinstance(step.get("ops"), list):
+            normalized.append(step)
+            continue
+        ops = []
+        for operation in step["ops"]:
+            path = (
+                _path_text(operation.get("path")) if isinstance(operation, dict) else ""
+            )
+            # Only the first change of a file: its source is the one on disk.
+            if path.endswith(".py") and path not in seen:
+                seen.add(path)
+                old, new = operation.get("old"), operation.get("new")
+                if (
+                    operation.get("op") == "replace_in_file"
+                    and isinstance(old, str)
+                    and isinstance(new, str)
+                    and old
+                ):
+                    try:
+                        target = (root / path).resolve()
+                        source = (
+                            target.read_bytes().decode("utf-8")
+                            if target.is_relative_to(root)
+                            else ""
+                        )
+                    except (OSError, ValueError):
+                        source = ""
+                    if place := _above_decorators(source, old, new):
+                        operation = {**operation, "old": place[0], "new": place[1]}
+                        moved.append(path)
             ops.append(operation)
         normalized.append({**step, "ops": ops})
     return normalized, {"changed": bool(moved), "paths": moved}

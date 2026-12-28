@@ -323,6 +323,20 @@ def test_a_recovered_attempt_does_not_block_the_next_run(r3b, enforced, monkeypa
     rerun = _attempt(db, session, task, 2)
     assert wl.bind_new_root(db, rerun.id) is BudgetOutcome.CREATED
 
+    # Neither a repeated recovery nor a repeated Stop reaches the newer attempt.
+    newer = wb.resolve_task_execution_workflow(db, rerun.id)
+    closed = wb.resolve_task_execution_workflow(db, first.id)
+    again = recovery.recover_stale_execution(db, first.id, stale_after_seconds=2100)
+    assert again["outcome"] == "already_recovered"
+    assert wl.close_task_workflow(db, first.id, reason="t") is (
+        BudgetOutcome.ALREADY_CLOSED
+    )
+    assert wl.close_session_workflows(db, session.id, reason="t") == {
+        newer.workflow_uuid: BudgetOutcome.ATTEMPT_ACTIVE
+    }
+    assert wb.resolve_task_execution_workflow(db, rerun.id) == newer
+    assert wb.resolve_task_execution_workflow(db, first.id) == closed
+
 
 def test_stopping_a_stopped_session_closes_an_abandoned_run(r3b, enforced):
     from app.services.session.session_lifecycle_service import stop_session_lifecycle

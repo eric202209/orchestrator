@@ -333,14 +333,19 @@ export function describeVerificationEvidence(
   }
 
   const untested = behavior?.untested_changes;
-  if (untested) {
+  if (untested?.status === 'not_established') {
+    lines.push({
+      label: 'Changed code the tests run',
+      result: `Not known (${untested.cause.replace(/_/g, ' ')})`,
+    });
+  } else if (untested) {
     const { changed_statements: changed, untested_statements: missed } = untested;
     lines.push({
       label: 'Changed code the tests run',
       result:
         missed > 0
-          ? `${missed} of ${changed} changed statements are never run by these tests. Check them, or use Request Changes to have them tested`
-          : `Every changed statement was run at least once. ${NOT_CORRECTNESS}`,
+          ? `${missed} of ${changed} changed Python statements are never run by these tests. Check them, or use Request Changes to have them tested`
+          : `Every changed Python statement was run at least once. ${NOT_CORRECTNESS}`,
       ...(missed > 0
         ? { tests: untested.places.map((place) => `${place.path}:${place.line} ${place.text}`) }
         : {}),
