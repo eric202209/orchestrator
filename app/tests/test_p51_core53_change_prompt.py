@@ -247,9 +247,8 @@ OWN = "tests/test_stats.py"
         ("notes.py", "tests.py", "append_file", "tests.py"),
         # The project's own tests of the changed source belong to it.
         ("stats.py", "tests/test_new.py", "write_file", f"tests/test_new.py {OWN}"),
-        ("stats.py", "tests/conftest.py", "write_file", OWN),
-        # Nothing would be checked: validation then says so.
-        ("notes.py", "tests/conftest.py", "write_file", None),
+        # They do not stand in for a check: validation then says what is missing.
+        ("stats.py", "tests/conftest.py", "write_file", None),
         ("stats.py", OWN, "delete_file", None),
     ],
 )
@@ -303,6 +302,20 @@ def test_a_plan_can_add_checks_but_not_narrow_them(contained, project, own, adde
     assert report.get("test_run_added") == added
     # What the model asked for itself stays.
     assert own in json.dumps(plan)
+
+
+def test_a_check_that_avoids_an_unusable_test_file_is_kept(contained, project):
+    """tests/test_stats.py cannot run here, so the Plan names another file."""
+    answer = [
+        {"ops": [{"op": "replace_in_file", "path": "stats.py", "old": "a"}]},
+        {"commands": ["python -m pytest tests/test_other.py"]},
+    ]
+    plan, report = settle_plan_checks(
+        answer,
+        project_dir=project,
+        execution_topology=ExecutionTopology.STRUCTURED_ORCHESTRATOR,
+    )
+    assert plan is answer and report == {"changed": False}
 
 
 @pytest.mark.parametrize("route", ["contained", "local"])

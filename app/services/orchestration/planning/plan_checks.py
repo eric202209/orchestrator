@@ -63,11 +63,13 @@ def _is_only_a_look(command: str, project_dir: Path) -> bool:
 def _tests_left_out(
     steps: list[dict[str, Any]], commands: list[Any], project_dir: Path
 ) -> list[str]:
-    """Test files that belong to the change and that no command runs completely.
+    """The test files this Plan writes and that no command runs completely.
 
-    They are the test files the operations write, and the project's own tests of
-    the source they change. A failure seen only after the last step is not
-    repaired any more, so a Plan may add checks but not leave these out.
+    A failure seen only after the last step is not repaired any more, so a Plan
+    may add checks but not leave these out. When it names no test run at all,
+    the project's own tests of the changed source are run beside them. They
+    never replace a check: a Plan that writes no test must name one, and one
+    that does may avoid a test file that cannot run here.
     """
 
     from app.services.orchestration.execution.sandbox_gateway import (
@@ -90,7 +92,8 @@ def _tests_left_out(
                 deleted.discard(path)
                 changed[path] = None
     tests = [path for path in changed if is_python_test_path(path)]
-    tests += existing_regression_tests(project_dir, list(changed))
+    if tests and not any(_runs_tests(command, project_dir) for command in commands):
+        tests += existing_regression_tests(project_dir, list(changed))
     complete: list[str] = []
     for command in commands:
         arguments = sandbox_pytest_arguments(str(command or ""), project_dir)
