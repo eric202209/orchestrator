@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.config import settings
+from app.services.agents.request_places import blocking_request_place
 from app.services.agents.single_model_deployment import (
     canonical_generation_api_key,
     canonical_generation_chat_base_url,
@@ -310,12 +311,18 @@ class DirectOpenAICompatiblePlanningProvider:
                     details={"request_length_bytes": len(encoded_body)},
                 )
             self._ensure_not_cancelled(request, deadline)
-            raw_response = self._post(
-                encoded_body,
-                request,
-                deadline,
-                timings,
-            )
+            with blocking_request_place(
+                configuration.endpoint,
+                still_wanted=lambda: self._ensure_not_cancelled(request, math.inf),
+            ) as place:
+                # Waiting for other requests is not this request's time.
+                deadline += place.get("planning_lock_wait_seconds", 0)
+                raw_response = self._post(
+                    encoded_body,
+                    request,
+                    deadline,
+                    timings,
+                )
             self._ensure_not_cancelled(request, deadline)
             candidate, response_metadata, token_usage = _parse_response(
                 raw_response, timings

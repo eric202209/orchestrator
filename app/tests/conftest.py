@@ -334,6 +334,16 @@ def fresh_query_vectors():
 
 
 @pytest.fixture(autouse=True)
+def isolated_request_places(monkeypatch, tmp_path):
+    """No test waits for a request of the running services on this machine."""
+
+    monkeypatch.setattr(
+        "app.services.agents.request_places.OPENCLAW_PLANNING_LOCK_PATH",
+        tmp_path / "planning.lock",
+    )
+
+
+@pytest.fixture(autouse=True)
 def isolated_checkpoint_root(monkeypatch, tmp_path):
     """Give each test its own checkpoint storage.
 

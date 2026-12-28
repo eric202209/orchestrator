@@ -425,7 +425,7 @@ async def test_d_planner_lock_wait_failure_releases_bound_repair_runtime(
 
     monkeypatch.setattr(
         planner_module.PlannerService,
-        "_openclaw_planning_lock_async",
+        "_request_place",
         staticmethod(failing_lock),
     )
     parent = SimpleNamespace(

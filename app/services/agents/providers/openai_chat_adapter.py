@@ -24,6 +24,7 @@ from app.services.agents.interfaces import (
     RetryStrategy,
     UnsupportedCapabilityError,
 )
+from app.services.agents.request_places import takes_request_place
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.execution.workflow_lifecycle import (
     ReservationStatus,
@@ -428,6 +429,7 @@ class OpenAIChatCompletionsRuntime:
             return _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS[role]
         return _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS.get(self.backend_role)
 
+    @takes_request_place(lambda self, _options: self._base_url)
     async def _chat(
         self,
         *,

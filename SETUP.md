@@ -737,7 +737,7 @@ together.
 | `PLANNER_MODEL`, `EXECUTION_MODEL`, `DEBUG_REPAIR_MODEL`, `COMPLETION_REPAIR_MODEL` | — | Model for one role. |
 | `PLANNING_REPAIR_MODEL` | — | Model for planning repair, and a fallback for the other repair roles. Required for repair. |
 | `EXECUTION_CONTEXT_TOKENS`, `PLANNING_REPAIR_CONTEXT_TOKENS`, `DEBUG_REPAIR_CONTEXT_TOKENS` | — | Real context size. Must be a number or absent, never blank. Debug repair falls back to the planning-repair value. |
-| `PLANNING_MAX_PARALLEL_REQUESTS` | `1` | How many Planning requests of different Tasks one model server gets at once. Raise it only if every configured server really works on that many requests at the same time; otherwise they wait there, and that counts as request time. Does not apply to `local_openclaw`. |
+| `PLANNING_MAX_PARALLEL_REQUESTS` | `1` | How many model requests of any kind (Planning, corrections, Debug Repair and others) one model server gets at once, over all Workers. Give one server the same host name in every setting: another name counts as another server. Raise it only if every configured server really works on that many requests at the same time; otherwise they wait there, and that counts as request time. Does not apply to `local_openclaw`. |
 | `LOW_RESOURCE_SINGLE_MODEL` | `false` | One backend and model for every role. Not for `local_openclaw`. |
 | `AGENT_SECONDARY_BACKEND` | — | Stronger planning backend that an operator can select. |
 

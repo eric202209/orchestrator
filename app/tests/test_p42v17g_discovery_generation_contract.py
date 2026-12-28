@@ -29,7 +29,7 @@ from app.services.agents.runtime_configuration import (
     RoleRuntimeConfiguration,
 )
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
-from app.services.orchestration.planning import planner as planner_module
+from app.services.agents import request_places
 from app.services.orchestration.planning.discovery_contract_capture import (
     DISCOVERY_ACTION_SCHEMA,
 )
@@ -115,7 +115,7 @@ def _settings(monkeypatch, tmp_path: Path, *, l1: bool) -> None:
     monkeypatch.setattr(settings, "OPENAI_CHAT_COMPLETIONS_TOP_P", None)
     monkeypatch.setattr(settings, "OPENAI_CHAT_COMPLETIONS_REPEAT_PENALTY", None)
     monkeypatch.setattr(
-        planner_module, "OPENCLAW_PLANNING_LOCK_PATH", tmp_path / "planning.lock"
+        request_places, "OPENCLAW_PLANNING_LOCK_PATH", tmp_path / "planning.lock"
     )
     if l1:
         for name in ("AGENT_BACKEND", "PLANNING_BACKEND", "EXECUTION_BACKEND"):

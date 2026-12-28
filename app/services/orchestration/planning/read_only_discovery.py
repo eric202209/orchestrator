@@ -53,6 +53,7 @@ from app.services.orchestration.planning.source_materialization import (
     implementation_source_paths,
     replacement_target_hints,
     requests_new_implementation,
+    _requires_existing_source,
     requests_unnamed_implementation_change,
 )
 from app.services.orchestration.planning.repository_orientation import (
@@ -300,6 +301,15 @@ class DiscoveryAdmission:
     reason: str
 
 
+def _is_complete(item: Any) -> bool:
+    return bool(
+        getattr(item, "version_identity", None)
+        and getattr(item, "content_hash", None)
+        and getattr(item, "content", None) is not None
+        and not getattr(item, "truncated", False)
+    )
+
+
 def _paths_completely_materialized(
     paths: tuple[str, ...], materialization: PlannerSourceMaterialization
 ) -> bool:
@@ -308,19 +318,28 @@ def _paths_completely_materialized(
     }
     for path in paths:
         item = records.get(path)
-        if (
-            item is None
-            or getattr(item, "status", None) != SOURCE_STATUS_EXISTING
-            or getattr(item, "content", None) is None
-            or bool(getattr(item, "truncated", False))
-            or not getattr(item, "version_identity", None)
-            or not getattr(item, "content_hash", None)
+        if getattr(item, "status", None) != SOURCE_STATUS_EXISTING or not _is_complete(
+            item
         ):
             return False
     return True
 
 
 IMPLEMENTATION_NOT_GROUNDED = "implementation_source_not_grounded"
+IMPORT_NOT_GROUNDED = "direct_first_party_import_not_grounded"
+NO_NAMED_SOURCE = "no_explicit_source_or_creation_path"
+# What a first look at the file named in the Task may settle.
+_NAMED_SOURCE_READ_REASONS = frozenset(
+    {
+        CURRENT_SOURCE_INCOMPLETE,
+        IMPLEMENTATION_NOT_GROUNDED,
+        IMPORT_NOT_GROUNDED,
+        NO_NAMED_SOURCE,
+    }
+)
+_ROOT_FILE_NAME = re.compile(
+    r"(?<![\w./\\-])([A-Za-z_][\w-]*\.[A-Za-z]+)(?![\w/]|\.\w)"
+)
 
 
 def assess_discovery_admission(
@@ -357,9 +376,7 @@ def assess_discovery_admission(
         item for item in materialization.files if bool(getattr(item, "expected", False))
     )
     if not expected:
-        return DiscoveryAdmission(
-            DISCOVERY_ADMISSION_REQUIRED, "no_explicit_source_or_creation_path"
-        )
+        return DiscoveryAdmission(DISCOVERY_ADMISSION_REQUIRED, NO_NAMED_SOURCE)
 
     implementation_incomplete = acceptance_imports is not None and (
         acceptance_imports.exceeded
@@ -393,21 +410,28 @@ def assess_discovery_admission(
         return DiscoveryAdmission(
             DISCOVERY_ADMISSION_SKIPPED, "authorized_new_paths_are_grounded"
         )
+    # A new file beside named existing source needs no look at its own.
+    existing = tuple(
+        item
+        for item in expected
+        if not (
+            getattr(item, "status", None) == SOURCE_STATUS_NEW
+            and bool(getattr(item, "creation_authorized", False))
+        )
+    )
     if any(
-        getattr(item, "status", None) != SOURCE_STATUS_EXISTING for item in expected
+        getattr(item, "status", None) != SOURCE_STATUS_EXISTING for item in existing
     ):
         return DiscoveryAdmission(
             DISCOVERY_ADMISSION_REQUIRED, "expected_source_status_not_grounded"
         )
 
-    existing = expected
-    if any(
-        not getattr(item, "version_identity", None)
-        or not getattr(item, "content_hash", None)
-        or getattr(item, "content", None) is None
-        or bool(getattr(item, "truncated", False))
-        for item in existing
-    ):
+    # Next to named implementation source, an excerpt of a long test file is
+    # enough: nothing in the rest of it says how the implementation works.
+    implementation = [
+        item for item in existing if not is_test_path(str(item.relative_path))
+    ]
+    if not all(_is_complete(item) for item in implementation or existing):
         return DiscoveryAdmission(
             DISCOVERY_ADMISSION_REQUIRED, CURRENT_SOURCE_INCOMPLETE
         )
@@ -422,10 +446,7 @@ def assess_discovery_admission(
                 DISCOVERY_ADMISSION_REQUIRED, "direct_first_party_import_unresolved"
             )
         if not _paths_completely_materialized(direct_imports.resolved, materialization):
-            return DiscoveryAdmission(
-                DISCOVERY_ADMISSION_REQUIRED,
-                "direct_first_party_import_not_grounded",
-            )
+            return DiscoveryAdmission(DISCOVERY_ADMISSION_REQUIRED, IMPORT_NOT_GROUNDED)
 
     hints = replacement_target_hints(prompt, planner_contract=planner_contract)
     if hints:
@@ -801,33 +822,60 @@ def _unshown_test_contract_target(
     return tuple(path for path in targets if path not in shown)
 
 
-def _read_named_source(
-    project_dir: Path, materialization: PlannerSourceMaterialization
-) -> DiscoveryObservation | None:
-    """The beginning of the one long file the Task names.
+def _named_implementation(
+    project_dir: Path, task: str, materialization: PlannerSourceMaterialization
+) -> str | None:
+    """The one existing implementation file the Task names, or the one not yet shown."""
+
+    def implementation(paths: Any) -> list[str]:
+        return [
+            path
+            for path in paths
+            if Path(path).suffix.lower() in IMPLEMENTATION_SOURCE_EXTENSIONS
+            and not is_test_path(path)
+        ]
+
+    named = implementation(
+        str(item.relative_path)
+        for item in materialization.files
+        if item.expected and item.status == SOURCE_STATUS_EXISTING
+    ) or implementation(
+        # Only paths with a folder become expected; this one is evidence only.
+        name
+        for name in dict.fromkeys(_ROOT_FILE_NAME.findall(task))
+        if (project_dir / name).is_file() and _requires_existing_source(task, name)
+    )
+    if len(named) > 1:
+        named = [
+            path
+            for path in named
+            if not _paths_completely_materialized((path,), materialization)
+        ]
+    return named[0] if len(named) == 1 else None
+
+
+def _read_named_source(project_dir: Path, path: str) -> DiscoveryObservation | None:
+    """The beginning of the one file the Task names.
 
     A model asked for a first action almost always reads just this, so it is
     read without asking and the first request can already search the file.
     """
 
-    named = [
-        str(item.relative_path)
-        for item in materialization.files
-        if item.expected
-        and item.status == SOURCE_STATUS_EXISTING
-        and (item.truncated or item.content is None)
-        and Path(str(item.relative_path)).suffix.lower()
-        in IMPLEMENTATION_SOURCE_EXTENSIONS
-        and not is_test_path(str(item.relative_path))
-    ]
-    if len(named) != 1:
-        return None
     try:
         return execute_discovery_request(
-            project_dir, DiscoveryRequest("read_file", path=named[0])
+            project_dir, DiscoveryRequest("read_file", path=path)
         )
     except (DiscoveryContractError, OSError):
         return None
+
+
+def _is_shown_with_its_imports(
+    project_dir: Path, path: str, materialization: PlannerSourceMaterialization
+) -> bool:
+    imports = direct_first_party_imports(project_dir, [path])
+    return not (
+        imports.exceeded or imports.unresolved
+    ) and _paths_completely_materialized((path, *imports.resolved), materialization)
 
 
 def _adds_source(
@@ -927,10 +975,13 @@ def prepare_discovery_context(
         source_locations = _existing_source_locations(project_dir)
         outcomes: list[DiscoveryObservation] = []
         decision = admission
-        named_source = (
-            _read_named_source(project_dir, materialization)
-            if admission.reason == CURRENT_SOURCE_INCOMPLETE
+        named_path = (
+            _named_implementation(project_dir, ctx.prompt, materialization)
+            if admission.reason in _NAMED_SOURCE_READ_REASONS
             else None
+        )
+        named_source = (
+            _read_named_source(project_dir, named_path) if named_path else None
         )
         # Action 0 is the product's own read; the model has its two as before.
         for sequence in range(0 if named_source else 1, MAX_DISCOVERY_ACTIONS + 1):
@@ -1014,6 +1065,23 @@ def prepare_discovery_context(
                 ),
                 existing_source_available=bool(source_locations),
             )
+            if sequence == 0:
+                if all(
+                    is_test_path(path) for path in explicit_paths
+                ) and _is_shown_with_its_imports(
+                    project_dir, named_path, materialization
+                ):
+                    decision = DiscoveryAdmission(
+                        DISCOVERY_ADMISSION_SKIPPED, "named_source_is_completely_shown"
+                    )
+                elif (
+                    admission.reason == IMPORT_NOT_GROUNDED
+                    and decision.status == DISCOVERY_ADMISSION_SKIPPED
+                ):
+                    # The named file was not what is missing.
+                    decision = DiscoveryAdmission(
+                        DISCOVERY_ADMISSION_REQUIRED, PARTIAL_SOURCE_SHOWN
+                    )
             if (
                 named_source
                 and sequence == 1

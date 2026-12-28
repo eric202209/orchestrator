@@ -30,12 +30,12 @@ def test_openclaw_session_lock_is_classified_distinctly():
 
 
 def test_planning_model_calls_use_interprocess_lock(tmp_path, monkeypatch):
-    from app.services.orchestration.planning import planner as planner_module
+    from app.services.agents import request_places
 
     captured = {}
     lock_path = tmp_path / "planning.lock"
     monkeypatch.setattr(
-        planner_module,
+        request_places,
         "OPENCLAW_PLANNING_LOCK_PATH",
         lock_path,
     )
@@ -43,7 +43,7 @@ def test_planning_model_calls_use_interprocess_lock(tmp_path, monkeypatch):
     class Runtime:
         async def execute_task(self, prompt, **kwargs):
             captured["lock_exists_during_call"] = (
-                planner_module.OPENCLAW_PLANNING_LOCK_PATH.exists()
+                request_places.OPENCLAW_PLANNING_LOCK_PATH.exists()
             )
             captured["prompt"] = prompt
             captured["kwargs"] = kwargs

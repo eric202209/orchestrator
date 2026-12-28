@@ -1,4 +1,4 @@
-"""Planning requests wait for their own model server only, and only when needed."""
+"""Requests wait for their own model server only, and only when needed."""
 
 import asyncio
 import multiprocessing
@@ -7,11 +7,18 @@ import signal
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
 from app.config import Settings
-from app.services.orchestration.planning import planner as planner_module
+from app.services.agents import request_places
+from app.services.agents.providers.ollama_adapter import OllamaRuntime
+from app.services.agents.providers.openai_adapter import OpenAIResponsesRuntime
+from app.services.agents.providers.openai_chat_adapter import (
+    OpenAIChatCompletionsRuntime,
+)
+from app.services.agents.request_places import blocking_request_place
 from app.services.orchestration.planning.planner import PlannerService
 
 ONE = "http://one.example:8000/v1"
@@ -19,16 +26,14 @@ FORK = multiprocessing.get_context("fork")
 
 
 @pytest.fixture(autouse=True)
-def _own_lock_files(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        planner_module, "OPENCLAW_PLANNING_LOCK_PATH", tmp_path / "planning.lock"
-    )
-    monkeypatch.setattr(planner_module, "OPENCLAW_PLANNING_LOCK_POLL_SECONDS", 0.01)
+def _undeclared_capacity(monkeypatch):
+    monkeypatch.setattr(request_places.settings, "PLANNING_MAX_PARALLEL_REQUESTS", 1)
+    monkeypatch.setattr(request_places, "OPENCLAW_PLANNING_LOCK_POLL_SECONDS", 0.01)
 
 
 def _allow(monkeypatch, number):
     monkeypatch.setattr(
-        planner_module.settings, "PLANNING_MAX_PARALLEL_REQUESTS", number
+        request_places.settings, "PLANNING_MAX_PARALLEL_REQUESTS", number
     )
 
 
@@ -37,7 +42,7 @@ def _most_at_once(runtimes, seconds=0.1):
 
     async def request(runtime):
         nonlocal active, most
-        async with PlannerService._openclaw_planning_lock_async(runtime):
+        async with PlannerService._request_place(runtime):
             active += 1
             most = max(most, active)
             await asyncio.sleep(seconds)
@@ -91,7 +96,10 @@ def test_a_senseless_number_is_refused(value):
 
 def test_a_moving_queue_does_not_time_out_but_a_stuck_one_does(monkeypatch):
     monkeypatch.setattr(
-        planner_module, "OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS", 0.5
+        request_places, "OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS", 0.5
+    )
+    monkeypatch.setattr(
+        request_places.settings, "WORKFLOW_BUDGET_MAX_DURATION_SECONDS", 60
     )
     # The last of five waits 1.2 s, never more than 0.3 s for one turn.
     assert _most_at_once([_server(ONE)] * 5, seconds=0.3) == 1
@@ -103,7 +111,7 @@ def test_a_moving_queue_does_not_time_out_but_a_stuck_one_does(monkeypatch):
 
 def _hold(ready, seconds):
     async def hold():
-        async with PlannerService._openclaw_planning_lock_async(_server(ONE)):
+        async with PlannerService._request_place(_server(ONE)):
             ready.set()
             await asyncio.sleep(seconds)
 
@@ -170,3 +178,229 @@ def test_waiting_is_not_charged_to_the_correction_request(monkeypatch):
             runtime_service=Runtime(), prompt="fix", timeout_seconds=240
         )
     assert sent == [0.4, 0.4]
+
+
+URL = f"{ONE}/chat/completions"
+
+
+class _Provider:
+    """Answers any adapter and counts the requests it has at the same time."""
+
+    def __init__(self, monkeypatch, seconds=0.05):
+        self.active = self.most = 0
+        self.asked = []
+        provider = self
+
+        class Client:
+            def __init__(self, *_args, **kwargs):
+                self.timeout = kwargs.get("timeout")
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return False
+
+            async def post(self, url, **_kwargs):
+                provider.asked.append(url)
+                provider.active += 1
+                provider.most = max(provider.most, provider.active)
+                try:
+                    await asyncio.sleep(seconds)
+                finally:
+                    provider.active -= 1
+                body = {
+                    "id": "1",
+                    "output_text": "[]",
+                    "choices": [
+                        {"message": {"content": "[]"}, "finish_reason": "stop"}
+                    ],
+                }
+                return httpx.Response(
+                    200, json=body, request=httpx.Request("POST", url)
+                )
+
+        monkeypatch.setattr(httpx, "AsyncClient", Client)
+
+
+@pytest.fixture
+def one_server(monkeypatch):
+    for name in (
+        "OLLAMA_BASE_URL",
+        "OPENAI_BASE_URL",
+        "OPENAI_CHAT_COMPLETIONS_BASE_URL",
+        "PLANNING_DIRECT_BASE_URL",
+        "PLANNING_REPAIR_BASE_URL",
+        "DEBUG_REPAIR_BASE_URL",
+    ):
+        monkeypatch.setattr(request_places.settings, name, ONE)
+    monkeypatch.setattr(request_places.settings, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(request_places.settings, "LOW_RESOURCE_SINGLE_MODEL", False)
+    monkeypatch.setattr(
+        request_places.settings, "WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", False
+    )
+
+
+def _together(*requests):
+    async def run():
+        return await asyncio.gather(*requests)
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "adapter", [OpenAIChatCompletionsRuntime, OllamaRuntime, OpenAIResponsesRuntime]
+)
+@pytest.mark.parametrize("declared", [1, 2])
+def test_every_adapter_request_beside_planning_takes_a_place(
+    one_server, monkeypatch, db_session, adapter, declared
+):
+    """Debug Repair, the evaluator and the summary call the adapters directly."""
+    _allow(monkeypatch, declared)
+    provider = _Provider(monkeypatch)
+    planning, repair = (adapter(db_session, session_id=None) for _ in range(2))
+    _together(
+        PlannerService._execute_task_with_planning_lock(
+            planning, "plan" * 5000, timeout_seconds=30
+        ),
+        repair.invoke_prompt("repair", timeout_seconds=30),
+        repair.invoke_prompt("summary", timeout_seconds=30),
+    )
+    assert len(provider.asked) == 3
+    assert provider.most == declared
+
+
+def test_waiting_is_not_charged_to_any_adapter_request(
+    one_server, monkeypatch, db_session
+):
+    provider = _Provider(monkeypatch, seconds=0.7)
+    runtime = OpenAIChatCompletionsRuntime(db_session, session_id=None)
+    # Each may take one second; the third starts after 1.4 seconds.
+    results = _together(
+        *(runtime.invoke_prompt("fix", timeout_seconds=1) for _ in range(3))
+    )
+    assert [result["status"] for result in results] == ["completed"] * 3
+    assert provider.most == 1
+
+
+def test_an_adapter_waits_for_the_server_it_really_asks(
+    one_server, monkeypatch, db_session
+):
+    """Ollama's own address differs from the one of a configured repair server."""
+    from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+
+    monkeypatch.setattr(
+        request_places.settings, "OLLAMA_BASE_URL", "http://two.example:11434"
+    )
+    provider = _Provider(monkeypatch)
+    repair = OllamaRuntime(db_session, session_id=None)
+    repair.backend_role = "debug_repair"
+    planning = OpenAIChatCompletionsRuntime(db_session, session_id=None)
+    _together(
+        repair.invoke_prompt(
+            "fix", invocation_options=RuntimeInvocationOptions(timeout_seconds=30)
+        ),
+        planning.invoke_prompt("plan", timeout_seconds=30),
+    )
+    assert provider.asked == [URL, URL]
+    assert provider.most == 1
+
+
+def test_the_direct_planning_route_takes_a_place(one_server, monkeypatch, db_session):
+    provider = _Provider(monkeypatch)
+    monkeypatch.setattr(request_places.settings, "PLANNING_REPAIR_ENABLED", True)
+    monkeypatch.setattr(request_places.settings, "PLANNING_REPAIR_MODEL", "model")
+    runtime = SimpleNamespace(
+        db=db_session, get_backend_metadata=lambda: {"backend": "local_openclaw"}
+    )
+    other = OpenAIChatCompletionsRuntime(db_session, session_id=None)
+    planned, _ = _together(
+        PlannerService._execute_task_with_planning_lock(
+            runtime, "plan", timeout_seconds=30
+        ),
+        other.invoke_prompt("repair", timeout_seconds=30),
+    )
+    assert planned["planning_direct"] is True
+    assert provider.asked == [URL, URL]
+    assert provider.most == 1
+
+
+def test_a_failed_or_cancelled_request_frees_its_place(monkeypatch):
+    async def run():
+        async def request(seconds=0.0, error=None):
+            async with request_places.request_place(ONE):
+                await asyncio.sleep(seconds)
+                if error:
+                    raise error
+
+        with pytest.raises(ValueError):
+            await request(error=ValueError("provider failed"))
+        holding = asyncio.create_task(request(60))
+        await asyncio.sleep(0.05)
+        waiting = asyncio.create_task(request(60))
+        await asyncio.sleep(0.05)
+        for task in (waiting, holding):
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await asyncio.wait_for(request(), 5)
+
+    asyncio.run(run())
+
+
+def test_a_moving_queue_does_not_hide_a_starved_request(monkeypatch):
+    """Others get their turn all the time; this one never does."""
+    monkeypatch.setattr(
+        request_places.settings, "WORKFLOW_BUDGET_MAX_DURATION_SECONDS", 1
+    )
+    ready = FORK.Event()
+    holder = FORK.Process(target=_hold, args=(ready, 60))
+    holder.start()
+    try:
+        assert ready.wait(20)
+        lock = request_places._paths("one.example")[0]
+
+        async def starve():
+            async def others_get_their_turn():
+                while True:
+                    os.utime(lock)
+                    await asyncio.sleep(0.02)
+
+            others = asyncio.create_task(others_get_their_turn())
+            try:
+                async with request_places.request_place(ONE):
+                    pass
+            finally:
+                others.cancel()
+
+        started = time.monotonic()
+        with pytest.raises(TimeoutError) as raised:
+            asyncio.run(starve())
+        assert 0.9 < time.monotonic() - started < 5
+        diagnostics = raised.value.runtime_diagnostics
+        assert diagnostics["timeout_boundary"] == "planning_lock_wait"
+        assert diagnostics["planning_lock_acquire_timeout_seconds"] == 1
+    finally:
+        holder.kill()
+        holder.join(20)
+
+
+def test_a_synchronous_client_waits_too_and_can_be_cancelled(monkeypatch):
+    ready = FORK.Event()
+    other = FORK.Process(target=_hold, args=(ready, 0.5))
+    other.start()
+    try:
+        assert ready.wait(20)
+
+        def cancelled():
+            raise RuntimeError("cancelled")
+
+        with pytest.raises(RuntimeError, match="cancelled"):
+            with blocking_request_place(ONE, still_wanted=cancelled):
+                pytest.fail("the place was taken")
+        with blocking_request_place(ONE, still_wanted=lambda: None) as place:
+            assert place["planning_lock_wait_seconds"] > 0.2
+            # A request made on behalf of the holder does not wait for it.
+            assert _most_at_once([_server(ONE)], seconds=0) == 1
+    finally:
+        other.join(20)

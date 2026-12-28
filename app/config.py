@@ -277,9 +277,9 @@ class Settings(BaseSettings):
     REPAIR_BACKEND: Optional[str] = "openai_chat_completions"
     COMPLETION_REPAIR_BACKEND: Optional[str] = None
     LOCAL_OPENCLAW_MAX_PARALLEL_SESSIONS: int = 1
-    # Discovery, Planning and Plan correction requests that one model server may
-    # get at the same time. Declares what every configured server can serve;
-    # OpenClaw always gets one.
+    # Model requests of any kind that one model server may get at the same time.
+    # Declares what every configured server can serve; Planning through the
+    # OpenClaw CLI always gets one.
     PLANNING_MAX_PARALLEL_REQUESTS: int = 1
     ENABLE_TEST_RUNTIME_BACKENDS: bool = False
     AGENT_MODEL: str = "local"

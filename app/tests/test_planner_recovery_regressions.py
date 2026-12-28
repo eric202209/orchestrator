@@ -15,7 +15,7 @@ from app.models import (
 from app.services.orchestration.phases.failure_flow import handle_task_failure
 from app.services.orchestration.events.event_types import EventType
 import app.services.orchestration.phases.failure_flow as failure_flow
-from app.services.orchestration.planning import planner as planner_module
+from app.services.agents import request_places
 from app.services.orchestration.policy import MINIMAL_PLANNING_TIMEOUT_SECONDS
 from app.services.orchestration.types import OrchestrationRunContext
 from app.schemas.knowledge import KnowledgeContext, KnowledgeItemRef, RecommendedAction
@@ -1114,7 +1114,7 @@ def test_planning_lock_wait_timeout_terminalizes_execution_without_retry(db_sess
 
 def test_a_task_waits_for_planning_as_long_as_another_may_plan():
     assert (
-        planner_module.OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS
+        request_places.OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS
         >= MINIMAL_PLANNING_TIMEOUT_SECONDS
     )
 

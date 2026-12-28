@@ -4,24 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import ast
-from contextlib import asynccontextmanager, suppress
-import errno
+from contextlib import asynccontextmanager
 import hashlib
 import inspect
 import json
 import logging
-import os
 import re
-import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlsplit
 
 import httpx
 
-from app.services.workspace.file_lock import fcntl
 from ..policy import (
     MINIMAL_PLANNING_TIMEOUT_SECONDS,
     PLANNING_REPAIR_NO_OUTPUT_TIMEOUT_SECONDS,
@@ -29,6 +24,7 @@ from ..policy import (
     ULTRA_MINIMAL_PLANNING_TIMEOUT_SECONDS,
 )
 from app.config import settings
+from app.services.agents.request_places import request_place
 from app.services.agents.runtime_configuration import BackendRole
 from app.services.agents.runtime_invocation import (
     RuntimeInvocationOptions,
@@ -92,28 +88,6 @@ PLANNING_GENERATION_CONTRACT_BACKENDS = frozenset({"openai_chat_completions"})
 OPENCLAW_SESSION_LOCK_MARKERS = (
     "session file locked",
     "sessions.json.lock",
-)
-OPENCLAW_PLANNING_LOCK_PATH = Path(
-    os.environ.get(
-        "ORCHESTRATOR_OPENCLAW_PLANNING_LOCK",
-        str(Path(tempfile.gettempdir()) / "orchestrator-openclaw-planning.lock"),
-    )
-)
-# Another Task's Planning request may use its whole timeout. Giving up earlier
-# would fail this Task, or cost it its better prompt, for merely waiting. The
-# limit starts again whenever another request gets its turn.
-OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS = float(
-    os.environ.get(
-        "ORCHESTRATOR_OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS",
-        str(MINIMAL_PLANNING_TIMEOUT_SECONDS),
-    )
-)
-OPENCLAW_PLANNING_LOCK_POLL_SECONDS = float(
-    os.environ.get("ORCHESTRATOR_OPENCLAW_PLANNING_LOCK_POLL_SECONDS", "0.05")
-)
-# Names of this machine; they must not count as different model servers.
-_LOCAL_HOST_NAMES = frozenset(
-    {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"}
 )
 WORKSPACE_PLAN_REFERENCE_RE = re.compile(
     r"(?i)(?:^|[\s`'\"(])(?:[A-Za-z0-9_./-]*/)?plan\.json(?:$|[\s`'\":,.)])"
@@ -274,97 +248,17 @@ class PlannerService:
                 runtime.release_runtime_workspace_binding()
 
     @staticmethod
-    def _planning_lock_paths(runtime: Any) -> List[Path]:
-        """One lock file per request that the runtime's server may have at once.
+    def _request_place(runtime: Any):
+        """Wait before the time limits of the request and its fallbacks start."""
 
-        The OpenClaw CLI has one session store per machine. It, and a runtime
-        whose server is not known, use the one shared file.
-        """
         try:
-            host = urlsplit(str(getattr(runtime, "_base_url", None) or "")).hostname
+            base_url = getattr(runtime, "_base_url", None)
         except Exception:
             # Not configured: the request itself reports that.
-            host = None
-        if not host:
-            return [OPENCLAW_PLANNING_LOCK_PATH]
-        if host in _LOCAL_HOST_NAMES:
-            host = "localhost"
-        server = hashlib.sha256(host.encode("utf-8")).hexdigest()[:12]
-        shared = OPENCLAW_PLANNING_LOCK_PATH
-        return [
-            shared.with_name(f"{shared.stem}-{server}-{number}{shared.suffix}")
-            for number in range(settings.PLANNING_MAX_PARALLEL_REQUESTS)
-        ]
-
-    @staticmethod
-    @asynccontextmanager
-    async def _openclaw_planning_lock_async(runtime: Any = None):
-        """Hold one of the runtime's request places; the kernel frees it on exit."""
-
-        paths = PlannerService._planning_lock_paths(runtime)
-        paths[0].parent.mkdir(parents=True, exist_ok=True)
-        handles: List[Any] = []
-        held = None
-        started_at = turn_at = time.monotonic()
-        last_turn = None
-        try:
-            for path in paths:
-                handles.append(path.open("a", encoding="utf-8"))
-            while True:
-                for path, handle in zip(paths, handles):
-                    try:
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except OSError as exc:
-                        if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                            raise
-                        continue
-                    held = handle
-                    # Shows the others that the queue moves.
-                    with suppress(OSError):
-                        os.utime(path)
-                    break
-                now = time.monotonic()
-                diagnostics = {
-                    "planning_lock_path": str(path),
-                    "planning_lock_wait_seconds": round(now - started_at, 3),
-                }
-                if held is not None:
-                    break
-
-                turn = max(os.fstat(handle.fileno()).st_mtime_ns for handle in handles)
-                if turn != last_turn:
-                    last_turn, turn_at = turn, now
-                remaining = OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS - (
-                    now - turn_at
-                )
-                if remaining <= 0:
-                    diagnostics.update(
-                        planning_lock_acquire_timeout_seconds=(
-                            OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS
-                        ),
-                        timeout_boundary="planning_lock_wait",
-                    )
-                    timeout_exc = TimeoutError(
-                        "OpenClaw planning lock wait timed out after "
-                        f"{OPENCLAW_PLANNING_LOCK_ACQUIRE_TIMEOUT_SECONDS:g}s: {path}"
-                    )
-                    timeout_exc.runtime_diagnostics = diagnostics  # type: ignore[attr-defined]
-                    raise timeout_exc
-                await asyncio.sleep(min(OPENCLAW_PLANNING_LOCK_POLL_SECONDS, remaining))
-
-            if diagnostics["planning_lock_wait_seconds"] >= 1:
-                _logger.info(
-                    "[PLANNING] waited %.1fs for other Planning requests"
-                    " task_execution_id=%s",
-                    diagnostics["planning_lock_wait_seconds"],
-                    getattr(runtime, "task_execution_id", None),
-                )
-            yield diagnostics
-        finally:
-            if held is not None:
-                fcntl.flock(held.fileno(), fcntl.LOCK_UN)
-            for handle in handles:
-                handle.close()
+            base_url = None
+        return request_place(
+            base_url, task_execution_id=getattr(runtime, "task_execution_id", None)
+        )
 
     @staticmethod
     def _attach_planning_lock_diagnostics(
@@ -689,6 +583,22 @@ class PlannerService:
     def _monotonic() -> float:
         return time.monotonic()
 
+    @staticmethod
+    def _backend_name(runtime_service: Any) -> str:
+        get_backend_metadata = getattr(runtime_service, "get_backend_metadata", None)
+        if not callable(get_backend_metadata):
+            return ""
+        try:
+            return str((get_backend_metadata() or {}).get("backend") or "").strip()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _direct_planning_base_url(backend_name: str) -> str:
+        if low_resource_single_model_enabled():
+            return canonical_generation_chat_base_url(backend_name)
+        return settings.PLANNING_REPAIR_BASE_URL.rstrip("/")
+
     @classmethod
     async def _invoke_direct_no_thinking_planning(
         cls,
@@ -699,19 +609,11 @@ class PlannerService:
     ) -> Optional[Dict[str, Any]]:
         import time as _time
 
-        backend_metadata: Dict[str, Any] = {}
-        get_backend_metadata = getattr(runtime_service, "get_backend_metadata", None)
-        if callable(get_backend_metadata):
-            try:
-                backend_metadata = get_backend_metadata() or {}
-            except Exception:
-                backend_metadata = {}
-        backend_name = str(backend_metadata.get("backend") or "").strip()
+        backend_name = cls._backend_name(runtime_service)
+        base_url = cls._direct_planning_base_url(backend_name)
         if low_resource_single_model_enabled():
-            base_url = canonical_generation_chat_base_url(backend_name)
             api_key = canonical_generation_api_key(backend_name)
         else:
-            base_url = settings.PLANNING_REPAIR_BASE_URL.rstrip("/")
             api_key = settings.PLANNING_REPAIR_API_KEY
         model = cls._direct_no_thinking_model(runtime_service)
         configured_direct_timeout = settings.PLANNING_REPAIR_TIMEOUT_SECONDS
@@ -972,12 +874,16 @@ class PlannerService:
             should_try_direct = False
 
         if should_try_direct:
-            direct_started_at = cls._monotonic()
-            direct = await cls._invoke_direct_no_thinking_planning(
-                runtime_service,
-                prompt,
-                timeout_budget_seconds=timeout_budget_seconds,
-            )
+            async with request_place(
+                cls._direct_planning_base_url(cls._backend_name(runtime_service)),
+                task_execution_id=getattr(runtime_service, "task_execution_id", None),
+            ):
+                direct_started_at = cls._monotonic()
+                direct = await cls._invoke_direct_no_thinking_planning(
+                    runtime_service,
+                    prompt,
+                    timeout_budget_seconds=timeout_budget_seconds,
+                )
             if direct is not None:
                 if direct.get("planning_direct") is True:
                     return direct
@@ -1014,9 +920,7 @@ class PlannerService:
                         elapsed_seconds,
                         timeout_budget,
                     )
-        async with cls._openclaw_planning_lock_async(
-            runtime_service
-        ) as lock_diagnostics:
+        async with cls._request_place(runtime_service) as lock_diagnostics:
             try:
                 runtime_kwargs = kwargs
                 if "invocation_options" in runtime_kwargs:
@@ -1831,7 +1735,7 @@ class PlannerService:
 
         async with PlannerService._release_runtime_binding_on_exit(
             repair_runtime
-        ), PlannerService._openclaw_planning_lock_async(
+        ), PlannerService._request_place(
             repair_runtime or runtime_service
         ) as lock_diagnostics, asyncio.timeout(
             # Entered last: waiting for other Tasks is not this request's time.

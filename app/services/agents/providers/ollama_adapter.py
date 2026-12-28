@@ -25,6 +25,7 @@ from app.services.agents.providers.openai_chat_adapter import (
     _normalize_chat_content_value,
     _strip_thinking,
 )
+from app.services.agents.request_places import takes_request_place
 from app.services.agents.runtime_configuration import RuntimeConfiguration
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.agents.single_model_deployment import (
@@ -125,6 +126,19 @@ class OllamaRuntime:
             return float(max(base_timeout, self._planning_timeout))
         return float(base_timeout)
 
+    def _request_base_url(self, exact_contract: bool) -> str:
+        if not exact_contract:
+            return self._base_url
+        if (
+            low_resource_single_model_enabled()
+            and self.backend_descriptor.name == "direct_ollama"
+        ):
+            return canonical_generation_base_url(self.backend_descriptor.name)
+        return configured_repair_endpoint(self.backend_role)[0] or self._base_url
+
+    @takes_request_place(
+        lambda self, options: self._request_base_url(options is not None)
+    )
     async def _chat(
         self,
         system: str,
@@ -136,17 +150,13 @@ class OllamaRuntime:
         diagnostic_metadata: dict[str, Any] | None = None,
     ) -> str:
         exact_contract = invocation_options is not None
-        base_url = self._base_url
+        base_url = self._request_base_url(exact_contract)
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        if (
-            exact_contract
-            and low_resource_single_model_enabled()
+        if exact_contract and not (
+            low_resource_single_model_enabled()
             and self.backend_descriptor.name == "direct_ollama"
         ):
-            base_url = canonical_generation_base_url(self.backend_descriptor.name)
-        elif exact_contract:
-            repair_url, api_key = configured_repair_endpoint(self.backend_role)
-            base_url = repair_url or base_url
+            _, api_key = configured_repair_endpoint(self.backend_role)
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
         if base_url.endswith("/v1"):

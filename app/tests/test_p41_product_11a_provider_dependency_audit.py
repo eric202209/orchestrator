@@ -336,6 +336,12 @@ def test_calculator_lifecycle_provider_calls_up_to_file_op_boundary(
     workspace = isolated_workspace_root / "p41-product-11a-calculator"
     workspace.mkdir(parents=True)
     calculator_source = "def value():\n    return 1\n"
+    if designated == ("planning",):
+        # Too long to be shown completely, so that Discovery is still requested.
+        calculator_source += "".join(
+            f"\n\ndef unrelated_{number}():\n    return {number}\n"
+            for number in range(900)
+        )
     (workspace / "calculator.py").write_text(calculator_source, encoding="utf-8")
     (workspace / "test_calculator.py").write_text(
         "from calculator import value\n\n\ndef test_value():\n"
@@ -582,6 +588,8 @@ def test_calculator_lifecycle_provider_calls_up_to_file_op_boundary(
         assert report["plan_verdicts"] == []
         assert tally["file_ops"] == []
     else:
+        # The short file named in the Task is read without a request.
+        assert "read_only_discovery" not in {call["kind"] for call in ledger}
         assert served.count("execute_task") == 1
         assert any(
             status in {"accepted", "warning"} for status in report["plan_verdicts"]

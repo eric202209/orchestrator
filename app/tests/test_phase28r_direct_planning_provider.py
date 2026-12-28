@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from contextlib import contextmanager
 
 import httpx
 import pytest
@@ -362,3 +364,34 @@ def test_selection_rejects_unknown_provider(monkeypatch):
     _configure(monkeypatch)
     with pytest.raises(ValueError, match="Unsupported planning provider"):
         create_planning_provider(None, provider_name="unknown")
+
+
+def test_waiting_for_the_server_is_not_charged_to_the_request(monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(settings, "WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", False)
+    _install_client(monkeypatch, _Response(_valid_sse()))
+    waited_for = []
+
+    @contextmanager
+    def waited(endpoint, *, still_wanted):
+        waited_for.append(endpoint)
+        still_wanted()
+        yield {"planning_lock_wait_seconds": 1000.0}
+
+    monkeypatch.setattr(
+        "app.services.planning.providers.direct_openai_compatible"
+        ".blocking_request_place",
+        waited,
+    )
+    provider = DirectOpenAICompatiblePlanningProvider(None)
+    deadlines = []
+    post = provider._post
+    monkeypatch.setattr(
+        provider,
+        "_post",
+        lambda body, request, deadline, timings: deadlines.append(deadline)
+        or post(body, request, deadline, timings),
+    )
+    assert provider.generate(_request()).candidate_text == '{"ok":true}'
+    assert waited_for == [provider._configuration.endpoint]
+    assert deadlines[0] > time.monotonic() + 900

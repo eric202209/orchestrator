@@ -28,6 +28,7 @@ from app.services.execution.workflow_lifecycle import (
     admit_provider_request,
     normalize_provider_usage,
 )
+from app.services.agents.request_places import takes_request_place
 from app.services.agents.runtime_configuration import RuntimeConfiguration
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.agents.single_model_deployment import configured_repair_endpoint
@@ -93,6 +94,18 @@ class OpenAIResponsesRuntime:
             invocation_options=kwargs.get("invocation_options"),
         )
 
+    @property
+    def _base_url(self) -> str:
+        return settings.OPENAI_BASE_URL.rstrip("/")
+
+    def _request_base_url(self, exact_contract: bool) -> str:
+        if not exact_contract:
+            return self._base_url
+        return configured_repair_endpoint(self.backend_role)[0] or self._base_url
+
+    @takes_request_place(
+        lambda self, options: self._request_base_url(options is not None)
+    )
     async def invoke_prompt(
         self,
         prompt: str,
@@ -112,10 +125,9 @@ class OpenAIResponsesRuntime:
                 "OPENAI_API_KEY is not configured for the OpenAI Responses backend."
             )
 
-        base_url = settings.OPENAI_BASE_URL.rstrip("/")
+        base_url = self._request_base_url(invocation_options is not None)
         if invocation_options is not None:
-            repair_url, repair_key = configured_repair_endpoint(self.backend_role)
-            base_url = repair_url or base_url
+            _, repair_key = configured_repair_endpoint(self.backend_role)
             api_key = repair_key or api_key
         model_name = self._model_name()
 
