@@ -584,7 +584,8 @@ def sanitize_common_plan_issues(
         op_expected_files = [
             str(operation.get("path") or "").strip()
             for operation in raw_ops
-            if str(operation.get("op") or "") in {"write_file", "append_file"}
+            if str(operation.get("op") or "")
+            in {"write_file", "append_file", "replace_in_file"}
             and str(operation.get("path") or "").strip()
         ]
         raw_path = str(step.get("file") or step.get("path") or "").strip()

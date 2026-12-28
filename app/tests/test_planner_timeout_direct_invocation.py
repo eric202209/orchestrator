@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from app.services.orchestration.phases.planning_flow import (
     _PlanningRetryState,
     _classify_planning_timeout_failure,
@@ -696,9 +698,7 @@ def test_registry_repair_uses_role_model_for_hyphen_alias(db_session, monkeypatc
     assert captured["payload"]["model"] == "qwen3-8b-hybrid"
 
 
-def test_planning_repair_registry_failure_preserves_fallback_behavior(
-    monkeypatch, db_session
-):
+def test_a_failed_planning_repair_asks_no_other_runtime(monkeypatch, db_session):
     from app.services.orchestration.planning import planner as planner_module
 
     settings = planner_module.settings
@@ -728,9 +728,7 @@ def test_planning_repair_registry_failure_preserves_fallback_behavior(
             return {"backend": "local_openclaw"}
 
         async def invoke_prompt(self, prompt, **kwargs):
-            captured["fallback_prompt"] = prompt
-            captured["fallback_kwargs"] = kwargs
-            return {"status": "completed", "output": "[]"}
+            raise AssertionError("the parent runtime must not be asked")
 
     monkeypatch.setattr(planner_module.httpx, "AsyncClient", Client)
     monkeypatch.setattr(
@@ -739,20 +737,15 @@ def test_planning_repair_registry_failure_preserves_fallback_behavior(
         True,
     )
 
-    result = asyncio.run(
-        PlannerService._invoke_repair_prompt(
-            Runtime(),
-            "repair me",
-            repair_timeout=60,
+    with pytest.raises(Exception, match="direct unavailable"):
+        asyncio.run(
+            PlannerService._invoke_repair_prompt(
+                Runtime(),
+                "repair me",
+                repair_timeout=60,
+            )
         )
-    )
-    assert result["output"] == "[]"
-    assert result["diagnostics"]["planning_repair_registry_fallback"] is True
-    assert (
-        "direct unavailable" in result["diagnostics"]["planning_repair_primary_error"]
-    )
     assert captured["direct_timeout"] == 60
-    assert captured["fallback_prompt"] == "repair me"
 
 
 def test_large_planning_context_is_compressed_before_first_attempt():

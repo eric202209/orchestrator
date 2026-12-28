@@ -4394,6 +4394,7 @@ class TaskExecution(Base):
     dispatch_next_attempt_at = Column(DateTime(timezone=True), nullable=True)
     dispatch_last_error = Column(Text, nullable=True)
     dispatch_refusal_reason = Column(String(255), nullable=True)
+    # The first claim by a Worker; a later claim of the same attempt keeps it.
     dispatch_claimed_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
@@ -5343,8 +5344,10 @@ class WorkflowBudget(Base):
     Task run within one Session generation; retries and recoveries bind to it
     explicitly. A ``PLANNING_SESSION`` workflow is rooted at one immutable
     PlanningSession generation. The policy snapshot and ``deadline_at`` are
-    fixed at creation; only ``reserved_requests`` (+1 per reservation) and the
-    OPEN→CLOSED status may change. No production path creates these rows yet.
+    fixed at creation; for work that waits for a Worker the deadline is derived
+    from ``TaskExecution.dispatch_claimed_at``, the first claim. Only
+    ``reserved_requests`` (+1 per reservation) and the OPEN→CLOSED status may
+    change. No production path creates these rows yet.
     """
 
     __tablename__ = "workflow_budgets"

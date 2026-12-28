@@ -35,15 +35,14 @@ PLAN_REQUIRED_STEP_FIELDS = frozenset(
     }
 )
 # These are the fields a provider must emit before the Engine completes the
-# accepted Plan. ``step_number`` follows array order and ``rollback`` defaults
-# to ``None``; ``ops`` is route-dependent and defaults to an absent/empty list.
+# accepted Plan. ``step_number`` follows array order, ``expected_files`` its
+# operations, and ``verification`` and ``rollback`` default to ``None``;
+# ``ops`` is route-dependent and defaults to an absent/empty list.
 # Keep those fields in the canonical accepted schema above, but do not make the
 # model serialize them on every route.
 PLAN_PROVIDER_REQUIRED_STEP_FIELDS = frozenset(
     {
         "description",
-        "verification",
-        "expected_files",
     }
 )
 PLAN_SUPPORTED_SOURCE_OPS = frozenset(CONTENT_FILE_OPS | {"replace_in_file"})
@@ -91,6 +90,10 @@ def planning_response_json_schema() -> Dict[str, Any]:
             # array when it supplies at least one accepted file operation.
             "anyOf": [
                 {"required": ["commands"]},
+                {
+                    "required": ["verification"],
+                    "properties": {"verification": {"type": "string"}},
+                },
                 {
                     "required": ["ops"],
                     "properties": {"ops": {"minItems": 1}},

@@ -1,6 +1,7 @@
 """Canonical CORE15 preflight, using the established durable Worker fixture."""
 
 import asyncio
+from datetime import timedelta, timezone
 import json
 import socket
 
@@ -58,7 +59,7 @@ def test_immutable_preflight_canonical_worker_and_resources(
     execution.dispatch_state = "READY"
     db.commit()
     root = workflow_budget.resolve_task_execution_workflow(db, execution.id)
-    identity = (root.workflow_uuid, root.deadline_at, session.instance_id)
+    identity = (root.workflow_uuid, root.max_duration_seconds, session.instance_id)
     binding = workflow_budget.resolve_task_execution_binding(db, execution.id)
     assert binding.binding_kind == "ROOT"
     assert db.query(ProviderRequestReservation).count() == 0
@@ -121,7 +122,8 @@ def test_immutable_preflight_canonical_worker_and_resources(
             independent, execution.id
         )
         assert settled.workflow_uuid == identity[0]
-        assert settled.deadline_at == identity[1]
+        started = current.dispatch_claimed_at.replace(tzinfo=timezone.utc)
+        assert settled.deadline_at == started + timedelta(seconds=identity[1])
         assert settled.status == "CLOSED"
         assert settled.reserved_requests == 0
         assert independent.query(WorkflowBudget).count() == 1

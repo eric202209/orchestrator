@@ -72,14 +72,12 @@ def render_required_test_work(task_text: str | None) -> str:
     if requirement.new_file_required:
         instruction = (
             "create a new test file at a path absent from the current workspace "
-            "with a supported file operation, list that path in the step's "
-            "expected_files, and verify by running it"
+            "with a supported file operation"
         )
     else:
         instruction = (
             "add or extend a test file with a supported file operation "
-            "(an existing editable test or a new test path in that step's "
-            "expected_files) and verify by running it"
+            "(an existing editable test or a new test path)"
         )
     return (
         f"Required test work ({quoted}): {instruction}; running existing tests "

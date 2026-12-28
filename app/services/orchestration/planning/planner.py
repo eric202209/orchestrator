@@ -248,11 +248,16 @@ class PlannerService:
                 runtime.release_runtime_workspace_binding()
 
     @staticmethod
-    def _request_place(runtime: Any):
-        """Wait before the time limits of the request and its fallbacks start."""
+    def _request_place(runtime: Any, invocation_options: Any = None):
+        """Wait for the server this request goes to, before its time starts."""
 
         try:
-            base_url = getattr(runtime, "_base_url", None)
+            address = getattr(runtime, "_request_base_url", None)
+            base_url = (
+                address(invocation_options is not None)
+                if callable(address)
+                else getattr(runtime, "_base_url", None)
+            )
         except Exception:
             # Not configured: the request itself reports that.
             base_url = None
@@ -920,7 +925,9 @@ class PlannerService:
                         elapsed_seconds,
                         timeout_budget,
                     )
-        async with cls._request_place(runtime_service) as lock_diagnostics:
+        async with cls._request_place(
+            runtime_service, kwargs.get("invocation_options")
+        ) as lock_diagnostics:
             try:
                 runtime_kwargs = kwargs
                 if "invocation_options" in runtime_kwargs:
@@ -1566,7 +1573,6 @@ class PlannerService:
         repair_timeout: int,
         lock_diagnostics_out: Optional[Dict[str, Any]] = None,
         diagnostic_context: Optional[Dict[str, Any]] = None,
-        allow_registry_fallback: bool = True,
         response_evidence_path: Optional[str] = None,
         response_evidence_correlation_id: Optional[str] = None,
         plan_response_schema: bool = True,
@@ -1575,11 +1581,6 @@ class PlannerService:
         from app.services.execution.workflow_lifecycle import (
             propagate_workflow_identity,
         )
-
-        if low_resource_single_model_enabled():
-            # A single-model policy may retry only through the already
-            # resolved identity; it never escapes to the parent's runtime.
-            allow_registry_fallback = False
 
         db = getattr(runtime_service, "db", None)
         repair_runtime = None
@@ -1638,105 +1639,10 @@ class PlannerService:
             provider_response_evidence_correlation_id=response_evidence_correlation_id,
         )
 
-        async def _invoke_registry_fallback(primary_error: Exception | None = None):
-            """Preserve the pre-Stage-C repair fallback behind a role runtime."""
-
-            fallback_runtime = runtime_service
-            if getattr(runtime_service, "runtime_configuration", None) is not None:
-                metadata = runtime_service.get_backend_metadata()
-                fallback_backend = str(metadata.get("backend") or "").strip()
-                if not fallback_backend:
-                    if primary_error is not None:
-                        raise primary_error
-                    return {}
-                fallback_runtime = create_agent_runtime(
-                    db,
-                    getattr(runtime_service, "session_id", None),
-                    getattr(runtime_service, "task_id", None),
-                    role=BackendRole.REPAIR,
-                    backend_override=fallback_backend,
-                )
-                for attribute in (
-                    "project_id",
-                    "task_execution_id",
-                    "execution_cwd_override",
-                ):
-                    if hasattr(runtime_service, attribute) and hasattr(
-                        fallback_runtime, attribute
-                    ):
-                        setattr(
-                            fallback_runtime,
-                            attribute,
-                            getattr(runtime_service, attribute),
-                        )
-                propagate_workflow_identity(
-                    runtime_service, fallback_runtime, BackendRole.REPAIR
-                )
-
-            fallback_bound = False
-            runtime_context = getattr(runtime_service, "runtime_executor_context", None)
-            if (
-                fallback_runtime is not runtime_service
-                and runtime_context is not None
-                and hasattr(fallback_runtime, "bind_runtime_workspace")
-            ):
-                fallback_runtime.bind_runtime_workspace(runtime_context)
-                fallback_bound = True
-            try:
-                invoke_prompt = getattr(fallback_runtime, "invoke_prompt", None)
-                if callable(invoke_prompt):
-                    fallback_result = await invoke_prompt(
-                        repair_prompt,
-                        timeout_seconds=repair_timeout,
-                        source_brain="local",
-                        session_prefix="planning-repair",
-                        isolate_workspace_context=False,
-                        no_output_timeout_seconds=PlannerService._effective_planning_repair_no_output_timeout(
-                            repair_timeout
-                        ),
-                    )
-                else:
-                    execute_task = getattr(fallback_runtime, "execute_task", None)
-                    if not callable(execute_task):
-                        raise RuntimeError(
-                            "Planning repair fallback runtime has no invocation method"
-                        )
-                    fallback_result = await execute_task(
-                        repair_prompt,
-                        timeout_seconds=repair_timeout,
-                    )
-            except Exception as fallback_error:
-                if primary_error is not None:
-                    diagnostics = getattr(fallback_error, "runtime_diagnostics", None)
-                    if not isinstance(diagnostics, dict):
-                        diagnostics = {}
-                    diagnostics["planning_repair_primary_error"] = (
-                        f"{type(primary_error).__name__}: {str(primary_error)[:500]}"
-                    )
-                    fallback_error.runtime_diagnostics = diagnostics  # type: ignore[attr-defined]
-                raise
-            finally:
-                if fallback_bound and hasattr(
-                    fallback_runtime, "release_runtime_workspace_binding"
-                ):
-                    fallback_runtime.release_runtime_workspace_binding()
-
-            fallback_result = dict(fallback_result or {})
-            diagnostics = fallback_result.get("diagnostics")
-            if not isinstance(diagnostics, dict):
-                diagnostics = {}
-            diagnostics["planning_repair_registry_fallback"] = True
-            if primary_error is not None:
-                diagnostics["planning_repair_primary_error"] = (
-                    f"{type(primary_error).__name__}: {str(primary_error)[:500]}"
-                )
-            fallback_result["diagnostics"] = diagnostics
-            return fallback_result
-
         async with PlannerService._release_runtime_binding_on_exit(
             repair_runtime
         ), PlannerService._request_place(
-            repair_runtime or runtime_service
+            repair_runtime or runtime_service, invocation_options
         ) as lock_diagnostics, asyncio.timeout(
             # Entered last: waiting for other Tasks is not this request's time.
             repair_timeout
@@ -1798,19 +1704,9 @@ class PlannerService:
                 PlannerService._attach_planning_lock_exception_diagnostics(
                     exc, lock_diagnostics
                 )
-                if is_workflow_dispatch_refusal(exc):
-                    raise
-                if repair_runtime is None or not allow_registry_fallback:
-                    raise
-                result = await _invoke_registry_fallback(exc)
+                raise
 
             result = dict(result or {})
-            if (
-                allow_registry_fallback
-                and repair_runtime is not None
-                and not str(result.get("output") or "").strip()
-            ):
-                result = await _invoke_registry_fallback()
             if repair_runtime is not None:
                 result.setdefault("status", "completed")
                 result["planning_repair_runtime_role"] = BackendRole.REPAIR.value
@@ -1839,7 +1735,6 @@ class PlannerService:
                     runtime_service,
                     prompt,
                     limit,
-                    allow_registry_fallback=False,
                     response_evidence_path=evidence.get(
                         "provider_response_evidence_path"
                     ),

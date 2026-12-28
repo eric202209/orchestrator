@@ -153,7 +153,6 @@ def test_worker_returned_terminal_failure_closes_bound_workflow(
     bound_workflow = workflow_budget.resolve_task_execution_workflow(db, execution.id)
     binding = workflow_budget.resolve_task_execution_binding(db, execution.id)
     assert binding.binding_kind == "ROOT"
-    deadline_before = bound_workflow.deadline_at
     reservation = workflow_budget.reserve_provider_request(
         db,
         workflow_uuid=bound_workflow.workflow_uuid,
@@ -164,6 +163,9 @@ def test_worker_returned_terminal_failure_closes_bound_workflow(
     )
     assert reservation.reserved is True
     reservation_uuid = reservation.reservation.reservation_uuid
+    deadline_before = workflow_budget.resolve_task_execution_workflow(
+        db, execution.id
+    ).deadline_at
     db.commit()
     _patch_worker_boundaries(monkeypatch, db, reason)
 

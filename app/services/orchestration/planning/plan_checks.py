@@ -65,8 +65,9 @@ def settle_plan_checks(
 ) -> tuple[Any, dict[str, Any]]:
     """Return the Plan with runnable checks only, and what was left out.
 
-    A Plan that changes nothing, or whose checks would all be lost, is returned
-    unchanged so that validation states what is missing.
+    Planning is not asked for the run of the tests it changes: a Plan without
+    any test run gets it here. A Plan that changes nothing, or whose checks would
+    all be lost, is returned unchanged so that validation states what is missing.
     """
 
     from app.services.orchestration.execution.sandbox_gateway import (
@@ -75,8 +76,7 @@ def settle_plan_checks(
 
     unchanged: dict[str, Any] = {"changed": False}
     if (
-        execution_topology is not ExecutionTopology.STRUCTURED_ORCHESTRATOR
-        or not sandbox_c2_mode_enabled()
+        not sandbox_c2_mode_enabled()
         or not isinstance(plan, list)
         or not all(isinstance(step, dict) for step in plan)
         or not any(step.get("ops") for step in plan)
@@ -86,7 +86,9 @@ def settle_plan_checks(
     settled = copy.deepcopy(plan)
     dropped: list[str] = []
     rewritten: list[str] = []
-    for step in settled:
+    # An agent runtime judges its own commands; it is only given the test run.
+    judged = execution_topology is ExecutionTopology.STRUCTURED_ORCHESTRATOR
+    for step in settled if judged else ():
         commands: list[Any] = []
         for command in step.get("commands") or []:
             text = str(command or "").strip()
@@ -136,12 +138,14 @@ def settle_plan_checks(
                 path
                 for step in kept
                 for operation in step.get("ops") or []
-                if isinstance(operation, dict)
+                if isinstance(operation, dict) and operation.get("op") != "delete_file"
                 for path in [
                     strip_current_directory_prefix(str(operation.get("path") or ""))
                 ]
                 if path.endswith(".py") and is_test_path(path)
-                if Path(path).name.startswith("test_") or path.endswith("_test.py")
+                if Path(path).name.startswith("test_")
+                or path.endswith("_test.py")
+                or Path(path).name == "tests.py"
             )
         )
         command = " ".join(["python -m pytest", *tests])
@@ -155,6 +159,7 @@ def settle_plan_checks(
                 "expected_files": [],
             }
         )
+    added = [step for step in kept if not any(step is own for own in settled)]
     if not dropped and not rewritten and len(kept) == len(plan):
         return plan, unchanged
     for position, step in enumerate(kept, start=1):
@@ -163,6 +168,7 @@ def settle_plan_checks(
         "changed": True,
         "not_runnable_here": dropped[:10],
         "rewritten": rewritten[:10],
+        "test_run_added": [command for step in added for command in step["commands"]],
         "steps_before": len(plan),
         "steps_after": len(kept),
     }

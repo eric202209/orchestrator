@@ -156,7 +156,7 @@ def _prepare_retry_workspace(
         and getattr(ctx.task, "started_at", None) is None
         and getattr(ctx.task, "current_step", None) == 0
         and getattr(task_execution, "started_at", None) is None
-        and getattr(task_execution, "dispatch_claimed_at", None) is None
+        and getattr(task_execution, "dispatch_state", None) != "CLAIMED"
         and getattr(task_execution, "runtime_lease_id", None) is None
         and getattr(task_execution, "worker_pid", None) is None
         and getattr(task_execution, "worker_hostname", None) is None

@@ -522,9 +522,7 @@ def test_typed_enforcement_refusal_does_not_enter_planning_fallback(
 
     with pytest.raises(wl.WorkflowEnforcementUnsupported):
         asyncio.run(
-            PlannerService._invoke_repair_prompt(
-                ParentRuntime(), "repair prompt", 5, allow_registry_fallback=True
-            )
+            PlannerService._invoke_repair_prompt(ParentRuntime(), "repair prompt", 5)
         )
 
     assert created == [True]

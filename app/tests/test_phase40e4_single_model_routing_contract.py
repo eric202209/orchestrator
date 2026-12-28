@@ -362,9 +362,7 @@ def test_single_model_planning_repair_does_not_fall_back_to_parent_runtime(
 
     with pytest.raises(RuntimeError, match="provider unavailable"):
         asyncio.run(
-            PlannerService._invoke_repair_prompt(
-                ParentRuntime(), "repair prompt", 5, allow_registry_fallback=True
-            )
+            PlannerService._invoke_repair_prompt(ParentRuntime(), "repair prompt", 5)
         )
 
     assert fallback_attempts == []

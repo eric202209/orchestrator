@@ -156,7 +156,6 @@ async def test_planner_repair_boundary_preserves_adapter_diagnostics(monkeypatch
         _repair_runtime(),
         prompt,
         repair_timeout=30,
-        allow_registry_fallback=False,
     )
 
     _assert_p6(result["diagnostics"], prompt, started=True, response=True)

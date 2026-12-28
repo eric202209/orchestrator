@@ -35,7 +35,7 @@ VERIFICATION_PROFILE_PLANNING_CONTRACT_LINE = (
 )
 
 _CONTRACT = """## THE PLAN
-A few steps in order. Each step is an object with `description`, `ops`, `commands`, `verification` and `expected_files` (the files its ops change or create).
+A few steps in order. Each step is an object with `description` and `ops`.
 `ops` are applied in order:
 - {"op": "replace_in_file", "path": ..., "old": ..., "new": ...} changes one place. `old` is copied exactly from the current source of that file: the few lines around the change that occur only once, never a whole function, and never text you were not shown. Make several small replacements rather than one large one. A later operation sees the result of the earlier ones.
 - {"op": "append_file", "path": ..., "content": ...} adds to the end of an existing file. Use it for new tests in an existing test module.
@@ -47,10 +47,13 @@ _EXAMPLE = """Example:
 [
   {"description": "Add title() and its test", "ops": [
     {"op": "replace_in_file", "path": "notes.py", "old": "def body():\\n", "new": "def title():\\n    return \\"Notes\\"\\n\\n\\ndef body():\\n"},
-    {"op": "append_file", "path": "tests/test_notes.py", "content": "\\n\\ndef test_title():\\n    assert notes.title() == \\"Notes\\"\\n"}],
-   "commands": [], "verification": null, "expected_files": ["notes.py", "tests/test_notes.py"]},
-  {"description": "Run the tests of the changed module", "commands": [], "verification": "python -m pytest -q tests/test_notes.py", "expected_files": []}
+    {"op": "append_file", "path": "tests/test_notes.py", "content": "\\n\\ndef test_title():\\n    assert notes.title() == \\"Notes\\"\\n"}
+  ]}
 ]"""
+
+# Only the contained route adds the run of the changed tests itself.
+_LOCAL_CHECKS = """A step that runs something has `commands` and `verification` instead of `ops`. The last step runs the tests this change is about, such as:
+{"description": "Run the tests of the changed module", "commands": [], "verification": "python -m pytest -q tests/test_notes.py"}"""
 
 
 def _project_files(project_dir: Path) -> str:
@@ -177,6 +180,7 @@ def build_change_prompt(
         VERIFICATION_PROFILE_PLANNING_CONTRACT_LINE if verification_only else "",
         render_contained_execution_contract() if contained_route() else "",
         _EXAMPLE,
+        "" if contained_route() else _LOCAL_CHECKS,
         _project_knowledge(knowledge_context),
         _project_files(project_dir) if with_project_files else "",
         source,

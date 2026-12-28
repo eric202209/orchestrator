@@ -231,12 +231,14 @@ def test_json_schema_mode_is_derived_from_plan_schema_and_provider_adapter():
     assert set(step_schema["required"]) == PLAN_PROVIDER_REQUIRED_STEP_FIELDS
     assert PLAN_REQUIRED_STEP_FIELDS - PLAN_PROVIDER_REQUIRED_STEP_FIELDS == {
         "commands",
+        "expected_files",
         "rollback",
         "step_number",
+        "verification",
     }
     assert "commands" not in step_schema["required"]
     assert "ops" not in step_schema["required"]
-    assert len(step_schema["anyOf"]) == 2
+    assert len(step_schema["anyOf"]) == 3
     Draft202012Validator.check_schema(schema)
     assert step_schema["additionalProperties"] is False
     operation_schema = step_schema["properties"]["ops"]["items"]["anyOf"]
@@ -259,8 +261,6 @@ def test_provider_plan_contract_allows_engine_owned_optional_fields():
 
     assert set(planning_response_json_schema()["items"]["required"]) == {
         "description",
-        "verification",
-        "expected_files",
     }
     assert result["valid"] is False
     assert result["details"]["missing_required_fields"][1] == [

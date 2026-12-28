@@ -36,11 +36,11 @@ _STEP_ANSWER = """Return ONLY a JSON array with the steps you change. Every step
 - Identify a step by its `step_number` and give only the keys that change; other keys keep their value.
 - When you give `ops`, list every operation of that step in order. Write {"keep": n} for its operation number n that stays the same.
 - To change a few lines that an operation of the Plan writes, keep it and give a replace_in_file after it with those lines as `old`.
-- To remove a step: {"step_number": n, "remove": true}. To add one at the end, use the next number and give description, ops, commands, verification and expected_files.
+- To remove a step: {"step_number": n, "remove": true}. To add one at the end, use the next number and give description and ops.
 - Any other `old` must be copied exactly from the current source above and occur once in the file."""
 
 _PLAN_ANSWER = """Return ONLY one complete JSON array of steps, without prose or markdown fences.
-Each step has description, ops, commands, verification and expected_files. Put file changes in `ops`."""
+Each step has description and ops, or a verification command. Put file changes in `ops`."""
 
 
 class PlanCorrectionError(ValueError):

@@ -1,13 +1,15 @@
 """Provider-free durable workflow budget and provider-request reservations.
 
 Phase 40E-4R3A foundation. A logical workflow owns one immutable policy
-snapshot, one absolute ``deadline_at``, and one cumulative reservation
-counter. Every write runs on a dedicated SQLite connection whose first
-statement is ``BEGIN IMMEDIATE``; the trusted clock is sampled only after the
-write lock is held, and each transaction commits before returning. Nothing
-here performs network I/O, and no provider adapter path calls this module
-(R3B-2 integrates reservations). R3B-1 lifecycle binding reaches it only
-through ``workflow_lifecycle`` and only while enforcement is enabled.
+snapshot, one ``deadline_at``, and one cumulative reservation counter. The
+deadline of queued work follows from its first claim by a Worker
+(P51-CORE-57): waiting for a Worker is not execution time. Every write runs on
+a dedicated SQLite connection whose first statement is ``BEGIN IMMEDIATE``;
+the trusted clock is sampled only after the write lock is held, and each
+transaction commits before returning. Nothing here performs network I/O, and
+no provider adapter path calls this module (R3B-2 integrates reservations).
+R3B-1 lifecycle binding reaches it only through ``workflow_lifecycle`` and
+only while enforcement is enabled.
 
 Guarantee: at-most-budgeted local dispatch authorization with conservative
 accounting. A committed ``DISPATCH_STARTED`` marker cannot prove the provider
@@ -46,6 +48,9 @@ from app.models import (
 MIGRATION_VERSION = "059_workflow_provider_request_budget"
 MAX_REQUESTS_CEILING = 1000
 MAX_DURATION_SECONDS_CEILING = 604800
+# Stored as the deadline of work that waits for a Worker. The row is immutable;
+# ``_deadline_at`` derives the real deadline from the first claim.
+DEADLINE_FROM_FIRST_CLAIM = datetime(9999, 12, 31, tzinfo=timezone.utc)
 
 _WF = WorkflowBudget.__table__
 _BIND = WorkflowTaskExecutionBinding.__table__
@@ -60,6 +65,22 @@ _POLICY_ID = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 _POLICY_VERSION = re.compile(r"^[A-Za-z0-9._:-]{1,32}$")
 _LABEL = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+# A workflow with the two instants that can start its time.
+_WORKFLOW = select(
+    _WF,
+    select(func.min(_TE.c.dispatch_claimed_at))
+    .select_from(_BIND.join(_TE, _TE.c.id == _BIND.c.task_execution_id))
+    .where(_BIND.c.workflow_uuid == _WF.c.workflow_uuid)
+    .correlate(_WF)
+    .scalar_subquery()
+    .label("first_claimed_at"),
+    select(func.min(_RES.c.reserved_at))
+    .where(_RES.c.workflow_uuid == _WF.c.workflow_uuid)
+    .correlate(_WF)
+    .scalar_subquery()
+    .label("first_reserved_at"),
+)
 
 
 class WorkflowKind(str, Enum):
@@ -481,6 +502,23 @@ def _fresh_read(engine: Engine, read: Callable[[Connection], object]):
         return read(connection)
 
 
+def _deadline_at(row) -> datetime:
+    """The deadline that counts, for a row read through ``_WORKFLOW``.
+
+    The first claim of any bound attempt starts the time, once: a later claim,
+    attempt or recovery is never earlier. Should a claim not be recorded, the
+    first reservation, which cannot be changed, starts it.
+    """
+
+    stored = _utc(row.deadline_at)
+    if stored != DEADLINE_FROM_FIRST_CLAIM:
+        return stored
+    starts = [_utc(at) for at in (row.first_claimed_at, row.first_reserved_at) if at]
+    if not starts:
+        return stored
+    return min(starts) + timedelta(seconds=row.max_duration_seconds)
+
+
 def _workflow_state(row) -> WorkflowBudgetState | None:
     if row is None:
         return None
@@ -494,7 +532,7 @@ def _workflow_state(row) -> WorkflowBudgetState | None:
         reserved_requests=row.reserved_requests,
         status=row.status,
         created_at=_utc(row.created_at),
-        deadline_at=_utc(row.deadline_at),
+        deadline_at=_deadline_at(row),
         root_task_execution_id=row.root_task_execution_id,
         planning_session_id=row.planning_session_id,
     )
@@ -522,7 +560,7 @@ def _reservation_state(row) -> ReservationState | None:
 
 def _load_workflow(connection: Connection, workflow_uuid: str):
     return connection.execute(
-        select(_WF).where(_WF.c.workflow_uuid == workflow_uuid)
+        _WORKFLOW.where(_WF.c.workflow_uuid == workflow_uuid)
     ).first()
 
 
@@ -596,7 +634,7 @@ def _existing_root(
 ) -> WorkflowResult:
     if row is not None and _policy_matches(row, policy):
         effective_now = observed_at or _utc(_trusted_utc_now())
-        if _utc(row.deadline_at) <= effective_now:
+        if _deadline_at(row) <= effective_now:
             return WorkflowResult(
                 BudgetOutcome.WORKFLOW_INFERENCE_DEADLINE_EXCEEDED,
                 _workflow_state(row),
@@ -647,6 +685,7 @@ def create_task_execution_workflow(
                 _TE.c.session_id,
                 _TE.c.task_id,
                 _TE.c.attempt_number,
+                _TE.c.dispatch_state,
                 _SESSION.c.instance_id,
                 _SESSION.c.project_id,
             )
@@ -688,18 +727,16 @@ def create_task_execution_workflow(
             return _existing_root(row, policy, observed_at), False
         if exclusive_open_task:
             live = connection.execute(
-                select(_WF)
-                .where(
+                _WORKFLOW.where(
                     _WF.c.task_id == attempt.task_id,
                     _WF.c.workflow_kind == WorkflowKind.TASK_EXECUTION.value,
                     _WF.c.status == "OPEN",
-                )
-                .order_by(_WF.c.created_at)
+                ).order_by(_WF.c.created_at)
             ).first()
             if live is not None:
                 outcome = (
                     BudgetOutcome.OPEN_WORKFLOW_EXISTS
-                    if _utc(live.deadline_at) > observed_at
+                    if _deadline_at(live) > observed_at
                     else BudgetOutcome.WORKFLOW_INFERENCE_DEADLINE_EXCEEDED
                 )
                 return (
@@ -714,6 +751,8 @@ def create_task_execution_workflow(
             task_id=attempt.task_id,
             root_task_execution_id=root_task_execution_id,
         )
+        if attempt.dispatch_state is not None:
+            values["deadline_at"] = DEADLINE_FROM_FIRST_CLAIM
         try:
             connection.execute(insert(_WF).values(**values))
             connection.execute(
@@ -767,7 +806,7 @@ def create_planning_session_workflow(
 
     def _generation_workflow(connection: Connection, generation_id: str):
         return connection.execute(
-            select(_WF).where(_WF.c.planning_generation_id == generation_id)
+            _WORKFLOW.where(_WF.c.planning_generation_id == generation_id)
         ).first()
 
     def body(connection: Connection, observed_at: datetime):
@@ -900,7 +939,7 @@ def bind_task_execution_attempt(
         workflow = _load_workflow(connection, parent.workflow_uuid)
         if workflow.status != "OPEN":
             return _result(BudgetOutcome.WORKFLOW_CLOSED, parent), False
-        if _utc(workflow.deadline_at) <= observed_at:
+        if _deadline_at(workflow) <= observed_at:
             return (
                 _result(BudgetOutcome.WORKFLOW_INFERENCE_DEADLINE_EXCEEDED, parent),
                 False,
@@ -1018,9 +1057,9 @@ def resolve_task_execution_workflow(
 
     def read(connection: Connection):
         return connection.execute(
-            select(_WF)
-            .select_from(_BIND.join(_WF, _WF.c.workflow_uuid == _BIND.c.workflow_uuid))
-            .where(_BIND.c.task_execution_id == task_execution_id)
+            _WORKFLOW.select_from(
+                _BIND.join(_WF, _WF.c.workflow_uuid == _BIND.c.workflow_uuid)
+            ).where(_BIND.c.task_execution_id == task_execution_id)
         ).first()
 
     return _workflow_state(_fresh_read(_read_engine(db), read))
@@ -1035,13 +1074,11 @@ def resolve_planning_session_workflow(
 
     def read(connection: Connection):
         return connection.execute(
-            select(_WF)
-            .select_from(
+            _WORKFLOW.select_from(
                 _PLANNING.join(
                     _WF, _WF.c.planning_generation_id == _PLANNING.c.generation_id
                 )
-            )
-            .where(
+            ).where(
                 _PLANNING.c.id == planning_session_id,
                 _WF.c.planning_session_id == planning_session_id,
             )
@@ -1242,21 +1279,27 @@ def reserve_provider_request(
             if prior is None or prior.workflow_uuid != workflow_uuid:
                 return ReservationResult(BudgetOutcome.IDENTITY_CONFLICT), False
 
-        consumed = connection.execute(
-            update(_WF)
-            .where(
-                _WF.c.workflow_uuid == workflow_uuid,
-                _WF.c.status == "OPEN",
-                _WF.c.enforcement_mode == EnforcementMode.ENFORCED.value,
-                _WF.c.reserved_requests < _WF.c.max_requests,
-                _WF.c.deadline_at > observed_at,
-            )
-            .values(reserved_requests=_WF.c.reserved_requests + 1)
-        ).rowcount
+        deadline_at = _deadline_at(workflow)
+        expired = deadline_at <= observed_at
+        consumed = (
+            0
+            if expired
+            else connection.execute(
+                update(_WF)
+                .where(
+                    _WF.c.workflow_uuid == workflow_uuid,
+                    _WF.c.status == "OPEN",
+                    _WF.c.enforcement_mode == EnforcementMode.ENFORCED.value,
+                    _WF.c.reserved_requests < _WF.c.max_requests,
+                    _WF.c.deadline_at > observed_at,
+                )
+                .values(reserved_requests=_WF.c.reserved_requests + 1)
+            ).rowcount
+        )
         if consumed != 1:
             if workflow.status != "OPEN":
                 outcome = BudgetOutcome.WORKFLOW_CLOSED
-            elif _utc(workflow.deadline_at) <= observed_at:
+            elif expired:
                 outcome = BudgetOutcome.WORKFLOW_INFERENCE_DEADLINE_EXCEEDED
             else:
                 outcome = BudgetOutcome.PROVIDER_REQUEST_BUDGET_EXHAUSTED
@@ -1285,7 +1328,7 @@ def reserve_provider_request(
         except IntegrityError:
             return ReservationResult(BudgetOutcome.IDENTITY_CONFLICT), False
         # A second sample bounds lock-held work; it never admits a late reservation.
-        if _utc(_trusted_utc_now()) >= _utc(workflow.deadline_at):
+        if _utc(_trusted_utc_now()) >= deadline_at:
             return (
                 ReservationResult(BudgetOutcome.WORKFLOW_INFERENCE_DEADLINE_EXCEEDED),
                 False,
@@ -1318,18 +1361,6 @@ def reserve_provider_request(
     )
 
 
-def _load_reservation_with_workflow(connection: Connection, reservation_uuid: str):
-    return connection.execute(
-        select(
-            _RES,
-            _WF.c.status.label("workflow_status"),
-            _WF.c.deadline_at.label("workflow_deadline_at"),
-        )
-        .select_from(_RES.join(_WF, _WF.c.workflow_uuid == _RES.c.workflow_uuid))
-        .where(_RES.c.reservation_uuid == reservation_uuid)
-    ).first()
-
-
 def _blocked_transition(row, target: ReservationStatus) -> BudgetOutcome | None:
     if row.status == target.value:
         return BudgetOutcome.ALREADY_IN_STATE
@@ -1351,20 +1382,21 @@ def mark_dispatch_started(db: Session, reservation_uuid: str) -> TransitionResul
     engine = _engine(db)
 
     def body(connection: Connection, observed_at: datetime):
-        row = _load_reservation_with_workflow(connection, reservation_uuid)
+        row = _load_reservation(connection, reservation_uuid)
         if row is None:
             return TransitionResult(BudgetOutcome.RESERVATION_NOT_FOUND), False
         blocked = _blocked_transition(row, ReservationStatus.DISPATCH_STARTED)
         if blocked is not None:
             return TransitionResult(blocked, _reservation_state(row)), False
-        if row.workflow_status != "OPEN":
+        workflow = _load_workflow(connection, row.workflow_uuid)
+        if workflow.status != "OPEN":
             return (
                 TransitionResult(
                     BudgetOutcome.WORKFLOW_CLOSED, _reservation_state(row)
                 ),
                 False,
             )
-        deadline_at = _utc(row.workflow_deadline_at)
+        deadline_at = _deadline_at(workflow)
         if deadline_at <= observed_at:
             return (
                 TransitionResult(
@@ -1741,7 +1773,7 @@ def inspect_workflow_accounting(
             .scalar_subquery()
         )
         row = connection.execute(
-            select(_WF, count.label("reservation_count")).where(
+            _WORKFLOW.add_columns(count.label("reservation_count")).where(
                 _WF.c.workflow_uuid == workflow_uuid
             )
         ).first()

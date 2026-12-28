@@ -306,6 +306,40 @@ def test_an_adapter_waits_for_the_server_it_really_asks(
     assert provider.most == 1
 
 
+def test_a_correction_waits_for_no_server_that_it_does_not_ask(
+    one_server, monkeypatch, db_session
+):
+    """Ollama's own server is busy; the correction goes to the repair server."""
+    monkeypatch.setattr(
+        request_places.settings, "OLLAMA_BASE_URL", "http://two.example:11434"
+    )
+    monkeypatch.setattr(request_places.settings, "REPAIR_BACKEND", "direct_ollama")
+    monkeypatch.setattr(request_places.settings, "OLLAMA_AGENT_MODEL", "model")
+    monkeypatch.setattr(request_places.settings, "PLANNING_REPAIR_MODEL", "model")
+    monkeypatch.setattr(
+        request_places.settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 32_768
+    )
+    monkeypatch.setattr(request_places.settings, "OLLAMA_NUM_CTX", 32_768)
+    monkeypatch.setattr(
+        PlannerService,
+        "_effective_planning_repair_timeout",
+        staticmethod(lambda _timeout: 5),
+    )
+    provider = _Provider(monkeypatch)
+    busy = request_places._Turn("two.example", None)
+    assert busy.wait_seconds() is None
+    try:
+        result = PlannerService.request_correction(
+            runtime_service=SimpleNamespace(db=db_session),
+            prompt="fix",
+            timeout_seconds=5,
+        )
+    finally:
+        busy.release()
+    assert result["output"] == "[]"
+    assert provider.asked == [URL]
+
+
 def test_the_direct_planning_route_takes_a_place(one_server, monkeypatch, db_session):
     provider = _Provider(monkeypatch)
     monkeypatch.setattr(request_places.settings, "PLANNING_REPAIR_ENABLED", True)

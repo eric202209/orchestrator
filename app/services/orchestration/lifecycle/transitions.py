@@ -19,6 +19,7 @@ import socket
 import uuid
 from typing import Any
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session as DbSession
 
 from app.models import (
@@ -874,7 +875,6 @@ def schedule_continuation(
     # until an authoritative continuation or stale-owner decision acts.
     if task_execution.dispatch_state in {"CLAIMED", "TERMINAL"}:
         task_execution.dispatch_state = "READY"
-        task_execution.dispatch_claimed_at = None
         task_execution.dispatch_lease_owner = None
         task_execution.dispatch_lease_expires_at = None
         task_execution.dispatch_next_attempt_at = retry_eta
@@ -1236,7 +1236,10 @@ def claim_continuation(
         execution_values.update(
             {
                 TaskExecution.dispatch_state: "CLAIMED",
-                TaskExecution.dispatch_claimed_at: changed_at,
+                # The first claim stays: it starts the workflow's time.
+                TaskExecution.dispatch_claimed_at: func.coalesce(
+                    TaskExecution.dispatch_claimed_at, changed_at
+                ),
                 TaskExecution.dispatch_lease_owner: None,
                 TaskExecution.dispatch_lease_expires_at: None,
             }

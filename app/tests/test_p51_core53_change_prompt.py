@@ -185,7 +185,8 @@ def test_the_example_holds_only_what_the_route_can_apply_and_run(contained, proj
         project_dir=project,
         execution_topology=ExecutionTopology.STRUCTURED_ORCHESTRATOR,
     )
-    assert left_out == {"changed": False}
+    assert left_out["test_run_added"] == ["python -m pytest tests/test_notes.py"]
+    assert left_out["not_runnable_here"] == left_out["rewritten"] == []
     assert replace_mismatch_reasons(example, project) == []
     assert ValidatorService._plan_python_result_issues(example, project) == (
         [],
@@ -233,3 +234,56 @@ def test_checks_that_cannot_run_are_left_out_and_reported(contained, project):
     assert "ls -la" not in json.dumps(plan)
     assert "tests/test_stats.py" in json.dumps(plan)
     assert "ls -la" in json.dumps(left_out)
+
+
+@pytest.mark.parametrize("topology", list(ExecutionTopology))
+@pytest.mark.parametrize(
+    ("path", "operation", "run"),
+    [
+        ("tests/test_stats.py", "append_file", True),
+        ("tests.py", "append_file", True),
+        ("tests/conftest.py", "write_file", False),
+        ("tests/test_stats.py", "delete_file", False),
+    ],
+)
+def test_the_run_of_the_changed_tests_is_not_asked_of_the_model(
+    contained, project, topology, path, operation, run
+):
+    (project / "tests.py").write_text("", encoding="utf-8")
+    answer = [
+        {
+            "description": "Change it",
+            "ops": [
+                {"op": "replace_in_file", "path": "stats.py", "old": "a", "new": "b"},
+                {"op": operation, "path": path, "content": "X = 1\n"},
+            ],
+        }
+    ]
+    plan, report = settle_plan_checks(
+        answer, project_dir=project, execution_topology=topology
+    )
+    assert report["changed"] is run
+    if not run:
+        # Validation then says that the Plan verifies nothing.
+        assert plan is answer
+        return
+    first, last = PlannerService.sanitize_common_plan_issues(plan)
+    assert first["expected_files"] == ["stats.py", path]
+    assert first["commands"] == [] and first["verification"] is None
+    assert last["commands"] == [f"python -m pytest {path}"]
+    assert ValidatorService.validate_plan_schema([first, last])["valid"]
+
+
+@pytest.mark.parametrize("route", ["contained", "local"])
+def test_the_request_asks_only_for_what_the_engine_cannot_know(
+    monkeypatch, project, route
+):
+    if route == "contained":
+        monkeypatch.setenv("WORKER_BRIDGE_MODE", "c2b-sandbox")
+        monkeypatch.setenv("WORKER_ISOLATION_MODE", "disposable")
+    else:
+        monkeypatch.delenv("WORKER_BRIDGE_MODE", raising=False)
+    prompt = _prompt(project)
+    assert "expected_files" not in prompt
+    # Where nothing adds the test run, the model is still asked for it.
+    assert ("The last step runs the tests" in prompt) is (route == "local")

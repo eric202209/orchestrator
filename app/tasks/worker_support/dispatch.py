@@ -6,6 +6,7 @@ from pathlib import Path
 import socket
 from typing import Any, Dict, Optional
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -443,7 +444,10 @@ def _claim_queued_task_for_worker(
             values.update(
                 {
                     TaskExecution.dispatch_state: "CLAIMED",
-                    TaskExecution.dispatch_claimed_at: claim_started_at,
+                    # The first claim stays: it starts the workflow's time.
+                    TaskExecution.dispatch_claimed_at: func.coalesce(
+                        TaskExecution.dispatch_claimed_at, claim_started_at
+                    ),
                     TaskExecution.dispatch_lease_owner: None,
                     TaskExecution.dispatch_lease_expires_at: None,
                 }
