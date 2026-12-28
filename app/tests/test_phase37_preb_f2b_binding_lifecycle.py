@@ -419,7 +419,7 @@ async def test_d_planner_lock_wait_failure_releases_bound_repair_runtime(
     )
 
     @asynccontextmanager
-    async def failing_lock():
+    async def failing_lock(_runtime):
         raise raised
         yield {}  # pragma: no cover
 

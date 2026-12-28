@@ -277,6 +277,10 @@ class Settings(BaseSettings):
     REPAIR_BACKEND: Optional[str] = "openai_chat_completions"
     COMPLETION_REPAIR_BACKEND: Optional[str] = None
     LOCAL_OPENCLAW_MAX_PARALLEL_SESSIONS: int = 1
+    # Discovery, Planning and Plan correction requests that one model server may
+    # get at the same time. Declares what every configured server can serve;
+    # OpenClaw always gets one.
+    PLANNING_MAX_PARALLEL_REQUESTS: int = 1
     ENABLE_TEST_RUNTIME_BACKENDS: bool = False
     AGENT_MODEL: str = "local"
     PLANNER_MODEL: str = ""
@@ -517,6 +521,13 @@ class Settings(BaseSettings):
                 "WORKFLOW_BUDGET_MAX_INPUT_BYTES must be an integer in ["
                 f"{WORKFLOW_INPUT_BYTES_MIN}, {WORKFLOW_INPUT_BYTES_MAX}]"
             )
+        return value
+
+    @field_validator("PLANNING_MAX_PARALLEL_REQUESTS")
+    @classmethod
+    def validate_planning_max_parallel_requests(cls, value: int) -> int:
+        if not 1 <= value <= 64:
+            raise ValueError("PLANNING_MAX_PARALLEL_REQUESTS must be between 1 and 64")
         return value
 
     @field_validator("RUNTIME_PROFILE")
