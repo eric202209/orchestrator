@@ -36,22 +36,6 @@ Orchestrator is a FastAPI + React control plane for AI-driven development work. 
 
 Each role has its own fallback order; see [Model configuration](SETUP.md#model-configuration).
 
-## Current Capabilities and Limitations
-
-| Capability | Status |
-|---|---|
-| Planning, structured edits, review and promotion with a local OpenAI-compatible model | Live-verified on one Linux arm64 deployment |
-| Contained `pytest` and Python syntax checks | Live-verified on the same deployment; [needs Host setup](SETUP.md#contained-execution-optional) |
-| Promotion refused when a file it would change has changed in the project | Verified by tests |
-| Windows WSL2 profiles | Provided, but not re-verified for this version; no contained execution |
-| Automatic debug repair | Experimental; often fails with local models |
-| Protected Worker deployment and one-shot executor | Not available for normal use |
-
-- **Not every Task runs code.** File edits and read-only inspection need no sandbox, so a documentation change can complete without one. A step that must run generated code or tests fails if no sandbox is configured; it never runs on the local machine instead.
-- **Reliability is limited.** Live results cover a few small, clearly described Python, documentation and configuration Tasks, and some attempts failed. Review every change.
-- **Large repositories are not yet validated.** The sandbox also has fixed [size and time limits](SETUP.md#contained-execution-optional).
-- **Tasks must deliver a file.** A Task that asks only for an answer is not supported, with or without a sandbox.
-
 ## Quick Start
 
 | Platform | Guide |
@@ -121,8 +105,6 @@ The optional **Planner Relay** passes planning handoff files to a ChatGPT browse
 - [Operations Guide](OPERATIONS.md) — startup, health, review, backup, upgrades and troubleshooting
 
 ---
-
-**Last updated: 2026-12-07**
 
 <p align="center">
   <a href="https://github.com/henrycode03/orchestrator/stargazers">

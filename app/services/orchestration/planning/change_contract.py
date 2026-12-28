@@ -20,8 +20,8 @@ def render_contained_execution_contract() -> str:
         "`python -m pytest` on test files or directories of this project, without "
         "network. There is no shell, no inspection and no installation. The test "
         "files your steps change or create are run for you after the last step; do "
-        "not add a step for that. Only a Plan that changes no test file ends with a "
-        "step that names the tests this change is about: "
+        "not add a step for that. When the Task asks for other tests to be run, or "
+        "the Plan changes no test file, end with a step that names those tests: "
         '{"description": ..., "verification": "python -m pytest tests/test_x.py"}.\n'
         "All paths are relative to the project root, which is the current "
         "directory; never add the project's own name in front of them."

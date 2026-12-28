@@ -236,25 +236,31 @@ def test_checks_that_cannot_run_are_left_out_and_reported(contained, project):
     assert "ls -la" in json.dumps(left_out)
 
 
+OWN = "tests/test_stats.py"
+
+
 @pytest.mark.parametrize("topology", list(ExecutionTopology))
 @pytest.mark.parametrize(
-    ("path", "operation", "run"),
+    ("source", "path", "operation", "run"),
     [
-        ("tests/test_stats.py", "append_file", True),
-        ("tests.py", "append_file", True),
-        ("tests/conftest.py", "write_file", False),
-        ("tests/test_stats.py", "delete_file", False),
+        ("notes.py", "tests/test_new.py", "write_file", "tests/test_new.py"),
+        ("notes.py", "tests.py", "append_file", "tests.py"),
+        # The project's own tests of the changed source belong to it.
+        ("stats.py", "tests/test_new.py", "write_file", f"tests/test_new.py {OWN}"),
+        ("stats.py", "tests/conftest.py", "write_file", OWN),
+        # Nothing would be checked: validation then says so.
+        ("notes.py", "tests/conftest.py", "write_file", None),
+        ("stats.py", OWN, "delete_file", None),
     ],
 )
 def test_the_run_of_the_changed_tests_is_not_asked_of_the_model(
-    contained, project, topology, path, operation, run
+    contained, project, topology, source, path, operation, run
 ):
-    (project / "tests.py").write_text("", encoding="utf-8")
     answer = [
         {
             "description": "Change it",
             "ops": [
-                {"op": "replace_in_file", "path": "stats.py", "old": "a", "new": "b"},
+                {"op": "replace_in_file", "path": source, "old": "a", "new": "b"},
                 {"op": operation, "path": path, "content": "X = 1\n"},
             ],
         }
@@ -262,16 +268,41 @@ def test_the_run_of_the_changed_tests_is_not_asked_of_the_model(
     plan, report = settle_plan_checks(
         answer, project_dir=project, execution_topology=topology
     )
-    assert report["changed"] is run
+    assert report["changed"] is bool(run)
     if not run:
-        # Validation then says that the Plan verifies nothing.
         assert plan is answer
         return
     first, last = PlannerService.sanitize_common_plan_issues(plan)
-    assert first["expected_files"] == ["stats.py", path]
+    assert first["expected_files"] == [source, path]
     assert first["commands"] == [] and first["verification"] is None
-    assert last["commands"] == [f"python -m pytest {path}"]
+    assert last["commands"] == [f"python -m pytest {run}"]
     assert ValidatorService.validate_plan_schema([first, last])["valid"]
+
+
+@pytest.mark.parametrize(
+    ("own", "added"),
+    [
+        (f"python -m pytest {OWN}::test_mean", [f"python -m pytest {OWN}"]),
+        ("python -m pytest tests/test_other.py", [f"python -m pytest {OWN}"]),
+        (f"python -m pytest {OWN} tests/test_other.py", None),
+        ("python -m pytest -q tests", None),
+        ("python -m pytest -q", None),
+    ],
+)
+def test_a_plan_can_add_checks_but_not_narrow_them(contained, project, own, added):
+    (project / "tests" / "test_other.py").write_text("", encoding="utf-8")
+    answer = [
+        {"ops": [{"op": "append_file", "path": OWN, "content": "X = 1\n"}]},
+        {"verification": own},
+    ]
+    plan, report = settle_plan_checks(
+        answer,
+        project_dir=project,
+        execution_topology=ExecutionTopology.STRUCTURED_ORCHESTRATOR,
+    )
+    assert report.get("test_run_added") == added
+    # What the model asked for itself stays.
+    assert own in json.dumps(plan)
 
 
 @pytest.mark.parametrize("route", ["contained", "local"])

@@ -596,6 +596,28 @@ def _python_unavailable_finding(exc: ProjectPythonResolutionError) -> CandidateF
     )
 
 
+def existing_regression_tests(
+    project_dir: Path, changed_paths: Sequence[str]
+) -> list[str]:
+    """The project's own test files named after the changed source files."""
+
+    found: list[str] = []
+    for changed_path in changed_paths:
+        path = Path(changed_path)
+        if path.suffix != ".py" or is_python_test_path(changed_path):
+            continue
+        test_name = f"test_{path.stem}.py"
+        for candidate in (
+            path.parent / "tests" / test_name,
+            Path("tests") / test_name,
+            path.parent / test_name,
+        ):
+            text = candidate.as_posix()
+            if (project_dir / candidate).is_file() and text not in found:
+                found.append(text)
+    return found
+
+
 def select_candidate_verification(
     *,
     project_dir: Path,
@@ -654,22 +676,7 @@ def select_candidate_verification(
             source="plan_declared_focused_tests",
         )
 
-    regression_tests: list[str] = []
-    for changed_path in scoped_paths:
-        path = Path(changed_path)
-        if path.suffix != ".py" or is_python_test_path(changed_path):
-            continue
-        test_name = f"test_{path.stem}.py"
-        for candidate in (
-            path.parent / "tests" / test_name,
-            Path("tests") / test_name,
-            path.parent / test_name,
-        ):
-            candidate_text = candidate.as_posix()
-            if (
-                project_dir / candidate
-            ).is_file() and candidate_text not in regression_tests:
-                regression_tests.append(candidate_text)
+    regression_tests = existing_regression_tests(project_dir, scoped_paths)
     if regression_tests:
         return _pytest_selection(
             project_dir,
