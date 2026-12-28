@@ -207,6 +207,31 @@ def test_what_counts_as_progress():
     assert not other.improves_on(fewer) and not fewer.improves_on(None)
 
 
+def test_the_same_test_failing_further_down_is_progress():
+    """P51-CORE-55: the code was corrected; a later line of that test is wrong."""
+
+    def run(line):
+        return repair_progress(
+            f"=== FAILURES ===\n____ T.test_a ____\n\n>       x\nE       assert 1\n\n"
+            f"tests/t.py:{line}: AssertionError\n=== short test summary info ===\n"
+            "FAILED tests/t.py::T::test_a - x\n1 failed, 3 passed in 0.10s"
+        )
+
+    before, after = run(816), run(817)
+    assert after.stopped_at == {"tests/t.py::T::test_a": 817}
+    assert after.improves_on(before, {"src/a.py"})
+    assert not before.improves_on(after, {"src/a.py"})
+    assert not after.improves_on(after, {"src/a.py"})
+    # Lines say nothing once the test file changed, or when that is not known.
+    assert not after.improves_on(before, {"src/a.py", "tests/t.py"})
+    assert not after.improves_on(before)
+    stored = type(after).from_dict(after.to_dict())
+    assert stored == after
+    # Evidence recorded before this field existed.
+    old = {key: value for key, value in after.to_dict().items() if key != "stopped_at"}
+    assert not after.improves_on(type(after).from_dict(old), {"src/a.py"})
+
+
 def test_totals_with_subtests_are_complete():
     def run(error):
         return _run({"a": error}).replace("3 passed", "502 passed, 158 subtests passed")

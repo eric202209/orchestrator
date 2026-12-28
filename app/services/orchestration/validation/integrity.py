@@ -73,6 +73,14 @@ def is_python_test_path(path: str | Path) -> bool:
     return bool(TEST_FILE_PATTERN.search(normalized))
 
 
+def is_main_guard(node: ast.AST) -> bool:
+    """Whether a statement is ``if __name__ == "__main__":``."""
+
+    from .rules.contract_python import _is_main_guard
+
+    return _is_main_guard(node)
+
+
 def python_test_files(project_dir: str | Path) -> list[str]:
     return [path for path in python_files(project_dir) if is_python_test_path(path)]
 
@@ -655,12 +663,12 @@ def _scan_test_evidence(
                 severity="warning",
                 confidence="low",
             )
-    from .rules.contract_python import _is_main_guard
 
     # What is appended to a file that ends with ``unittest.main()`` lands inside
     # that block. pytest never sees it, and the other tests still pass.
-    for guard in tree.body:
-        for node in ast.walk(guard) if _is_main_guard(guard) else ():
+    for guard in filter(is_main_guard, tree.body):
+        # Its ``else`` does run under pytest.
+        for node in (item for part in guard.body for item in ast.walk(part)):
             if node in test_functions:
                 report(
                     "test_never_runs",

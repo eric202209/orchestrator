@@ -1315,5 +1315,8 @@ def test_a_test_appended_after_the_main_guard_is_reported(tmp_path):
     added = old + "\n" + test.format(3)
     line = added.splitlines().index("    def test_3(self):") + 1
     assert reported(added) == [("error", line, "test_3")]
+    # What stands in the guard's ``else`` does run under pytest.
+    other = head + test.format(1) + guard + "else:\n\n    def test_4():\n        f(4)\n"
+    assert reported(other) == []
     in_class = head + test.format(1) + "\n" + test.format(3) + guard
     assert reported(in_class + "\n" + test.format(2)) == []

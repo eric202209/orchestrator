@@ -65,13 +65,15 @@ class MobileTaskPositionBody(BaseModel):
 class MobileWorkspaceReviewBody(BaseModel):
     action: str  # "promote" or "request_changes"
     note: Optional[str] = None
-    # The inspected Candidate; required to promote a recorded change set.
+    # The inspected Candidate; required to promote a recorded change set, and to
+    # send back the changes of an earlier attempt.
     task_execution_id: Optional[int] = None
 
 
 class MobileTaskRetryBody(BaseModel):
     # Continuing a Candidate that was sent back has to be asked for explicitly.
     retry_intent: Optional[Literal["request_changes"]] = None
+    source_task_execution_id: Optional[int] = None
 
 
 class MobileInterventionReplyBody(BaseModel):
@@ -964,7 +966,8 @@ def retry_mobile_task(
         db,
         _mobile_active_task(db, task_id),
         retry_request=TaskRetryRequest(
-            retry_intent=body.retry_intent if body else None
+            retry_intent=body.retry_intent if body else None,
+            source_task_execution_id=body.source_task_execution_id if body else None,
         ),
     )
 
@@ -1504,7 +1507,9 @@ def submit_mobile_workspace_review(
             operator="mobile",
         )
     else:
-        task = request_candidate_changes(db, task, note=body.note)
+        task = request_candidate_changes(
+            db, task, note=body.note, task_execution_id=body.task_execution_id
+        )
 
     return {
         "task_id": task_id,
@@ -1526,6 +1531,8 @@ def get_mobile_latest_task_change_set(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+
+    from app.api.v1.endpoints.tasks import _earlier_candidate_summary
 
     task_service = TaskService(db)
     latest_change_set = task_service.get_latest_task_change_set_for_task(task_id)
@@ -1551,6 +1558,7 @@ def get_mobile_latest_task_change_set(
         "change_set": change_set,
         "review_decision": review_decision,
         "recorded_at": latest_change_set.get("recorded_at"),
+        "earlier_candidate": _earlier_candidate_summary(db, task),
     }
 
 

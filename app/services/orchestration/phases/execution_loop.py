@@ -2533,6 +2533,18 @@ def execute_step_loop(
             )
             max_attempts = MAX_STEP_ATTEMPTS + 1
 
+        # One repair per attempt, and another only while repairs make progress.
+        # The step attempt limit and the request budget still bound the total.
+        measured = (verification_evidence_summaries or [{}])[-1].get("repair_progress")
+        progress = RepairProgress.from_dict(measured) if measured else None
+        previous_progress = getattr(orchestration_state, "debug_repair_progress", None)
+        repair_helped = progress is not None and progress.improves_on(
+            previous_progress, replaced_by_repair.get(step_index) or None
+        )
+        if repair_helped:
+            # What the last repair replaced is worse and must not come back.
+            replaced_by_repair.pop(step_index, None)
+
         if current_attempt >= max_attempts and _left_to_review(
             step_index, step_record, "attempt limit"
         ):
@@ -2620,18 +2632,11 @@ def execute_step_loop(
             )
             if str(item).isdigit()
         )
-        # One repair per attempt, and another only while repairs make progress.
-        # The step attempt limit and the request budget still bound the total.
-        measured = (verification_evidence_summaries or [{}])[-1].get("repair_progress")
-        progress = RepairProgress.from_dict(measured) if measured else None
-        previous_progress = getattr(orchestration_state, "debug_repair_progress", None)
         debug_repair_used = (
             task_execution_id is not None
             and int(task_execution_id) in debug_repair_used_ids
         )
-        debug_repair_exhausted = debug_repair_used and not (
-            progress is not None and progress.improves_on(previous_progress)
-        )
+        debug_repair_exhausted = debug_repair_used and not repair_helped
         still_failing_tests = (
             progress.failing & previous_progress.failing
             if debug_repair_used and progress and previous_progress

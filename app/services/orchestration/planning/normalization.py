@@ -437,6 +437,105 @@ def realign_blank_lines(full_source: str, old_text: str) -> str | None:
     return region if region is not None and full_source.count(region) == 1 else None
 
 
+def _before_main_guard(source: str, content: str) -> tuple[str, str] | None:
+    """``(old, new)`` that put ``content`` into the class before the main guard."""
+
+    from app.services.orchestration.validation.integrity import is_main_guard
+
+    first = next((line for line in content.splitlines() if line.strip()), "")
+    if "\r" in source or not first[:1].isspace():
+        return None
+    try:
+        body = ast.parse(source).body
+    except (SyntaxError, ValueError):
+        return None
+    if (
+        len(body) < 2
+        or not isinstance(body[-2], ast.ClassDef)
+        or not is_main_guard(body[-1])
+    ):
+        return None
+    lines = source.splitlines(keepends=True)
+    old = "".join(lines[body[-2].end_lineno :])
+    new = "\n" + content.strip("\n") + "\n" + old
+    try:
+        placed = ast.parse(source[: len(source) - len(old)] + new).body
+    except (SyntaxError, ValueError):
+        return None
+    # Only methods, all of them in that class: anything else stays where it was.
+    if source.count(old) != 1 or len(placed) != len(body):
+        return None
+    added = placed[-2].body[len(body[-2].body) :]
+    if not added or not all(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) for node in added
+    ):
+        return None
+    return old, new
+
+
+def normalize_appends_after_main_guard(
+    plan: list[dict[str, Any]], *, project_dir: Path
+) -> Tuple[list[dict[str, Any]], Dict[str, Any]]:
+    """Put methods meant for a file's last class there, not into its main guard.
+
+    P51-CORE-55: ``append_file`` on a test file that ends with
+    ``if __name__ == "__main__": unittest.main()`` makes indented methods part of
+    that block, where no test runner finds them. A later repair could not move
+    them, because the lines before them are the project's own.
+    """
+
+    from app.services.orchestration.validation.integrity import is_python_test_path
+
+    root = Path(project_dir).resolve()
+    # Each file as the operations before leave it; None when that is not known.
+    sources: dict[str, str | None] = {}
+    moved: list[str] = []
+    normalized: list[dict[str, Any]] = []
+    for step in plan:
+        if not isinstance(step, dict) or not isinstance(step.get("ops"), list):
+            normalized.append(step)
+            continue
+        ops = []
+        for operation in step["ops"]:
+            path = (
+                _path_text(operation.get("path")) if isinstance(operation, dict) else ""
+            )
+            if not path or not is_python_test_path(path):
+                ops.append(operation)
+                continue
+            if path not in sources:
+                target = (root / path).resolve()
+                try:
+                    sources[path] = (
+                        target.read_bytes().decode("utf-8")
+                        if target.is_relative_to(root) and target.is_file()
+                        else None
+                    )
+                except (OSError, UnicodeDecodeError):
+                    sources[path] = None
+            source, content = sources[path], operation.get("content")
+            sources[path] = None
+            if (
+                operation.get("op") == "append_file"
+                and isinstance(content, str)
+                and source is not None
+            ):
+                sources[path] = source + content
+                if place := _before_main_guard(source, content):
+                    old, new = place
+                    operation = {
+                        "op": "replace_in_file",
+                        "path": operation["path"],
+                        "old": old,
+                        "new": new,
+                    }
+                    sources[path] = source[: len(source) - len(old)] + new
+                    moved.append(path)
+            ops.append(operation)
+        normalized.append({**step, "ops": ops})
+    return normalized, {"changed": bool(moved), "paths": moved}
+
+
 def normalize_blank_line_divergent_replace_anchors(
     plan: list[dict[str, Any]],
     *,

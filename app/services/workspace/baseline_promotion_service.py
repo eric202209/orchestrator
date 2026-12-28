@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -644,10 +645,36 @@ class BaselinePromotionService:
             # A cancelled attempt can still be finishing when the next one of the
             # same Session has begun; its verdicts name it.
             evidence = (verdict.get("details") or {}).get("task_acceptance_evidence")
-            judged = (evidence or {}).get("task_execution_id")
-            if judged in (None, execution.id):
+            judged = verdict.get("task_execution_id") or (evidence or {}).get(
+                "task_execution_id"
+            )
+            if judged == execution.id or (
+                judged is None and self._only_possible_attempt(execution, checkpoint)
+            ):
                 return verdict
         return None
+
+    def _only_possible_attempt(
+        self, execution: TaskExecution, checkpoint: TaskCheckpoint
+    ) -> bool:
+        """Whether nobody else can have written an older verdict without a name.
+
+        An attempt that began after the verdict cannot have.
+        """
+
+        others = self.db.query(TaskExecution.id).filter(
+            TaskExecution.task_id == execution.task_id,
+            TaskExecution.session_id == execution.session_id,
+            TaskExecution.id != execution.id,
+        )
+        if checkpoint.created_at is not None:
+            others = others.filter(
+                or_(
+                    TaskExecution.created_at.is_(None),
+                    TaskExecution.created_at <= checkpoint.created_at,
+                )
+            )
+        return others.first() is None
 
     def _load_task_workspace_publication_authority(
         self,

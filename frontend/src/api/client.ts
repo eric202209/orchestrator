@@ -483,6 +483,7 @@ export const tasksAPI = {
       execution_scope?: "workflow_session" | "new_session";
       create_new_session?: boolean;
       retry_intent?: "ordinary" | "request_changes";
+      source_task_execution_id?: number;
     },
   ) => apiClient.post(`/tasks/${id}/retry`, data || {}),
   acceptWorkspace: (
@@ -493,8 +494,11 @@ export const tasksAPI = {
       deletion_confirmation?: DeletionConfirmation;
     },
   ) => apiClient.post<Task>(`/tasks/${id}/accept`, data || {}),
-  requestWorkspaceChanges: (id: number, note: string) =>
-    apiClient.post<Task>(`/tasks/${id}/request-changes`, { note }),
+  requestWorkspaceChanges: (id: number, note: string, taskExecutionId?: number) =>
+    apiClient.post<Task>(`/tasks/${id}/request-changes`, {
+      note,
+      ...(taskExecutionId ? { task_execution_id: taskExecutionId } : {}),
+    }),
   getChangeSet: (id: number) =>
     apiClient.get<TaskExecutionChangeSetResponse>(`/tasks/${id}/change-set`),
   getChangeSetDiff: (id: number, taskExecutionId: number) =>

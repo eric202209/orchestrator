@@ -214,6 +214,8 @@ class TaskRetryRequest(BaseModel):
     create_new_session: bool = False
     planner_contract: Optional[Dict[str, Any]] = None
     retry_intent: Optional[Literal["ordinary", "request_changes"]] = None
+    # Which attempt's changes to continue; without it, those of the latest one.
+    source_task_execution_id: Optional[int] = None
 
 
 class DirectExecuteRequest(BaseModel):
@@ -481,7 +483,69 @@ def _change_set_has_changes(change_set: Optional[dict]) -> bool:
     return int(payload.get("changed_count") or 0) > 0
 
 
-def _can_be_sent_back(db: Session, task: Task) -> bool:
+def _is_open_candidate(change_set: Optional[dict]) -> bool:
+    payload = (change_set or {}).get("change_set") or {}
+    return (
+        _change_set_has_changes(change_set)
+        and payload.get("snapshot_exists") is True
+        and payload.get("disposition") in (None, "", "captured")
+    )
+
+
+def earlier_candidate(db: Session, task: Task) -> Optional[dict]:
+    """The kept changes of an earlier attempt, when no later attempt changed anything.
+
+    P51-CORE-55: a later attempt that ended without a change does not make them
+    worthless. They can be continued when the user names that attempt. Accepting
+    them stays refused: a later attempt superseded them.
+    """
+
+    last = (
+        db.query(TaskExecution)
+        .filter(TaskExecution.task_id == task.id)
+        .order_by(TaskExecution.id.desc())
+        .first()
+    )
+    if (
+        last is None
+        or last.status not in {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED}
+        or task.status == TaskStatus.RUNNING
+        or task.workspace_status == "promoted"
+    ):
+        return None
+    kept = TaskService(db).get_latest_task_change_set_for_task(
+        task.id, with_changes=True
+    )
+    if not _is_open_candidate(kept) or kept.get("task_execution_id") == last.id:
+        return None
+    return kept
+
+
+def _change_set_to_continue(
+    db: Session, task: Task, task_execution_id: Optional[int]
+) -> Optional[dict]:
+    """The Change Set a reviewer means: the named attempt's, or the latest one."""
+
+    latest = TaskService(db).get_latest_task_change_set_for_task(task.id)
+    if task_execution_id is None:
+        return latest
+    for change_set in (earlier_candidate(db, task), latest):
+        if (change_set or {}).get("task_execution_id") == task_execution_id:
+            return change_set
+    return None
+
+
+def _earlier_candidate_summary(db: Session, task: Task) -> Optional[dict]:
+    kept = earlier_candidate(db, task)
+    return kept and {
+        "task_execution_id": kept["task_execution_id"],
+        "changed_count": kept["change_set"]["changed_count"],
+    }
+
+
+def _can_be_sent_back(
+    db: Session, task: Task, task_execution_id: Optional[int] = None
+) -> bool:
     """Whether Request Changes has a Candidate to work on.
 
     P51-CORE-55: an attempt that failed or was stopped after it changed files
@@ -489,6 +553,12 @@ def _can_be_sent_back(db: Session, task: Task) -> bool:
     still needs a completed attempt.
     """
 
+    if task_execution_id is not None:
+        kept = earlier_candidate(db, task)
+        if (kept or {}).get("task_execution_id") == task_execution_id:
+            return True
+        if _change_set_to_continue(db, task, task_execution_id) is None:
+            return False
     if task.status == TaskStatus.DONE:
         return True
     if task.status not in {
@@ -513,12 +583,7 @@ def _can_be_sent_back(db: Session, task: Task) -> bool:
         or (latest or {}).get("task_execution_id") != last.id
     ):
         return False
-    payload = (latest or {}).get("change_set") or {}
-    return (
-        _change_set_has_changes(latest)
-        and payload.get("snapshot_exists") is True
-        and payload.get("disposition") in (None, "", "captured")
-    )
+    return _is_open_candidate(latest)
 
 
 def _validate_task_execution_for_change_set(
@@ -1041,7 +1106,9 @@ def _archive_repair_workspace_before_issuance(db: Session, task: Task) -> dict |
     return result
 
 
-def _begin_request_changes_issuance(db: Session, task: Task) -> None:
+def _begin_request_changes_issuance(
+    db: Session, task: Task, task_execution_id: Optional[int] = None
+) -> None:
     """Open the SQLite write transaction that linearizes request-changes issuance.
 
     ``BEGIN IMMEDIATE`` is taken before the authoritative review-state read, so
@@ -1067,7 +1134,7 @@ def _begin_request_changes_issuance(db: Session, task: Task) -> None:
         ) from exc
     db.refresh(task)
     if (
-        not _can_be_sent_back(db, task)
+        not _can_be_sent_back(db, task, task_execution_id)
         or getattr(task, "workspace_status", None) != "changes_requested"
         or not isinstance(task.promotion_note, str)
         or not task.promotion_note.strip()
@@ -1115,7 +1182,7 @@ def _queue_task_retry(
                 ),
             )
         if (
-            not _can_be_sent_back(db, task)
+            not _can_be_sent_back(db, task, retry_request.source_task_execution_id)
             or not isinstance(task.promotion_note, str)
             or not task.promotion_note.strip()
             or not isinstance(task.description, str)
@@ -1127,7 +1194,10 @@ def _queue_task_retry(
             )
         # Early refusal so a certain no-source refusal never archives the
         # repair workspace; the authoritative check repeats under the lock.
-        if TaskService(db).get_latest_task_change_set_for_task(task.id) is None:
+        if (
+            _change_set_to_continue(db, task, retry_request.source_task_execution_id)
+            is None
+        ):
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -1176,7 +1246,9 @@ def _queue_task_retry(
         repair_archive_result = _archive_repair_workspace_before_issuance(db, task)
     if active_request_changes:
         # Every read from here to the commit below is under the write lock.
-        _begin_request_changes_issuance(db, task)
+        _begin_request_changes_issuance(
+            db, task, retry_request.source_task_execution_id
+        )
         prompt = task.description.strip()
 
     planner_context = (
@@ -1338,7 +1410,9 @@ def _queue_task_retry(
     )
     latest_change_set = None
     if retry_intent == "request_changes":
-        latest_change_set = TaskService(db).get_latest_task_change_set_for_task(task.id)
+        latest_change_set = _change_set_to_continue(
+            db, task, retry_request.source_task_execution_id
+        )
         if latest_change_set is None:
             db.rollback()
             raise HTTPException(
@@ -2044,6 +2118,7 @@ def get_latest_task_change_set(
         "publication_unresolved": _project_publication_unresolved(
             db, task_service, task.project_id
         ),
+        "earlier_candidate": _earlier_candidate_summary(db, task),
     }
 
 
@@ -2667,10 +2742,18 @@ def request_task_workspace_changes(
 ):
     """Mark a completed task workspace as needing follow-up before promotion."""
     task = require_task_runtime_eligibility(db, task_id, current_user)
-    return request_candidate_changes(db, task, note=payload.note)
+    return request_candidate_changes(
+        db, task, note=payload.note, task_execution_id=payload.task_execution_id
+    )
 
 
-def request_candidate_changes(db: Session, task: Task, *, note: Optional[str]) -> Task:
+def request_candidate_changes(
+    db: Session,
+    task: Task,
+    *,
+    note: Optional[str],
+    task_execution_id: Optional[int] = None,
+) -> Task:
     """Send back the Candidate of a Task the caller was authorized for."""
 
     note = (note or "").strip()
@@ -2683,12 +2766,19 @@ def request_candidate_changes(db: Session, task: Task, *, note: Optional[str]) -
         raise HTTPException(status_code=404, detail="Project not found")
 
     def _decide():
-        if not _can_be_sent_back(db, task):
+        kept = earlier_candidate(db, task)
+        hint = (
+            f". Attempt {kept['task_execution_id']} kept changes; name it as "
+            "task_execution_id to continue from them"
+            if kept and task_execution_id is None
+            else ""
+        )
+        if not _can_be_sent_back(db, task, task_execution_id):
             raise HTTPException(
                 status_code=409,
                 detail=(
                     "Only a completed Task, or one whose last attempt kept its "
-                    "changes, can enter request-changes review"
+                    "changes, can enter request-changes review" + hint
                 ),
             )
         if task.workspace_status == "promoted":
@@ -2700,16 +2790,15 @@ def request_candidate_changes(db: Session, task: Task, *, note: Optional[str]) -
             # Canonical-root independent-acceptance runs intentionally have no
             # disposable task subfolder. Their persisted Change Set and pre-run
             # snapshot are the review workspace boundary instead.
-            latest_change_set = TaskService(db).get_latest_task_change_set_for_task(
-                task.id
-            )
+            latest_change_set = _change_set_to_continue(db, task, task_execution_id)
             latest_payload = (latest_change_set or {}).get("change_set") or {}
             if not (
                 _change_set_has_changes(latest_change_set)
                 and latest_payload.get("snapshot_exists") is True
             ):
                 raise HTTPException(
-                    status_code=409, detail="Task has no workspace folder to review"
+                    status_code=409,
+                    detail="Task has no workspace folder to review" + hint,
                 )
         if task.status == TaskStatus.PENDING:
             # An automatic Session would start a pending Task by itself, without

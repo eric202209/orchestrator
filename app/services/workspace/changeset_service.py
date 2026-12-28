@@ -941,7 +941,11 @@ class ChangesetService:
     def get_latest_task_change_set_for_task(
         self,
         task_id: int,
+        *,
+        with_changes: bool = False,
     ) -> Optional[dict[str, Any]]:
+        """The newest Change Set, or the newest one that changed something."""
+
         # Phase 23D-12: a hard `DELETE /tasks/{id}` can leave orphaned
         # TaskExecution/TaskExecutionChangeSet rows referencing a task_id
         # that SQLite later reuses for an unrelated new Task row (observed
@@ -952,7 +956,7 @@ class ChangesetService:
         # or after that task's own creation -- join through Task and filter
         # on that invariant instead of trusting task_id alone, which an
         # orphaned row can share by coincidence of id reuse.
-        record = (
+        records = (
             self.db.query(TaskExecutionChangeSet)
             .join(Task, Task.id == TaskExecutionChangeSet.task_id)
             .filter(
@@ -963,7 +967,17 @@ class ChangesetService:
                 TaskExecutionChangeSet.created_at.desc(),
                 TaskExecutionChangeSet.id.desc(),
             )
-            .first()
+        )
+        record = next(
+            (
+                item
+                for item in (records if with_changes else records.limit(1))
+                if not with_changes
+                or item.added_files
+                or item.modified_files
+                or item.deleted_files
+            ),
+            None,
         )
         if record:
             return {

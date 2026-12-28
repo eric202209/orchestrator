@@ -142,6 +142,33 @@ describe('TaskDetail with recorded canonical-root candidates', () => {
     } finally { await view.unmount(); }
   });
 
+  it('an earlier change is continued by naming its execution (P51-CORE-55)', async () => {
+    vi.mocked(tasksAPI.requestWorkspaceChanges).mockResolvedValue({ data: product16Task } as never);
+    vi.mocked(tasksAPI.retry).mockResolvedValue({ data: {} } as never);
+    const view = await renderTaskDetail({ ...product16Task, status: 'failed' }, {
+      ...product16ChangeSet,
+      change_set: {
+        ...product16ChangeSet.change_set,
+        changed_count: 0, added_files: [], modified_files: [], deleted_files: [],
+      },
+      earlier_candidate: { task_execution_id: 7, changed_count: 2 },
+    });
+    try {
+      expect(view.buttons()).not.toContain('Accept Changes');
+      expect(view.container.textContent).toContain('Execution 7 kept 2 changed file(s)');
+      await view.click('Request Changes to Execution 7');
+      const rerun = view.container.querySelector('input[type=checkbox]') as HTMLInputElement;
+      await act(async () => { rerun.click(); });
+      const textarea = Array.from(view.container.querySelectorAll('textarea')).pop()!;
+      await act(async () => { setTextArea(textarea, 'Also handle tag lists'); });
+      await view.click('Save Request');
+      expect(tasksAPI.requestWorkspaceChanges).toHaveBeenCalledWith(1, 'Also handle tag lists', 7);
+      expect(tasksAPI.retry).toHaveBeenCalledWith(1, expect.objectContaining({
+        retry_intent: 'request_changes', source_task_execution_id: 7,
+      }));
+    } finally { await view.unmount(); }
+  });
+
   it('an unresolved publication offers no review action and explains why (P50-CORE-20)', async () => {
     const view = await renderTaskDetail(product16Task, {
       ...product16ChangeSet,

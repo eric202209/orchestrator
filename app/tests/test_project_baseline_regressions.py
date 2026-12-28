@@ -139,6 +139,7 @@ def _seed_publication_evidence(
                     "stage": "task_completion",
                     "status": "accepted",
                     "candidate_identity": candidate_identity,
+                    "task_execution_id": execution.id,
                 }
             ),
         )

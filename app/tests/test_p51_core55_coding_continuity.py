@@ -78,6 +78,34 @@ def test_the_change_from_before_a_useless_repair_is_kept(attempt):
     _assert_left_to_review(facts)
 
 
+def test_what_an_improving_repair_replaced_does_not_come_back(attempt):
+    """Each repair corrects the code; only a wrong line of the added test is left."""
+
+    plan = c4._te412_shaped_plan()
+    levels = "ONE = 0\nTWO = 0\n\n\ndef transfer"
+    plan[0]["ops"].append(c4._replace("def transfer", levels, c4.SOURCE))
+    module = c4.SOURCE.removesuffix(".py").replace("/", ".")
+    checks = (
+        "\n\ndef test_steps():\n"
+        f"    import {module} as levels\n\n"
+        "    assert levels.ONE == 1\n"
+        "    assert levels.TWO == 2\n"
+        '    assert levels.ONE == "nothing"\n'
+    )
+    facts = attempt(
+        c4._repair(c4._replace("ONE = 0", "ONE = 1", c4.SOURCE)),
+        c4._repair(c4._replace("TWO = 0", "TWO = 2", c4.SOURCE)),
+        UNREADABLE,
+        plan=plan,
+        added=c4.ADDED_TEST + checks,
+    )
+    assert facts.status is TaskStatus.DONE, (facts.rejections, facts.error)
+    assert "ONE = 1\nTWO = 2\n" in facts.pytest_runs[-1].files[c4.SOURCE]
+    assert facts.review["publication_eligible"] is False
+    behavior = facts.review["task_behavior_verification"]
+    assert behavior["own_failing_tests"] == [f"{c4.TEST}::test_steps"]
+
+
 def test_a_broken_original_test_still_ends_the_attempt(attempt):
     plan = c4._te412_shaped_plan()
     operation = plan[0]["ops"][0]
@@ -180,6 +208,7 @@ def send_back(attempt, monkeypatch, db_session_factory):
         before_retry=None,
         note="test_wrong expects a value nobody set",
         first=None,
+        retry=None,
     ):
         kept = attempt(UNREADABLE, **(first or {"added": ONE_WRONG}))
         if first is None:
@@ -220,7 +249,9 @@ def send_back(attempt, monkeypatch, db_session_factory):
             tasks_api.retry_task(
                 task.id,
                 tasks_api.TaskRetryRequest(
-                    retry_intent="request_changes", create_new_session=True
+                    retry_intent="request_changes",
+                    create_new_session=True,
+                    **(retry or {}),
                 ),
                 db=db,
                 current_user=user,
@@ -595,3 +626,101 @@ def test_a_change_that_makes_an_original_test_endless_is_not_kept(attempt, short
     facts = attempt(c4._repair(endless), UNREADABLE, added=ONE_WRONG)
     # The candidate from before that repair is the one that is kept.
     _assert_left_to_review(facts)
+
+
+# --- An earlier change is still there after an attempt without one ----------------
+
+
+def test_an_earlier_change_is_continued_when_it_is_named(send_back, db_session_factory):
+    """A later attempt ended without a change; accepting the earlier one stays refused."""
+
+    from app.models import SessionTask
+
+    def useless_attempt(_project):
+        with db_session_factory() as db:
+            task, source = db.query(Task).one(), db.query(TaskExecution).one()
+            later = TaskExecution(
+                session_id=source.session_id,
+                task_id=task.id,
+                attempt_number=2,
+                status=TaskStatus.FAILED,
+            )
+            db.add(later)
+            db.flush()
+            db.add(
+                TaskExecutionChangeSet(
+                    project_id=task.project_id,
+                    session_id=source.session_id,
+                    task_id=task.id,
+                    task_execution_id=later.id,
+                    base_snapshot_key="later",
+                    disposition="captured",
+                    added_files=[],
+                    modified_files=[],
+                    deleted_files=[],
+                )
+            )
+            task.status = TaskStatus.FAILED
+            for link in db.query(SessionTask).filter_by(task_id=task.id):
+                link.status = TaskStatus.FAILED
+            db.commit()
+            user = db.query(User).one()
+            found = tasks_api.get_latest_task_change_set(
+                task.id, db=db, current_user=user
+            )
+            assert found["task_execution_id"] == later.id
+            assert found["earlier_candidate"] == {
+                "task_execution_id": source.id,
+                "changed_count": 2,
+            }
+
+            def retry(**named):
+                return tasks_api.retry_task(
+                    task.id,
+                    tasks_api.TaskRetryRequest(
+                        retry_intent="request_changes",
+                        create_new_session=True,
+                        **named,
+                    ),
+                    db=db,
+                    current_user=user,
+                )
+
+            # Never chosen for the user, and nothing else can be named.
+            for named in ({}, {"source_task_execution_id": source.id + 100}):
+                with pytest.raises(HTTPException) as refused:
+                    retry(**named)
+                assert refused.value.status_code == 409
+                db.rollback()
+            with pytest.raises(HTTPException) as refused:
+                tasks_api.request_task_workspace_changes(
+                    task.id,
+                    tasks_api.TaskPromotionRequest(note="n"),
+                    db=db,
+                    current_user=user,
+                )
+            assert f"Attempt {source.id} kept changes" in refused.value.detail
+            db.rollback()
+            tasks_api.request_task_workspace_changes(
+                task.id,
+                tasks_api.TaskPromotionRequest(
+                    note="nobody set", task_execution_id=source.id
+                ),
+                db=db,
+                current_user=user,
+            )
+            with pytest.raises(HTTPException) as refused:
+                _accept(db, task.id, source.id)
+            assert refused.value.status_code == 409
+            db.rollback()
+
+    facts = send_back(
+        CORRECTION,
+        before_retry=useless_attempt,
+        retry={"source_task_execution_id": 1},
+    )
+    assert facts.source.id == 1 and facts.execution.id == 3
+    assert facts.execution.status is TaskStatus.DONE, facts.task.error_message
+    assert len(facts.prompts) == 1 and "result was reviewed" in facts.prompts[0]
+    _accept(facts.db, facts.task.id, facts.execution.id)
+    assert (facts.project / c4.SOURCE).read_text() == c4.FIXED_TALLY

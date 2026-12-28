@@ -53,9 +53,9 @@ def _restore_workspace_snapshot_if_needed(
         emit_live(
             "WARN",
             (
-                f"[ORCHESTRATION] Kept the attempt's changes after {reason}. "
-                "They can be inspected and corrected with Request Changes, but "
-                "not accepted"
+                f"[ORCHESTRATION] Kept the attempt's workspace after {reason}. "
+                "Changes in it, if any, can be inspected and corrected with "
+                "Request Changes, but not accepted"
                 if disposable_workspace
                 else f"[ORCHESTRATION] Preserved the current workspace after {reason}"
             ),

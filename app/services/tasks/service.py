@@ -584,8 +584,12 @@ class TaskService:
     def get_latest_task_change_set_for_task(
         self,
         task_id: int,
+        *,
+        with_changes: bool = False,
     ) -> Optional[dict[str, Any]]:
-        return self.changesets.get_latest_task_change_set_for_task(task_id)
+        return self.changesets.get_latest_task_change_set_for_task(
+            task_id, with_changes=with_changes
+        )
 
     @staticmethod
     def request_changes_change_set_fields(

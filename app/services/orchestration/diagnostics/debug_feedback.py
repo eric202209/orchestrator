@@ -567,12 +567,15 @@ class RepairProgress:
     # Failing tests that broke before any expectation was checked; None when
     # the output does not show every failure.
     unreached: Optional[frozenset[str]] = None
+    # The line of its own file where each failing test stopped, when all are shown.
+    stopped_at: Mapping[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "collected": self.collected,
             "failing": sorted(self.failing),
             "unreached": None if self.unreached is None else sorted(self.unreached),
+            "stopped_at": dict(self.stopped_at),
         }
 
     @classmethod
@@ -582,23 +585,41 @@ class RepairProgress:
             bool(value.get("collected")),
             frozenset(value.get("failing") or ()),
             None if unreached is None else frozenset(unreached),
+            dict(value.get("stopped_at") or {}),
         )
 
-    def improves_on(self, earlier: Optional["RepairProgress"]) -> bool:
+    def improves_on(
+        self,
+        earlier: Optional["RepairProgress"],
+        repaired_paths: Optional[Iterable[str]] = None,
+    ) -> bool:
         """Collection now works, fewer tests fail, or more reach their check.
 
-        In that order, so every improvement is strict and cannot repeat.
+        Or the same tests fail, but further down: a check that failed before now
+        holds. Lines are only compared in files that the repair is known not to
+        have changed (``repaired_paths``). In that order, so every improvement
+        is strict and cannot repeat.
         """
 
         if earlier is None or not self.collected:
             return False
         if not earlier.collected or self.failing < earlier.failing:
             return True
+        if (
+            self.failing != earlier.failing
+            or self.unreached is None
+            or earlier.unreached is None
+        ):
+            return False
+        if self.unreached != earlier.unreached:
+            return self.unreached < earlier.unreached
+        now, before = self.stopped_at, earlier.stopped_at
         return (
-            self.failing == earlier.failing
-            and self.unreached is not None
-            and earlier.unreached is not None
-            and self.unreached < earlier.unreached
+            repaired_paths is not None
+            and set(now) == set(before) == self.failing
+            and not {test.partition("::")[0] for test in now} & set(repaired_paths)
+            and all(now[test] >= before[test] for test in now)
+            and now != before
         )
 
 
@@ -620,7 +641,23 @@ def repair_progress(output: str) -> Optional[RepairProgress]:
             for item in failures
             if item["error"] not in TEST_DISAGREEMENT_ERRORS
         )
-    return RepairProgress(True, names, unreached)
+    lines = {
+        (failure.locations[0][0], failure.name): failure.locations[0][1]
+        for failure in _pytest_failures(text)
+        if failure.locations
+    }
+    stopped_at = {
+        test: lines[place]
+        for test in names
+        if (
+            place := (
+                test.partition("::")[0],
+                test.partition("::")[2].replace("::", "."),
+            )
+        )
+        in lines
+    }
+    return RepairProgress(True, names, unreached, stopped_at)
 
 
 _UNKNOWN_PYTEST_OPTIONS_RE = re.compile(

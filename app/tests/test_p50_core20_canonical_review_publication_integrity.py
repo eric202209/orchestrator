@@ -1150,6 +1150,65 @@ def test_a_later_verdict_can_settle_the_candidate(
     assert (root / "new.py").read_text() == NEW
 
 
+@pytest.mark.parametrize("case", ["other", "unnamed", "unnamed_later"])
+def test_a_verdict_counts_only_for_the_attempt_it_judged(
+    client, actor, db_session_factory, tmp_path, case
+):
+    """Same content, same Session, but judged for another attempt or for nobody."""
+
+    from datetime import timedelta
+
+    from app.models import TaskCheckpoint
+
+    _owner(db_session_factory, actor)
+    with db_session_factory() as db:
+        _, task, execution, root = _candidate(db, tmp_path, "x")
+        verdict = (
+            db.query(TaskCheckpoint)
+            .filter_by(checkpoint_type="validation_task_completion")
+            .one()
+        )
+        payload = json.loads(verdict.state_snapshot)
+        assert payload.pop("task_execution_id") == execution.id
+        if case == "other":
+            payload["task_execution_id"] = execution.id + 1
+        else:
+            # An attempt of the same Session that may still have been finishing,
+            # or one that began after the verdict and so cannot have written it.
+            shift = timedelta(minutes=5 if case == "unnamed_later" else -5)
+            db.add(
+                TaskExecution(
+                    session_id=execution.session_id,
+                    task_id=task.id,
+                    attempt_number=0,
+                    status=TaskStatus.CANCELLED,
+                    created_at=verdict.created_at + shift,
+                )
+            )
+        verdict.state_snapshot = json.dumps(payload)
+        db.commit()
+        from app.services.workspace.baseline_promotion_service import (
+            BaselinePromotionService,
+        )
+
+        service = TaskService(db)
+        owner = next(
+            item
+            for item in vars(service).values()
+            if isinstance(item, BaselinePromotionService)
+        )
+        found = owner._latest_completion_verdict(
+            execution, payload["candidate_identity"]
+        )
+        assert (found is not None) is (case == "unnamed_later")
+    if case == "other":
+        before = _tree(root)
+        response = _accept(client, ROUTES[1], task.id, execution.id)
+        assert response.status_code == 409, response.text
+        assert "publication_candidate_identity_unvalidated" in response.text
+        assert _tree(root) == before
+
+
 def test_mobile_review_uses_the_operator_decisions(
     mobile, db_session_factory, tmp_path
 ):
@@ -1222,7 +1281,9 @@ def test_mobile_reject_and_retry_reach_the_operator_decisions(
     monkeypatch.setattr(
         tasks_api,
         "_queue_task_retry",
-        lambda db, task, retry_request=None: queued.append(retry_request.retry_intent)
+        lambda db, task, retry_request=None: queued.append(
+            (retry_request.retry_intent, retry_request.source_task_execution_id)
+        )
         or {"queued": True},
     )
     url = f"/api/v1/mobile/tasks/{task.id}/retry"
@@ -1230,7 +1291,13 @@ def test_mobile_reject_and_retry_reach_the_operator_decisions(
     # A Candidate that was sent back is continued, as from the dashboard.
     intent = {"retry_intent": "request_changes"}
     assert client.post(url, json=intent, headers=MOBILE_HEADERS).status_code == 200
-    assert queued == [None, "request_changes"]
+    named = {**intent, "source_task_execution_id": execution.id}
+    assert client.post(url, json=named, headers=MOBILE_HEADERS).status_code == 200
+    assert queued == [
+        (None, None),
+        ("request_changes", None),
+        ("request_changes", execution.id),
+    ]
     write_publication_attempt(root, {"task_execution_id": execution.id})
     assert client.post(url, headers=MOBILE_HEADERS).status_code == 409
-    assert len(queued) == 2
+    assert len(queued) == 3

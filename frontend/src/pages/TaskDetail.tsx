@@ -194,12 +194,18 @@ function TaskDetail() {
     if (!task || !requestChangesNote.trim()) return;
     try {
       setRequestChangesSubmitting(true);
-      await tasksAPI.requestWorkspaceChanges(task.id, requestChangesNote.trim());
+      const earlierId = changeSet?.earlier_candidate?.task_execution_id;
+      await tasksAPI.requestWorkspaceChanges(
+        task.id,
+        requestChangesNote.trim(),
+        ...(earlierId ? [earlierId] : [])
+      );
       if (requestChangesRerun) {
         await tasksAPI.retry(task.id, {
           execution_scope: 'new_session',
           create_new_session: true,
           retry_intent: 'request_changes',
+          ...(earlierId ? { source_task_execution_id: earlierId } : {}),
         });
       }
       await fetchTask();
@@ -217,11 +223,14 @@ function TaskDetail() {
     try {
       setRerunningTask(true);
       setSaveError(null);
+      const sentBack = task.workspace_status === 'changes_requested';
+      const earlierId = changeSet?.earlier_candidate?.task_execution_id;
       await tasksAPI.retry(
         task.id,
         {
           ...(isolated ? { execution_scope: 'new_session' as const, create_new_session: true } : {}),
-          retry_intent: task.workspace_status === 'changes_requested' ? 'request_changes' : 'ordinary',
+          retry_intent: sentBack ? 'request_changes' : 'ordinary',
+          ...(sentBack && earlierId ? { source_task_execution_id: earlierId } : {}),
         }
       );
       await fetchTask();
@@ -745,9 +754,12 @@ function TaskDetail() {
                     Accept Changes
                   </Button>
                 )}
-                {reviewActions?.canRequestChanges && (
+                {(reviewActions?.canRequestChanges ||
+                  (changeSet?.earlier_candidate && !publicationUnresolved)) && (
                   <Button size="sm" variant="outline" onClick={openRequestChanges}>
-                    Request Changes
+                    {changeSet?.earlier_candidate
+                      ? `Request Changes to Execution ${changeSet.earlier_candidate.task_execution_id}`
+                      : 'Request Changes'}
                   </Button>
                 )}
                 {!task.task_subfolder && extractArchivePath(task) && (
@@ -808,7 +820,11 @@ function TaskDetail() {
                     </p>
                   )}
                 {latestChangeSet.changed_count === 0 && (
-                  <p className="mt-3 text-sm text-slate-400">No file changes were recorded for this execution.</p>
+                  <p className="mt-3 text-sm text-slate-400">
+                    No file changes were recorded for this execution.
+                    {changeSet?.earlier_candidate &&
+                      ` Execution ${changeSet.earlier_candidate.task_execution_id} kept ${changeSet.earlier_candidate.changed_count} changed file(s); they can be continued with Request Changes.`}
+                  </p>
                 )}
                 {latestChangeSet.changed_count > 0 && changeSet?.task_execution_id && (
                   <div className="mt-4">

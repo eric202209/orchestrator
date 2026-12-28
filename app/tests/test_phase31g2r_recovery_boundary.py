@@ -345,6 +345,31 @@ def test_duplicate_delivery_preserves_live_original_execution(db_session, monkey
     assert execution.status == TaskStatus.RUNNING
 
 
+def test_a_refused_repeated_delivery_keeps_the_recorded_owner(db_session):
+    """P51-CORE-55: the refusing Worker ends with this; it is not the owner."""
+
+    from app.tasks.worker_support.execution_state import (
+        _sync_task_execution_from_task_state,
+    )
+
+    _project, _session, task, link, execution = _graph(db_session)
+    beat = datetime(2026, 7, 28)
+    execution.heartbeat_at = beat
+    db_session.commit()
+
+    _sync_task_execution_from_task_state(
+        db_session, execution.id, task=task, session_task_link=link
+    )
+
+    db_session.refresh(execution)
+    assert execution.status == TaskStatus.RUNNING
+    assert (execution.worker_pid, execution.worker_process_start_identity) == (
+        4242,
+        "g2r-worker-start",
+    )
+    assert execution.heartbeat_at.replace(tzinfo=None) == beat
+
+
 def test_stale_claim_requests_periodic_recovery_without_partial_reset(
     db_session, monkeypatch
 ):

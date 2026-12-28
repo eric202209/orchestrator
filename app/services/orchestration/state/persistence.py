@@ -1536,6 +1536,9 @@ def record_validation_verdict(
     if acceptance_evidence is not None:
         # to_dict() copies details, so the shared verdict is never stamped.
         verdict_payload["details"]["task_acceptance_evidence"] = acceptance_evidence
+    if verdict.stage == "task_completion" and task_execution_id is not None:
+        # Publication asks which attempt this verdict judged.
+        verdict_payload["task_execution_id"] = task_execution_id
     checkpoint_type = f"validation_{verdict.stage}"
     state_snapshot = json.dumps(verdict_payload)
     db.add(

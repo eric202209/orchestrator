@@ -140,6 +140,8 @@ export interface TaskExecutionChangeSetResponse {
   recorded_at: string | null;
   /** P50-CORE-20: the project's unresolved publication attempt, if any. */
   publication_unresolved?: Record<string, unknown> | null;
+  /** Kept changes of an earlier attempt; every later attempt changed nothing. */
+  earlier_candidate?: { task_execution_id: number; changed_count: number } | null;
 }
 
 export type TaskStatus =
