@@ -971,6 +971,17 @@ class TestAttentionQueryService:
         _attempt(db, session, task, TaskStatus.DONE)
         assert _attention_ids(client, project) == []
 
+    def test_a_pause_does_not_hide_other_interrupted_work(self, client, db):
+        project = _make_project(db)
+        lost = _make_task(db, project, title="lost", status=TaskStatus.PENDING)
+        paused = _make_task(db, project, title="paused", status=TaskStatus.PENDING)
+        session = _make_session(db, project, name="s", status="paused")
+        _attempt(db, session, lost, TaskStatus.CANCELLED)
+        _attempt(db, session, paused, TaskStatus.CANCELLED, "manual_stop")
+        assert _attention_ids(client, project) == [session.id]
+        _attempt(db, session, lost, TaskStatus.DONE)
+        assert _attention_ids(client, project) == []
+
     def test_dashboard_count_equals_the_filtered_list(self, client, db):
         project = _make_project(db)
         for index, status in enumerate(["failed", "paused", "stopped", "completed"]):

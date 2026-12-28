@@ -310,6 +310,8 @@ export interface OrchestrationState {
   coordinator: string | null;
   is_terminal: boolean;
   last_transition_at?: string | null;
+  /** The product will continue by itself, for example with an automatic retry. */
+  continuation_pending?: boolean;
   allowed_actions: string[];
 }
 

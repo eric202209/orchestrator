@@ -11,6 +11,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { LoadFailed, Skeleton } from '../components/ui';
+import { LIVE_REFRESH_MS, refreshWhileVisible } from '@/lib/refresh';
 
 const truncatePrompt = (prompt: string, max = 70): string =>
   prompt.length > max ? `${prompt.slice(0, max - 1)}…` : prompt;
@@ -48,8 +49,8 @@ function Dashboard() {
     if (!isAuthChecked) return;
     if (!user) { setLoading(false); return; }
     fetchAttentionData();
-    const id = setInterval(fetchAttentionData, 30_000);
-    return () => clearInterval(id);
+    // A run can take only seconds, so a slower refresh would not show it.
+    return refreshWhileVisible(fetchAttentionData, LIVE_REFRESH_MS);
   }, [isAuthChecked, user, fetchAttentionData]);
 
   const handleLogout = async () => {
@@ -161,7 +162,7 @@ function Dashboard() {
           <ol className="mt-3 list-decimal space-y-2 pl-5 text-sm text-slate-300">
             <li>
               <Link to="/settings" className="text-primary-400 hover:text-primary-300">
-                Check which model your Tasks will use
+                Check which model your Tasks will use and that code can run
               </Link>
             </li>
             <li>

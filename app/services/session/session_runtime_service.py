@@ -1132,8 +1132,20 @@ def queue_checkpoint_resume(
             if session_task_link is None:
                 session_task_link = SessionTask(session_id=session_id, task_id=task_id)
                 db.add(session_task_link)
+            parent = db.get(TaskExecution, parent_id) if parent_id else None
+            invocation = (parent.dispatch_invocation if parent else None) or {}
+            authority = invocation.get("acceptance_authority") or {}
+            # A correction starts from the state its review left. The paused
+            # attempt's claim replaced it, except in a Task with a subfolder.
+            corrects_review = (
+                authority.get("acceptance_mode") == "request_changes"
+                and task.workspace_status == "not_created"
+            )
             mark_task_attempt_pending(
-                task=task, session_task_link=session_task_link, reset_started_at=True
+                task=task,
+                session_task_link=session_task_link,
+                reset_started_at=True,
+                workspace_status="changes_requested" if corrects_review else None,
             )
             task_execution = create_task_execution(
                 db, session_id=session_id, task_id=task_id
@@ -1141,8 +1153,6 @@ def queue_checkpoint_resume(
             session.instance_id = str(uuid.uuid4())
             session.resumed_at = datetime.now(timezone.utc)
             mark_session_running(session)
-            parent = db.get(TaskExecution, parent_id) if parent_id else None
-            invocation = (parent.dispatch_invocation if parent else None) or {}
             if not configure_task_execution_dispatch(
                 db,
                 task_execution=task_execution,

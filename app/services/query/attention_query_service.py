@@ -33,12 +33,22 @@ def session_needs_attention():
     """
 
     newer = aliased(TaskExecution)
+    later_here = aliased(TaskExecution)
     # A crash or restart ends the attempt and leaves its Task waiting. A user's
-    # Stop is recorded as such, and a user's Pause leaves the Session paused.
+    # Stop is recorded as such. A user's Pause ended the last attempt of the
+    # paused Session only; earlier interrupted work in it still counts.
     interrupted = and_(
         TaskExecution.status == TaskStatus.CANCELLED,
         TaskExecution.failure_category.is_distinct_from(MANUAL_STOP),
-        SessionModel.status != "paused",
+        or_(
+            SessionModel.status != "paused",
+            exists()
+            .where(
+                later_here.session_id == TaskExecution.session_id,
+                later_here.id > TaskExecution.id,
+            )
+            .correlate(TaskExecution),
+        ),
     )
     unresolved_work = (
         exists()

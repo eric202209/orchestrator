@@ -729,14 +729,8 @@ function ProjectDetail() {
           retry_intent: task.workspace_status === 'changes_requested' ? 'request_changes' : 'ordinary',
         }
       );
-      await fetchTasks();
-      alert(
-        isolated
-          ? 'Task queued in a new isolated session'
-          : task.status === 'done'
-            ? 'Task queued to run again in the workflow session'
-            : 'Task queued in the workflow session'
-      );
+      // The Task page follows the run; this page does not.
+      navigate(`/projects/${task.project_id}/tasks/${task.id}`);
     } catch (error) {
       console.error('Failed to rerun task:', error);
       alert(apiErrorMessage(error, 'Failed to queue the task. Please try again.'));
@@ -1372,7 +1366,7 @@ function ProjectDetail() {
             <EmptyState
               icon={Terminal}
               title="No runs yet"
-              description="Start a run when this project has work ready for OpenClaw."
+              description="Start a run when this project has work ready."
               action={{
                 label: 'New Run',
                 onClick: () => navigate(`/sessions/new?project_id=${id}`)
@@ -1992,7 +1986,7 @@ function ProjectDetail() {
                     placeholder='{"task_name": "...", "description": "...", "step_by_step_plan": [{"step": 1, "title": "...", "details": "..."}]}'
                   />
                   <p className="text-xs text-slate-500 mt-1">
-                    Leave empty to auto-generate, or edit manually. Required for task execution.
+                    Optional. Without a plan here, the run makes its own.
                   </p>
                 </div>
                 <div className="flex gap-2 pt-1">

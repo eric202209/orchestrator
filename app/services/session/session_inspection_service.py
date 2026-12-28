@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -2359,6 +2359,11 @@ def get_session_recovery_context_payload(
     seen_task_ids: set = set()
     task_progress: List[Dict[str, Any]] = []
     failed_task_id: Optional[int] = None
+    last_execution_id = (
+        db.query(func.max(TaskExecution.id))
+        .filter(TaskExecution.session_id == session_id)
+        .scalar()
+    )
 
     for link in links:
         if link.task_id in seen_task_ids:
@@ -2434,8 +2439,13 @@ def get_session_recovery_context_payload(
             and latest_execution is not None
             and latest_execution.status == TaskStatus.CANCELLED
         )
+        # Pause ended only the Session's last attempt; Resume continues it.
         unfinished = resolved_status == "failed" or (
-            ended_early and session.status != SessionStatus.PAUSED.value
+            ended_early
+            and (
+                session.status != SessionStatus.PAUSED.value
+                or latest_execution.id != last_execution_id
+            )
         )
 
         committed = resolved_status == "completed" and bool(files_changed or changeset)

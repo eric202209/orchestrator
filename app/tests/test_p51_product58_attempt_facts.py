@@ -17,6 +17,7 @@ from app.models import (
     TaskExecutionChangeSet,
     TaskStatus,
 )
+from app.services.auth.rate_limit import clear_auth_rate_limits
 from app.services.session import session_inspection_service as inspection
 from app.services.tasks.attempt_facts import attempt_facts, explain_failure
 from app.services.workspace.system_settings import classify_model_lane
@@ -282,6 +283,46 @@ def test_a_stop_or_pause_by_the_user_is_no_interruption(db_session, tmp_path):
     # A paused run continues with Resume, not from a review.
     actions = [action["action"] for action in recovery["recommended_actions"]]
     assert "review_task" not in actions
+
+
+def test_a_pause_does_not_hide_other_interrupted_work(db_session, tmp_path):
+    session, task, execution = _failed_attempt(db_session, tmp_path, kept=True)
+    _interrupt(db_session, session, task, execution)
+    other = Task(project_id=task.project_id, title="other", status=TaskStatus.PENDING)
+    db_session.add(other)
+    db_session.flush()
+    db_session.add(SessionTask(session_id=session.id, task_id=other.id))
+    db_session.add(
+        TaskExecution(
+            session_id=session.id,
+            task_id=other.id,
+            attempt_number=1,
+            status=TaskStatus.CANCELLED,
+            failure_category="manual_stop",
+        )
+    )
+    session.status = "paused"
+    db_session.commit()
+
+    recovery = inspection.get_session_recovery_context_payload(db_session, session.id)
+
+    explained = {
+        t["task_id"]: t["failure_explanation"] is not None for t in recovery["tasks"]
+    }
+    assert explained == {task.id: True, other.id: False}
+    assert recovery["recommended_actions"][0]["task_id"] == task.id
+
+
+def test_the_model_server_check_is_limited(authenticated_client, monkeypatch):
+    from app.api.v1.endpoints import settings as endpoint
+
+    monkeypatch.setattr(endpoint, "check_model_servers", lambda _db: [])
+    monkeypatch.setattr(settings, "API_RATE_LIMIT_MAX_ATTEMPTS", 2)
+    clear_auth_rate_limits()
+    url = "/api/v1/settings/check-model-servers"
+    codes = [authenticated_client.get(url).status_code for _ in range(3)]
+    clear_auth_rate_limits()
+    assert codes == [200, 200, 429]
 
 
 class _ModelServer:

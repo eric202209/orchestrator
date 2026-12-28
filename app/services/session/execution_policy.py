@@ -176,7 +176,11 @@ def classify_failure(exit_reason: str, backend_id: str, context: dict) -> str:
         return "planning_contract_violation"
     # A backend name missing from (or unimplemented in) the static registry
     # fails identically on every delivery until the deployment changes.
-    if context.get("exception_type") == "UnsupportedAgentBackendError":
+    # The same holds for an installation that has no sandbox to run code in.
+    if (
+        context.get("exception_type") == "UnsupportedAgentBackendError"
+        or "generated_code_execution_unavailable:" in reason
+    ):
         return "backend_configuration_invalid"
     if provider_classification == "provider_timeout":
         return "provider_timeout"

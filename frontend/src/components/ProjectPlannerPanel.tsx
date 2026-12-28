@@ -822,7 +822,7 @@ export function ProjectPlannerPanel({
                       ? 'bg-primary-500/20 text-white'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
-                  title="Repo-aware planning with OpenClaw"
+                  title="Planning that reads the project files"
                 >
                   Local
                 </button>

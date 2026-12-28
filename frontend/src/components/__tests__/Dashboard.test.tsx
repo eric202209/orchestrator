@@ -21,6 +21,7 @@ vi.mock('@/api/client', () => ({
 const mockUser = { id: 1, email: 'operator@example.com', name: 'Test Operator' };
 
 type AttentionOverride = {
+  running_sessions?: number;
   pending_interventions?: Array<{
     id: number;
     session_id: number;
@@ -329,6 +330,19 @@ describe('Dashboard (Action Center)', () => {
 });
 
 describe('Dashboard — honest empty and failed states', () => {
+  it('shows a run that lasts only seconds, and asks nothing in a hidden tab', async () => {
+    setupMocks(makeAttention({ running_sessions: 0 }));
+    await render();
+    setupMocks(makeAttention({ running_sessions: 7 }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(container.textContent).toContain('Running7');
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    const asked = (dashboardAPI.getAttention as Mock).mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(dashboardAPI.getAttention).toHaveBeenCalledTimes(asked);
+    hidden.mockRestore();
+  });
+
   it('does not claim that all is well when nothing could be loaded', async () => {
     (authAPI.getMe as Mock).mockResolvedValue({ data: mockUser });
     (dashboardAPI.getAttention as Mock).mockRejectedValue(new Error('down'));

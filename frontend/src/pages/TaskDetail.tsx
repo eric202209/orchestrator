@@ -110,7 +110,7 @@ function TaskDetail() {
   }, [fetchTask]);
 
   // Follow a Task that waits or runs. The end of the attempt loads everything.
-  const taskStatus = task?.status;
+  const taskStatus = task?.status ?? '';
   const taskIsOpen = taskStatus === 'running' || taskStatus === 'pending';
   useEffect(() => {
     if (!taskIsOpen || editing) return;
@@ -395,8 +395,11 @@ function TaskDetail() {
       latestChangeSet &&
       reviewDecision?.held_for_review
   );
+  // A newer attempt without changes leaves the decision of an older one here.
+  const decidesLatestAttempt =
+    !task?.latest_attempt || task.latest_attempt.task_execution_id === changeSet?.task_execution_id;
   const runDisplay = task
-    ? getRunStateDisplay(deriveRunStateFromTask(task, reviewDecision))
+    ? getRunStateDisplay(deriveRunStateFromTask(task, decidesLatestAttempt ? reviewDecision : null))
     : null;
   const reviewActions = task
     ? deriveReviewActions({
@@ -697,6 +700,13 @@ function TaskDetail() {
                 )}
               </div>
               {note && <p className="mt-3 text-sm text-slate-400">Review note: {note}</p>}
+              {note &&
+                task.workspace_status === 'not_created' &&
+                ['pending', 'failed', 'cancelled'].includes(taskStatus) && (
+                  <p className="mt-1 text-sm text-amber-300">
+                    Run starts again from the description and does not follow this note. Request Changes does.
+                  </p>
+                )}
               {taskStatus === 'running' && (
                 <p className="mt-3 text-sm text-slate-400">
                   This Task is running. The page updates itself; its changes appear when it ends.

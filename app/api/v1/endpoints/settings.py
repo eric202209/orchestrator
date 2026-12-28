@@ -30,6 +30,7 @@ from app.services.agents.agent_runtime import (
     resolve_planning_runtime_configuration,
     runtime_roles_for_settings,
 )
+from app.services.auth.rate_limit import enforce_api_rate_limit
 from app.services.model_adaptation import (
     get_adaptation_profile,
     list_adaptation_profiles,
@@ -243,11 +244,13 @@ def get_app_settings(
 
 @router.get("/check-model-servers")
 def check_configured_model_servers(
+    request: Request,
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     """Ask the configured model servers for their models. No model is run."""
 
+    enforce_api_rate_limit(request, "check_model_servers", current_user=current_user)
     return {"roles": check_model_servers(db)}
 
 

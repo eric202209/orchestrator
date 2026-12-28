@@ -34,6 +34,9 @@ _FAILURE_EXPLANATIONS = {
         "The model server could not be reached, or its settings are wrong."
     ),
     "backend_timeout": "The model did not answer in time.",
+    "backend_configuration_invalid": (
+        "The configuration of the model server is wrong or not complete."
+    ),
 }
 MANUAL_STOP = "manual_stop"
 _INTERRUPTED = (
@@ -41,6 +44,7 @@ _INTERRUPTED = (
     "It does not continue by itself."
 )
 _ENVIRONMENT_UNSUPPORTED = "Verification environment unsupported"
+_CODE_EXECUTION_UNAVAILABLE = "generated_code_execution_unavailable:"
 
 
 def explain_failure(
@@ -50,6 +54,11 @@ def explain_failure(
 
     if str(error_message or "").startswith(_ENVIRONMENT_UNSUPPORTED):
         return "The checks of this project cannot run in the present environment."
+    if str(error_message or "").startswith(_CODE_EXECUTION_UNAVAILABLE):
+        return (
+            "This installation is not set up to run code, so the Task was refused "
+            "before it started. Settings says what is missing."
+        )
     return _FAILURE_EXPLANATIONS.get(str(failure_category or ""))
 
 
@@ -61,7 +70,8 @@ def was_interrupted(execution: TaskExecution) -> bool:
 
     return (
         execution.status == TaskStatus.CANCELLED
-        and execution.failure_category != MANUAL_STOP
+        # A refused dispatch never ran; its recorded message says why.
+        and execution.failure_category not in {MANUAL_STOP, "dispatch_failed"}
         and execution.task is not None
         and execution.task.status != TaskStatus.CANCELLED
     )

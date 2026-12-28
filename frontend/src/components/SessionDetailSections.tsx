@@ -28,7 +28,7 @@ import type { TerminalLogEntry } from '@/components/TerminalViewer';
 import { Link } from 'react-router-dom';
 import { TerminalViewer } from '@/components/TerminalViewer';
 import { StatusBadge } from '@/components/ui';
-import { deriveRunStateFromTask, getRunStateDisplay } from '@/lib/runState';
+import { deriveRunStateFromTask, getRunStateDisplay, taskNeedsReview } from '@/lib/runState';
 import {
   Activity,
   AlertTriangle,
@@ -613,28 +613,40 @@ export function SessionHeader({
 
 interface SessionConnectionProps {
   checkpointCount: number;
+  refreshError?: string | null;
   session: Session;
   wsConnected: boolean;
 }
 
 export function SessionConnectionNotice({
   checkpointCount,
+  refreshError,
   session,
   wsConnected,
 }: SessionConnectionProps) {
+  // Nothing is streamed for a Session that does not run.
+  const streams = session.status === 'running' || session.status === 'awaiting_input';
   return (
     <>
-      <div className="flex items-center gap-2 text-sm">
-        <div
-          className={cn(
-            'h-2 w-2 rounded-full',
-            wsConnected ? 'bg-emerald-500 animate-pulse' : 'bg-slate-500'
-          )}
-        />
-        <span className={cn(wsConnected ? 'text-emerald-400' : 'text-slate-500')}>
-          {wsConnected ? 'WebSocket Connected - Live Logs' : 'WebSocket Disconnected'}
-        </span>
-      </div>
+      {streams && (
+        <div className="flex items-center gap-2 text-sm">
+          <div
+            className={cn(
+              'h-2 w-2 rounded-full',
+              wsConnected ? 'bg-emerald-500 animate-pulse' : 'bg-slate-500'
+            )}
+          />
+          <span className={cn(wsConnected ? 'text-emerald-400' : 'text-slate-500')}>
+            {wsConnected ? 'Live logs connected' : 'Live logs not connected'}
+          </span>
+        </div>
+      )}
+
+      {refreshError && (
+        <div role="alert" className="rounded-lg border border-red-700/50 bg-red-900/20 p-4 text-sm text-red-300">
+          This page could not be updated and may be out of date. {refreshError}
+        </div>
+      )}
 
       {session.status === 'stopped' &&
         checkpointCount > 0 &&
@@ -1711,9 +1723,9 @@ export function SessionTasksPanel({
   return (
     <div className="space-y-4">
       <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-4">
-        <p className="text-sm font-medium text-slate-200">Runs in this session</p>
+        <p className="text-sm font-medium text-slate-200">Tasks of this project</p>
         <p className="mt-1 text-sm text-slate-400">
-          These runs belong to this workflow session. Running one again adds a new attempt here instead of creating a separate session.
+          Running a Task here adds a new attempt to this Session instead of creating another one.
         </p>
       </div>
 
@@ -1745,7 +1757,7 @@ export function SessionTasksPanel({
           >
             <div className="mb-2 flex items-start justify-between">
               <div>
-                {task.workspace_status === 'ready' && session.project_id ? (
+                {taskNeedsReview(task) && session.project_id ? (
                   <Link
                     to={`/projects/${session.project_id}/tasks/${task.id}`}
                     className="font-semibold text-white hover:text-primary-300 transition-colors"
@@ -1758,7 +1770,7 @@ export function SessionTasksPanel({
                 <p className="mt-1 text-xs text-slate-400">
                   Order: {task.plan_position ?? 'manual'} • Priority: {task.priority ?? 0}
                 </p>
-                {task.workspace_status === 'ready' ? (
+                {taskNeedsReview(task) ? (
                   <p className="mt-1 text-xs text-emerald-400">Ready for review</p>
                 ) : task.workspace_status ? (
                   <p className="mt-1 text-xs capitalize text-slate-500">
@@ -2158,7 +2170,7 @@ export function HumanInterventionPanel({
               <div className="flex justify-start">
                 <div className="max-w-[85%] rounded-2xl rounded-bl-md border border-amber-600/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-50 shadow-sm">
                   <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-amber-300">
-                    OpenClaw
+                    The run
                   </p>
                   <p className="whitespace-pre-wrap leading-6">{intervention.prompt}</p>
                 </div>
@@ -2209,13 +2221,13 @@ export function HumanInterventionPanel({
             <div className="space-y-3">
               {variant === 'chat' && (
                 <p className="text-xs text-amber-200/80">
-                  Approve to let OpenClaw continue this action. Deny to stop this path and send correction context back.
+                  Approve to let the run continue with this action. Deny to stop this path and send correction context back.
                 </p>
               )}
               <div className="flex items-start gap-3">
                 <input
                   type="text"
-                  placeholder="Why deny? Optional note back to OpenClaw"
+                  placeholder="Why deny? Optional note for the run"
                   value={denyReason[intervention.id] || ''}
                   onChange={(e) =>
                     setDenyReason((prev) => ({ ...prev, [intervention.id]: e.target.value }))
@@ -2256,7 +2268,7 @@ export function HumanInterventionPanel({
             <div className="space-y-2">
               {variant === 'chat' && (
                 <p className="text-xs text-slate-400">
-                  Your reply is added to the session context and OpenClaw resumes from the paused step.
+                  Your reply is added to the Session and the run continues from the paused step.
                 </p>
               )}
               <textarea

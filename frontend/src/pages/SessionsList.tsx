@@ -1,3 +1,4 @@
+import { LIVE_REFRESH_MS, refreshWhileVisible } from '@/lib/refresh';
 import { describeSessionRuntime } from '@/lib/attemptFacts';
 import { apiDate } from '@/lib/apiDate';
 import { useState, useEffect, useCallback } from 'react';
@@ -130,8 +131,7 @@ function SessionsList() {
       setLoading(false);
     };
     load();
-    const id = setInterval(() => fetchSessions(page, filter, query), 30_000);
-    return () => clearInterval(id);
+    return refreshWhileVisible(() => fetchSessions(page, filter, query), LIVE_REFRESH_MS);
   }, [page, filter, query, fetchSessions]);
 
   const handleFilterChange = (newFilter: SessionFilter) => {

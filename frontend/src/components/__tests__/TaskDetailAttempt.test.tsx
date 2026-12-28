@@ -56,6 +56,19 @@ const page = (
 );
 
 describe('TaskDetail follows the attempt', () => {
+  it('does not judge a stopped correction by the older change, and says what Run ignores', async () => {
+    vi.mocked(tasksAPI.getById).mockResolvedValue({ data: {
+      ...running, status: 'cancelled', promotion_note: 'Raise TypeError.',
+      latest_attempt: { ...attempt, task_execution_id: 9999, status: 'cancelled', stopped_by_user: true },
+    } } as never);
+    vi.mocked(tasksAPI.getChangeSet).mockResolvedValue({ data: product16.change_set } as never);
+    vi.mocked(projectsAPI.getById).mockResolvedValue({ data: { id: 1, name: 'p' } } as never);
+    const { container, unmount } = await mount(page);
+    expect(container.textContent).not.toContain('Needs Review');
+    expect(container.textContent).toContain('does not follow this note');
+    await unmount();
+  });
+
   it('shows a running Task as running, then its end without a reload, and stops asking', async () => {
     vi.mocked(tasksAPI.getById).mockResolvedValue({ data: running } as never);
     vi.mocked(tasksAPI.getChangeSet).mockResolvedValue({ data: noChanges } as never);

@@ -25,6 +25,9 @@ import type {
 } from '@/types/api';
 import type { TerminalLogEntry } from '@/components/TerminalViewer';
 import { Alert, LoadingSpinner } from '@/components/ui';
+import { apiErrorMessage } from '@/lib/apiError';
+import { LIVE_REFRESH_MS, refreshWhileVisible } from '@/lib/refresh';
+import { taskNeedsReview } from '@/lib/runState';
 import {
   FailureSummaryPanel,
   HumanInterventionPanel,
@@ -79,15 +82,6 @@ interface SessionLogItem {
   created_at?: string;
 }
 
-interface ApiErrorLike {
-  response?: {
-    data?: {
-      detail?: string;
-    };
-  };
-  message?: string;
-}
-
 interface InterventionToastState {
   interventionId: number;
   title: string;
@@ -96,11 +90,22 @@ interface InterventionToastState {
 
 type CheckpointActionIntent = 'start' | 'resume';
 
+type SessionAction = 'start' | 'resume' | 'run-task' | 'stop' | 'pause';
+
+/** When only another page, or another person, can change it. */
+const SETTLED_REFRESH_MS = 30_000;
+const TIMELINE_REFRESH_MS = 30_000;
 const MAX_TIMELINE_EVENTS = 150;
 const MAX_LOG_MESSAGE_PARSE_CHARS = 1_000_000;
 const MAX_BUFFERED_LOGS = 300;
 const TERMINAL_SESSION_STATUSES = new Set(['stopped', 'failed', 'cancelled', 'canceled']);
 const RECOVERY_SESSION_STATUSES = new Set([...TERMINAL_SESSION_STATUSES, 'paused', 'awaiting_input']);
+
+const isSettled = (session: Session): boolean =>
+  (session.status === 'completed' ||
+    session.status === 'paused' ||
+    TERMINAL_SESSION_STATUSES.has(session.status)) &&
+  !session.orchestration_state?.continuation_pending;
 
 const pageItems = <T,>(data: Page<T> | T[] | null | undefined): T[] =>
   Array.isArray(data) ? data : data?.items ?? [];
@@ -179,6 +184,7 @@ export default function SessionDetail() {
   const [advancedDiagnosticsOpen, setAdvancedDiagnosticsOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [allLogs, setAllLogs] = useState<TerminalLogEntry[]>([]);
   const [logViewMode, setLogViewMode] = useState<'newest' | 'oldest' | 'success' | 'errors' | 'all'>('newest');
@@ -187,7 +193,8 @@ export default function SessionDetail() {
   const logViewModeRef = useRef(logViewMode);
   const logVerbosityRef = useRef(logVerbosity);
   // Nothing outside the diagnostics panel shows its data, so it loads when opened.
-  const diagnosticsShown = activeTab === 'timeline' && advancedDiagnosticsOpen;
+  const timelineShown = activeTab === 'timeline';
+  const diagnosticsShown = timelineShown && advancedDiagnosticsOpen;
   const diagnosticsShownRef = useRef(diagnosticsShown);
   const [timelineEvents, setTimelineEvents] = useState<TimelineEvent[]>([]);
   const [decisionEvents, setDecisionEvents] = useState<SessionDecisionEvent[]>([]);
@@ -199,7 +206,6 @@ export default function SessionDetail() {
   const [compareMatches, setCompareMatches] = useState<SessionDivergenceCompareResponse | null>(null);
   const [dispatchWatchdog, setDispatchWatchdog] = useState<SessionDispatchWatchdogResponse | null>(null);
   const [replayInvestigation, setReplayInvestigation] = useState<SessionReplayResponse | null>(null);
-  const replayInvestigationUnavailableRef = useRef(false);
   const [stateDiff, setStateDiff] = useState<SessionStateDiffResponse | null>(null);
   const [interventions, setInterventions] = useState<InterventionRequest[]>([]);
   const [failureSummary, setFailureSummary] = useState<ExecutionFailureSummary | null>(null);
@@ -213,14 +219,14 @@ export default function SessionDetail() {
   const [showAgentInterventionModal, setShowAgentInterventionModal] = useState(false);
   const [interventionToast, setInterventionToast] = useState<InterventionToastState | null>(null);
   const [checkpointActionIntent, setCheckpointActionIntent] = useState<CheckpointActionIntent | null>(null);
-  const [executionAction, setExecutionAction] = useState<'start' | 'resume' | 'replay' | 'run-task' | null>(null);
+  const [executionAction, setExecutionAction] = useState<SessionAction | null>(null);
   const [interventionPrompt, setInterventionPrompt] = useState('');
   const [interventionSubmitting, setInterventionSubmitting] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const shouldReconnectRef = useRef(true);
   const wsConnectingSessionRef = useRef<number | null>(null);
-  const diffAvailableRef = useRef<boolean | null>(null); // null=unknown, true=has data, false=no snapshots
+  const refreshTurnRef = useRef(0);
   const tasksRef = useRef<Task[]>([]);
   useEffect(() => { tasksRef.current = tasks; }, [tasks]);
   const seenOrchestrationTimelineKeysRef = useRef<Set<string>>(new Set());
@@ -231,7 +237,7 @@ export default function SessionDetail() {
   const pendingInterventions = interventions.filter((i) => i.status === 'pending');
   const pendingAgentInterventions = pendingInterventions.filter((i) => i.initiated_by !== 'human');
   const reviewableTasks = tasks.filter(
-    (t) => t.workspace_status === 'ready' && t.session_id === session?.id
+    (t) => taskNeedsReview(t) && t.session_id === session?.id
   );
   const agentInterventionTimeline = interventions
     .filter((i) => i.initiated_by !== 'human')
@@ -247,7 +253,7 @@ export default function SessionDetail() {
     if (!session || defaultTabSessionRef.current === session.id) return;
     defaultTabSessionRef.current = session.id;
     setActiveTab(
-      (TERMINAL_SESSION_STATUSES.has(session.status) || session.status === 'paused' || session.status === 'awaiting_input')
+      isSettled(session) || session.status === 'awaiting_input'
         ? 'summary'
         : 'logs'
     );
@@ -352,72 +358,6 @@ export default function SessionDetail() {
     }
     setDisplayLogs(result);
   }, []);
-
-  const classifyTimelineEvent = useCallback((message: string, level?: string, at?: string): TimelineEvent => {
-    const lower = message.toLowerCase();
-    let type: TimelineEventType = 'info';
-    let title = 'Log Update';
-
-    if (level === 'ERROR' || lower.includes('[orchestration] failed') || lower.includes('error') || lower.includes('failed')) {
-      type = 'error';
-      title = 'Error';
-    } else if (
-      lower.includes('[orchestration] phase 1: planning') ||
-      lower.includes('[orchestration] planning phase') ||
-      lower.includes('[planning]')
-    ) {
-      type = 'planning';
-      title = 'Planning';
-    } else if (
-      lower.includes('[orchestration] phase 2: executing') ||
-      lower.includes('[orchestration] starting executing phase') ||
-      lower.includes('[orchestration] executing step')
-    ) {
-      type = 'executing';
-      title = 'Executing';
-    } else if (
-      lower.includes('[orchestration] phase 3: debugging') ||
-      lower.includes('[orchestration] starting debugging phase') ||
-      lower.includes('[debug')
-    ) {
-      type = 'debugging';
-      title = 'Debugging';
-    } else if (
-      lower.includes('plan_revision') ||
-      lower.includes('[orchestration] phase 4: plan_revision') ||
-      lower.includes('[orchestration] starting plan_revision phase') ||
-      lower.includes('plan revision')
-    ) {
-      type = 'revising_plan';
-      title = 'Plan Revision';
-    } else if (
-      lower.includes('[orchestration] phase 5: task_summary') ||
-      lower.includes('[orchestration] generating summary') ||
-      lower.includes('task_summary')
-    ) {
-      type = 'summarizing';
-      title = 'Summary';
-    } else if (lower.includes('checkpoint') || lower.includes('pause') || lower.includes('resume')) {
-      type = 'checkpoint';
-      title = 'Checkpoint';
-    } else if (lower.includes('started') || lower.includes('stopped') || lower.includes('running')) {
-      type = 'status';
-      title = 'Session Status';
-    }
-
-    return {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      at: at || new Date().toISOString(),
-      type,
-      title,
-      detail: message,
-    };
-  }, []);
-
-  const pushTimelineEvent = useCallback((message: string, level?: string, at?: string) => {
-    const event = classifyTimelineEvent(message, level, at);
-    setTimelineEvents(prev => [...prev.slice(-(MAX_TIMELINE_EVENTS - 1)), event]);
-  }, [classifyTimelineEvent]);
 
   const humanizeToken = useCallback((value?: string | null) => {
     return (value || '')
@@ -823,7 +763,7 @@ export default function SessionDetail() {
   }, [buildOrchestrationTimelineKey, normalizeOrchestrationEvents, toTimelineEventFromOrchestrationEvent]);
 
   const loadStateDiff = useCallback(async (currentSessionId: number, sessionTasks: Task[] = []) => {
-    if (!diagnosticsShownRef.current || diffAvailableRef.current === false) return;
+    if (!diagnosticsShownRef.current) return;
     try {
       const relevantTask = (sessionTasks || [])
         .filter((task) => task.session_id === currentSessionId)
@@ -831,15 +771,8 @@ export default function SessionDetail() {
       const response = await sessionsAPI.getSessionDiff(currentSessionId, {
         task_id: relevantTask?.id,
       });
-      if (response.data?.available === false) {
-        diffAvailableRef.current = null;
-        setStateDiff(null);
-      } else {
-        diffAvailableRef.current = true;
-        setStateDiff(response.data);
-      }
+      setStateDiff(response.data?.available === false ? null : response.data);
     } catch (loadError) {
-      diffAvailableRef.current = false;
       console.debug('State diff unavailable:', loadError);
       setStateDiff(null);
     }
@@ -877,21 +810,11 @@ export default function SessionDetail() {
   }, []);
 
   const loadReplayInvestigation = useCallback(async (currentSessionId: number) => {
-    if (!diagnosticsShownRef.current || replayInvestigationUnavailableRef.current) {
-      return;
-    }
     try {
       const response = await sessionsAPI.getReplay(currentSessionId);
-      if (response.status === 204) {
-        replayInvestigationUnavailableRef.current = true;
-        setReplayInvestigation(null);
-        return;
-      }
-      replayInvestigationUnavailableRef.current = false;
-      setReplayInvestigation(response.data);
+      setReplayInvestigation(response.status === 204 ? null : response.data);
     } catch (loadError) {
       console.debug('Replay investigation unavailable:', loadError);
-      replayInvestigationUnavailableRef.current = true;
       setReplayInvestigation(null);
     }
   }, []);
@@ -1284,6 +1207,26 @@ export default function SessionDetail() {
     }
   }, []);
 
+  /** The present state: when the page opens, by the timer and after every action. */
+  const refresh = useCallback(async () => {
+    const id = Number(sessionId);
+    const turn = ++refreshTurnRef.current;
+    const { data } = await sessionsAPI.getById(id);
+    const tasksRes = await tasksAPI.getByProject(data.project_id || 0, SESSION_TASK_LOOKUP_PARAMS);
+    if (turn !== refreshTurnRef.current) return data; // a later request knows better
+    if (data.status === 'awaiting_input') await loadInterventions(id);
+    else setInterventions((current) => (current.length > 0 ? [] : current));
+    setTasks(pageItems<Task>(tasksRes.data));
+    setSession(data);
+    setRefreshError(null);
+    return data;
+  }, [loadInterventions, sessionId]);
+  /** The same for a page that is already open: what it shows stays, and says so. */
+  const update = useCallback(
+    () => refresh().then(() => undefined, (err) => setRefreshError(apiErrorMessage(err))),
+    [refresh]
+  );
+
   const loadFailureSummary = useCallback(async (id: number) => {
     setFailureSummaryLoading(true);
     try {
@@ -1342,55 +1285,6 @@ export default function SessionDetail() {
     navigate(`/projects/${project.id}?tab=planner`);
   }, [sessionId, project, navigate]);
 
-  const handleRecoveryAction = useCallback((action: RecoveryAction) => {
-    if (!session || !sessionId) return;
-    const id = Number(sessionId);
-    switch (action.action) {
-      case 'resume':
-        void sessionsAPI.resume(id).then(() => sessionsAPI.getById(id)).then((r) => setSession(r.data));
-        break;
-      case 'retry_task':
-        if (action.task_id != null) {
-          void sessionsAPI.runTask(id, action.task_id)
-            .then(() => sessionsAPI.getById(id))
-            .then((r) => setSession(r.data));
-        }
-        break;
-      case 'diagnostics':
-        setActiveTab('timeline');
-        setAdvancedDiagnosticsOpen(true);
-        break;
-      case 'submit_guidance':
-        if (pendingAgentInterventions.length > 0) {
-          setShowAgentInterventionModal(true);
-        } else {
-          setActiveTab('timeline');
-        }
-        break;
-      case 'review_task':
-        if (action.task_id != null) navigate(`/projects/${session.project_id}/tasks/${action.task_id}`);
-        break;
-      case 'rollback':
-        setCheckpointActionIntent('start');
-        break;
-      case 'retry_stronger_lane':
-        void sessionsAPI.retryPlanningLane(id)
-          .then(() => sessionsAPI.getById(id))
-          .then((r) => setSession(r.data))
-          .then(() => {
-            setActiveTab('timeline');
-            void loadDecisionTimeline(id);
-          })
-          .catch((error) => {
-            console.error('Failed to retry with stronger planning lane:', error);
-            alert('Failed to retry with stronger planning lane.');
-          });
-        break;
-      default:
-        break;
-    }
-  }, [loadDecisionTimeline, navigate, pendingAgentInterventions.length, session, sessionId]);
-
   // The recovery advice belongs to the present state, whoever changed it.
   const recoverySessionId = session?.id;
   const recoveryStatus = session?.status;
@@ -1404,18 +1298,29 @@ export default function SessionDetail() {
       setRecoveryContext(null);
     }
     if (recoveryStatus === 'stopped') void loadFailureSummary(recoverySessionId);
-  }, [lastTransitionAt, loadFailureSummary, loadRecoveryContext, loadSessionDigest, recoverySessionId, recoveryStatus]);
+    void loadCheckpointCount(recoverySessionId);
+  }, [lastTransitionAt, loadCheckpointCount, loadFailureSummary, loadRecoveryContext, loadSessionDigest, recoverySessionId, recoveryStatus]);
 
+  const settled = session ? isSettled(session) : true;
   useEffect(() => {
     diagnosticsShownRef.current = diagnosticsShown;
-    if (!recoverySessionId || !diagnosticsShown) return;
-    replayInvestigationUnavailableRef.current = false;
-    void loadDecisionTimeline(recoverySessionId);
-    void loadDivergenceCompare(recoverySessionId);
-    void loadReplayInvestigation(recoverySessionId);
-    void loadKnowledgeUsage(recoverySessionId);
-    void loadStateDiff(recoverySessionId, tasksRef.current);
-  }, [diagnosticsShown, lastTransitionAt, loadDecisionTimeline, loadDivergenceCompare, loadKnowledgeUsage, loadReplayInvestigation, loadStateDiff, recoverySessionId, recoveryStatus]);
+    if (!recoverySessionId || !timelineShown) return;
+    const load = () => {
+      if (document.hidden) return;
+      void loadTimelineEvents(recoverySessionId, tasksRef.current);
+      void loadNarrativeTimeline(recoverySessionId);
+      if (!diagnosticsShown) return;
+      void loadDecisionTimeline(recoverySessionId);
+      void loadDivergenceCompare(recoverySessionId);
+      void loadReplayInvestigation(recoverySessionId);
+      void loadKnowledgeUsage(recoverySessionId);
+      void loadStateDiff(recoverySessionId, tasksRef.current);
+    };
+    load();
+    if (settled) return;
+    const timer = window.setInterval(load, TIMELINE_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [diagnosticsShown, lastTransitionAt, loadDecisionTimeline, loadDivergenceCompare, loadKnowledgeUsage, loadNarrativeTimeline, loadReplayInvestigation, loadStateDiff, loadTimelineEvents, recoverySessionId, recoveryStatus, settled, timelineShown]);
 
   // For a running Session this request also raises the alert for a Task nobody claimed.
   const watchdogNeeded = recoveryStatus === 'running' || diagnosticsShown || activeTab === 'tasks';
@@ -1423,59 +1328,33 @@ export default function SessionDetail() {
     if (recoverySessionId && watchdogNeeded) void loadDispatchWatchdog(recoverySessionId);
   }, [lastTransitionAt, loadDispatchWatchdog, recoverySessionId, watchdogNeeded]);
 
-  const handleSubmitReply = useCallback(async (interventionId: number, reply: string) => {
-    if (!sessionId) return;
+  const answerIntervention = async (call: (id: number) => Promise<unknown>) => {
     try {
-      await sessionsAPI.replyToIntervention(Number(sessionId), interventionId, { reply });
-      await loadInterventions(Number(sessionId));
-      await loadDecisionTimeline(Number(sessionId));
-      const updated = await sessionsAPI.getById(Number(sessionId));
-      setSession(updated.data);
+      await call(Number(sessionId));
     } catch (error) {
-      console.error('Failed to submit reply:', error);
-      alert('Failed to submit reply');
+      alert(apiErrorMessage(error, 'The answer could not be sent.'));
     }
-  }, [loadDecisionTimeline, loadInterventions, sessionId]);
-
-  const handleApproveIntervention = useCallback(async (interventionId: number) => {
-    if (!sessionId) return;
-    try {
-      await sessionsAPI.approveIntervention(Number(sessionId), interventionId);
-      await loadInterventions(Number(sessionId));
-      await loadDecisionTimeline(Number(sessionId));
-      const updated = await sessionsAPI.getById(Number(sessionId));
-      setSession(updated.data);
-    } catch (error) {
-      console.error('Failed to approve intervention:', error);
-      alert('Failed to approve intervention');
-    }
-  }, [loadDecisionTimeline, loadInterventions, sessionId]);
-
-  const handleDenyIntervention = useCallback(async (interventionId: number, reason?: string) => {
-    if (!sessionId) return;
-    try {
-      await sessionsAPI.denyIntervention(Number(sessionId), interventionId, reason ? { reason } : {});
-      await loadInterventions(Number(sessionId));
-      await loadDecisionTimeline(Number(sessionId));
-      const updated = await sessionsAPI.getById(Number(sessionId));
-      setSession(updated.data);
-    } catch (error) {
-      console.error('Failed to deny intervention:', error);
-      alert('Failed to deny intervention');
-    }
-  }, [loadDecisionTimeline, loadInterventions, sessionId]);
+    await update();
+  };
+  const handleSubmitReply = (interventionId: number, reply: string) =>
+    answerIntervention((id) => sessionsAPI.replyToIntervention(id, interventionId, { reply }));
+  const handleApproveIntervention = (interventionId: number) =>
+    answerIntervention((id) => sessionsAPI.approveIntervention(id, interventionId));
+  const handleDenyIntervention = (interventionId: number, reason?: string) =>
+    answerIntervention((id) =>
+      sessionsAPI.denyIntervention(id, interventionId, reason ? { reason } : {})
+    );
 
   const inspectCheckpoint = useCallback(async (checkpointName: string) => {
     if (!sessionId) return;
     try {
       const response = await sessionsAPI.inspectCheckpoint(Number(sessionId), checkpointName);
       setCheckpointInspection(response.data);
-      pushTimelineEvent(`Inspected checkpoint ${checkpointName}`, 'INFO');
     } catch (error) {
       console.error('Failed to inspect checkpoint:', error);
       alert('Failed to inspect checkpoint');
     }
-  }, [pushTimelineEvent, sessionId]);
+  }, [sessionId]);
 
   const setupWebSocket = useCallback(async (session_id: number) => {
     if (wsRef.current || wsConnectingSessionRef.current !== null) {
@@ -1492,6 +1371,9 @@ export default function SessionDetail() {
       }
       console.error('Failed to obtain WebSocket ticket:', error);
       setWsConnected(false);
+      if (shouldReconnectRef.current) {
+        reconnectTimeoutRef.current = setTimeout(() => setupWebSocket(session_id), 3000);
+      }
       return;
     }
 
@@ -1582,8 +1464,7 @@ export default function SessionDetail() {
             console.log('✅ WebSocket connected message received');
           } else if (data.type === 'session_ended') {
             console.log('Session ended via WebSocket, status:', data.status);
-            shouldReconnectRef.current = false;
-            setSession(prev => prev ? { ...prev, status: data.status } : prev);
+            void update();
           } else {
             console.debug('WebSocket message received:', data);
           }
@@ -1600,11 +1481,10 @@ export default function SessionDetail() {
         setWsConnected(false);
       };
 
-      wsRef.current.onclose = () => {
+      ws.onclose = () => {
+        if (wsRef.current !== ws) return; // closed by the page
         if (!shouldReconnectRef.current) {
-          console.log('WebSocket closed');
           setWsConnected(false);
-          wsConnectingSessionRef.current = null;
           wsRef.current = null;
           return;
         }
@@ -1617,70 +1497,42 @@ export default function SessionDetail() {
           setupWebSocket(session_id);
         }, 3000);
       };
-  }, [appendOrchestrationTimelineEvent, applyLogView, formatLogTimestamp, loadDecisionTimeline, loadDispatchWatchdog, loadStateDiff, sessionId]);
+  }, [appendOrchestrationTimelineEvent, applyLogView, formatLogTimestamp, loadDecisionTimeline, loadDispatchWatchdog, loadStateDiff, sessionId, update]);
 
-  const scheduleWebSocketConnect = useCallback(
-    (session_id: number, delayMs: number = 0) => {
-      shouldReconnectRef.current = true;
+  // The live stream is open exactly while the Session runs or waits for an answer.
+  const streamWanted = recoveryStatus === 'running' || recoveryStatus === 'awaiting_input';
+  useEffect(() => {
+    if (!recoverySessionId || !streamWanted) return;
+    shouldReconnectRef.current = true;
+    void setupWebSocket(recoverySessionId);
+    return () => {
+      shouldReconnectRef.current = false;
+      wsConnectingSessionRef.current = null;
+      if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws?.close();
+      setWsConnected(false);
+    };
+  }, [recoverySessionId, setupWebSocket, streamWanted]);
 
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-        reconnectTimeoutRef.current = null;
-      }
-
-      if (wsRef.current || wsConnectingSessionRef.current !== null) {
-        return;
-      }
-
-      reconnectTimeoutRef.current = setTimeout(() => {
-        reconnectTimeoutRef.current = null;
-        setupWebSocket(session_id);
-      }, delayMs);
-    },
-    [setupWebSocket]
-  );
-
-  const replayCheckpoint = useCallback(async (checkpointName: string) => {
-    if (!sessionId || executionAction) return;
-    const previousSession = session;
-    const resumedAt = new Date().toISOString();
-    setSession((current) =>
-      current
-        ? {
-            ...current,
-            status: 'running',
-            is_active: true,
-            resumed_at: resumedAt,
-          }
-        : current
-    );
+  /**
+   * Every action: its refusal is shown, then the true state is loaded. One at a
+   * time, but Stop must work while another one hangs.
+   */
+  const runAction = async (action: SessionAction, call: (id: number) => Promise<unknown>) => {
+    if (executionAction && action !== 'stop') return;
+    setExecutionAction(action);
     try {
-      setExecutionAction('resume');
-      await sessionsAPI.replayCheckpoint(Number(sessionId), checkpointName);
-      pushTimelineEvent(`Replay requested from checkpoint ${checkpointName}`, 'INFO');
-      const updated = await sessionsAPI.getById(Number(sessionId));
-      setSession(updated.data);
-      if (updated.data.project_id) {
-        const tasksRes = await tasksAPI.getByProject(updated.data.project_id, SESSION_TASK_LOOKUP_PARAMS);
-        const taskItems = pageItems<Task>(tasksRes.data);
-        setTasks(taskItems);
-        await loadTimelineEvents(updated.data.id, taskItems);
-        await loadStateDiff(updated.data.id, taskItems);
-      }
-      await loadCheckpointCount(Number(sessionId));
-      if (!wsRef.current && updated.data.status === 'running') {
-        scheduleWebSocketConnect(Number(sessionId), 1200);
-      }
+      await call(Number(sessionId));
     } catch (error) {
-      setSession(previousSession);
-      console.error('Failed to replay checkpoint:', error);
-      const apiError = error as ApiErrorLike;
-      const errorMsg = apiError.response?.data?.detail || apiError.message || 'Unknown error';
-      alert(`Failed to replay checkpoint: ${errorMsg}`);
-    } finally {
-      setExecutionAction(null);
+      alert(apiErrorMessage(error));
     }
-  }, [executionAction, loadCheckpointCount, loadStateDiff, loadTimelineEvents, pushTimelineEvent, scheduleWebSocketConnect, session, sessionId]);
+    await update();
+    setExecutionAction(null);
+  };
+  const replayCheckpoint = (checkpointName: string) =>
+    runAction('resume', (id) => sessionsAPI.replayCheckpoint(id, checkpointName));
 
   const getUsefulCheckpoints = useCallback(() => {
     return [...checkpoints]
@@ -1715,43 +1567,18 @@ export default function SessionDetail() {
       return;
     }
 
-    replayInvestigationUnavailableRef.current = false;
     const abortController = new AbortController();
 
     const loadSessionData = async () => {
       try {
-        const sessionRes = await sessionsAPI.getById(Number(sessionId));
-        const [tasksRes, projectRes] = await Promise.all([
-          tasksAPI.getByProject(sessionRes.data.project_id || 0, SESSION_TASK_LOOKUP_PARAMS),
-          projectsAPI.getById(sessionRes.data.project_id || 0),
-        ]);
-
+        const opened = await refresh();
+        const projectRes = await projectsAPI.getById(opened.project_id || 0);
         if (abortController.signal.aborted) return;
-
-        setSession(sessionRes.data);
-        const taskItems = pageItems<Task>(tasksRes.data);
-        setTasks(taskItems);
         setProject(projectRes.data);
-        await Promise.all([
-          loadCheckpointCount(Number(sessionId)),
-          loadTimelineEvents(sessionRes.data.id, taskItems),
-          loadNarrativeTimeline(sessionRes.data.id),
-        ]);
-
-        if (abortController.signal.aborted) return;
-
-        if (sessionRes.data.status === 'running' || sessionRes.data.status === 'awaiting_input') {
-          scheduleWebSocketConnect(sessionRes.data.id);
-        } else {
-          console.log(`Session is ${sessionRes.data.status}, not connecting WebSocket yet`);
-        }
-        if (sessionRes.data.status === 'awaiting_input') {
-          await loadInterventions(sessionRes.data.id);
-        }
       } catch (err) {
         if (abortController.signal.aborted) return;
         console.error('Failed to load session:', err);
-        setError(err instanceof Error ? err.message : 'Failed to load session');
+        setError(apiErrorMessage(err, 'Failed to load session'));
       } finally {
         setLoading(false);
       }
@@ -1781,131 +1608,15 @@ export default function SessionDetail() {
       await loadLogs();
     })();
 
-    let lastTimelineRefreshAt = 0;
+    return () => abortController.abort();
+  }, [applyLogView, refresh, sessionId, toTerminalLogEntry, visibleLogs]);
 
-    // Poll for status updates every 5 seconds
-    const statusPollInterval = setInterval(async () => {
-      if (!sessionId || abortController.signal.aborted) return;
-      try {
-        const currentSession = await sessionsAPI.getById(Number(sessionId));
-        if (abortController.signal.aborted) return;
-        const currentStatus = currentSession.data.status;
-        setSession(prev => {
-          // Don't let a stale poll response downgrade an active session to "pending"
-          if (prev && prev.status === 'running' && currentStatus === 'pending') return prev;
-          return currentSession.data;
-        });
+  useEffect(() => {
+    if (!recoverySessionId) return;
+    return refreshWhileVisible(update, settled ? SETTLED_REFRESH_MS : LIVE_REFRESH_MS);
+  }, [recoverySessionId, settled, update]);
 
-        if (currentSession.data.project_id) {
-          const currentTasks = await tasksAPI.getByProject(currentSession.data.project_id, SESSION_TASK_LOOKUP_PARAMS);
-          const taskItems = pageItems<Task>(currentTasks.data);
-          setTasks(taskItems);
-          if (currentStatus === 'running') {
-            await loadStateDiff(Number(sessionId), taskItems);
-            const now = Date.now();
-            if (now - lastTimelineRefreshAt > 30_000) {
-              lastTimelineRefreshAt = now;
-              await loadTimelineEvents(Number(sessionId), taskItems);
-              await loadDecisionTimeline(Number(sessionId));
-              await loadNarrativeTimeline(Number(sessionId));
-            }
-          }
-          if (currentStatus === 'running') {
-            replayInvestigationUnavailableRef.current = false;
-          }
-          await loadReplayInvestigation(Number(sessionId));
-        }
-
-        if (
-          (currentStatus === 'running' || currentStatus === 'awaiting_input') &&
-          !wsRef.current
-        ) {
-          console.log(`Session is now ${currentStatus}, connecting WebSocket...`);
-          scheduleWebSocketConnect(Number(sessionId), 1000);
-        }
-
-        if (currentStatus === 'awaiting_input') {
-          await loadInterventions(Number(sessionId));
-        }
-
-        if (currentStatus === 'stopped' || currentStatus === 'paused') {
-          await loadCheckpointCount(Number(sessionId));
-        }
-      } catch (err) {
-        if (abortController.signal.aborted) return;
-        console.warn('Status poll error:', err);
-      }
-    }, 5000);
-
-    // Cleanup WebSocket and interval on unmount
-    return () => {
-      abortController.abort();
-      shouldReconnectRef.current = false;
-      if (wsRef.current) {
-        wsRef.current.close();
-      }
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-      }
-      clearInterval(statusPollInterval);
-    };
-  }, [applyLogView, loadCheckpointCount, loadDecisionTimeline, loadInterventions, loadNarrativeTimeline, loadReplayInvestigation, loadStateDiff, loadTimelineEvents, scheduleWebSocketConnect, sessionId, toTerminalLogEntry, visibleLogs]);
-
-  const handleStartSessionFresh = async () => {
-    if (executionAction) return;
-    if (!session || !sessionId) {
-      console.error('Cannot start: session or sessionId missing');
-      alert('Session not loaded properly');
-      return;
-    }
-    
-    console.log(`Starting session ${sessionId}...`);
-    pushTimelineEvent(`Start requested for session ${sessionId}`, 'INFO');
-    diffAvailableRef.current = null;
-    const previousSession = session;
-    setSession((current) =>
-      current
-        ? {
-            ...current,
-            status: 'running',
-            is_active: true,
-            started_at: current.started_at || new Date().toISOString(),
-          }
-        : current
-    );
-    try {
-      setExecutionAction('start');
-      const response = await sessionsAPI.start(Number(sessionId));
-      console.log('Start API response:', response);
-      const updated = await sessionsAPI.getById(Number(sessionId));
-      console.log('Updated session:', updated.data);
-      setSession(updated.data);
-      if (updated.data.project_id) {
-        const tasksRes = await tasksAPI.getByProject(updated.data.project_id, SESSION_TASK_LOOKUP_PARAMS);
-        const taskItems = pageItems<Task>(tasksRes.data);
-        setTasks(taskItems);
-        await loadTimelineEvents(updated.data.id, taskItems);
-        await loadStateDiff(updated.data.id, taskItems);
-      }
-      await loadCheckpointCount(Number(sessionId));
-      if (updated.data.status === 'running') {
-        if (!wsRef.current) {
-          scheduleWebSocketConnect(Number(sessionId), 1000);
-        }
-      }
-      pushTimelineEvent(`Session started with status: ${updated.data.status}`, 'INFO');
-    } catch (error: unknown) {
-      setSession(previousSession);
-      const apiError = error as ApiErrorLike;
-      console.error('Failed to start session:', error);
-      console.error('Error details:', apiError.response?.data || apiError.message);
-      const errorMsg = apiError.response?.data?.detail || apiError.message || 'Unknown error';
-      pushTimelineEvent(`Session start failed: ${errorMsg}`, 'ERROR');
-      alert(`Failed to start session: ${errorMsg}`);
-    } finally {
-      setExecutionAction(null);
-    }
-  };
+  const handleStartSessionFresh = () => runAction('start', (id) => sessionsAPI.start(id));
 
   const handleStartSession = async () => {
     if (session?.execution_mode === 'manual') {
@@ -1920,69 +1631,10 @@ export default function SessionDetail() {
     await handleStartSessionFresh();
   };
 
-  const handleStopSession = async (force: boolean = false) => {
-    if (!session || !sessionId) return;
-    const previousSession = session;
-    const stoppedAt = new Date().toISOString();
-    setSession((current) =>
-      current
-        ? {
-            ...current,
-            status: 'stopped',
-            is_active: false,
-            stopped_at: stoppedAt,
-          }
-        : current
-    );
-    pushTimelineEvent(`Stop requested for session ${sessionId}`, 'INFO');
-    try {
-      await sessionsAPI.stop(Number(sessionId), force);
-      const updated = await sessionsAPI.getById(Number(sessionId));
-      setSession(updated.data);
-      await loadCheckpointCount(Number(sessionId));
-      await loadStateDiff(Number(sessionId), tasks);
-    } catch (error) {
-      setSession(previousSession);
-      console.error('Failed to stop session:', error);
-      alert('Failed to stop session');
-    }
-  };
+  const handleStopSession = (force: boolean = false) =>
+    runAction('stop', (id) => sessionsAPI.stop(id, force));
 
-  const handlePauseSession = async () => {
-    if (!session || !sessionId) return;
-    const previousSession = session;
-    const pausedAt = new Date().toISOString();
-    setSession((current) =>
-      current
-        ? {
-            ...current,
-            status: 'paused',
-            is_active: false,
-            paused_at: pausedAt,
-          }
-        : current
-    );
-    pushTimelineEvent(`Pause requested for session ${sessionId}`, 'INFO');
-    try {
-      await sessionsAPI.pause(Number(sessionId));
-      const updated = await sessionsAPI.getById(Number(sessionId));
-      setSession(updated.data);
-      await loadCheckpointCount(Number(sessionId));
-      await loadStateDiff(Number(sessionId), tasks);
-      shouldReconnectRef.current = false;
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-        reconnectTimeoutRef.current = null;
-      }
-      if (wsRef.current) {
-        wsRef.current.close();
-      }
-    } catch (error) {
-      setSession(previousSession);
-      console.error('Failed to pause session:', error);
-      alert('Failed to pause session');
-    }
-  };
+  const handlePauseSession = () => runAction('pause', (id) => sessionsAPI.pause(id));
 
   const handleRefreshLogs = async () => {
     if (!sessionId) return;
@@ -1994,50 +1646,8 @@ export default function SessionDetail() {
       applyLogView(terminalLogs, logViewMode);
       console.log(`Refreshed ${terminalLogs.length} logs`);
     } catch (error: unknown) {
-      const apiError = error as ApiErrorLike;
       console.error('Failed to refresh logs:', error);
-      const errorMsg = apiError.response?.data?.detail || apiError.message || 'Unknown error';
-      alert(`Failed to refresh logs: ${errorMsg}`);
-    }
-  };
-
-  const handleResumeSessionDefault = async () => {
-    if (!session || !sessionId) return;
-    const previousSession = session;
-    const resumedAt = new Date().toISOString();
-    setSession((current) =>
-      current
-        ? {
-            ...current,
-            status: 'running',
-            is_active: true,
-            resumed_at: resumedAt,
-          }
-        : current
-    );
-    pushTimelineEvent(`Resume requested for session ${sessionId}`, 'INFO');
-    diffAvailableRef.current = null;
-    try {
-      setExecutionAction('resume');
-      await sessionsAPI.resume(Number(sessionId));
-      const updated = await sessionsAPI.getById(Number(sessionId));
-      setSession(updated.data);
-      if (updated.data.project_id) {
-        const tasksRes = await tasksAPI.getByProject(updated.data.project_id, SESSION_TASK_LOOKUP_PARAMS);
-        const taskItems = pageItems<Task>(tasksRes.data);
-        setTasks(taskItems);
-        await loadTimelineEvents(updated.data.id, taskItems);
-      }
-      await loadCheckpointCount(Number(sessionId));
-      if (!wsRef.current && updated.data.status === 'running') {
-        scheduleWebSocketConnect(Number(sessionId), 1200);
-      }
-    } catch (error) {
-      setSession(previousSession);
-      console.error('Failed to resume session:', error);
-      alert('Failed to resume session');
-    } finally {
-      setExecutionAction(null);
+      alert(`Failed to refresh logs: ${apiErrorMessage(error)}`);
     }
   };
 
@@ -2059,7 +1669,7 @@ export default function SessionDetail() {
         await replayCheckpoint(fallbackResumableCheckpoint.name);
         return;
       }
-      await handleResumeSessionDefault();
+      await runAction('resume', (id) => sessionsAPI.resume(id));
       return;
     }
 
@@ -2071,31 +1681,44 @@ export default function SessionDetail() {
     setCheckpointActionIntent('resume');
   };
 
-  const handleExecuteTask = useCallback(async (task: Task) => {
-    if (!sessionId || executionAction) return;
-    try {
-      setExecutionAction('run-task');
-      await sessionsAPI.runTask(Number(sessionId), task.id);
-      pushTimelineEvent(`Queued task ${task.id}: ${task.title}`, 'INFO');
-      const [updatedSession, updatedTasks] = await Promise.all([
-        sessionsAPI.getById(Number(sessionId)),
-        tasksAPI.getByProject(task.project_id, SESSION_TASK_LOOKUP_PARAMS),
-      ]);
-      setSession(updatedSession.data);
-      const taskItems = pageItems<Task>(updatedTasks.data);
-      setTasks(taskItems);
-      await loadStateDiff(Number(sessionId), taskItems);
-      if (!wsRef.current) {
-        scheduleWebSocketConnect(Number(sessionId), 800);
-      }
-    } catch (error) {
-      console.error('Failed to run task manually:', error);
-      const apiError = error as ApiErrorLike;
-      alert(apiError.response?.data?.detail || 'Failed to queue the selected task');
-    } finally {
-      setExecutionAction(null);
+  const runTask = (taskId: number) =>
+    runAction('run-task', (id) => sessionsAPI.runTask(id, taskId));
+
+  const handleRecoveryAction = (action: RecoveryAction) => {
+    if (!session) return;
+    switch (action.action) {
+      case 'resume':
+        void handleResumeSession();
+        break;
+      case 'retry_task':
+        if (action.task_id != null) void runTask(action.task_id);
+        break;
+      case 'diagnostics':
+        setActiveTab('timeline');
+        setAdvancedDiagnosticsOpen(true);
+        break;
+      case 'submit_guidance':
+        if (pendingAgentInterventions.length > 0) {
+          setShowAgentInterventionModal(true);
+        } else {
+          setActiveTab('timeline');
+        }
+        break;
+      case 'review_task':
+        if (action.task_id != null) navigate(`/projects/${session.project_id}/tasks/${action.task_id}`);
+        break;
+      case 'rollback':
+        setCheckpointActionIntent('start');
+        break;
+      case 'retry_stronger_lane':
+        void runAction('run-task', (id) => sessionsAPI.retryPlanningLane(id)).then(() =>
+          setActiveTab('timeline')
+        );
+        break;
+      default:
+        break;
     }
-  }, [executionAction, loadStateDiff, pushTimelineEvent, scheduleWebSocketConnect, sessionId]);
+  };
 
   const handleExecutionModeChange = useCallback(async (mode: 'automatic' | 'manual') => {
     if (!sessionId || !session) return;
@@ -2104,12 +1727,11 @@ export default function SessionDetail() {
         execution_mode: mode,
       });
       setSession(response.data);
-      pushTimelineEvent(`Execution mode switched to ${mode}`, 'INFO');
     } catch (error) {
       console.error('Failed to update execution mode:', error);
       alert('Failed to update execution mode');
     }
-  }, [pushTimelineEvent, session, sessionId]);
+  }, [session, sessionId]);
 
   const handleAddOperatorGuidance = async () => {
     if (!sessionId || !interventionPrompt.trim()) return;
@@ -2118,7 +1740,6 @@ export default function SessionDetail() {
       await sessionsAPI.addOperatorGuidance(Number(sessionId), {
         guidance: interventionPrompt.trim(),
       });
-      pushTimelineEvent('Operator guidance added', 'INFO');
       await loadDecisionTimeline(Number(sessionId));
       setInterventionPrompt('');
     } catch (error) {
@@ -2129,7 +1750,7 @@ export default function SessionDetail() {
   };
 
   const renderOperatorGuidanceComposer = () => {
-    if (!session || TERMINAL_SESSION_STATUSES.has(session.status)) {
+    if (!session || session.status === 'completed' || TERMINAL_SESSION_STATUSES.has(session.status)) {
       return null;
     }
 
@@ -2192,8 +1813,8 @@ export default function SessionDetail() {
       interventionId: newestPendingAgentIntervention.id,
       title:
         newestPendingAgentIntervention.intervention_type === 'approval'
-          ? 'OpenClaw wants approval'
-          : 'OpenClaw needs guidance',
+          ? 'The run needs your approval'
+          : 'The run needs your guidance',
       message: newestPendingAgentIntervention.prompt,
     });
     toastTimeoutRef.current = setTimeout(() => {
@@ -2231,20 +1852,22 @@ export default function SessionDetail() {
               {isActionAllowed('pause_session') && (
                 <button
                   onClick={handlePauseSession}
+                  disabled={Boolean(executionAction)}
                   className="flex items-center gap-2 px-4 py-2 bg-yellow-600 hover:bg-yellow-700 text-white rounded-lg text-sm transition-colors"
                 >
                   <Pause className="h-4 w-4" />
-                  Pause
+                  {executionAction === 'pause' ? 'Pausing...' : 'Pause'}
                 </button>
               )}
               {isActionAllowed('stop_session') && (
                 <>
                   <button
                     onClick={() => handleStopSession(false)}
+                    disabled={Boolean(executionAction)}
                     className="flex items-center gap-2 px-4 py-2 rounded-md border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface-deep)] text-slate-300 hover:border-[color:var(--oc-border)] hover:text-white rounded-lg text-sm transition-colors"
                   >
                     <Square className="h-4 w-4" />
-                    Stop
+                    {executionAction === 'stop' ? 'Stopping...' : 'Stop'}
                   </button>
                   <button
                     onClick={() => handleStopSession(true)}
@@ -2466,9 +2089,9 @@ export default function SessionDetail() {
           <div className="w-full max-w-3xl rounded-2xl border border-amber-700/50 bg-[color:var(--oc-shell)] shadow-2xl">
             <div className="flex items-start justify-between gap-4 border-b border-[color:var(--oc-border-soft)] px-6 py-4">
               <div>
-                <p className="text-sm font-semibold text-amber-300">OpenClaw Needs Your Input</p>
+                <p className="text-sm font-semibold text-amber-300">The run needs your input</p>
                 <p className="mt-1 text-sm text-slate-300">
-                  OpenClaw paused execution and is waiting for your confirmation before it continues.
+                  It is paused and continues after your answer.
                 </p>
               </div>
               <button
@@ -2479,14 +2102,6 @@ export default function SessionDetail() {
               </button>
             </div>
             <div className="max-h-[70vh] overflow-y-auto px-6 py-5">
-              <div className="mb-4 rounded-xl border border-amber-700/40 bg-amber-950/30 p-4">
-                <p className="text-sm font-medium text-amber-200">
-                  What this looks like now
-                </p>
-                <p className="mt-1 text-sm text-slate-300">
-                  OpenClaw will stop, open this panel, and ask in chat form. You can approve, deny, or reply with guidance, then the run continues from the paused step.
-                </p>
-              </div>
               {agentInterventionTimeline.length > 0 && (
                 <div className="mb-4 rounded-xl border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface-deep)] p-4">
                   <p className="text-sm font-medium text-slate-100">Recent intervention timeline</p>
@@ -2494,7 +2109,7 @@ export default function SessionDetail() {
                     {agentInterventionTimeline.map((item) => {
                       const actionLabel =
                         item.status === 'pending'
-                          ? 'OpenClaw asked'
+                          ? 'The run asked'
                           : item.status === 'approved'
                             ? 'You approved'
                             : item.status === 'denied'
@@ -2564,6 +2179,7 @@ export default function SessionDetail() {
 
       <SessionConnectionNotice
         checkpointCount={checkpointCount}
+        refreshError={refreshError}
         session={session}
         wsConnected={wsConnected}
       />
@@ -2709,7 +2325,8 @@ export default function SessionDetail() {
           <SessionTasksPanel
             actionButtons={getActionButtons()}
             formatDateTime={formatDateTime}
-            onExecuteTask={handleExecuteTask}
+            executionAction={executionAction}
+            onExecuteTask={(task) => void runTask(task.id)}
             session={session}
             tasks={tasks}
             dispatchWatchdog={dispatchWatchdog}

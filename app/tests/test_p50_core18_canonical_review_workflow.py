@@ -11,6 +11,8 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+import pytest
+
 from app.models import Project
 from app.models import Session as SessionModel
 from app.models import (
@@ -23,6 +25,10 @@ from app.models import (
 from app.services.session import session_inspection_service as inspection
 from app.services.tasks.service import TaskService
 from app.services.orchestration.execution.runtime import workspace_snapshot_key
+from app.services.orchestration.run_state.transitions import (
+    mark_task_attempt_running,
+    reset_active_attempts_for_session_stop,
+)
 from app.tests.test_pr20_t3a2_request_changes_boundary import _stub_retry_publication
 from app.tests.test_project_baseline_regressions import _seed_publication_evidence
 
@@ -183,6 +189,66 @@ def test_request_changes_keeps_feedback_and_queues_from_the_published_baseline(
     assert published["prompt"] == DESCRIPTION
     # The held candidate was not published; the rerun starts from this root.
     assert (project_root / "frontmatter.py").read_text() == "DRAFT = False\n"
+
+
+@pytest.mark.parametrize("accepted_meanwhile", [False, True])
+def test_a_paused_correction_continues_unless_its_review_was_decided(
+    authenticated_client, db_session, tmp_path: Path, monkeypatch, accepted_meanwhile
+):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", False)
+    task, _, _ = _canonical_candidate(db_session, tmp_path, "paused")
+    changed = authenticated_client.post(
+        f"/api/v1/tasks/{task.id}/request-changes",
+        json={"note": "Also skip draft: yes"},
+    )
+    assert changed.status_code == 200, changed.text
+    _stub_retry_publication(monkeypatch)
+    retry = authenticated_client.post(
+        f"/api/v1/tasks/{task.id}/retry",
+        json={
+            "execution_scope": "new_session",
+            "create_new_session": True,
+            "retry_intent": "request_changes",
+        },
+    )
+    assert retry.status_code == 200, retry.text
+    first = db_session.get(TaskExecution, retry.json()["task_execution_id"])
+    session = db_session.get(SessionModel, first.session_id)
+    link = db_session.query(SessionTask).filter_by(session_id=session.id).one()
+    mark_task_attempt_running(task=task, session_task_link=link, task_execution=first)
+    reset_active_attempts_for_session_stop(db_session, session_id=session.id)
+    session.status = "paused"
+    if accepted_meanwhile:
+        task.workspace_status = "promoted"
+    db_session.commit()
+
+    sent = []
+    monkeypatch.setattr(
+        "app.tasks.worker.execute_orchestration_task.apply_async",
+        lambda *args, **kwargs: sent.append(kwargs),
+    )
+    resumed = authenticated_client.post(f"/api/v1/sessions/{session.id}/resume")
+
+    db_session.refresh(task)
+    if accepted_meanwhile:
+        assert resumed.status_code == 409
+        assert (sent, task.workspace_status) == ([], "promoted")
+        return
+    assert resumed.status_code == 200, resumed.text
+    assert len(sent) == 1
+    latest = (
+        db_session.query(TaskExecution)
+        .filter_by(task_id=task.id)
+        .order_by(TaskExecution.id.desc())
+        .first()
+    )
+    assert latest.id > first.id
+    assert (
+        latest.dispatch_invocation["acceptance_authority"]
+        == first.dispatch_invocation["acceptance_authority"]
+    )
 
 
 def test_reject_restores_and_withdraws_review_authority(

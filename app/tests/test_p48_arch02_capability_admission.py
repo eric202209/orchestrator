@@ -25,6 +25,7 @@ from app.services.orchestration.validation.rules.core_execution_capability impor
     local_executor_command_examples,
 )
 from app.services.sandbox_bridge import docker_executor
+from app.services.tasks.attempt_facts import explain_failure
 from app.tests.test_p46c01_c3_planning_circuit_breaker import _Product
 
 _ROUTE_ENV = (
@@ -189,6 +190,12 @@ def test_coding_task_without_containment_is_refused_before_any_request(
     assert record["execution_profile"] == "full_lifecycle"
     session = product.db.get(SessionModel, refused.session_id)
     assert session.status not in {"running", "recovering", "retry_pending"}
+    # Not a fault of the model server, and no repeat can change it.
+    assert refused.category == "backend_configuration_invalid"
+    task = product.db.get(Task, product.task_id)
+    assert "not set up to run code" in explain_failure(
+        refused.category, task.error_message
+    )
 
 
 @pytest.mark.production_execution_boundary
