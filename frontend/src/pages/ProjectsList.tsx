@@ -1,3 +1,4 @@
+import { apiDate } from '@/lib/apiDate';
 import { useCallback, useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { projectsAPI, tasksAPI } from '../api/client';
@@ -11,7 +12,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
-import { EmptyState, Skeleton } from '../components/ui';
+import { EmptyState, LoadFailed, Skeleton } from '../components/ui';
 
 const taskNeedsReview = (task: Task): boolean =>
   task.workspace_status === 'ready' || task.workspace_status === 'changes_requested';
@@ -31,6 +32,7 @@ function ProjectsList() {
   const [newProjectRules, setNewProjectRules] = useState('');
   const [creatingProject, setCreatingProject] = useState(false);
   const [updatingProject, setUpdatingProject] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [reviewCounts, setReviewCounts] = useState<Record<number, number>>({});
 
@@ -90,8 +92,10 @@ function ProjectsList() {
         order_dir: 'desc',
       });
       setProjects(pageItems<Project>(projectsResponse.data));
+      setLoadFailed(false);
     } catch (error) {
       console.error('Failed to fetch projects:', error);
+      setLoadFailed(true);
     } finally {
       setLoading(false);
     }
@@ -248,7 +252,9 @@ function ProjectsList() {
       </div>
 
         {/* Projects Grid */}
-        {projects.length === 0 ? (
+        {projects.length === 0 && loadFailed ? (
+          <LoadFailed what="Projects" onRetry={() => void fetchProjects()} />
+        ) : projects.length === 0 ? (
           <EmptyState
             icon={GitBranch}
             title="No projects yet"
@@ -369,7 +375,7 @@ function ProjectsList() {
                       {project.branch}
                     </span>
                   </div>
-                  <span>{formatDistanceToNow(new Date(project.created_at), { addSuffix: true })}</span>
+                  <span>{formatDistanceToNow(apiDate(project.created_at), { addSuffix: true })}</span>
                 </div>
                 {reviewCounts[project.id] > 0 && (
                   <div className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs font-medium text-amber-200">

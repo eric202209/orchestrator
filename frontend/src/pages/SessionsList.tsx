@@ -1,3 +1,5 @@
+import { describeSessionRuntime } from '@/lib/attemptFacts';
+import { apiDate } from '@/lib/apiDate';
 import { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { sessionsAPI, projectsAPI } from '../api/client';
@@ -10,7 +12,7 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
-import { EmptyState, Skeleton } from '../components/ui';
+import { EmptyState, LoadFailed, Skeleton } from '../components/ui';
 import { PaginationControls } from '../components/PaginationControls';
 
 const sessionAccentClasses: Record<string, string> = {
@@ -47,13 +49,7 @@ const getSessionTime = (session: Session): number => {
     session.resumed_at ||
     session.started_at ||
     session.created_at;
-  return candidate ? new Date(candidate).getTime() : 0;
-};
-
-const formatModelLane = (session: Session): string => {
-  const label = session.model_lane_label || session.model_lane_metadata?.label;
-  if (!label) return 'unknown lane';
-  return label.replace(/_/g, ' ');
+  return candidate ? apiDate(candidate).getTime() : 0;
 };
 
 function filterToParams(filter: SessionFilter): Record<string, unknown> {
@@ -84,6 +80,8 @@ function SessionsList() {
     has_previous: false,
   });
 
+  const [loadFailed, setLoadFailed] = useState(false);
+
   const fetchSessions = useCallback(async (currentPage: number, currentFilter: SessionFilter, currentQuery: string) => {
     try {
       const filterParams = filterToParams(currentFilter);
@@ -97,6 +95,7 @@ function SessionsList() {
       } as Record<string, unknown>);
       const data = res.data as Page<Session>;
       setSessions(data.items ?? []);
+      setLoadFailed(false);
       setPageData({
         page: data.page,
         per_page: data.per_page,
@@ -107,6 +106,7 @@ function SessionsList() {
       });
     } catch (error) {
       console.error('Failed to fetch sessions:', error);
+      setLoadFailed(true);
     }
   }, []);
 
@@ -199,6 +199,8 @@ function SessionsList() {
             </div>
           ))}
         </div>
+      ) : sessions.length === 0 && loadFailed ? (
+        <LoadFailed what="Runs" onRetry={() => void fetchSessions(page, filter, query)} />
       ) : pageData.total === 0 && page === 1 ? (
         filter === 'needs_attention' && !query.trim() ? (
           <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-8 text-center">
@@ -273,12 +275,12 @@ function SessionsList() {
                       {session.execution_mode ? `${session.execution_mode} mode` : 'workflow session'}
                     </p>
                     <p className="mt-1 truncate text-slate-500">
-                      {formatModelLane(session)}
+                      {describeSessionRuntime(session)}
                     </p>
                   </div>
 
                   <div className="flex items-center justify-between gap-3 text-xs text-slate-400 md:justify-end">
-                    <span>{formatDistanceToNow(new Date(getSessionTime(session) || session.created_at), { addSuffix: true })}</span>
+                    <span>{formatDistanceToNow(new Date(getSessionTime(session)), { addSuffix: true })}</span>
                     {session.started_at && (
                       <span className="flex items-center gap-1">
                         <Clock className="h-3 w-3" />

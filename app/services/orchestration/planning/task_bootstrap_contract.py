@@ -675,8 +675,11 @@ _EXISTING_TEST_MODIFIERS = frozenset(
 )
 _TEST_PROHIBITION_RE = re.compile(
     r"\b(?:do\s+not|don't|never|without|no\s+need\s+to)\s+"
-    r"(?:create|creating|write|writing|add|adding|include|including|"
-    r"provide|providing|implement|implementing)\b[^.;\n]*?"
+    # "do not change or add any test": the negation covers what follows "or".
+    r"(?:(?:[^\s;]+\s+){1,12}?n?or\s+)?"
+    r"(?:(?:create|creating|write|writing|add|adding|include|including|"
+    r"provide|providing|implement|implementing)\b[^.;\n]*?|"
+    r"(?:extend|extending|update|updating)\s+(?:[a-z0-9-]+\s+){0,3}?)"
     + _TEST_NOUN
     + r"|\bno\s+(?:new\s+|additional\s+|extra\s+|further\s+|more\s+)?tests?\s+"
     r"(?:are\s+|is\s+)?(?:required|needed|necessary)\b"

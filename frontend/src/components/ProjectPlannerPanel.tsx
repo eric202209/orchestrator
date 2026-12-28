@@ -1,3 +1,4 @@
+import { apiDate } from '@/lib/apiDate';
 import type { Dispatch, SetStateAction } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { formatDistanceToNow } from 'date-fns'
@@ -893,7 +894,7 @@ export function ProjectPlannerPanel({
                         </div>
                         <div className="mt-2 text-xs text-slate-500">
                           Updated{' '}
-                          {formatDistanceToNow(new Date(session.updated_at || session.created_at), {
+                          {formatDistanceToNow(apiDate(session.updated_at || session.created_at), {
                             addSuffix: true,
                           })}
                         </div>
@@ -1245,7 +1246,7 @@ export function ProjectPlannerPanel({
                       >
                         <div className="text-sm font-medium text-white">{plan.title}</div>
                         <div className="mt-1 text-xs text-slate-400">
-                          {formatDistanceToNow(new Date(plan.created_at), { addSuffix: true })}
+                          {formatDistanceToNow(apiDate(plan.created_at), { addSuffix: true })}
                         </div>
                       </button>
                       <div className="mt-3 flex justify-end">

@@ -1,3 +1,4 @@
+import { apiDate } from '@/lib/apiDate';
 import { useState, useEffect, useCallback } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import { BookOpen, Search, ChevronRight, RefreshCw, Archive, RotateCcw, Pencil, X, Info, AlertTriangle } from 'lucide-react';
@@ -16,7 +17,7 @@ import { cn } from '@/lib/utils';
 
 function fmtDate(iso: string | null | undefined): string {
   if (!iso) return '—';
-  const d = new Date(iso);
+  const d = apiDate(iso);
   return d.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
 }
 

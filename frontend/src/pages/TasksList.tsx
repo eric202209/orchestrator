@@ -1,3 +1,4 @@
+import { apiDate } from '@/lib/apiDate';
 import { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { tasksAPI, projectsAPI } from '@/api/client';
@@ -8,7 +9,7 @@ import {
   GitBranch,
   AlertTriangle
 } from 'lucide-react';
-import { StatusBadge, LoadingSpinner, EmptyState } from '@/components/ui';
+import { StatusBadge, LoadingSpinner, EmptyState, LoadFailed } from '@/components/ui';
 import { PaginationControls } from '@/components/PaginationControls';
 
 type TaskStatusFilter = 'all' | 'review' | 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
@@ -47,6 +48,7 @@ function TasksList() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>('all');
   const [page, setPage] = useState(1);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [pageData, setPageData] = useState<Omit<Page<Task>, 'items'>>({
     page: 1,
     per_page: PER_PAGE,
@@ -69,6 +71,7 @@ function TasksList() {
       } as Record<string, unknown>);
       const data = res.data as Page<Task>;
       setTasks(data.items ?? []);
+      setLoadFailed(false);
       setPageData({
         page: data.page,
         per_page: data.per_page,
@@ -79,6 +82,7 @@ function TasksList() {
       });
     } catch (error) {
       console.error('Failed to fetch tasks:', error);
+      setLoadFailed(true);
     }
   }, []);
 
@@ -168,7 +172,9 @@ function TasksList() {
       </div>
 
       {/* Tasks list */}
-      {tasks.length === 0 ? (
+      {tasks.length === 0 && loadFailed ? (
+        <LoadFailed what="Tasks" onRetry={() => void fetchTasks(page, statusFilter, searchQuery)} />
+      ) : tasks.length === 0 ? (
         statusFilter === 'review' && !searchQuery ? (
           <div className="rounded-lg border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] p-8 text-center">
             <ListTodo className="mx-auto mb-3 h-8 w-8 text-emerald-500/50" />
@@ -235,7 +241,7 @@ function TasksList() {
                         </span>
                       )}
                       {task.created_at && (
-                        <span>{new Date(task.created_at).toLocaleDateString()}</span>
+                        <span>{apiDate(task.created_at).toLocaleDateString()}</span>
                       )}
                     </div>
                   </div>

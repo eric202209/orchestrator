@@ -1,3 +1,4 @@
+import { apiDate } from '@/lib/apiDate';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { BarChart2, ChevronDown, RefreshCw } from 'lucide-react';
@@ -52,13 +53,13 @@ function fmtNum(v: number | null | undefined): string {
 }
 
 function secsAgo(iso: string): string {
-  const diff = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
+  const diff = Math.round((Date.now() - apiDate(iso).getTime()) / 1000);
   if (diff < 60) return `${diff}s ago`;
   return `${Math.floor(diff / 60)}m ago`;
 }
 
 function fmtGeneratedAt(iso: string): string {
-  const d = new Date(iso);
+  const d = apiDate(iso);
   const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
   const month = months[d.getUTCMonth()];
   const day = d.getUTCDate();

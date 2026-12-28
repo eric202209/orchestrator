@@ -275,7 +275,12 @@ def classify_model_lane(
     adaptation_normalized = str(adaptation_profile or "").strip().lower()
     reasons: List[str] = []
 
-    if "openai" in backend_normalized:
+    if backend_normalized == "openai_chat_completions":
+        # A protocol, not a place: the endpoint may be local or hosted.
+        label = "openai_compatible"
+        capability_tier = "unknown"
+        reasons.append("OpenAI-compatible endpoint")
+    elif "openai" in backend_normalized:
         label = "hosted_openai"
         capability_tier = "hosted"
         reasons.append("Hosted OpenAI backend")
@@ -337,6 +342,20 @@ def classify_model_lane(
 def model_lane_snapshot(db: Optional[Session] = None) -> Dict[str, Any]:
     backend = get_effective_agent_backend(settings.AGENT_BACKEND, db=db)
     model_family = get_effective_agent_model_family(settings.AGENT_MODEL, db=db)
+    if db is not None:
+        # The execution role may have its own backend and model.
+        from app.services.agents.agent_runtime import (
+            BackendRole,
+            resolve_runtime_configuration,
+        )
+
+        try:
+            configuration = resolve_runtime_configuration(db, BackendRole.EXECUTION)
+            backend = configuration.backend_name
+            model_family = configuration.model_family
+        except ValueError:
+            # Dispatch reports a wrong configuration; the label must not.
+            pass
     adaptation_profile = get_effective_adaptation_profile(db=db)
     return classify_model_lane(
         backend=backend,

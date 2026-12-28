@@ -1,3 +1,4 @@
+import { apiDate } from '@/lib/apiDate';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { sessionsAPI, tasksAPI, projectsAPI } from '@/api/client';
@@ -229,8 +230,8 @@ export default function SessionDetail() {
     .filter((i) => i.initiated_by !== 'human')
     .slice()
     .sort((a, b) => {
-      const left = new Date(b.created_at).getTime();
-      const right = new Date(a.created_at).getTime();
+      const left = apiDate(b.created_at).getTime();
+      const right = apiDate(a.created_at).getTime();
       return left - right;
     })
     .slice(0, 5);
@@ -298,9 +299,7 @@ export default function SessionDetail() {
 
   const parseApiDate = useCallback((value?: string | null): Date | null => {
     if (!value) return null;
-    const hasTimezone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value);
-    const normalized = hasTimezone ? value : `${value}Z`;
-    const parsed = new Date(normalized);
+    const parsed = apiDate(value);
     return Number.isNaN(parsed.getTime()) ? null : parsed;
   }, []);
 
@@ -1356,6 +1355,9 @@ export default function SessionDetail() {
           setActiveTab('timeline');
         }
         break;
+      case 'review_task':
+        if (action.task_id != null) navigate(`/projects/${session.project_id}/tasks/${action.task_id}`);
+        break;
       case 'rollback':
         setCheckpointActionIntent('start');
         break;
@@ -1377,7 +1379,7 @@ export default function SessionDetail() {
       default:
         break;
     }
-  }, [loadDecisionTimeline, loadRecoveryContext, loadSessionDigest, pendingAgentInterventions.length, session, sessionId]);
+  }, [loadDecisionTimeline, loadRecoveryContext, loadSessionDigest, navigate, pendingAgentInterventions.length, session, sessionId]);
 
   const handleSubmitReply = useCallback(async (interventionId: number, reply: string) => {
     if (!sessionId) return;

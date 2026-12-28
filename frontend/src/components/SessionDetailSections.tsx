@@ -1,3 +1,5 @@
+import { describeSessionRuntime } from '@/lib/attemptFacts';
+import { apiDate } from '@/lib/apiDate';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
 import type {
@@ -437,8 +439,9 @@ const getDecisionEventEvidence = (event: SessionDecisionEvent): OperatorEvidence
 
 const formatRunDuration = (session: Session): string => {
   if (!session.started_at) return 'Not started';
-  const startedAt = new Date(session.started_at);
-  const endedAt = session.stopped_at ? new Date(session.stopped_at) : new Date();
+  const startedAt = apiDate(session.started_at);
+  const ended = session.stopped_at || (session.status === 'paused' ? session.paused_at : null);
+  const endedAt = ended ? apiDate(ended) : new Date();
 
   if (Number.isNaN(startedAt.getTime()) || Number.isNaN(endedAt.getTime())) {
     return 'Unknown';
@@ -552,12 +555,6 @@ interface SessionHeaderProps {
   actionButtons: ReactNode;
 }
 
-const formatModelLaneLabel = (session: Session): string => {
-  const label = session.model_lane_label || session.model_lane_metadata?.label;
-  if (!label) return 'unknown lane';
-  return label.replace(/_/g, ' ');
-};
-
 export function SessionHeader({
   project,
   session,
@@ -591,8 +588,8 @@ export function SessionHeader({
           )}
         </p>
         <p className="mt-1 text-xs text-slate-500">
-          {formatModelLaneLabel(session)}
-          {session.model_lane_metadata?.capability_tier
+          {describeSessionRuntime(session)}
+          {session.model_lane_metadata?.capability_tier && session.model_lane_metadata.capability_tier !== 'unknown'
             ? ` • ${session.model_lane_metadata.capability_tier.replace(/_/g, ' ')}`
             : ''}
         </p>
@@ -639,7 +636,7 @@ export function SessionConnectionNotice({
       {session.last_alert_message && (
         <div className="rounded-lg border border-amber-700/50 bg-amber-900/20 p-4">
           <p className="text-sm text-amber-300">
-            Alert{session.last_alert_at ? ` • ${new Date(session.last_alert_at).toLocaleString()}` : ''}: {humanizeAlertMessage(session.last_alert_message)}
+            Alert{session.last_alert_at ? ` • ${apiDate(session.last_alert_at).toLocaleString()}` : ''}: {humanizeAlertMessage(session.last_alert_message)}
           </p>
         </div>
       )}
@@ -2475,7 +2472,7 @@ export function HumanInterventionPanel({
             </div>
             {intervention.expires_at && (
               <span className="text-xs text-slate-400">
-                Expires: {new Date(intervention.expires_at).toLocaleString()}
+                Expires: {apiDate(intervention.expires_at).toLocaleString()}
               </span>
             )}
           </div>
@@ -2994,6 +2991,14 @@ function PreservedItem({
   );
 }
 
+const failedChangesText = (
+  preserved: SessionRecoveryContext['preserved'],
+  withoutFailure: string
+): string => {
+  if (preserved.failed_task_changes_kept) return 'kept for review, not published';
+  return preserved.failed_task_rolled_back ? 'none kept' : withoutFailure;
+};
+
 export function SessionRecoveryCard({
   context,
   loading,
@@ -3046,6 +3051,7 @@ export function SessionRecoveryCard({
     switch (action) {
       case 'retry_task': return <RotateCcw className="h-3.5 w-3.5" />;
       case 'resume': return <RefreshCw className="h-3.5 w-3.5" />;
+      case 'review_task': return <ClipboardList className="h-3.5 w-3.5" />;
       case 'diagnostics': return <FileText className="h-3.5 w-3.5" />;
       case 'rollback': return <RotateCcw className="h-3.5 w-3.5" />;
       case 'retry_stronger_lane': return <RefreshCw className="h-3.5 w-3.5" />;
@@ -3087,7 +3093,7 @@ export function SessionRecoveryCard({
         {/* Stop reasons */}
         <div>
           <p className="mb-2 text-xs font-semibold uppercase tracking-widest text-slate-400">
-            Session paused because
+            {session_status === 'paused' ? 'Session paused because' : session_status === 'awaiting_input' ? 'Session is waiting because' : 'Why the session ended'}
           </p>
           <ul className="space-y-1">
             {stop_reasons.map((reason, i) => (
@@ -3154,7 +3160,7 @@ export function SessionRecoveryCard({
                     )}
                     {task.status === 'failed' && (
                       <span className="text-red-400">
-                        rolled back{task.repair_attempts > 0 ? ` · ${task.repair_attempts} repair attempt${task.repair_attempts !== 1 ? 's' : ''}` : ''}
+                        {task.changes_kept ? 'failed · changes kept' : 'failed'}{task.repair_attempts > 1 ? ` · ${task.repair_attempts} failed attempts` : ''}
                       </span>
                     )}
                     {task.status === 'not_started' && (
@@ -3185,7 +3191,7 @@ export function SessionRecoveryCard({
             />
             <PreservedItem
               label="Failed task changes"
-              sub={preserved.failed_task_rolled_back ? 'not committed, rolled back' : 'no failed tasks'}
+              sub={failedChangesText(preserved, 'no failed tasks')}
               ok={!preserved.failed_task_rolled_back}
             />
             <PreservedItem
@@ -3356,7 +3362,7 @@ export function SessionDigestPanel({
       'WHAT WAS PRESERVED',
       `Completed task workspace: ${digest.preserved.completed_tasks_checkpointed ? 'preserved' : 'not available'}`,
       `Conversation context: ${digest.preserved.conversation_history_resumable ? 'resumable' : 'not available'}`,
-      `Failed task changes: ${digest.preserved.failed_task_rolled_back ? 'rolled back' : 'none recorded'}`,
+      `Failed task changes: ${failedChangesText(digest.preserved, 'none recorded')}`,
       `Remaining plan: ${digest.preserved.remaining_plan_intact ? 'intact' : 'fully attempted'}`,
       '',
       'WHAT TO DO NEXT',
@@ -3489,7 +3495,7 @@ export function SessionDigestPanel({
                 />
                 <PreservedItem
                   label="Failed task changes"
-                  sub={digest.preserved.failed_task_rolled_back ? 'rolled back' : 'none recorded'}
+                  sub={failedChangesText(digest.preserved, 'none recorded')}
                   ok={!digest.preserved.failed_task_rolled_back}
                 />
                 <PreservedItem

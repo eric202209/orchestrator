@@ -194,7 +194,9 @@ def settle_plan_checks(
             {
                 "description": "Run the tests of what this Plan changes",
                 "commands": [command],
-                "verification": None,
+                # Completion and review read a step's evidence from here. The
+                # command still runs once.
+                "verification": command,
                 "expected_files": [],
             }
         )

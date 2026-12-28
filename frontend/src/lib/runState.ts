@@ -7,7 +7,21 @@ import type {
   TaskExecutionChangeSet,
 } from '@/types/api';
 
+/** What Request Changes does, for every place that offers it. */
+export const REQUEST_CHANGES_EFFECT =
+  'The new run continues from the changes you reviewed and follows your note. If they no longer fit the present project files, it plans again from those files. Nothing is published until you accept it.';
+
+/** The reviewer's own words in a promotion note, without the lines the product adds. */
+export function reviewerNote(note?: string | null): string {
+  return (note || '')
+    .split('\n')
+    .filter((line) => !/^(Runtime execution captured a change-set artifact|Changes recorded; awaiting operator review)/.test(line))
+    .join('\n')
+    .trim();
+}
+
 export type ProductRunState =
+  | 'waiting'
   | 'running'
   | 'completed'
   | 'failed'
@@ -31,9 +45,8 @@ export interface ProductRunStateDisplay {
   badgeClass: string;
 }
 
+const waitingStatuses = new Set(['pending', 'queued']);
 const runningStatuses = new Set([
-  'pending',
-  'queued',
   'running',
   'active',
   'awaiting_input',
@@ -79,6 +92,10 @@ export function deriveRunState(input: RunStateInput): ProductRunState {
 
   if (runningStatuses.has(taskStatus) || runningStatuses.has(sessionStatus)) {
     return 'running';
+  }
+
+  if (waitingStatuses.has(taskStatus) || waitingStatuses.has(sessionStatus)) {
+    return 'waiting';
   }
 
   if (input.rollbackAvailable) {
@@ -269,11 +286,17 @@ export function getRunStateDisplay(state: ProductRunState): ProductRunStateDispl
         description: 'The run stopped without accepted changes.',
         badgeClass: 'border-red-500/30 bg-red-500/10 text-red-300',
       };
+    case 'waiting':
+      return {
+        label: 'Not Running',
+        description: 'Not started yet, or waiting in the queue.',
+        badgeClass: 'border-slate-500/30 bg-slate-500/10 text-slate-300',
+      };
     case 'running':
     default:
       return {
         label: 'Active',
-        description: 'Work is not in a terminal state.',
+        description: 'Running, paused, or waiting for your answer.',
         badgeClass: 'border-sky-500/30 bg-sky-500/10 text-sky-300',
       };
   }

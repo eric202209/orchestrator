@@ -1,3 +1,4 @@
+import { apiDate } from '@/lib/apiDate';
 import { apiErrorMessage } from '@/lib/apiError';
 import { useState, useEffect, useCallback } from 'react';
 import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
@@ -10,6 +11,8 @@ import {
   deriveDeletionReview,
   deriveReviewActions,
   deriveRunStateFromTask,
+  REQUEST_CHANGES_EFFECT,
+  reviewerNote,
   getRunStateDisplay,
   type DeletionReview,
 } from '../lib/runState';
@@ -370,7 +373,7 @@ function ProjectDetail() {
 
   // ── Operational overview derivations ──────────────────────────────────────
   const sortedSessions = [...sessions].sort(
-    (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    (a, b) => apiDate(b.created_at).getTime() - apiDate(a.created_at).getTime()
   );
   const latestSession = sortedSessions[0] ?? null;
   const recentSessions = sortedSessions.slice(0, 5);
@@ -456,7 +459,7 @@ function ProjectDetail() {
     const executionId = taskExecutionId || pendingChangeSet?.task_execution_id || null;
     setAcceptTask(task);
     setAcceptTaskExecutionId(executionId);
-    setAcceptanceNote(task.promotion_note || '');
+    setAcceptanceNote(reviewerNote(task.promotion_note));
     setAcceptDeletionReview(null);
     setAcceptDeletionConfirmed(false);
     const candidate = pendingChangeSets.find(
@@ -511,7 +514,9 @@ function ProjectDetail() {
 
   const openRequestChanges = (task: Task) => {
     setRequestChangesTask(task);
-    setRequestChangesNote(task.promotion_note || '');
+    setRequestChangesNote(
+      task.workspace_status === 'changes_requested' ? reviewerNote(task.promotion_note) : ''
+    );
     setRequestChangesRerun(false);
   };
 
@@ -751,7 +756,10 @@ function ProjectDetail() {
       setQueueingTaskId(task.id);
       await tasksAPI.retry(
         task.id,
-        isolated ? { execution_scope: 'new_session', create_new_session: true } : undefined
+        {
+          ...(isolated ? { execution_scope: 'new_session' as const, create_new_session: true } : {}),
+          retry_intent: task.workspace_status === 'changes_requested' ? 'request_changes' : 'ordinary',
+        }
       );
       await fetchTasks();
       alert(
@@ -1049,7 +1057,7 @@ function ProjectDetail() {
         {project.github_url && (
           <span className="truncate max-w-[280px]">Repo: {project.github_url}</span>
         )}
-        <span>{formatDistanceToNow(new Date(project.created_at), { addSuffix: true })}</span>
+        <span>{formatDistanceToNow(apiDate(project.created_at), { addSuffix: true })}</span>
         <span className="flex items-center gap-1">
           <FileText className="h-3 w-3" />
           {tasks.length} tasks
@@ -1117,7 +1125,7 @@ function ProjectDetail() {
           <p className="mb-1 text-xs text-slate-500">Last activity</p>
           <p className="text-sm font-medium text-slate-200">
             {lastActivityAt
-              ? formatDistanceToNow(new Date(lastActivityAt), { addSuffix: true })
+              ? formatDistanceToNow(apiDate(lastActivityAt), { addSuffix: true })
               : 'No activity'}
           </p>
         </div>
@@ -1206,7 +1214,7 @@ function ProjectDetail() {
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium text-slate-200">{session.name}</p>
                       <p className="mt-0.5 text-xs text-slate-500">
-                        {formatDistanceToNow(new Date(session.created_at), { addSuffix: true })}
+                        {formatDistanceToNow(apiDate(session.created_at), { addSuffix: true })}
                       </p>
                     </div>
                     <StatusBadge status={session.status} size="sm" />
@@ -1488,7 +1496,7 @@ function ProjectDetail() {
                     <div className="flex items-center gap-3 mt-1 text-xs text-slate-400">
                       <span className="flex items-center gap-1">
                         <Clock className="h-3 w-3" />
-                        {formatDistanceToNow(new Date(session.created_at), { addSuffix: true })}
+                        {formatDistanceToNow(apiDate(session.created_at), { addSuffix: true })}
                       </span>
                       {session.started_at && <span>Started</span>}
                     </div>
@@ -1701,7 +1709,7 @@ function ProjectDetail() {
                           <div className="flex items-center gap-3 mt-2 text-xs text-slate-400">
                             <span className="flex items-center gap-1">
                               <Clock className="h-3 w-3" />
-                              {formatDistanceToNow(new Date(task.created_at), { addSuffix: true })}
+                              {formatDistanceToNow(apiDate(task.created_at), { addSuffix: true })}
                             </span>
                             {task.current_step > 0 && <span>Step {task.current_step}</span>}
                             {task.session_id && (
@@ -1716,9 +1724,9 @@ function ProjectDetail() {
                               </span>
                             )}
                           </div>
-                          {task.promotion_note && (
+                          {reviewerNote(task.promotion_note) && (
                             <p className="mt-2 text-xs text-slate-400">
-                              Review note: {task.promotion_note}
+                              Review note: {reviewerNote(task.promotion_note)}
                             </p>
                           )}
                         </div>
@@ -1976,9 +1984,7 @@ function ProjectDetail() {
                   className="mt-0.5 h-4 w-4 rounded border-[color:var(--oc-border)] bg-[color:var(--oc-shell)]"
                 />
                 <span>
-                  Queue a new run in a new session after saving this request. It starts from the
-                  current project files, not from the held changes; your note and the changed-file
-                  list are passed to it. The held changes are not published.
+                  Queue a new run in a new session after saving this request. {REQUEST_CHANGES_EFFECT}
                 </span>
               </label>
               <div className="flex gap-2 pt-1">

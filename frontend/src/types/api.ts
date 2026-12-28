@@ -33,6 +33,7 @@ export interface Task {
   started_at: string | null;
   completed_at: string | null;
   task_subfolder?: string | null;
+  latest_attempt?: AttemptFacts | null;
 }
 
 export interface TaskExecutionChangeSet {
@@ -151,6 +152,19 @@ export interface TaskExecutionChangeSetResponse {
   publication_unresolved?: Record<string, unknown> | null;
   /** Kept changes of an earlier attempt; every later attempt changed nothing. */
   earlier_candidate?: { task_execution_id: number; changed_count: number } | null;
+}
+
+/** What one attempt used and why it ended, as the API derives it. */
+export interface AttemptFacts {
+  task_execution_id: number;
+  status: string;
+  backend: string | null;
+  model: string | null;
+  duration_seconds: number | null;
+  model_requests: number | null;
+  tokens_in: number | null;
+  tokens_out: number | null;
+  failure_explanation: string | null;
 }
 
 export type TaskStatus =
@@ -928,6 +942,8 @@ export interface RecoveryTaskInfo {
   files_changed: string[];
   repair_attempts: number;
   committed: boolean;
+  changes_kept?: boolean;
+  failure_explanation?: string | null;
   validation_evidence?: ValidationEvidence | null;
   model_lane_limitation?: string | null;
   failure_cause_bucket?: string | null;
@@ -978,6 +994,7 @@ export interface SessionRecoveryContext {
     completed_tasks_checkpointed: boolean;
     conversation_history_resumable: boolean;
     failed_task_rolled_back: boolean;
+    failed_task_changes_kept?: boolean;
     remaining_plan_intact: boolean;
   };
   recommended_actions: RecoveryAction[];
@@ -1041,6 +1058,7 @@ export interface SessionDigest {
     completed_tasks_checkpointed: boolean;
     conversation_history_resumable: boolean;
     failed_task_rolled_back: boolean;
+    failed_task_changes_kept?: boolean;
     remaining_plan_intact: boolean;
   };
   last_checkpoint_id: string | null;

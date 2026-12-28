@@ -192,6 +192,7 @@ class TaskResponse(TaskBase):
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
     latest_execution_identity: Optional[Dict[str, Any]] = None
+    latest_attempt: Optional[Dict[str, Any]] = None
 
 
 class PlannerTaskCandidate(BaseModel):

@@ -2039,10 +2039,14 @@ def get_task(
         .first()
     )
     if latest_execution:
+        from app.services.tasks.attempt_facts import attempt_facts
         from app.services.tasks.execution import task_execution_identity_payload
 
         task_dict["latest_execution_identity"] = task_execution_identity_payload(
             latest_execution
+        )
+        task_dict["latest_attempt"] = attempt_facts(
+            db, latest_execution, task.error_message
         )
 
     # If no session found but task is running/done, try to get from recent logs

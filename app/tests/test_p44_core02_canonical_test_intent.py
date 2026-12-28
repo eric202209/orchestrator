@@ -26,6 +26,7 @@ from app.services.orchestration.planning.change_prompt import build_change_promp
 from app.services.orchestration.planning.task_bootstrap_contract import (
     BootstrapTaskType,
     _expected_test_reason,
+    explicit_test_writing_requirement,
 )
 from app.services.orchestration.validation.validator import ValidatorService
 from app.tests.test_p43_product25a_r1_c2_verification_admission import (
@@ -92,6 +93,22 @@ def test_greenfield_explicit_prohibition_does_not_require_tests(text):
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "required"),
+    [
+        ("Do not change or add any test.", False),
+        ("Never edit, remove or add tests.", False),
+        ("Do not change the parser or write new tests.", False),
+        ("Do not extend the test suite.", False),
+        ("Do not modify or delete existing tests and add tests for it.", True),
+        ("Do not update the README, add tests to tests/test_x.py.", True),
+        ("Do not change foo when a or b is set and add tests for it.", True),
+    ],
+)
+def test_a_prohibition_covers_what_follows_or(text, required):
+    assert explicit_test_writing_requirement(text).required is required
 
 
 # --- Plan admission (production path) -----------------------------------------------

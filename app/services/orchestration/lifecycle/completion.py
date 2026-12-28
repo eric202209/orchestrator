@@ -153,8 +153,8 @@ class TaskCompletionFinalizer:
             task.workspace_status = "ready"
             existing_note = (getattr(task, "promotion_note", None) or "").strip()
             review_note = (
-                "Runtime execution captured a change-set artifact; awaiting "
-                "operator review via POST /tasks/{id}/accept."
+                "Changes recorded; awaiting operator review. They are not "
+                "published until accepted."
             )
             task.promotion_note = (
                 f"{existing_note}\n{review_note}" if existing_note else review_note

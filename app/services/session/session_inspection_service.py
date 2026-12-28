@@ -39,6 +39,7 @@ from app.services.model_adaptation import get_adaptation_profile
 from app.services.orchestration.state.session_state import (
     SessionStatus,
     normalize_session_status,
+    resolve_session_transition,
 )
 from app.services.orchestration.lifecycle.authority import (
     derive_lifecycle_authority,
@@ -90,6 +91,7 @@ from app.services.session.session_runtime_service import (
     get_session_task_subfolder,
     session_run_generations,
 )
+from app.services.tasks.attempt_facts import explain_failure
 from .session_lookup import get_session_or_404
 
 QUEUE_WATCHDOG_SLA_SECONDS = 30
@@ -1700,9 +1702,9 @@ _RECOVERY_ACTION_MAP: Dict[str, List[Dict[str, Any]]] = {
             "task_id": None,
         },
         {
-            "label": "Rollback to baseline",
+            "label": "Choose how to restart",
             "action": "rollback",
-            "variant": "danger",
+            "variant": "secondary",
             "task_id": None,
         },
     ],
@@ -1720,9 +1722,9 @@ _RECOVERY_ACTION_MAP: Dict[str, List[Dict[str, Any]]] = {
             "task_id": None,
         },
         {
-            "label": "Rollback to baseline",
+            "label": "Choose how to restart",
             "action": "rollback",
-            "variant": "danger",
+            "variant": "secondary",
             "task_id": None,
         },
     ],
@@ -1740,9 +1742,9 @@ _RECOVERY_ACTION_MAP: Dict[str, List[Dict[str, Any]]] = {
             "task_id": None,
         },
         {
-            "label": "Rollback to baseline",
+            "label": "Choose how to restart",
             "action": "rollback",
-            "variant": "danger",
+            "variant": "secondary",
             "task_id": None,
         },
     ],
@@ -1780,9 +1782,9 @@ _RECOVERY_ACTION_MAP: Dict[str, List[Dict[str, Any]]] = {
             "task_id": None,
         },
         {
-            "label": "Rollback to baseline",
+            "label": "Choose how to restart",
             "action": "rollback",
-            "variant": "danger",
+            "variant": "secondary",
             "task_id": None,
         },
     ],
@@ -1801,9 +1803,9 @@ _RECOVERY_ACTION_MAP: Dict[str, List[Dict[str, Any]]] = {
             "requires_stronger_lane": True,
         },
         {
-            "label": "Rollback to baseline",
+            "label": "Choose how to restart",
             "action": "rollback",
-            "variant": "danger",
+            "variant": "secondary",
             "task_id": None,
         },
     ],
@@ -1845,9 +1847,9 @@ _RECOVERY_ACTION_MAP: Dict[str, List[Dict[str, Any]]] = {
             "task_id": None,
         },
         {
-            "label": "Rollback to baseline",
+            "label": "Choose how to restart",
             "action": "rollback",
-            "variant": "danger",
+            "variant": "secondary",
             "task_id": None,
         },
     ],
@@ -2420,8 +2422,9 @@ def get_session_recovery_context_payload(
         awaiting_review = (
             resolved_status == "completed" and task.workspace_status == "ready"
         )
-        reviewable_candidate = (
-            awaiting_review
+        changes_kept = (
+            resolved_status in {"completed", "failed"}
+            and task.workspace_status != "promoted"
             and changeset is not None
             and changeset.disposition == "captured"
             and bool(changeset.snapshot_exists)
@@ -2431,6 +2434,7 @@ def get_session_recovery_context_payload(
                 or (changeset.deleted_files or [])
             )
         )
+        reviewable_candidate = awaiting_review and changes_kept
 
         task_progress.append(
             {
@@ -2442,6 +2446,14 @@ def get_session_recovery_context_payload(
                 "committed": committed,
                 "awaiting_review": awaiting_review,
                 "reviewable_candidate": reviewable_candidate,
+                "changes_kept": changes_kept,
+                "failure_explanation": (
+                    explain_failure(
+                        latest_execution.failure_category, task.error_message
+                    )
+                    if latest_execution and resolved_status == "failed"
+                    else None
+                ),
                 "validation_evidence": validation_evidence,
                 "error_message": str(task.error_message or "")[:500] or None,
                 "failure_category": (
@@ -2493,6 +2505,16 @@ def get_session_recovery_context_payload(
     # --- stop reasons ---
     stop_reasons, stop_category = _extract_stop_reasons(db, session)
 
+    failed_tasks = [t for t in task_progress if t["status"] == "failed"]
+    failed_changes_kept = any(t["changes_kept"] for t in failed_tasks)
+    explanation = next(
+        (t["failure_explanation"] for t in failed_tasks if t["failure_explanation"]),
+        None,
+    )
+    if explanation and session.status in {"failed", "stopped", "paused"}:
+        # Said first; the recorded code or message follows as the detail.
+        stop_reasons = [explanation, *stop_reasons]
+
     # --- inject failed task_id into retry actions ---
     action_key = "completed" if session.status == "completed" else stop_category
     actions = [
@@ -2505,6 +2527,19 @@ def get_session_recovery_context_payload(
     # P51-CORE-26: never recommend a Resume its owner would refuse.
     if not resume_is_available(db, session):
         actions = [action for action in actions if action["action"] != "resume"]
+    # The same for the restart choice, which needs Start.
+    if not resolve_session_transition(session.status, "start").allowed:
+        actions = [action for action in actions if action["action"] != "rollback"]
+    actions = [
+        {
+            "label": "Review kept changes",
+            "action": "review_task",
+            "variant": "primary",
+            "task_id": t["task_id"],
+        }
+        for t in failed_tasks
+        if t["changes_kept"]
+    ][:1] + actions
 
     # --- project branch ---
     project = db.query(Project).filter(Project.id == session.project_id).first()
@@ -2585,7 +2620,8 @@ def get_session_recovery_context_payload(
         "preserved": {
             "completed_tasks_checkpointed": completed_count > 0 and bool(checkpoints),
             "conversation_history_resumable": has_conversation,
-            "failed_task_rolled_back": failed_count > 0,
+            "failed_task_rolled_back": failed_count > 0 and not failed_changes_kept,
+            "failed_task_changes_kept": failed_changes_kept,
             "remaining_plan_intact": not_started_count > 0,
         },
         "recommended_actions": actions,

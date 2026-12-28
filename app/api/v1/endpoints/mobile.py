@@ -990,7 +990,14 @@ def get_mobile_task(
     TaskService(db).sync_workspace_status(task)
 
     from app.api.v1.endpoints.tasks import _get_active_task_session
+    from app.services.tasks.attempt_facts import attempt_facts
 
+    latest_execution = (
+        db.query(TaskExecution)
+        .filter(TaskExecution.task_id == task_id)
+        .order_by(TaskExecution.id.desc())
+        .first()
+    )
     latest_attempt = _get_latest_task_attempt(db, task_id)
     active_session_id = _get_active_task_session(db, task_id)
     latest_attempt_status = (
@@ -1024,6 +1031,7 @@ def get_mobile_task(
         "session_name": latest_attempt.session_name if latest_attempt else None,
         "latest_attempt_status": latest_attempt_status,
         "latest_session_status": latest_attempt_status,
+        "latest_attempt": attempt_facts(db, latest_execution, task.error_message),
         "has_active_session": bool(active_session_id and is_live_attempt),
         "is_live_attempt": is_live_attempt,
     }
@@ -1532,7 +1540,10 @@ def get_mobile_latest_task_change_set(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    from app.api.v1.endpoints.tasks import _earlier_candidate_summary
+    from app.api.v1.endpoints.tasks import (
+        _earlier_candidate_summary,
+        _project_publication_unresolved,
+    )
 
     task_service = TaskService(db)
     latest_change_set = task_service.get_latest_task_change_set_for_task(task_id)
@@ -1558,6 +1569,9 @@ def get_mobile_latest_task_change_set(
         "change_set": change_set,
         "review_decision": review_decision,
         "recorded_at": latest_change_set.get("recorded_at"),
+        "publication_unresolved": _project_publication_unresolved(
+            db, task_service, task.project_id
+        ),
         "earlier_candidate": _earlier_candidate_summary(db, task),
     }
 

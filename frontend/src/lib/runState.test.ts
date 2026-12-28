@@ -43,8 +43,9 @@ describe('deriveRunState', () => {
     expect(deriveRunStateFromSession({ status: 'awaiting_input' })).toBe('running');
   });
 
-  it('maps pending sessions to the active state', () => {
-    expect(deriveRunStateFromSession({ status: 'pending' })).toBe('running');
+  it('tells work that waits from work that runs', () => {
+    expect(deriveRunStateFromSession({ status: 'pending' })).toBe('waiting');
+    expect(getRunStateDisplay('waiting').label).toBe('Not Running');
     expect(getRunStateDisplay('running').label).toBe('Active');
   });
 

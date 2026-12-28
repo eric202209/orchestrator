@@ -275,6 +275,8 @@ def test_the_run_of_the_changed_tests_is_not_asked_of_the_model(
     assert first["expected_files"] == [source, path]
     assert first["commands"] == [] and first["verification"] is None
     assert last["commands"] == [f"python -m pytest {run}"]
+    # Completion reads what checked the change from `verification`.
+    assert last["verification"] == last["commands"][0]
     assert ValidatorService.validate_plan_schema([first, last])["valid"]
 
 

@@ -1,3 +1,4 @@
+import { apiDate } from '@/lib/apiDate';
 import { useState, useEffect, useCallback } from 'react';
 import { FlaskConical, RefreshCw } from 'lucide-react';
 import { Skeleton, EmptyState } from '@/components/ui';
@@ -34,7 +35,7 @@ function fmtSec(v: number | null | undefined): string {
 }
 
 function secsAgo(iso: string): string {
-  const diff = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
+  const diff = Math.round((Date.now() - apiDate(iso).getTime()) / 1000);
   if (diff < 60) return `${diff}s ago`;
   return `${Math.floor(diff / 60)}m ago`;
 }
@@ -528,7 +529,7 @@ function AuditTimelineCard({
             {events.items.map((e) => (
               <div key={e.id} className="flex gap-3 py-1 border-b border-[color:var(--oc-border-soft)] last:border-0">
                 <span className="text-slate-500 flex-shrink-0 w-14 text-right">
-                  {e.created_at ? new Date(e.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}
+                  {e.created_at ? apiDate(e.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}
                 </span>
                 <span className={`flex-shrink-0 w-12 ${e.level === 'WARNING' ? 'text-amber-400' : e.level === 'ERROR' ? 'text-red-400' : 'text-sky-400'}`}>
                   {e.level?.slice(0, 4)}

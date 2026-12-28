@@ -80,7 +80,8 @@ describe('TaskDetail with recorded canonical-root candidates', () => {
       expect(text).toContain('Checks run');
       expect(text).toContain('-m pytest tests/test_frontmatter.py');
       expect(text).toContain('Accept publishes these changes into the project files.');
-      expect(text).toContain('not from these held changes');
+      expect(text).toContain('continues from the changes you reviewed');
+      expect(text).not.toContain('POST /tasks');
     } finally { await view.unmount(); }
   });
 
@@ -344,8 +345,8 @@ describe('ProjectDetail accept dialog with a deleting candidate', () => {
       expect(acceptButton().disabled).toBe(false);
       await view.click('Accept Changes');
       expect(tasksAPI.acceptWorkspace).toHaveBeenCalledWith(1, {
-        // The dialog pre-fills the Task's existing promotion note.
-        note: product16Task.promotion_note || undefined,
+        // The dialog pre-fills only a reviewer's own words; this note has none.
+        note: undefined,
         task_execution_id: product16ChangeSet.task_execution_id,
         deletion_confirmation: {
           candidate_delta_identity: deletionDiff.identity.candidate_delta_identity,

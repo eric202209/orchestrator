@@ -67,7 +67,7 @@ describe('TaskDetail content inspection', () => {
     } finally { await view.unmount(); }
   });
 
-  it('shows the kept changes of a failed attempt for inspection only', async () => {
+  it('shows the kept changes of a failed attempt and how to continue from them', async () => {
     const failed = {
       ...changeSet,
       review_decision: {
@@ -83,7 +83,7 @@ describe('TaskDetail content inspection', () => {
     try {
       await view.click('Show content changes');
       const text = view.container.textContent || '';
-      expect(text).toContain('kept for inspection only');
+      expect(text).toContain('they are not verified and cannot be accepted. Use Request Changes to continue from them.');
       expect(text).toContain('+    return 2');
       expect(text).not.toContain('Accept Changes');
     } finally { await view.unmount(); }

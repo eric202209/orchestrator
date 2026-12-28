@@ -1,12 +1,16 @@
+import { apiDate } from '@/lib/apiDate';
 import { apiErrorMessage } from '@/lib/apiError';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { projectsAPI, tasksAPI } from '@/api/client';
 import type { Project, Task } from '@/types/api';
+import { describeAttemptUsage } from '@/lib/attemptFacts';
 import {
   deriveDeletionReview,
   deriveReviewActions,
   deriveRunStateFromTask,
+  REQUEST_CHANGES_EFFECT,
+  reviewerNote,
   getRunStateDisplay,
   describeVerificationEvidence,
 } from '@/lib/runState';
@@ -22,7 +26,7 @@ import {
   FileWarning,
   RotateCcw
 } from 'lucide-react';
-import { LoadingSpinner, Button, TextArea, Alert } from '@/components/ui';
+import { LoadingSpinner, Button, TextArea, Alert, LoadFailed } from '@/components/ui';
 import type {
   ChangeSetDiffResponse,
   DeletionConfirmation,
@@ -30,12 +34,15 @@ import type {
 } from '@/types/api';
 import { ChangeSetDiffView } from '@/components/ChangeSetDiffView';
 
+const TASK_REFRESH_MS = 5000;
+
 function TaskDetail() {
   const { projectId, taskId } = useParams<{ projectId: string; taskId: string }>();
   const navigate = useNavigate();
   const [task, setTask] = useState<Task | null>(null);
   const [project, setProject] = useState<Project | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [editing, setEditing] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [allowCurrentStepEdit, setAllowCurrentStepEdit] = useState(false);
@@ -64,6 +71,7 @@ function TaskDetail() {
       setContentDiffError(null);
       const response = await tasksAPI.getById(Number(taskId));
       setTask(response.data);
+      setLoadFailed(false);
       try {
         const changeSetResponse = await tasksAPI.getChangeSet(Number(taskId));
         setChangeSet(changeSetResponse.data);
@@ -90,6 +98,7 @@ function TaskDetail() {
     } catch (error) {
       console.error('Failed to fetch task:', error);
       setSaveError('Failed to load task details');
+      setLoadFailed((error as { response?: { status?: number } })?.response?.status !== 404);
     } finally {
       setLoading(false);
     }
@@ -98,6 +107,39 @@ function TaskDetail() {
   useEffect(() => {
     fetchTask();
   }, [fetchTask]);
+
+  // Follow a Task that waits or runs. The end of the attempt loads everything.
+  const taskStatus = task?.status;
+  const taskIsOpen = taskStatus === 'running' || taskStatus === 'pending';
+  useEffect(() => {
+    if (!taskIsOpen || editing) return;
+    let stopped = false;
+    let busy = false;
+    const timer = window.setInterval(async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      try {
+        const { data } = await tasksAPI.getById(Number(taskId));
+        if (stopped) return;
+        if (data.status === taskStatus) setTask(data);
+        else await fetchTask();
+      } catch {
+        // The next round asks again; what is shown stays.
+      } finally {
+        busy = false;
+      }
+    }, TASK_REFRESH_MS);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [taskIsOpen, taskStatus, editing, taskId, fetchTask]);
+
+  const startEditing = async () => {
+    // The plan may have been written since the page was opened.
+    await fetchTask();
+    setEditing(true);
+  };
 
   const handleSave = async () => {
     try {
@@ -167,7 +209,7 @@ function TaskDetail() {
     }
     const note = window.prompt(
       'Accepting publishes these changes into the project files. Optional acceptance note:',
-      task.promotion_note || ''
+      reviewerNote(task.promotion_note)
     );
     if (note === null) return;
     try {
@@ -185,7 +227,9 @@ function TaskDetail() {
 
   const openRequestChanges = () => {
     if (!task) return;
-    setRequestChangesNote(task.promotion_note || '');
+    setRequestChangesNote(
+      task.workspace_status === 'changes_requested' ? reviewerNote(task.promotion_note) : ''
+    );
     setRequestChangesRerun(false);
     setRequestChangesOpen(true);
   };
@@ -307,10 +351,6 @@ function TaskDetail() {
     targetTask.workspace_status === 'promoted' &&
     (targetTask.task_subfolder || '').startsWith('.openclaw/promoted-workspace-archive/');
 
-  const formatDiagnosticStatus = (status?: string | null) => {
-    return String(status || 'not_created').replace(/_/g, ' ');
-  };
-
   const stepsJsonState = useMemo(() => {
     if (!editForm.steps.trim()) {
       return { valid: true, message: 'No step plan' };
@@ -329,6 +369,8 @@ function TaskDetail() {
     }
   }, [editForm.steps]);
   const promotedWorkspace = task?.workspace_status === 'promoted';
+  const note = reviewerNote(task?.promotion_note);
+  const failureExplanation = task?.latest_attempt?.failure_explanation || null;
   const latestChangeSet = changeSet?.change_set || null;
   const reviewDecision = changeSet?.review_decision || null;
   const taskBehaviorVerification = reviewDecision?.task_behavior_verification || null;
@@ -396,11 +438,11 @@ function TaskDetail() {
   if (!task) {
     return (
       <div className="flex items-center justify-center min-h-[400px]">
-        <Alert
+        {loadFailed ? <LoadFailed what="This Task" onRetry={() => { setSaveError(null); void fetchTask(); }} /> : <Alert
           variant="destructive"
           title="Task not found"
           description="The task you're looking for doesn't exist or has been removed."
-        />
+        />}
       </div>
     );
   }
@@ -428,13 +470,13 @@ function TaskDetail() {
           >
             Back to tasks
           </button>
-          <h1 className="text-2xl font-bold text-slate-100">Run Diagnostics</h1>
+          <h1 className="text-2xl font-bold text-slate-100">Task</h1>
         </div>
         {!editing ? (
           <Button
             variant="outline"
             size="sm"
-            onClick={() => setEditing(true)}
+            onClick={() => void startEditing()}
             className="gap-2"
           >
             <Edit3 className="h-4 w-4" />
@@ -489,16 +531,13 @@ function TaskDetail() {
                   {runDisplay.label}
                 </span>
               )}
-              <span className="rounded-full border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface-deep)] px-3 py-1 text-xs text-slate-400">
-                Diagnostics
-              </span>
             </div>
           </div>
           {task.created_at && (
             <div className="flex items-center gap-2 text-sm text-slate-400">
               <Calendar className="h-4 w-4" />
               <span>
-                Created {new Date(task.created_at).toLocaleDateString()}
+                Created {apiDate(task.created_at).toLocaleDateString()}
               </span>
             </div>
           )}
@@ -617,29 +656,45 @@ function TaskDetail() {
               <div className="flex items-start gap-3 p-4 bg-red-500/10 border border-red-500/20 rounded-lg">
                 <AlertCircle className="h-5 w-5 text-red-400 mt-0.5" />
                 <div>
-                  <h3 className="text-sm font-medium text-red-400 mb-1">Error</h3>
-                  <p className="text-sm text-red-300">{task.error_message}</p>
+                  <h3 className="text-sm font-medium text-red-400 mb-1">
+                    {failureExplanation || 'Error'}
+                  </h3>
+                  <p className={failureExplanation ? 'break-words text-xs text-red-300/80' : 'break-words text-sm text-red-300'}>
+                    {failureExplanation && 'Recorded detail: '}
+                    {task.error_message}
+                  </p>
                 </div>
               </div>
             )}
 
             <div className="rounded-lg border border-[color:var(--oc-border)] bg-[color:var(--oc-surface-raised)] p-4">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded-full border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] px-3 py-1 text-xs capitalize text-slate-200">
-                  Diagnostics: {formatDiagnosticStatus(task.workspace_status)}
-                </span>
+                {task.latest_attempt && (
+                  <span className="text-xs text-slate-300">
+                    {[
+                      `Attempt ${task.latest_attempt.task_execution_id}`,
+                      ...describeAttemptUsage(task.latest_attempt),
+                      task.latest_attempt.model,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                )}
                 {task.task_subfolder && !isArchivedPromotedWorkspace(task) && (
                   <span className="rounded-full border border-[color:var(--oc-border-soft)] px-3 py-1 text-xs text-slate-400">
                     {task.task_subfolder}
                   </span>
                 )}
               </div>
-              {task.promotion_note && (
-                <p className="mt-3 text-sm text-slate-400">{task.promotion_note}</p>
+              {note && <p className="mt-3 text-sm text-slate-400">Review note: {note}</p>}
+              {taskStatus === 'running' && (
+                <p className="mt-3 text-sm text-slate-400">
+                  This Task is running. The page updates itself; its changes appear when it ends.
+                </p>
               )}
               {task.promoted_at && (
                 <p className="mt-2 text-xs text-emerald-400">
-                  Accepted {new Date(task.promoted_at).toLocaleString()}
+                  Accepted {apiDate(task.promoted_at).toLocaleString()}
                 </p>
               )}
               {publicationUnresolved && (
@@ -668,7 +723,7 @@ function TaskDetail() {
                   </p>
                   <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs text-amber-100/80">
                     <li>Accept publishes these changes into the project files.</li>
-                    <li>Request Changes records your note. If you queue a new run, it starts from the current project files, not from these held changes, and receives your note and the changed-file list.</li>
+                    <li>Request Changes records your note. You can queue a new run with it. {REQUEST_CHANGES_EFFECT}</li>
                     <li>Reject withdraws and archives these changes. The project files are not changed.</li>
                   </ul>
                   {verificationInsufficient && (
@@ -770,7 +825,7 @@ function TaskDetail() {
               </div>
             </div>
 
-            {latestChangeSet && (
+            {latestChangeSet && !(taskIsOpen && latestChangeSet.changed_count === 0) && (
               <div className="rounded-lg border border-[color:var(--oc-border)] bg-[color:var(--oc-surface-raised)] p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
@@ -779,7 +834,8 @@ function TaskDetail() {
                       {heldForReview ? 'Changes Need Review' : 'Generated Changes'}
                     </h3>
                     <p className="mt-1 text-xs text-slate-500">
-                      Execution {latestChangeSet.task_execution_id} · {latestChangeSet.changed_count} changed file{latestChangeSet.changed_count === 1 ? '' : 's'}
+                      {latestChangeSet.task_execution_id != null && `Execution ${latestChangeSet.task_execution_id} · `}
+                      {latestChangeSet.changed_count} changed file{latestChangeSet.changed_count === 1 ? '' : 's'}
                     </p>
                   </div>
                   {reviewActions?.canReject && (
@@ -815,8 +871,10 @@ function TaskDetail() {
                 {latestChangeSet.changed_count > 0 &&
                   reviewDecision?.outcome === 'execution_not_completed' && (
                     <p className="mt-3 text-sm text-slate-400">
-                      This attempt did not finish. Its changes are kept for inspection only: they
-                      are not verified and cannot be accepted.
+                      This attempt did not finish. Its changes are kept, but they are not verified
+                      and cannot be accepted.
+                      {reviewActions?.canRequestChanges &&
+                        ' Use Request Changes to continue from them.'}
                     </p>
                   )}
                 {latestChangeSet.changed_count === 0 && (
@@ -897,7 +955,11 @@ function TaskDetail() {
               <div>
                 <h3 className="text-sm font-medium text-slate-300 mb-1">Current Step</h3>
                 <p className="text-slate-400 text-sm">
-                  {task.current_step > 0 ? `Step ${task.current_step}` : 'Not started'}
+                  {task.current_step > 0
+                    ? `Step ${task.current_step}`
+                    : taskStatus === 'running'
+                      ? 'Preparing the plan'
+                      : 'No step started'}
                 </p>
               </div>
             </div>
@@ -928,9 +990,7 @@ function TaskDetail() {
                   className="mt-0.5 h-4 w-4 rounded border-[color:var(--oc-border)] bg-[color:var(--oc-shell)]"
                 />
                 <span>
-                  Queue a new run in a new session after saving this request. It starts from the
-                  current project files, not from the held changes; your note and the changed-file
-                  list are passed to it. The held changes are not published.
+                  Queue a new run in a new session after saving this request. {REQUEST_CHANGES_EFFECT}
                 </span>
               </label>
               <div className="flex gap-2 pt-1">
