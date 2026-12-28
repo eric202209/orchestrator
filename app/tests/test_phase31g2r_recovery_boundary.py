@@ -369,6 +369,16 @@ def test_a_refused_repeated_delivery_keeps_the_recorded_owner(db_session):
     )
     assert execution.heartbeat_at.replace(tzinfo=None) == beat
 
+    # Refused while another attempt of the same Task was running.
+    execution.status = TaskStatus.PENDING
+    execution.worker_pid = None
+    db_session.commit()
+    _sync_task_execution_from_task_state(
+        db_session, execution.id, task=task, session_task_link=link
+    )
+    db_session.refresh(execution)
+    assert execution.status == TaskStatus.PENDING and execution.worker_pid is None
+
 
 def test_stale_claim_requests_periodic_recovery_without_partial_reset(
     db_session, monkeypatch

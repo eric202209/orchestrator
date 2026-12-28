@@ -332,6 +332,21 @@ export function describeVerificationEvidence(
     }
   }
 
+  const untested = behavior?.untested_changes;
+  if (untested) {
+    const { changed_statements: changed, untested_statements: missed } = untested;
+    lines.push({
+      label: 'Changed code the tests run',
+      result:
+        missed > 0
+          ? `${missed} of ${changed} changed statements are never run by these tests. Check them, or use Request Changes to have them tested`
+          : `Every changed statement was run at least once. ${NOT_CORRECTNESS}`,
+      ...(missed > 0
+        ? { tests: untested.places.map((place) => `${place.path}:${place.line} ${place.text}`) }
+        : {}),
+    });
+  }
+
   const olderFailures = behavior?.failures_before_task;
   if (olderFailures) {
     lines.push({

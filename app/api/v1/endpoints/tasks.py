@@ -1607,7 +1607,7 @@ def _queue_task_retry(
                 context=planner_context,
             )
             celery_task_id = result.id
-    except Exception:
+    except Exception as exc:
         mark_session_stopped(selected_session, stopped_at=datetime.now(timezone.utc))
         mark_execution_failed(
             task=task,
@@ -1633,6 +1633,14 @@ def _queue_task_retry(
             )
         )
         db.commit()
+        if isinstance(exc, WorkflowLifecycleError):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"The run was refused: {exc.reason}. If an earlier run of this "
+                    "Task was interrupted, stop its Session and try again."
+                ),
+            ) from exc
         raise
 
     db.add(

@@ -1401,6 +1401,9 @@ def _task_behavior_verification_continuity(
     generated_test_baseline = getattr(candidate_checks, "generated_test_baseline", None)
     if generated_test_baseline:
         base["generated_test_baseline"] = generated_test_baseline
+    untested_changes = getattr(candidate_checks, "untested_changes", None)
+    if untested_changes:
+        base["untested_changes"] = untested_changes
     checks_not_executed = [
         finding.source
         for finding in getattr(candidate_checks, "findings", ()) or ()

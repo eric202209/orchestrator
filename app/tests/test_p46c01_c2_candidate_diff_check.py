@@ -222,7 +222,12 @@ def test_te412_clean_git_candidate_is_not_rejected_by_unsupported_command(
     own = [
         [arg for arg in args if "faulthandler_timeout" not in arg] for args in focused
     ]
-    assert len(own) == 2 and own[1] == [*own[0], "-vv", "--tb=no"]
+    # P51-VERIFY-56: and once on a copy, to see which changed lines it runs.
+    assert own == [
+        own[0],
+        [*own[0], "-vv", "--tb=no"],
+        ["-p", "sandbox_line_recorder", *own[0]],
+    ]
 
 
 def test_contained_checks_are_reused_only_for_an_identical_candidate(
@@ -241,7 +246,8 @@ def test_contained_checks_are_reused_only_for_an_identical_candidate(
         return len(seen) - before, verdict.details
 
     ran, first = complete(candidate_results_cache=cache)
-    assert ran == len(first["candidate_commands"]) > 0
+    # P51-VERIFY-56: one more run observes which changed lines the tests run.
+    assert ran - 1 == len(first["candidate_commands"]) > 0
     assert first["candidate_commands_reused"] == []
 
     ran, again = complete(candidate_results_cache=cache)
@@ -252,7 +258,7 @@ def test_contained_checks_are_reused_only_for_an_identical_candidate(
     # Any changed byte, and any other Completion, runs the checks again.
     (root / "pkg" / "tally.py").write_text(FIXED_TALLY + "\nEXTRA = 1\n")
     ran, changed = complete(candidate_results_cache=cache)
-    assert ran == len(changed["candidate_commands"])
+    assert ran - 1 == len(changed["candidate_commands"])
     assert changed["candidate_commands_reused"] == []
     assert complete()[0] == ran
 

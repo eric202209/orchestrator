@@ -166,16 +166,8 @@ def _sync_task_execution_from_task_state(
                 task_execution=task_execution,
                 completed_at=completed_at,
             )
-    elif current_status == TaskStatus.RUNNING:
-        # P51-CORE-55: a running attempt keeps its recorded owner. This also runs
-        # when a Worker refused a repeated delivery of it; marking it again would
-        # make that Worker the owner, of a killed attempt or of a working one.
-        if task_execution.status != TaskStatus.RUNNING:
-            mark_task_attempt_running(
-                task=None,
-                task_execution=task_execution,
-                started_at=started_at,
-            )
+    # P51-CORE-55: nothing for RUNNING. Only the claim makes a Worker the owner of
+    # an attempt, and this also runs when a Worker refused a delivery.
     elif current_status == TaskStatus.PENDING:
         session = db.get(SessionModel, task_execution.session_id)
         if task_execution.status == TaskStatus.RUNNING and (

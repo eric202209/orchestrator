@@ -31,6 +31,7 @@ from app.services.agents.backend_concurrency import (
     make_redis_client,
     release_backend_slot,
 )
+from app.services.execution.workflow_lifecycle import close_task_workflow
 from app.services.orchestration.run_state import (
     EXECUTION_PROGRESS_METADATA_KEY,
     mark_task_attempt_cancelled,
@@ -997,6 +998,9 @@ def recover_stale_execution(
             db.rollback()
         return result
 
+    # Its killed Worker cannot do this any more, and while it is open the Task
+    # admits no other run.
+    close_task_workflow(db, graph.execution.id, reason="stale_execution_recovery")
     try:
         result["kept_changed_files"] = _keep_interrupted_changes(db, graph)
     except Exception:

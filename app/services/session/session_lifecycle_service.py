@@ -1524,6 +1524,19 @@ async def start_session_lifecycle(db: Session, session_id: int) -> Dict[str, Any
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+def _close_abandoned_runs(db: Session, session_id: int) -> None:
+    """Close what a killed Worker left open; it would block every later run.
+
+    Like after any Stop, a failure here does not undo that the Session stopped.
+    """
+
+    try:
+        close_session_workflows(db, session_id, reason="session_already_stopped")
+    except Exception:
+        db.rollback()
+        logger.exception("Open runs were not closed: session_id=%s", session_id)
+
+
 async def stop_session_lifecycle(
     db: Session,
     session_id: int,
@@ -1537,6 +1550,7 @@ async def stop_session_lifecycle(
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     if session.status == "stopped":
+        _close_abandoned_runs(db, session_id)
         return _with_stopped_session_projection(
             db,
             session,

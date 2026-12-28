@@ -297,6 +297,50 @@ def test_04_unrelated_rerun_creates_different_root_only_after_closure(r3b, enfor
     assert _count(path, "workflow_budgets") == 2
 
 
+def test_a_recovered_attempt_does_not_block_the_next_run(r3b, enforced, monkeypatch):
+    """P51-CORE-55: its killed Worker could not close the run."""
+
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.session import recovery_coordinator as recovery
+
+    path, _, db = r3b
+    _, session, task = _graph(db)
+    first, workflow = _root(db, session, task)
+    session.is_active = True
+    for row in (first, task, db.query(SessionTask).one()):
+        row.status = TaskStatus.RUNNING
+        row.started_at = datetime.now(timezone.utc)
+    db.commit()
+    monkeypatch.setattr(recovery, "_execution_has_ended", lambda *_args: True)
+    monkeypatch.setattr(recovery, "_release_backend_capacity", lambda *_args: "none")
+    result = recovery.recover_stale_execution(db, first.id, stale_after_seconds=2100)
+    assert result["outcome"] == "recovered"
+    assert _workflow_row(path, workflow.workflow_uuid)[0] == "CLOSED"
+
+    later = workflow.deadline_at + timedelta(hours=1)
+    monkeypatch.setattr(wb, "_trusted_utc_now", lambda: later)
+    rerun = _attempt(db, session, task, 2)
+    assert wl.bind_new_root(db, rerun.id) is BudgetOutcome.CREATED
+
+
+def test_stopping_a_stopped_session_closes_an_abandoned_run(r3b, enforced):
+    from app.services.session.session_lifecycle_service import stop_session_lifecycle
+
+    path, _, db = r3b
+    _, session, task = _graph(db, status="stopped")
+    first, workflow = _root(db, session, task)
+
+    def stop():
+        asyncio.run(stop_session_lifecycle(db, session.id))
+        return _workflow_row(path, workflow.workflow_uuid)[0]
+
+    # Never under an attempt that may still work.
+    assert stop() == "OPEN"
+    _set_status(db, first, TaskStatus.CANCELLED)
+    assert stop() == "CLOSED"
+
+
 def test_05_duplicate_delivery_does_not_create_duplicate_root(r3b, enforced):
     path, _, db = r3b
     _, session, task = _graph(db)

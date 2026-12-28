@@ -232,6 +232,20 @@ describe('describeVerificationEvidence', () => {
     );
   });
 
+  it('names changed statements that no test runs', () => {
+    const line = (untested: number, places: object[]) =>
+      describeBehavior({
+        ...generated,
+        untested_changes: { changed_statements: 9, untested_statements: untested, places, place_count: places.length },
+      })[1];
+    const missed = line(2, [{ path: 'app.py', line: 7, last_line: 8, text: 'raise ValueError' }]);
+    expect(missed.label).toBe('Changed code the tests run');
+    expect(missed.result).toContain('2 of 9 changed statements are never run');
+    expect(missed.tests).toEqual(['app.py:7 raise ValueError']);
+    expect(line(0, []).result).toContain('does not show that the Task is complete');
+    expect(line(0, []).tests).toBeUndefined();
+  });
+
   it('names the tests that failed before the Task and were not judged', () => {
     const line = describeBehavior({
       ...generated,

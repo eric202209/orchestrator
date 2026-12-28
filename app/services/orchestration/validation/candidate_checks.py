@@ -82,6 +82,8 @@ class CandidateCheckRun:
     commands_reused: tuple[str, ...] = ()
     # What the candidate's own new or edited tests did on the unfixed baseline.
     generated_test_baseline: dict[str, Any] | None = None
+    # Changed statements that none of the candidate's selected tests executes.
+    untested_changes: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -957,6 +959,46 @@ def _observe_generated_tests_on_baseline(
     if not_passed or not generated <= passed:
         return {**record, "cause": "not_every_generated_test_ran_and_passed"}
     return {**record, "status": "passes_on_baseline"}
+
+
+def _observe_untested_changes(
+    *,
+    project_dir: Path,
+    change_set: Mapping[str, Any],
+    selection: CandidateVerificationSelection,
+    seconds: int,
+) -> dict[str, Any] | None:
+    """The changed statements the passing tests never ran, as an observation."""
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        current_sandbox_execution_context,
+        sandbox_pytest_arguments,
+    )
+    from app.services.orchestration.execution.untested_changes import untested_changes
+
+    context = current_sandbox_execution_context()
+    snapshot_path = change_set.get("snapshot_path")
+    arguments = sandbox_pytest_arguments(selection.command, project_dir)
+    if (
+        context is None
+        or not arguments
+        or not isinstance(snapshot_path, str)
+        or not Path(snapshot_path).is_dir()
+    ):
+        return None
+    return untested_changes(
+        context,
+        project_dir=project_dir.resolve(),
+        original=Path(snapshot_path).resolve(),
+        sources=[
+            path
+            for path in candidate_observed_paths(change_set)
+            if is_product_source_path(path)
+        ],
+        tests=selection.paths,
+        pytest_args=arguments,
+        seconds=seconds,
+    )
 
 
 # A Task that asks for work on the tests' surroundings names them.
@@ -1845,7 +1887,7 @@ def validate_candidate_delta(
     observed_scope: Sequence[str] | None = None,
     verification_scope: Sequence[str] | None = None,
     task_acceptance_enabled: bool = False,
-    results_cache: dict[tuple[str, str], tuple[int | None, str]] | None = None,
+    results_cache: dict[tuple[str, str], Any] | None = None,
 ) -> CandidateCheckRun:
     """Run candidate-owned checks and return typed, attributed findings.
 
@@ -2105,26 +2147,34 @@ def validate_candidate_delta(
         if support_finding is not None:
             findings.append(support_finding)
 
+    # Tests of something the original lacks may wait for it forever. A few times
+    # what they needed here is enough to observe them.
+    observation_seconds = min(
+        timeout_seconds,
+        15 if focused_returncode is None else max(15, 4 * math.ceil(focused_seconds)),
+    )
     generated_test_baseline = None
     if (focused_returncode == 0 or left_to_review) and sandbox_c2_mode_enabled():
         generated_test_baseline = _observe_generated_tests_on_baseline(
             project_dir=project_dir,
             change_set=change_set,
             selection=selection,
-            # Tests of something the original lacks may wait for it forever. A
-            # few times what they needed here is enough to observe them.
-            run=partial(
-                run_on_baseline,
-                seconds=min(
-                    timeout_seconds,
-                    (
-                        15
-                        if focused_returncode is None
-                        else max(15, 4 * math.ceil(focused_seconds))
-                    ),
-                ),
-            ),
+            run=partial(run_on_baseline, seconds=observation_seconds),
         )
+    untested = None
+    if focused_returncode == 0 and sandbox_c2_mode_enabled():
+        key = (snapshot_digest or "", "untested_changes")
+        if snapshot_digest and results_cache is not None and key in results_cache:
+            untested = results_cache[key]
+        else:
+            untested = _observe_untested_changes(
+                project_dir=project_dir,
+                change_set=change_set,
+                selection=selection,
+                seconds=observation_seconds,
+            )
+            if snapshot_digest and results_cache is not None:
+                results_cache[key] = untested
 
     task_acceptance = None
     if task_acceptance_enabled:
@@ -2385,4 +2435,5 @@ def validate_candidate_delta(
         focused_pytest_result=focused_pytest_result,
         commands_reused=tuple(commands_reused),
         generated_test_baseline=generated_test_baseline,
+        untested_changes=untested,
     )
