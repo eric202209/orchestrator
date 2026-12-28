@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import logging
 import difflib
 import hashlib
@@ -11,7 +12,7 @@ import re
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -81,6 +82,95 @@ def _destination_state(path: Path) -> tuple[str, str | None]:
         return ("file", hashlib.sha256(path.read_bytes()).hexdigest())
     except OSError:
         return ("unreadable", None)
+
+
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@$")
+
+
+def _functions(lines: list[str]) -> dict[str, list[tuple[int, int]]]:
+    """First and last line of each function and method, with its decorators."""
+
+    found: dict[str, list[tuple[int, int]]] = {}
+
+    def visit(node: ast.AST, owner: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                first = min([child.lineno, *(d.lineno for d in child.decorator_list)])
+                last = child.end_lineno or first
+                found.setdefault(owner + child.name, []).append((first, last))
+            elif isinstance(child, ast.ClassDef):
+                visit(child, f"{owner}{child.name}.")
+            elif isinstance(child, (ast.stmt, ast.excepthandler)):
+                visit(child, owner)
+
+    # Python counts only these line ends.
+    if any(not line.endswith("\n") for line in lines[:-1]):
+        raise ValueError("line numbers would differ")
+    visit(ast.parse("".join(lines)), "")
+    return found
+
+
+def _name_changed_functions(
+    diff_lines: Iterable[str], before: list[str], after: list[str]
+) -> Iterator[str]:
+    """Name in each hunk header the existing functions whose code it changes.
+
+    A hunk shows three lines around a change, which often do not include the
+    ``def`` line. Presentation only: it does not say that a change is unintended.
+    """
+
+    try:
+        old, new = _functions(before), _functions(after)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        old, new = {}, {}
+
+    def text(lines: list[str], spans: list[tuple[int, int]]) -> list[str]:
+        return ["".join(lines[first - 1 : last]) for first, last in spans]
+
+    changed = [
+        name
+        for name, spans in old.items()
+        if text(before, spans) != text(after, new.get(name, []))
+    ]
+
+    def heading(hunk: list[str]) -> str:
+        """The header of a hunk with the names of what its lines change."""
+
+        header = _HUNK_HEADER.match(hunk[0])
+        if header is None:
+            return hunk[0]
+        start, count, new_start, _ = (int(v) if v else 1 for v in header.groups())
+        at, new_at = start - 1 if count else start, new_start - 1
+        touched = set()
+        for line in hunk[1:]:
+            at += line[0] != "+"
+            new_at += line[0] != "-"
+            for name in changed:
+                if line[0] == "-":
+                    hit = any(first <= at <= last for first, last in old[name])
+                elif line[0] == "+":
+                    # Also new code between two lines of the old function.
+                    hit = any(first <= at < last for first, last in old[name]) or any(
+                        first <= new_at <= last for first, last in new.get(name, [])
+                    )
+                else:
+                    continue
+                if hit:
+                    touched.add(name)
+        names = ", ".join(name for name in changed if name in touched)
+        return f"{hunk[0].rstrip()} {names}\n" if names else hunk[0]
+
+    hunk: list[str] = []
+    for line in [*diff_lines, None]:
+        if line is None or line.startswith("@@"):
+            if hunk:
+                yield heading(hunk)
+                yield from hunk[1:]
+            hunk = []
+        if line is not None and (hunk or line.startswith("@@")):
+            hunk.append(line)
+        elif line is not None:
+            yield line
 
 
 class BaselinePromotionService:
@@ -1322,14 +1412,19 @@ class BaselinePromotionService:
                     )
                 complete = False
                 continue
-            diff = "".join(
-                difflib.unified_diff(
-                    (before["text"] or "").splitlines(keepends=True),
-                    (candidate["text"] or "").splitlines(keepends=True),
-                    fromfile=f"baseline/{relative.as_posix()}",
-                    tofile=f"candidate/{relative.as_posix()}",
-                )
+            before_lines = (before["text"] or "").splitlines(keepends=True)
+            candidate_lines = (candidate["text"] or "").splitlines(keepends=True)
+            diff_lines = difflib.unified_diff(
+                before_lines,
+                candidate_lines,
+                fromfile=f"baseline/{relative.as_posix()}",
+                tofile=f"candidate/{relative.as_posix()}",
             )
+            if operation == "modified" and relative.suffix == ".py":
+                diff_lines = _name_changed_functions(
+                    diff_lines, before_lines, candidate_lines
+                )
+            diff = "".join(diff_lines)
             if diff_chars + len(diff) > self.REVIEW_DIFF_MAX_CHARS:
                 entry["limitation"] = "The review diff size limit was reached."
                 complete = False

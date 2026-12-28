@@ -537,7 +537,9 @@ def normalize_appends_after_main_guard(
     return normalized, {"changed": bool(moved), "paths": moved}
 
 
-def _above_decorators(source: str, old: str, new: str) -> tuple[str, str] | None:
+def _above_decorators(
+    source: str, old: str, new: str, task_text: str
+) -> tuple[str, str] | None:
     """``(old, new)`` that insert the same code above the decorators of ``old``."""
 
     if "\r" in source or source.count(old) != 1 or not new.endswith(old):
@@ -551,7 +553,7 @@ def _above_decorators(source: str, old: str, new: str) -> tuple[str, str] | None
     indent = source[line_start:at]
     line = source.count("\n", 0, at) + 1
     decorators = [
-        decorator.lineno
+        decorator
         for node in nodes
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
         and node.lineno == line
@@ -559,6 +561,12 @@ def _above_decorators(source: str, old: str, new: str) -> tuple[str, str] | None
     ]
     added = indent + new[: len(new) - len(old)]
     if not decorators or indent.strip() or not added.endswith("\n" + indent):
+        return None
+    # A Task about decorators may ask for exactly this.
+    if re.search(r"\bdecorat", task_text, re.IGNORECASE) or any(
+        f"@{ast.unparse(decorator).partition('(')[0]}" in task_text
+        for decorator in decorators
+    ):
         return None
     try:
         # Ending in a decorator of its own it does not parse, and stays.
@@ -568,12 +576,12 @@ def _above_decorators(source: str, old: str, new: str) -> tuple[str, str] | None
     if not body:
         return None
     lines = source.splitlines(keepends=True)
-    above = "".join(lines[min(decorators) - 1 : line - 1]) + indent + old
+    above = "".join(lines[decorators[0].lineno - 1 : line - 1]) + indent + old
     return above, added[: len(added) - len(indent)] + above
 
 
 def normalize_insertions_below_decorators(
-    plan: list[dict[str, Any]], *, project_dir: Path
+    plan: list[dict[str, Any]], *, project_dir: Path, task_text: str
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Insert new code above the decorators of the function it is put before.
 
@@ -613,7 +621,7 @@ def normalize_insertions_below_decorators(
                         )
                     except (OSError, ValueError):
                         source = ""
-                    if place := _above_decorators(source, old, new):
+                    if place := _above_decorators(source, old, new, task_text):
                         operation = {**operation, "old": place[0], "new": place[1]}
                         moved.append(path)
             ops.append(operation)

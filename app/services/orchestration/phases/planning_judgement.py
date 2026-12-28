@@ -274,7 +274,7 @@ def normalize_plan(
     if report.get("changed"):
         _note(ctx, "Placed added tests before the main guard of their file", report)
     steps, report = normalize_insertions_below_decorators(
-        steps, project_dir=project_dir
+        steps, project_dir=project_dir, task_text=str(ctx.prompt or "")
     )
     if report.get("changed"):
         _note(ctx, "Placed added code above the decorators below it", report)

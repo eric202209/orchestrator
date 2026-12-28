@@ -29,11 +29,13 @@ ADDED = "def added():\n    return 0\n\n\n"
 METHOD = "def added(self):\n        return 0\n\n    "
 
 
-def _apply(root, old, new, *, first=()):
+def _apply(root, old, new, *, first=(), task="Add a function added."):
     (root / "m.py").write_text(SOURCE)
     ops = [*first, {"op": "replace_in_file", "path": "m.py", "old": old, "new": new}]
     plan = [{"step_number": 1, "ops": ops}]
-    steps, report = normalize_insertions_below_decorators(plan, project_dir=root)
+    steps, report = normalize_insertions_below_decorators(
+        plan, project_dir=root, task_text=task
+    )
     placed = steps[0]["ops"][-1]
     assert SOURCE.count(placed["old"]) == 1
     return report["changed"], SOURCE.replace(placed["old"], placed["new"])
@@ -67,9 +69,9 @@ def test_a_method_goes_above_the_property(tmp_path, indent):
 def test_anything_else_stays_as_it_was(tmp_path, old, new):
     if old == "def missing":
         plan = [{"ops": [{"op": "replace_in_file", "path": "m.py", "old": old}]}]
-        assert not normalize_insertions_below_decorators(plan, project_dir=tmp_path)[1][
-            "changed"
-        ]
+        assert not normalize_insertions_below_decorators(
+            plan, project_dir=tmp_path, task_text=""
+        )[1]["changed"]
         return
     assert _apply(tmp_path, old, new) == (False, SOURCE.replace(old, new))
 
@@ -87,5 +89,16 @@ def test_a_path_that_cannot_be_read_changes_nothing(tmp_path, path):
     (tmp_path / "m.py").write_text(SOURCE)
     operation = {"op": "replace_in_file", "path": path, "old": "def kept"}
     plan = [{"ops": [{**operation, "new": ADDED + "def kept"}]}]
-    steps, report = normalize_insertions_below_decorators(plan, project_dir=root)
+    steps, report = normalize_insertions_below_decorators(
+        plan, project_dir=root, task_text=""
+    )
     assert steps == plan and not report["changed"]
+
+
+@pytest.mark.parametrize(
+    "task", ["Move the decorator of kept to added.", "Put @lru_cache on added instead."]
+)
+def test_a_task_about_decorators_keeps_the_order_of_the_plan(tmp_path, task):
+    new = ADDED + "def kept"
+    expected = (False, SOURCE.replace("def kept", new))
+    assert _apply(tmp_path, "def kept", new, task=task) == expected
