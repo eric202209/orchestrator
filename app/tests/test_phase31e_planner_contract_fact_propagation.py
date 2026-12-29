@@ -70,8 +70,6 @@ def test_grounding_evidence_proves_authoritative_contract_and_runtime_context():
     assert evidence["propagated_planner_contract"] == payload
     assert evidence["source_expectations"]["source"] == "SOURCE_PRESENT"
     assert evidence["test_expectations"]["test"] == "EXPECTED_TEST_PRESENT"
-    assert evidence["review_expectations"]["review"] == "REVIEW_NOT_REQUIRED"
-    assert evidence["publication_expectations"]["publication"] == "PUBLICATION_REQUIRED"
     assert evidence["required_source_inventory"] == ["app/main.py"]
     assert evidence["runtime_planner_context"] == {"session_id": 11, "task_id": 22}
     assert evidence["planner_prompt"] == "authoritative planner prompt"

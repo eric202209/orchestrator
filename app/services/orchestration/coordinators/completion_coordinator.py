@@ -746,7 +746,6 @@ class CompletionCoordinator:
                     status=TaskStatus.DONE.value,
                     workspace_review_policy=workspace_review_policy,
                     workflow_profile=getattr(ctx, "workflow_profile", None),
-                    planner_contract=getattr(ctx, "planner_contract", None),
                     commit=False,
                 ),
             )
@@ -896,7 +895,6 @@ class CompletionCoordinator:
                     workspace_review_policy=workspace_review_policy,
                     workflow_profile=getattr(ctx, "workflow_profile", None),
                     template_review_policy=_tmpl_review_policy,
-                    planner_contract=getattr(ctx, "planner_contract", None),
                 ),
             )
         else:
@@ -907,7 +905,6 @@ class CompletionCoordinator:
                     workspace_review_policy=workspace_review_policy,
                     workflow_profile=getattr(ctx, "workflow_profile", None),
                     template_review_policy=_tmpl_review_policy,
-                    planner_contract=getattr(ctx, "planner_contract", None),
                 ),
             )
         should_hold_for_review = bool(review_decision["held_for_review"])

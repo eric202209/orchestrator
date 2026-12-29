@@ -439,7 +439,6 @@ class TaskService:
         workflow_profile: Optional[str] = None,
         evaluator_evidence: Optional[dict[str, Any]] = None,
         template_review_policy: Optional[dict[str, Any]] = None,
-        planner_contract: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         return self.changesets.change_set_review_decision(
             change_set,
@@ -447,7 +446,6 @@ class TaskService:
             workflow_profile=workflow_profile,
             evaluator_evidence=evaluator_evidence,
             template_review_policy=template_review_policy,
-            planner_contract=planner_contract,
         )
 
     def verification_environment_review_decision(
@@ -529,7 +527,6 @@ class TaskService:
         review_decision: Optional[dict[str, Any]] = None,
         workflow_profile: Optional[str] = None,
         evaluator_evidence: Optional[dict[str, Any]] = None,
-        planner_contract: Optional[dict[str, Any]] = None,
         commit: bool = True,
         preserve_review_decision: bool = False,
     ) -> dict[str, Any]:
@@ -546,7 +543,6 @@ class TaskService:
             review_decision=review_decision,
             workflow_profile=workflow_profile,
             evaluator_evidence=evaluator_evidence,
-            planner_contract=planner_contract,
             commit=commit,
             preserve_review_decision=preserve_review_decision,
         )

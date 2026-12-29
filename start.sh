@@ -1506,7 +1506,7 @@ main() {
     echo "🔧 Backend API: http://${LOCALHOST}:${BACKEND_PORT}"
     echo "📚 API Docs: http://${LOCALHOST}:${BACKEND_PORT}/docs"
     if execution_enabled; then
-        echo "🐘 Redis: ${CELERY_BROKER_URL}"
+        echo "🐘 Redis: ${CELERY_BROKER_URL:-redis://localhost:6379/0}"
     else
         echo "⏸️  Execution services: disabled (Redis/Worker/Beat/Qdrant)"
     fi

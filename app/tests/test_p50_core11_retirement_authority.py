@@ -22,7 +22,6 @@ from app.services.orchestration.validation.workspace_guard import (
     normalize_step,
 )
 from app.tests.test_phase14b1_completion_coordinator import (
-    _completion_registered_contract,
     _make_ctx,
     _make_validation_verdict,
     _NOOP_FN,
@@ -84,7 +83,6 @@ def test_evaluator_pass_needs_the_whole_candidate(
     ctx.task_execution_id = 42
     ctx.runs_in_canonical_baseline = True
     ctx.runtime_workspace_used = True
-    ctx.planner_contract = _completion_registered_contract()
     ctx.task_service.persist_task_execution_change_set.return_value = {
         "artifact_path": None if evidence == "unavailable" else str(candidate),
         "added_files": ["new.py"],

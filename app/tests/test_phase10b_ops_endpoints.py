@@ -516,6 +516,51 @@ class TestMetricsCollectorWithData:
         assert result[0]["reason"] == "planning_timeout"
         assert "completed" not in reasons
 
+    def test_failure_class_distribution_counts_every_failed_attempt_once(self, mem_db):
+        _, _, session, task = _seed_basic(mem_db)
+        now = datetime.now(UTC)
+
+        def attempt(number, status, category, days_ago, *reasons):
+            execution = TaskExecution(
+                session_id=session.id,
+                task_id=task.id,
+                attempt_number=number,
+                status=status,
+                failure_category=category,
+                completed_at=now - timedelta(days=days_ago),
+            )
+            mem_db.add(execution)
+            mem_db.flush()
+            for reason in reasons:
+                mem_db.add(
+                    LogEntry(
+                        session_id=session.id,
+                        task_execution_id=execution.id,
+                        level="ERROR",
+                        message=reason,
+                        log_metadata=json.dumps({"reason": reason}),
+                        created_at=now - timedelta(days=days_ago),
+                    )
+                )
+
+        failed = TaskStatus.FAILED
+        attempt(1, failed, "planning_failure", 1, *["planning_timeout"] * 3)
+        attempt(2, failed, "discovery_terminal_failure", 1, "not_a_listed_reason")
+        attempt(3, failed, "discovery_terminal_failure", 1)
+        attempt(4, failed, None, 1)
+        attempt(5, failed, "validation_failure", 40, "planning_timeout")
+        attempt(6, TaskStatus.DONE, None, 1, "completed")
+        attempt(7, TaskStatus.CANCELLED, "runtime_error", 1)
+        mem_db.commit()
+
+        result = MetricsCollector(mem_db).failure_class_distribution(days=30)
+
+        assert {item["reason"]: item["count"] for item in result} == {
+            "discovery_terminal_failure": 2,
+            "planning_timeout": 1,
+            "unknown": 1,
+        }
+
     def test_storage_stats_missing_workspace_path_skipped(self, mem_db):
         user = User(email="s@test.com", hashed_password="x", is_active=True)
         mem_db.add(user)

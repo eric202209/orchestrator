@@ -22,6 +22,8 @@ jobs:
       COMPOSE_FILE: docker-compose.windows.yml
     steps:
     - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
 
     - name: Configure
       run: |
@@ -61,12 +63,15 @@ jobs:
       INSTALLER: /srv/orchestrator-source/scripts/maintenance/p43_sandbox_bridge_host.sh
     steps:
     - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
 
     - uses: actions/setup-node@v4
       with:
         node-version: "22"
 
     - name: Install as an ordinary account without Docker access
+      id: application
       run: |
         sudo apt-get update
         sudo apt-get install -y redis-server git ripgrep python3-venv
@@ -91,6 +96,8 @@ jobs:
         check again
 
     - name: Install the sandbox
+      id: sandbox
+      if: ${{ !cancelled() && steps.application.outcome == 'success' }}
       run: |
         sudo git clone -q "$GITHUB_WORKSPACE" "$SOURCE"
         sudo docker pull -q "$(sed -n 's/^IMAGE = "\(.*\)"$/\1/p' app/services/sandbox_bridge/docker_executor.py)"
@@ -101,6 +108,7 @@ jobs:
         run verify
 
     - name: Run a real pytest through the application's Gateway
+      if: ${{ !cancelled() && steps.sandbox.outcome == 'success' }}
       run: |
         sudo -iu "$ACCOUNT" sh -c "cd '$APP' && env \
           SANDBOX_BRIDGE_SOCKET=/var/lib/p43-sandbox-bridge/socket/launcher.sock \

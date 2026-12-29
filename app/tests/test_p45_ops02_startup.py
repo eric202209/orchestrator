@@ -509,3 +509,30 @@ def test_startup_failure_cleanup_is_explicitly_owned_by_startup():
         in source
     )
     assert 'if ! require_port_available 0.0.0.0 "${FRONTEND_PORT}"; then' in source
+
+
+def test_start_with_the_unchanged_example_configuration_reaches_its_end(tmp_path):
+    """The services are stubbed; an unset optional setting must not stop the script."""
+
+    (tmp_path / ".env").write_text((ROOT / ".env.example").read_text())
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; PROJECT_ROOT="$2"; validate_startup_config() { :; }; '
+            "owned_processes_running() { return 1; }; prepare_logs() { :; }; "
+            "require_runtime_dependencies() { :; }; start_topology() { :; }; main",
+            "_",
+            str(START),
+            str(tmp_path),
+        ],
+        cwd=ROOT,
+        env=_test_env(HOME=str(tmp_path)),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Redis: redis://localhost:6379/0" in result.stdout
+    assert "./stop_all.sh" in result.stdout

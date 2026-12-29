@@ -36,8 +36,8 @@ REGISTERED_SCENARIO_CONTRACT_IDS = frozenset(
 
 # S1-2/S1-3 are retained here because Phase 31D-3 resolves their historical
 # Family B planning limitation through the same registered cross-scenario
-# planner contract. Their acceptance/publication contracts remain owned by
-# the existing Stage 1 registry.
+# planner contract. Review and publication are not part of it; the review
+# policy decides them.
 REGISTERED_PLANNER_SCENARIO_IDS = frozenset(
     {"S1-2", "S1-3"}
     | {
@@ -164,12 +164,6 @@ def planner_grounding_evidence(
         if isinstance(propagated, Mapping)
         else (dict(contract) if contract else None)
     )
-    review_contract = contract.get("review_contract")
-    publication_contract = contract.get("publication_contract")
-    review = dict(review_contract) if isinstance(review_contract, Mapping) else {}
-    publication = (
-        dict(publication_contract) if isinstance(publication_contract, Mapping) else {}
-    )
     return {
         "authoritative_contract_available": bool(contract),
         "registered_scenario_contract": registered_contract,
@@ -189,14 +183,6 @@ def planner_grounding_evidence(
                 if registered_contract
                 else None
             ),
-        },
-        "review_expectations": {
-            "review": review.get("expectation"),
-            "contract": review,
-        },
-        "publication_expectations": {
-            "publication": publication.get("expectation"),
-            "contract": publication,
         },
         "required_source_inventory": list(
             contract.get("required_source_inventory")

@@ -30,6 +30,7 @@ from app.services.orchestration.run_state.transitions import (
     reset_active_attempts_for_session_stop,
 )
 from app.tests.test_pr20_t3a2_request_changes_boundary import _stub_retry_publication
+from app.tests.registered_planner_contract import registered_planner_contract_payload
 from app.tests.test_project_baseline_regressions import _seed_publication_evidence
 
 DESCRIPTION = "Support draft posts: skip posts whose front matter sets draft: true."
@@ -189,6 +190,72 @@ def test_request_changes_keeps_feedback_and_queues_from_the_published_baseline(
     assert published["prompt"] == DESCRIPTION
     # The held candidate was not published; the rerun starts from this root.
     assert (project_root / "frontmatter.py").read_text() == "DRAFT = False\n"
+
+
+@pytest.mark.parametrize("correction", [False, True])
+@pytest.mark.parametrize(
+    "authority",
+    [
+        {"review_expectation": "REVIEW_NOT_REQUIRED"},
+        {"publication_expectation": "PUBLICATION_NOT_REQUIRED"},
+        {"review_contract": {"expectation": "REVIEW_NOT_REQUIRED"}},
+        {"registered_scenario_contract": {"publication_contract": {}}},
+        {"registered_scenario_contract": [{"review_contract": None}]},
+    ],
+)
+def test_retry_refuses_a_contract_that_decides_about_review(
+    authenticated_client, db_session, tmp_path: Path, monkeypatch, authority, correction
+):
+    task, _, project_root = _canonical_candidate(db_session, tmp_path, "authority")
+    if correction:
+        changed = authenticated_client.post(
+            f"/api/v1/tasks/{task.id}/request-changes", json={"note": "Also this"}
+        )
+        assert changed.status_code == 200, changed.text
+    published = _stub_retry_publication(monkeypatch)
+    attempts = db_session.query(TaskExecution).count()
+
+    retry = authenticated_client.post(
+        f"/api/v1/tasks/{task.id}/retry",
+        json={
+            "create_new_session": True,
+            "retry_intent": "request_changes" if correction else "ordinary",
+            "planner_contract": {**registered_planner_contract_payload(), **authority},
+        },
+    )
+
+    assert retry.status_code == 422, retry.text
+    assert "cannot decide about review or publication" in retry.text
+    assert not published
+    assert db_session.query(TaskExecution).count() == attempts
+    assert (project_root / "frontmatter.py").read_text() == "DRAFT = False\n"
+
+
+def test_retry_keeps_planning_constraints(
+    authenticated_client, db_session, tmp_path: Path, monkeypatch
+):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", False)
+    task, _, _ = _canonical_candidate(db_session, tmp_path, "constraints")
+    changed = authenticated_client.post(
+        f"/api/v1/tasks/{task.id}/request-changes", json={"note": "Also this"}
+    )
+    assert changed.status_code == 200, changed.text
+    published = _stub_retry_publication(monkeypatch)
+    contract = registered_planner_contract_payload()
+
+    retry = authenticated_client.post(
+        f"/api/v1/tasks/{task.id}/retry",
+        json={
+            "create_new_session": True,
+            "retry_intent": "request_changes",
+            "planner_contract": contract,
+        },
+    )
+
+    assert retry.status_code == 200, retry.text
+    assert published["context"]["planner_contract"] == contract
 
 
 @pytest.mark.parametrize("accepted_meanwhile", [False, True])

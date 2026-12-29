@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import statistics
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -676,18 +677,24 @@ class MetricsCollector:
     # ------------------------------------------------------------------
 
     def failure_class_distribution(self, days: int = 30) -> list[dict[str, Any]]:
-        """Top terminal failure reasons only — filters to KNOWN_TERMINAL_REASONS."""
+        """Top terminal failure reasons, each counted once per attempt.
+
+        A failed attempt whose log has no known reason counts under its stored
+        failure category, so that no failure is left out.
+        """
         cutoff = self._cutoff(days)
         rows = (
-            self.db.query(LogEntry.log_metadata)
+            self.db.query(
+                LogEntry.id, LogEntry.task_execution_id, LogEntry.log_metadata
+            )
             .filter(
                 LogEntry.log_metadata.isnot(None),
                 LogEntry.created_at >= cutoff,
             )
             .all()
         )
-        counts: dict[str, int] = {}
-        for (raw,) in rows:
+        found: set[tuple[str, Any]] = set()
+        for log_id, attempt_id, raw in rows:
             meta = _parse_meta(raw)
             reason = str(
                 meta.get("reason") or meta.get("terminal_reason") or ""
@@ -698,10 +705,21 @@ class MetricsCollector:
             # attempts, warnings, planning diagnostics, and non-terminal events.
             if _TERMINAL_REASONS and reason not in _TERMINAL_REASONS:
                 continue
-            counts[reason] = counts.get(reason, 0) + 1
+            found.add((reason, attempt_id or f"log-{log_id}"))
 
-        sorted_items = sorted(counts.items(), key=lambda x: x[1], reverse=True)
-        return [{"reason": r, "count": c} for r, c in sorted_items[:20]]
+        explained = {attempt for _, attempt in found}
+        failed = self.db.query(TaskExecution.id, TaskExecution.failure_category).filter(
+            TaskExecution.status == TaskStatus.FAILED,
+            TaskExecution.completed_at >= cutoff,
+        )
+        found.update(
+            (category or "unknown", attempt)
+            for attempt, category in failed
+            if attempt not in explained
+        )
+
+        counts = Counter(reason for reason, _ in found)
+        return [{"reason": r, "count": c} for r, c in counts.most_common(20)]
 
     # ------------------------------------------------------------------
     # Security events (Phase 10D shadow audit)

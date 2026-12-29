@@ -440,7 +440,6 @@ class ChangesetService:
         workflow_profile: Optional[str] = None,
         evaluator_evidence: Optional[dict[str, Any]] = None,
         template_review_policy: Optional[dict[str, Any]] = None,
-        planner_contract: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         return decide_change_set_review(
             change_set,
@@ -448,7 +447,6 @@ class ChangesetService:
             workflow_profile=workflow_profile,
             evaluator_evidence=evaluator_evidence,
             template_review_policy=template_review_policy,
-            planner_contract=planner_contract,
         )
 
     def verification_environment_review_decision(
@@ -618,7 +616,6 @@ class ChangesetService:
         review_decision: Optional[dict[str, Any]] = None,
         workflow_profile: Optional[str] = None,
         evaluator_evidence: Optional[dict[str, Any]] = None,
-        planner_contract: Optional[dict[str, Any]] = None,
         preserve_review_decision: bool = False,
     ) -> TaskExecutionChangeSet:
         task_execution_id = int(change_set["task_execution_id"])
@@ -671,7 +668,6 @@ class ChangesetService:
                 workspace_review_policy=workspace_review_policy,
                 workflow_profile=workflow_profile,
                 evaluator_evidence=evaluator_evidence,
-                planner_contract=planner_contract,
             )
         review_decision = project_execution_review_decision(
             review_decision, change_set.get("status")
@@ -778,7 +774,6 @@ class ChangesetService:
         review_decision: Optional[dict[str, Any]] = None,
         workflow_profile: Optional[str] = None,
         evaluator_evidence: Optional[dict[str, Any]] = None,
-        planner_contract: Optional[dict[str, Any]] = None,
         commit: bool = True,
         preserve_review_decision: bool = False,
     ) -> dict[str, Any]:
@@ -810,7 +805,6 @@ class ChangesetService:
             review_decision=review_decision,
             workflow_profile=workflow_profile,
             evaluator_evidence=evaluator_evidence,
-            planner_contract=planner_contract,
             preserve_review_decision=preserve_review_decision,
         )
         existing = (

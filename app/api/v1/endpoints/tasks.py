@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -207,6 +207,23 @@ class BackupResponse(BaseModel):
     error: Optional[str] = None
 
 
+# Outcome fields the retired certification runner put into a planning contract.
+_REVIEW_AUTHORITY_FIELDS = {
+    "review_expectation",
+    "review_contract",
+    "publication_expectation",
+    "publication_contract",
+}
+
+
+def _names_review_authority(value: Any) -> bool:
+    if isinstance(value, dict):
+        return bool(_REVIEW_AUTHORITY_FIELDS & value.keys()) or any(
+            map(_names_review_authority, value.values())
+        )
+    return isinstance(value, list) and any(map(_names_review_authority, value))
+
+
 class TaskRetryRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -217,6 +234,18 @@ class TaskRetryRequest(BaseModel):
     retry_intent: Optional[Literal["ordinary", "request_changes"]] = None
     # Which attempt's changes to continue; without it, those of the latest one.
     source_task_execution_id: Optional[int] = None
+
+    @field_validator("planner_contract")
+    @classmethod
+    def refuse_review_authority(
+        cls, value: Optional[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        if _names_review_authority(value):
+            raise ValueError(
+                "A planning contract cannot decide about review or publication. "
+                f"Remove {', '.join(sorted(_REVIEW_AUTHORITY_FIELDS))}."
+            )
+        return value
 
 
 class DirectExecuteRequest(BaseModel):

@@ -259,48 +259,13 @@ def test_complete_task_validation_success(tmp_path, monkeypatch):
     assert result["session_id"] == 1
 
 
-def _completion_registered_contract(
-    *,
-    review_expectation="REVIEW_NOT_REQUIRED",
-    publication_expectation="PUBLICATION_REQUIRED",
-):
-    review = {
-        "contract_id": "ST23-REVIEW-001",
-        "contract_version": "v1",
-        "expectation": review_expectation,
-        "scenario_id": "S1-2",
-    }
-    publication = {
-        "contract_id": "ST23-PUBLICATION-001",
-        "contract_version": "v1",
-        "expectation": publication_expectation,
-        "scenario_id": "S1-2",
-    }
-    return {
-        "contract_source": "phase31_certification_runner",
-        "contract_id": "ST23-PLANNER-001",
-        "contract_version": "v1",
-        "scenario_id": "S1-2",
-        "review_expectation": review_expectation,
-        "publication_expectation": publication_expectation,
-        "review_contract": review,
-        "publication_contract": publication,
-        "registered_scenario_contract": {
-            "scenario_id": "S1-2",
-            "review_contract": review,
-            "publication_contract": publication,
-        },
-    }
-
-
-def test_completion_propagates_registered_intent_and_publishes_when_eligible(
+def test_completion_publishes_an_eligible_change_set_automatically(
     tmp_path, monkeypatch
 ):
     ctx = _make_ctx(tmp_path)
     ctx.task_execution_id = 42
     ctx.runs_in_canonical_baseline = True
     ctx.runtime_workspace_used = True
-    ctx.planner_contract = _completion_registered_contract()
     candidate = tmp_path / "candidate" / "app" / "time_utils.py"
     candidate.parent.mkdir(parents=True)
     candidate.write_text("utc = 1\n", encoding="utf-8")
@@ -308,7 +273,7 @@ def test_completion_propagates_registered_intent_and_publishes_when_eligible(
         "artifact_path": str(tmp_path / "candidate"),
         "added_files": ["app/time_utils.py"],
         "changed_count": 2,
-        "warning_flags": ["scaffold_or_test_surface_changed"],
+        "warning_flags": [],
     }
     ctx.task_service.change_set_review_decision.side_effect = decide_change_set_review
     ctx.task_service.promote_change_set_into_baseline.return_value = {
@@ -364,10 +329,7 @@ def test_completion_propagates_registered_intent_and_publishes_when_eligible(
         )
 
     assert result["status"] == "completed"
-    persist_kwargs = ctx.task_service.persist_task_execution_change_set.call_args.kwargs
     review_kwargs = ctx.task_service.change_set_review_decision.call_args.kwargs
-    assert persist_kwargs["planner_contract"] == ctx.planner_contract
-    assert review_kwargs["planner_contract"] == ctx.planner_contract
     assert review_kwargs["template_review_policy"] is None
     assert ctx.task_service.promote_change_set_into_baseline.called
     # P46D-04: the captured Change Set commit is fenced like its publication.
@@ -406,7 +368,6 @@ def test_rejected_baseline_publish_never_materializes_captured_runtime_candidate
     ctx.task_execution_id = 254
     ctx.runs_in_canonical_baseline = True
     ctx.runtime_workspace_used = True
-    ctx.planner_contract = _completion_registered_contract()
     ctx.task_service.persist_task_execution_change_set.return_value = {
         "task_execution_id": 254,
         "target_path": str(runtime),
@@ -476,7 +437,6 @@ def test_baseline_publish_preflight_exception_never_materializes_candidate(
     ctx.task_execution_id = 255
     ctx.runs_in_canonical_baseline = True
     ctx.runtime_workspace_used = True
-    ctx.planner_contract = _completion_registered_contract()
     ctx.task_service.persist_task_execution_change_set.return_value = {
         "task_execution_id": 255,
         "artifact_path": str(candidate),
@@ -522,23 +482,33 @@ def test_baseline_publish_preflight_exception_never_materializes_candidate(
     ctx.task_service.promote_change_set_into_baseline.assert_not_called()
 
 
-def test_completion_does_not_publish_when_registered_publication_is_not_required(
-    tmp_path, monkeypatch
-):
+def test_planning_contract_cannot_release_a_required_review(tmp_path, monkeypatch):
+    """Also for a contract stored with a dispatch before Retry refused it."""
     ctx = _make_ctx(tmp_path)
     ctx.task_execution_id = 42
     ctx.runs_in_canonical_baseline = True
     ctx.runtime_workspace_used = True
-    ctx.planner_contract = _completion_registered_contract(
-        publication_expectation="PUBLICATION_NOT_REQUIRED"
-    )
+    outcome = {
+        "review_contract": {"expectation": "REVIEW_NOT_REQUIRED"},
+        "publication_contract": {"expectation": "PUBLICATION_REQUIRED"},
+    }
+    ctx.planner_contract = {
+        **outcome,
+        "review_expectation": "REVIEW_NOT_REQUIRED",
+        "publication_expectation": "PUBLICATION_REQUIRED",
+        "registered_scenario_contract": outcome,
+    }
     ctx.task_service.persist_task_execution_change_set.return_value = {
         "changed_count": 1,
-        "warning_flags": [],
+        "warning_flags": ["scaffold_or_test_surface_changed"],
     }
     ctx.task_service.change_set_review_decision.side_effect = decide_change_set_review
     accepted_verdict = _make_validation_verdict(status="accepted", accepted=True)
     _patch_coordinator_delegates(monkeypatch, validation_verdict=accepted_verdict)
+    monkeypatch.setattr(
+        "app.services.orchestration.coordinators.completion_coordinator.get_effective_workspace_review_policy",
+        lambda default_policy, db=None: "hold_nontrivial",
+    )
 
     with patch(
         "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",
@@ -551,6 +521,13 @@ def test_completion_does_not_publish_when_registered_publication_is_not_required
         )
 
     assert result["status"] == "completed"
+    projected = (
+        ctx.task_service.update_task_execution_change_set_review_decision.call_args
+    )
+    decision = projected.kwargs["review_decision"]
+    assert decision["held_for_review"] is True
+    assert decision["reason"] == "nontrivial_change_set_review_required"
+    assert decision["publication_eligible"] is False
     ctx.task_service.promote_change_set_into_baseline.assert_not_called()
     ctx.task_service.auto_publish_task_into_baseline.assert_not_called()
 

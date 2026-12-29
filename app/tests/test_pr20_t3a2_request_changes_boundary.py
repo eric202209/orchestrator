@@ -711,7 +711,6 @@ def _run_worker_completion_seam(
             review_decision: Optional[dict[str, Any]] = None,
             workflow_profile: Optional[str] = None,
             evaluator_evidence: Optional[dict[str, Any]] = None,
-            planner_contract: Optional[dict[str, Any]] = None,
             commit: bool = True,
             preserve_review_decision: bool = False,
         ) -> dict[str, Any]:
@@ -728,7 +727,6 @@ def _run_worker_completion_seam(
                 review_decision=review_decision,
                 workflow_profile=workflow_profile,
                 evaluator_evidence=evaluator_evidence,
-                planner_contract=planner_contract,
                 commit=commit,
                 preserve_review_decision=preserve_review_decision,
             )
