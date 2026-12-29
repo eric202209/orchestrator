@@ -2,7 +2,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from app.auth import create_access_token, get_password_hash
+from app.auth import create_access_token, get_password_hash, verify_password
 from app.config import settings
 from app.models import (
     PlanningSession,
@@ -143,6 +143,37 @@ def test_auth_verify_stays_hidden_when_disabled(api_client):
     )
 
     assert response.status_code == 404
+
+
+def test_password_hashes_keep_their_format_and_limits():
+    hashed = get_password_hash("pāssword")
+    assert hashed.startswith("$2b$")
+    assert verify_password("pāssword", hashed) is True
+    assert verify_password("wrong", hashed) is False
+    # A hash stored by an earlier installation stays valid.
+    assert verify_password(
+        "pāssword", "$2b$04$iId87StjWjIqn/m7HWS/BuTFwTCO3x2GONDuXSC2BVJ.nZ.g5Enlq"
+    )
+
+    # The limit counts UTF-8 bytes, not characters.
+    assert verify_password("é" * 36, get_password_hash("é" * 36)) is True
+    with pytest.raises(ValueError, match="72 bytes"):
+        get_password_hash("é" * 37)
+    assert verify_password("é" * 37, hashed) is False
+
+    with pytest.raises(ValueError, match="Invalid salt"):
+        verify_password("password", "not a bcrypt hash")
+
+
+def test_registered_user_logs_in_only_with_the_right_password(api_client):
+    clear_auth_rate_limits()
+    account = {"email": "new-user@example.com", "password": "password123"}
+    assert api_client.post("/api/v1/auth/register", json=account).status_code < 300
+
+    login = "/api/v1/auth/session/login"
+    assert api_client.post(login, json=account).status_code == 200
+    wrong = api_client.post(login, json={**account, "password": "password124"})
+    assert wrong.status_code == 401
 
 
 def test_session_cookie_is_secure_in_production(api_client, db_session, monkeypatch):
