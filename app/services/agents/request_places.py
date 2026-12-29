@@ -29,7 +29,11 @@ _logger = logging.getLogger(__name__)
 OPENCLAW_PLANNING_LOCK_PATH = Path(
     os.environ.get(
         "ORCHESTRATOR_OPENCLAW_PLANNING_LOCK",
-        str(Path(tempfile.gettempdir()) / "orchestrator-openclaw-planning.lock"),
+        # Per account: another one may not open its files in a shared directory.
+        str(
+            Path(tempfile.gettempdir())
+            / f"orchestrator-openclaw-planning-{os.getuid()}.lock"
+        ),
     )
 )
 # Another Task's request may use its whole timeout. Giving up earlier would fail

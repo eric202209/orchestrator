@@ -12,7 +12,6 @@ import pytest
 
 from scripts.maintenance import project_process as pm
 
-
 PID = 7312
 
 
@@ -249,6 +248,9 @@ def test_port_conflict_is_reported_without_signalling(monkeypatch):
         def __init__(self, *args):
             pass
 
+        def setsockopt(self, *args):
+            pass
+
         def bind(self, address):
             raise OSError(errno.EADDRINUSE, "address in use")
 
@@ -266,6 +268,21 @@ def test_port_conflict_is_reported_without_signalling(monkeypatch):
 
     with pytest.raises(pm.PortConflict, match="no process was signalled"):
         pm.require_port_available("127.0.0.1", 8080)
+
+
+def test_port_check_ignores_closed_connections_but_not_a_listening_program():
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    client = socket.create_connection(("127.0.0.1", port))
+    served, _ = server.accept()
+    for host in ("127.0.0.1", "0.0.0.0"):
+        with pytest.raises(pm.PortConflict, match="is occupied"):
+            pm.require_port_available(host, port)
+    # The side that closes first keeps the port in TIME_WAIT.
+    served.close()
+    client.close()
+    server.close()
+    pm.require_port_available("127.0.0.1", port)
 
 
 def test_stop_uses_pidfd_and_only_sigterm_after_full_validation(tmp_path, monkeypatch):

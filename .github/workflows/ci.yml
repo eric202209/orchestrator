@@ -289,7 +289,7 @@ jobs:
       run: docker build -t orchestrator:${{ github.sha }} .
 
     - name: Smoke Docker image
-      run: docker run --rm orchestrator:${{ github.sha }} python -c "from app.main import app; assert app.version"
+      run: docker run --rm orchestrator:${{ github.sha }} python -c "from app.main import app; assert app.version; assert any('Dashboard' in m.cls.__name__ for m in app.user_middleware)"
 
   deployment-contract:
     name: Deployment contract validation (no deployment)

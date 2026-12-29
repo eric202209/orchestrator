@@ -536,6 +536,9 @@ def require_port_available(host: str, port: int) -> None:
     for family, socktype, proto, _, address in addresses:
         sock = socket.socket(family, socktype, proto)
         try:
+            # As the servers do. Connections that a stopped service has just
+            # closed do not block its port; a listening program still does.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(address)
             bound_any = True
         except OSError as exc:

@@ -33,8 +33,7 @@ Options:
   --check             validate setup without starting services
   --build             rebuild Docker images before starting
   --force-recreate    recreate Docker containers
-  --no-frontend       skip frontend dev server
-  --backend-only      same as --no-frontend
+  --backend-only      accepted for compatibility; the backend serves the dashboard
   --skip-ollama       skip host Ollama reachability check
   --start-ollama      try to start Windows-host Ollama through PowerShell
                       (llama.cpp mode always tries, for embeddings)
@@ -44,7 +43,6 @@ EOF
 
 MODE=llama
 CHECK_ONLY=false
-NO_FRONTEND=false
 SKIP_OLLAMA=false
 START_OLLAMA=false
 INGEST_KNOWLEDGE=false
@@ -56,7 +54,7 @@ for arg in "$@"; do
         --llama|--llama-cpp) ;;
         --check) CHECK_ONLY=true ;;
         --build|--force-recreate) compose_up_args+=("$arg") ;;
-        --no-frontend|--backend-only) NO_FRONTEND=true ;;
+        --no-frontend|--backend-only) ;;
         --skip-ollama) SKIP_OLLAMA=true ;;
         --start-ollama) START_OLLAMA=true ;;
         --ingest-knowledge) INGEST_KNOWLEDGE=true ;;
@@ -109,7 +107,6 @@ resolve_windows_host() {
 
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.windows.yml}"
 BACKEND_PORT="${BACKEND_PORT:-8080}"
-FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 OLLAMA_PORT="${OLLAMA_PORT:-11434}"
 BACKEND_URL="http://localhost:${BACKEND_PORT}"
 WORKSPACE_ROOT_VALUE="$(env_file_value WORKSPACE_ROOT "$HOME/projects")"
@@ -155,14 +152,10 @@ wait_http() {
     local url="$1"
     local label="$2"
     local timeout="$3"
-    local pid="${4:-}"
     local elapsed=0
     while [ "$elapsed" -lt "$timeout" ]; do
         if curl -sS --connect-timeout 3 "$url" >/dev/null 2>&1; then
             return 0
-        fi
-        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-            return 2
         fi
         sleep 2
         elapsed=$((elapsed + 2))
@@ -179,14 +172,6 @@ ollama_reachable() {
         fi
     done
     return 1
-}
-
-# A pnpm from the Windows side cannot run the WSL checkout.
-pnpm_command() {
-    local pnpm_path
-    pnpm_path="$(command -v pnpm 2>/dev/null || true)"
-    [ -n "$pnpm_path" ] && [[ "$pnpm_path" != /mnt/* ]] || return 1
-    printf '%s' "$pnpm_path"
 }
 
 # ─── --check ──────────────────────────────────────────────────────────────────
@@ -257,20 +242,13 @@ check_running_backend() {
 }
 
 run_preflight_check() {
-    local pnpm_path problem
+    local problem
 
     step "Host tools"
     check_command curl
     check_command docker
     if command -v docker >/dev/null 2>&1; then
         docker info >/dev/null 2>&1 && ok "Docker daemon reachable" || check_fail "Docker daemon not reachable"
-    fi
-    if [ "$NO_FRONTEND" = true ]; then
-        ok "frontend skipped"
-    elif pnpm_path="$(pnpm_command)"; then
-        ok "pnpm available at $pnpm_path"
-    else
-        check_warn "WSL-local pnpm not found; the dashboard cannot be started from here"
     fi
 
     step "Configuration"
@@ -408,34 +386,6 @@ ingest_knowledge() {
     ok "Knowledge ingest completed"
 }
 
-start_frontend() {
-    local command=() pnpm_path pid status=0
-    step "Starting frontend"
-    if curl -fsS --connect-timeout 2 "http://localhost:${FRONTEND_PORT}" >/dev/null 2>&1; then
-        ok "Frontend already reachable on port $FRONTEND_PORT"
-        return 0
-    fi
-    cd "$ORCHESTRATOR_DIR/frontend"
-    if [ -x ./node_modules/.bin/vite ]; then
-        command=(./node_modules/.bin/vite --host 0.0.0.0)
-    elif pnpm_path="$(pnpm_command)"; then
-        command=("$pnpm_path" dev)
-    else
-        warn "WSL-local pnpm is not installed; skipping frontend"
-        return 0
-    fi
-    nohup env VITE_API_URL="$BACKEND_URL/api/v1" "${command[@]}" \
-        > "$ORCHESTRATOR_DIR/logs/frontend.log" 2>&1 &
-    pid=$!
-    echo "$pid" > "$ORCHESTRATOR_DIR/logs/frontend.pid"
-    wait_http "http://localhost:${FRONTEND_PORT}" "frontend" 40 "$pid" || status=$?
-    case "$status" in
-        0) ok "Frontend ready on port $FRONTEND_PORT" ;;
-        2) warn "Frontend exited before it became reachable. Check logs/frontend.log." ;;
-        *) warn "Frontend may still be starting. Check logs/frontend.log." ;;
-    esac
-}
-
 [ -f "$ENV_FILE" ] || fail ".env not found at $ENV_FILE"
 [ -f "$ORCHESTRATOR_DIR/$COMPOSE_FILE" ] || fail "$COMPOSE_FILE not found in $ORCHESTRATOR_DIR"
 for tool in curl docker; do
@@ -462,16 +412,12 @@ ok "Backend ready on port $BACKEND_PORT"
 if [ "$INGEST_KNOWLEDGE" = true ]; then
     ingest_knowledge
 fi
-if [ "$NO_FRONTEND" = false ]; then
-    start_frontend
-fi
 
 step "Stack is up"
 echo "  Backend API  : $BACKEND_URL/health"
 echo "  API docs     : $BACKEND_URL/docs"
 [ "$MODE" = ollama ] || echo "  llama-server : $LLAMA_URL"
 echo "  Ollama       : http://${WINDOWS_HOST}:${OLLAMA_PORT}/api/tags"
-[ "$NO_FRONTEND" = true ] || echo "  Dashboard    : http://localhost:${FRONTEND_PORT}"
+echo "  Dashboard    : $BACKEND_URL"
 echo ""
 echo "  Stop backend : docker compose -f $COMPOSE_FILE down"
-[ "$NO_FRONTEND" = true ] || echo "  Stop frontend: kill \$(cat logs/frontend.pid)"

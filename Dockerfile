@@ -1,3 +1,11 @@
+# The dashboard needs Node.js only to be built.
+FROM node:22-slim AS dashboard
+WORKDIR /dashboard
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN VITE_API_URL= npm run build
+
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -20,8 +28,6 @@ ENV ORCHESTRATOR_IMAGE_ID=${ORCHESTRATOR_IMAGE_ID}
 RUN apt-get update && apt-get install -y \
     curl \
     git \
-    nodejs \
-    npm \
     ripgrep \
     && rm -rf /var/lib/apt/lists/*
 
@@ -31,6 +37,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
 COPY . .
+COPY --from=dashboard /dashboard/dist ./frontend/dist
+ENV DASHBOARD_DIST_DIR=/app/frontend/dist
 
 # Create non-root user
 RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app

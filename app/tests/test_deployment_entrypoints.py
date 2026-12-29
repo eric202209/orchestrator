@@ -12,7 +12,6 @@ from pathlib import Path
 
 import yaml
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -228,6 +227,12 @@ def test_windows_compose_shares_state_and_does_not_require_qdrant():
     # Pending Change Sets must be visible to both and outlive the containers.
     assert "./data:/app/data" in api["volumes"]
     assert "RUNTIME_ROOT=${RUNTIME_ROOT:-/app/data/runtime}" in api["environment"]
+    # Without a password, only this machine may reach them.
+    for name in ("redis", "qdrant"):
+        ports = compose["services"][name]["ports"]
+        assert all(port.startswith("127.0.0.1:") for port in ports)
+    # Nothing else runs the periodic recovery of interrupted work.
+    assert " --beat " in worker["command"]
 
 
 def test_wsl_launcher_contract():

@@ -4,6 +4,8 @@ import asyncio
 import multiprocessing
 import os
 import signal
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -72,6 +74,27 @@ def test_a_server_gets_as_many_requests_as_declared(monkeypatch, declared, expec
 
 def test_independent_servers_do_not_wait_for_each_other():
     assert _most_at_once([_server(ONE), _server("https://two.example/v1")]) == 2
+
+
+def test_each_account_has_its_own_lock_files():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os; os.getuid = lambda: 4242\n"
+            "from app.services.agents.request_places import _paths\n"
+            "print(_paths('one.example')[0].name)",
+        ],
+        env={
+            key: value
+            for key, value in os.environ.items()
+            if key != "ORCHESTRATOR_OPENCLAW_PLANNING_LOCK"
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.startswith("orchestrator-openclaw-planning-4242-")
 
 
 def test_two_addresses_of_this_machine_are_one_server():

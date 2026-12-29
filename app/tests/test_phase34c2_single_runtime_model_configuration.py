@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
-from app.config import settings
+from app.config import Settings, settings
 from app.services.agents.agent_runtime import (
     BackendRole,
     RuntimeCapabilityError,
@@ -21,7 +22,7 @@ from app.services.planning.providers.direct_openai_compatible import (
     _load_configuration,
 )
 
-
+REPO_ROOT = Path(__file__).resolve().parents[2]
 GENERATION_ROLES = (
     BackendRole.PLANNING,
     BackendRole.REPAIR,
@@ -120,6 +121,30 @@ def test_low_resource_openai_compatible_roles_inherit_one_canonical_identity(
         resolve_execution_topology_for_role(db_session)
         is ExecutionTopology.STRUCTURED_ORCHESTRATOR
     )
+
+
+def test_the_setup_template_configures_every_role_once(db_session, monkeypatch):
+    template = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name, raising=False)
+    values = dict(
+        line.split("=", 1)
+        for line in template.splitlines()
+        if "=" in line and not line.startswith("#")
+    )
+    # Blank means not declared; it must not prevent the start.
+    assert Settings(_env_file=None, **values).EXECUTION_CONTEXT_TOKENS is None
+    values["EXECUTION_CONTEXT_TOKENS"] = "32768"
+    configured = Settings(_env_file=None, **values)
+    for name in Settings.model_fields:
+        monkeypatch.setattr(settings, name, getattr(configured, name))
+
+    for role in GENERATION_ROLES:
+        ready = validate_runtime_provider_contract(db_session, role, dispatch=True)
+        assert ready["provider_ready"] is True
+        assert ready["model"] == "your-model-name"
+        if role is not BackendRole.PLANNING:
+            assert ready["effective_context_tokens"] == 32768
 
 
 def test_low_resource_configuration_fails_closed_on_core_model_mismatch(

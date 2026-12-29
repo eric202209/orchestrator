@@ -53,8 +53,8 @@ Stop a process from another checkout with that checkout's own `stop_all.sh`.
 ### WSL2 and Docker
 
 ```bash
-./wsl-start.sh --ollama --backend-only   # Ollama profile
-./wsl-start.sh --backend-only            # llama.cpp profile
+./wsl-start.sh --ollama   # Ollama profile
+./wsl-start.sh            # llama.cpp profile
 docker compose -f docker-compose.windows.yml ps
 docker compose -f docker-compose.windows.yml logs --tail=100
 docker compose -f docker-compose.windows.yml down
@@ -66,10 +66,9 @@ docker compose -f docker-compose.windows.yml down
   includes pending Change Sets if `RUNTIME_ROOT` or `CANDIDATE_CONTENT_DIR` is set
   to a path outside `/app/data`. Containers created before P51-OPT-47 without
   these settings hold such data: copy it out before you recreate them.
-- Compose does not stop Ollama, llama.cpp or the dashboard. Stop each in its own
-  window.
-- **There is no Celery Beat service.** Recovery of orphaned or stranded work and
-  log cleanup are not scheduled.
+- Compose does not stop Ollama or llama.cpp. Stop each in its own window.
+- The worker also runs the schedule for recovery and log cleanup. It works on one
+  job at a time, so these wait while a Task runs.
 - `wsl --shutdown` stops every WSL distribution. Do not use it as the normal
   shutdown.
 
@@ -156,20 +155,20 @@ Native Linux:
 ```bash
 ./stop_all.sh
 venv/bin/pip install -r requirements.txt
-(cd frontend && pnpm install)
+(cd frontend && npm ci)
 ./start.sh
 ```
 
 WSL2, Ollama profile:
 
 ```bash
-./wsl-start.sh --ollama --build --force-recreate --backend-only
+./wsl-start.sh --ollama --build --force-recreate
 ```
 
 WSL2, llama.cpp profile:
 
 ```bash
-./wsl-start.sh --build --force-recreate --backend-only
+./wsl-start.sh --build --force-recreate
 ```
 
 Recreating containers deletes the same container-only data as `down`.

@@ -502,6 +502,16 @@ class Settings(BaseSettings):
     SIMPLE_LOCAL_COMMAND_TIMEOUT_SECONDS: int = SIMPLE_LOCAL_COMMAND_TIMEOUT_SECONDS
     LOCAL_VERIFICATION_TIMEOUT_SECONDS: int = 300
 
+    @field_validator(
+        "EXECUTION_CONTEXT_TOKENS",
+        "PLANNING_REPAIR_CONTEXT_TOKENS",
+        "DEBUG_REPAIR_CONTEXT_TOKENS",
+        mode="before",
+    )
+    @classmethod
+    def blank_context_is_not_declared(cls, value: Any) -> Any:
+        return None if isinstance(value, str) and not value.strip() else value
+
     @field_validator("COMPLETION_REPAIR_TIMEOUT_SECONDS")
     @classmethod
     def validate_completion_repair_timeout(cls, value: int) -> int:

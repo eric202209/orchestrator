@@ -346,4 +346,4 @@ def test_missing_dependency_errors_name_the_documented_commands(tmp_path):
     assert completed.returncode == 1
     assert "deployment installer" not in completed.stderr
     assert "pip install -r requirements.txt" in completed.stderr
-    assert "pnpm install" in completed.stderr
+    assert "npm ci" in completed.stderr

@@ -169,7 +169,10 @@ def _configured_context_tokens(role: BackendRole) -> Optional[int]:
     elif role in {BackendRole.REPAIR, BackendRole.COMPLETION_REPAIR}:
         value = getattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", None)
     else:
-        value = None
+        return None
+    if value is None and low_resource_single_model_enabled():
+        # One server and model for every role also has one context size.
+        value = getattr(settings, "EXECUTION_CONTEXT_TOKENS", None)
     if value is None or not str(value).strip():
         return None
     try:
@@ -183,7 +186,7 @@ def _configured_context_tokens(role: BackendRole) -> Optional[int]:
 def _context_setting_name(role: BackendRole) -> str:
     return (
         "EXECUTION_CONTEXT_TOKENS"
-        if role is BackendRole.EXECUTION
+        if role is BackendRole.EXECUTION or low_resource_single_model_enabled()
         else "PLANNING_REPAIR_CONTEXT_TOKENS"
     )
 

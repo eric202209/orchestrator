@@ -8,6 +8,12 @@ installation, see the [Operations Guide](OPERATIONS.md).
 | [Linux](#linux) | Native processes; recommended for coding Tasks | Live-verified on one arm64 deployment |
 | [Windows WSL2](#windows-wsl2) | Docker backend with Ollama or llama.cpp on Windows | Not re-verified for this version |
 
+macOS is not supported directly: `start.sh` needs Linux tools and `/proc`.
+
+The Orchestrator itself needs no GPU and up to 1.5 GB of memory. The model server
+can run on another computer or be a hosted one. It must offer at least 16,000
+tokens of context for coding Tasks.
+
 Both paths install the API, worker, planning and review. Running generated code
 also needs a sandbox, which is a separate, optional
 [Host setup](#contained-execution-optional).
@@ -17,9 +23,9 @@ also needs a sandbox, which is a separate, optional
 ### Prerequisites
 
 - Python 3.12
-- Node.js 20.19+ (20.x), 22.12+ (22.x) or 24+, and `pnpm`, unless you use a
+- Node.js 20.19+ (20.x), 22.12+ (22.x) or 24+, unless you use a
   [built dashboard](#run-the-dashboard-without-nodejs)
-- Redis (`sudo apt install redis-server`)
+- Redis, Git and ripgrep (`sudo apt install redis-server git ripgrep`)
 - A model server: an OpenAI-compatible server (recommended), Ollama, or OpenClaw for planning only
 - Optional: Qdrant, for [knowledge retrieval](#knowledge-layer-optional)
 
@@ -30,7 +36,7 @@ git clone https://github.com/henrycode03/orchestrator.git
 cd orchestrator
 python3 -m venv venv
 venv/bin/pip install -r requirements.txt
-(cd frontend && pnpm install)
+(cd frontend && npm ci)
 ```
 
 `start.sh` does not install dependencies and refuses to start without them.
@@ -41,7 +47,7 @@ Node.js is needed to build the dashboard, not to run it. Build it once, on this
 machine or another one with the same source version:
 
 ```bash
-(cd frontend && pnpm install && VITE_API_URL= pnpm build)
+(cd frontend && npm ci && VITE_API_URL= npm run build)
 ```
 
 Copy the result to `frontend/dist`. If the frontend packages are not installed,
@@ -59,14 +65,13 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 The last command prints a value for `SECRET_KEY`. Open `.env` and fill in:
 
 1. **Required:** `SECRET_KEY`, `ADMIN_EMAILS` and `WORKSPACE_ROOT`.
-2. **Your model server:** the URL, model name and context size. See the
-   [recommended configuration](#recommended-one-openai-compatible-server).
+2. **Your model server:** `PLANNING_DIRECT_BASE_URL`, `AGENT_MODEL` and
+   `EXECUTION_CONTEXT_TOKENS`. See [one server](#recommended-one-openai-compatible-server).
 
 The rest is optional. Settings that are not in the file use their defaults; all
 of them are listed in `config/env.reference.example`.
 
-- Edit an existing line instead of adding a second one. Remove the `#` from a
-  commented setting only when you give it a value.
+- Edit an existing line instead of adding a second one.
 - Write values without quotes or trailing comments. `start.sh` reads them literally.
 - For almost all settings, `start.sh` uses `.env` even if the variable is exported in your shell.
 
@@ -144,8 +149,9 @@ Values can come from three places:
 
 - **Application defaults** apply when a setting is missing. `AGENT_BACKEND`
   defaults to `local_openclaw`, and `REPAIR_BACKEND` to `openai_chat_completions`.
-- **`.env.example`** selects `openai_chat_completions` for every role. A blank
-  `REPAIR_BACKEND=` turns the repair default off.
+- **`.env.example`** uses one server for every role
+  (`LOW_RESOURCE_SINGLE_MODEL=True`). The table above then does not apply. Without
+  that setting, a blank `REPAIR_BACKEND=` turns the repair default off.
 - **The dashboard's Settings** can override `AGENT_BACKEND`, `AGENT_MODEL`,
   `PLANNER_MODEL` and the review policy. If a change in `.env` has no effect,
   check Settings.
@@ -154,29 +160,26 @@ Values can come from three places:
 `PLANNING_BACKEND`, `EXECUTION_BACKEND` and `REPAIR_BACKEND` set, the default
 `local_openclaw` does not require an OpenClaw installation.
 
-The role-routing settings above control the worker's coding runtimes. Protocol
-v2 Planning Sessions have a separate provider selector: `PLANNING_PROVIDER` is
-not derived from `AGENT_BACKEND` and defaults to `openclaw` for compatibility.
-If a direct-only deployment uses Protocol v2 Planning Sessions, add these
-settings explicitly:
-
-```ini
-PLANNING_PROVIDER=direct_openai_compatible
-PLANNING_DIRECT_MODEL=<model-name>
-```
-
-`PLANNING_DIRECT_BASE_URL` and `PLANNING_DIRECT_API_KEY` remain the
-planning-owned endpoint and key for that provider. The role-based planning
-runtime continues to take its model from `PLANNER_MODEL`, then `AGENT_MODEL`;
-`PLANNING_DIRECT_MODEL` is not a replacement for those role settings. Leave
-`PLANNING_PROVIDER=openclaw` when OpenClaw is intentionally selected.
-
 ### Recommended: one OpenAI-compatible server
 
-This configures one OpenAI-compatible server for the role-based coding runtime,
-and is the configuration type used in `.env.example`. Replace the URL, model
-name and context size. It does not select the separate Protocol v2 provider;
-use the `PLANNING_PROVIDER` note above if those sessions must also be direct.
+One server and one model do all work. This is what `.env.example` contains:
+
+```ini
+AGENT_BACKEND=openai_chat_completions
+LOW_RESOURCE_SINGLE_MODEL=True
+PLANNING_DIRECT_BASE_URL=http://127.0.0.1:8001/v1
+AGENT_MODEL=<model-name>
+EXECUTION_CONTEXT_TOKENS=32768
+PLANNING_DIRECT_API_KEY=
+```
+
+Despite the name, this is for any server, also a large or hosted one. Settings for
+single roles, such as `PLANNING_REPAIR_BASE_URL`, are then ignored.
+`PLANNER_MODEL` and `EXECUTION_MODEL` must be absent or name the same model.
+
+### Several servers or models
+
+Set `LOW_RESOURCE_SINGLE_MODEL=False` and configure each role:
 
 ```ini
 AGENT_BACKEND=openai_chat_completions
@@ -197,16 +200,7 @@ PLANNING_REPAIR_MODEL=<model-name>
 PLANNING_REPAIR_CONTEXT_TOKENS=32768
 ```
 
-**Overrides.** Role settings win over these values. For a single server, leave
-these blank or absent, as in `.env.example`: `PLANNING_BACKEND`,
-`EXECUTION_BACKEND`, and every `DEBUG_REPAIR_` and `COMPLETION_REPAIR_` setting
-for a backend, model, URL or key. Keep `LOW_RESOURCE_SINGLE_MODEL=False`.
-
-If the deployment intentionally uses one direct endpoint and one generation
-model for every model-requiring role, the existing opt-in
-`LOW_RESOURCE_SINGLE_MODEL=True` path can reduce role-specific overrides. It
-does not select `PLANNING_PROVIDER`; configure Protocol v2 separately when it
-is used. Keep the default `False` for role-specific or hybrid deployments.
+### Notes for every server
 
 **Addresses.** Use URLs that the API and worker can reach. `127.0.0.1` is correct
 only if the model server runs in the same environment. Inside a container it
@@ -217,6 +211,9 @@ only, without `/chat/completions`.
 **Context.** Execution and repair need at least 16,000 tokens. The
 `*_CONTEXT_TOKENS` settings declare what the server already provides; they do not
 change the server.
+
+**Speed.** A reasoning model can think for a minute before each answer. If your
+server accepts it, set `OPENAI_CHAT_COMPLETIONS_REASONING_EFFORT=low`.
 
 **Test.** This sends one small request to the model. Run it in the same
 environment as the worker:
@@ -232,8 +229,9 @@ It sends an exported `OPENAI_API_KEY` only to `api.openai.com`. Add
 
 ### API keys
 
-A server without authentication needs no key. Otherwise,
-`openai_chat_completions` uses the first key that is set:
+A server without authentication needs no key. One server for every role uses
+`PLANNING_DIRECT_API_KEY`. Otherwise, `openai_chat_completions` uses the first key
+that is set:
 
 | Role | Keys, in order |
 |---|---|
@@ -286,8 +284,8 @@ URL or `PLANNING_REPAIR_MODEL` is not set. Despite its name, this setting does n
 
 ## Windows WSL2
 
-The API, worker, Redis and Qdrant run in Docker. The model server runs on Windows
-for GPU access, and the dashboard is optional.
+The API, dashboard, worker, Redis and Qdrant run in Docker. The model server runs
+on Windows for GPU access.
 
 | Profile | Choose it for | Start command |
 |---|---|---|
@@ -301,14 +299,11 @@ Limitations of both profiles:
   [Model Configuration](#model-configuration).
 - **No contained execution.** Tasks that need generated code or tests are refused
   before Planning, with no model request. Inspection-only (`review_only`) Tasks run.
-- **No Celery Beat.** [Periodic recovery and cleanup](OPERATIONS.md#wsl2-and-docker) do not run.
 
 ### 1. Prepare Windows and WSL2
 
 - Install [Docker Desktop](https://docs.docker.com/desktop/install/windows-install/)
   and turn on WSL integration for your Ubuntu distribution.
-- Install Node.js and `pnpm` in WSL2 if you want the dashboard. The versions are
-  the same as for [Linux](#prerequisites).
 
 Clone inside the WSL2 filesystem, not under `/mnt/c`. Windows paths cause
 permission, file-watching and Git problems.
@@ -432,7 +427,7 @@ context, use `RUNTIME_PROFILE=medium`.
 
 ```bash
 ./wsl-start.sh --ollama --check
-./wsl-start.sh --ollama --build --backend-only
+./wsl-start.sh --ollama --build
 ```
 
 **llama.cpp.** The script starts `llama-server.exe` if it is not running, so it
@@ -443,11 +438,12 @@ export LLAMA_CTX=4096
 export LLAMA_MODEL_PATH='D:\models\<model>.gguf'
 export LLAMA_EXE='D:\llama.cpp\<version-folder>\llama-server.exe'
 export LLAMA_EXE_WIN='/mnt/d/llama.cpp/<version-folder>/llama-server.exe'
-./wsl-start.sh --check --backend-only
-./wsl-start.sh --backend-only
+./wsl-start.sh --check
+./wsl-start.sh --build
 ```
 
-The first build takes several minutes. Then verify:
+`--build` is needed the first time and after each upgrade. It takes several minutes.
+Then verify:
 
 ```bash
 docker compose -f docker-compose.windows.yml ps
@@ -459,20 +455,7 @@ refused before Planning.
 
 ### 5. Open the dashboard and register
 
-Run the dashboard in its own WSL2 terminal. Stop it with `Ctrl+C`.
-
-```bash
-cd ~/orchestrator/frontend
-pnpm install
-VITE_API_URL=http://localhost:8080/api/v1 pnpm dev
-```
-
-Open `http://localhost:3000` and register with the address from `ADMIN_EMAILS`.
-In Settings, set `workspace_root` to `/app/projects`. This is the path inside the
-containers for the `WORKSPACE_ROOT` directory in `.env`.
-
-Without the dashboard, use `POST /api/v1/auth/register` at
-`http://localhost:8080/docs`.
+Open `http://localhost:8080` and register with the address from `ADMIN_EMAILS`.
 
 To stop the installation, see [WSL2 and Docker](OPERATIONS.md#wsl2-and-docker).
 
@@ -740,9 +723,9 @@ together.
 | `REPAIR_BACKEND` | `openai_chat_completions` | Planning repair, and a fallback for the other repair roles. |
 | `PLANNER_MODEL`, `EXECUTION_MODEL`, `DEBUG_REPAIR_MODEL`, `COMPLETION_REPAIR_MODEL` | — | Model for one role. |
 | `PLANNING_REPAIR_MODEL` | — | Model for planning repair, and a fallback for the other repair roles. Required for repair. |
-| `EXECUTION_CONTEXT_TOKENS`, `PLANNING_REPAIR_CONTEXT_TOKENS`, `DEBUG_REPAIR_CONTEXT_TOKENS` | — | Real context size. Must be a number or absent, never blank. Debug repair falls back to the planning-repair value. |
+| `EXECUTION_CONTEXT_TOKENS`, `PLANNING_REPAIR_CONTEXT_TOKENS`, `DEBUG_REPAIR_CONTEXT_TOKENS` | — | Real context size. Debug repair falls back to the planning-repair value. With one server for every role, the first is enough. |
 | `PLANNING_MAX_PARALLEL_REQUESTS` | `1` | How many requests of any kind, not only Planning, one model server gets at once. Raise it only if every configured server can work on that many at the same time. Use the same host name for one server in every setting. Does not apply to `local_openclaw`. |
-| `LOW_RESOURCE_SINGLE_MODEL` | `false` | One backend and model for every role. Not for `local_openclaw`. |
+| `LOW_RESOURCE_SINGLE_MODEL` | `false`; `true` in `.env.example` | One backend and model for every role. Not for `local_openclaw`. |
 | `AGENT_SECONDARY_BACKEND` | — | Stronger planning backend that an operator can select. |
 
 ### Model servers

@@ -647,6 +647,13 @@ require_no_owned_service() {
 }
 
 require_runtime_dependencies() {
+    local tool
+    for tool in git rg; do
+        if execution_enabled && ! command -v "${tool}" >/dev/null 2>&1; then
+            echo -e "${RED}❌ Tasks need the program '${tool}'. Run: sudo apt install git ripgrep${NC}" >&2
+            return 1
+        fi
+    done
     if [ ! -x "${VENV_DIR}/bin/python3" ]; then
         echo -e "${RED}❌ Python dependencies are not installed. Run: python3 -m venv venv && venv/bin/pip install -r requirements.txt${NC}" >&2
         return 1
@@ -660,7 +667,7 @@ require_runtime_dependencies() {
             echo -e "${YELLOW}⚠️  The built dashboard is older than frontend/src. Rebuild it after an upgrade.${NC}"
         fi
     elif [ ! -x "${FRONTEND_DIR}/node_modules/.bin/vite" ]; then
-        echo -e "${RED}❌ The dashboard is neither built nor installed. Run: (cd frontend && pnpm install)${NC}" >&2
+        echo -e "${RED}❌ The dashboard is neither built nor installed. Run: (cd frontend && npm ci)${NC}" >&2
         return 1
     fi
 }
@@ -1292,7 +1299,7 @@ start_frontend() {
     # Start frontend in background
     # LOGS DIRECTIVE: Write directly to root logs/ for history preservation.
     # Launch Vite directly so the recorded project process is the server
-    # itself; a pnpm wrapper can exit while orphaning its Vite child.
+    # itself; a package-manager wrapper can exit while orphaning its Vite child.
     ORCHESTRATOR_DEV_API_TARGET="http://127.0.0.1:${BACKEND_PORT}" \
         setsid nohup "${vite_bin}" --port "${FRONTEND_PORT}" \
         >> "${LOG_DIR}/frontend.log" 2>&1 &
