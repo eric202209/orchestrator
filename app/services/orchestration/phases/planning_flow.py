@@ -81,6 +81,7 @@ from app.services.orchestration.phases.planning_phase_persistence import (
 )
 from app.services.orchestration.phases.planning_support import (  # noqa: F401 - Worker entry point
     refuse_without_generated_code_execution,
+    refuse_without_required_tests,
 )
 from app.services.orchestration.phases.planning_support import (
     _PlanningRetryState,

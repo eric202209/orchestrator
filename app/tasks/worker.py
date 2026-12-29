@@ -345,6 +345,7 @@ from app.services.orchestration.phases.execution_loop import (
 from app.services.orchestration.phases.planning_flow import (
     execute_planning_phase as _execute_planning_phase,
     refuse_without_generated_code_execution as _refuse_without_generated_code_execution,
+    refuse_without_required_tests as _refuse_without_required_tests,
 )
 from app.services.orchestration.error_handler import error_handler
 from app.services.workspace.checkpoint_service import CheckpointService
@@ -3595,6 +3596,7 @@ def execute_orchestration_task(
                     model_family=run_ctx.guidance_model_family,
                 )
             active_failure_phase = "planning"
+            _refuse_without_required_tests(run_ctx)
             with start_langfuse_observation(
                 name="planning-phase",
                 as_type="span",

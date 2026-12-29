@@ -7,8 +7,9 @@ anew per attempt, so it never describes another source, configuration or
 dependency state.
 
 Only tests that fail the same way before and after are set aside, and only when
-they do not reach anything the attempt changed. An older failure can also break
-the tests that run after it; an added test it breaks is judged on its own.
+they do not reach anything the attempt changed and the Task does not require
+them. An older failure can also break the tests that run after it; an added test
+it breaks is judged on its own.
 Everything that cannot be established counts as a failure of the candidate.
 """
 
@@ -577,6 +578,7 @@ def compare_with_original_project(
         build_workspace_snapshot,
         run_contained_tool,
     )
+    from app.services.orchestration.planning.plan_checks import required_tests
 
     root = Path(project_dir)
     pytest_args = list(pytest_args)
@@ -710,15 +712,28 @@ def compare_with_original_project(
         .filter(Task.id == context.task_id)
         .first()
     )
+    # A required test that still fails is what the Task asks for, not an older
+    # failure to set aside, also when the change is in the wrong place.
+    required = required_tests(str(task[1] or "") if task else "", original)
     comparison = compare_reports(
         before,
         after,
-        relevant_tests=tests_reaching_changes(
-            before_files,
-            after_files,
-            before.failures,
-            task_text=" ".join(str(part or "") for part in task or ()),
-        ),
+        relevant_tests={
+            *tests_reaching_changes(
+                before_files,
+                after_files,
+                before.failures,
+                task_text=" ".join(str(part or "") for part in task or ()),
+            ),
+            *(
+                test
+                for test in before.failures
+                if any(
+                    test == item or test.startswith((f"{item}::", f"{item}["))
+                    for item in required
+                )
+            ),
+        },
     )
     alone = _broken_by_older_failures(comparison, before, after)
     result = run(root, alone) if alone else None

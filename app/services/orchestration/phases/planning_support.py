@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Callable, Dict
 
 from app.models import LogEntry, TaskExecution, TaskStatus
@@ -1230,6 +1231,33 @@ def refuse_without_generated_code_execution(
         f"generated_code_execution_unavailable:{reason}:"
         f"execution_profile={execution_profile}"
     )
+
+
+def refuse_without_required_tests(ctx: Any) -> None:
+    """Refuse before Discovery or Planning sends a request.
+
+    Without a snapshot to look at, Completion decides alone, as it does about
+    everything else that concerns the required tests.
+    """
+
+    from app.services.orchestration.execution.runtime import pre_run_baseline
+    from app.services.orchestration.validation.candidate_checks import (
+        missing_required_acceptance_files,
+    )
+
+    recorded = pre_run_baseline(
+        ctx.orchestration_state.project_dir, ctx.task_id, ctx.task_execution_id
+    )
+    snapshot = Path(recorded["snapshot_path"]) if recorded else None
+    if snapshot is None or not snapshot.is_dir():
+        return
+    text = getattr(ctx, "acceptance_task_prompt", None) or ctx.prompt or ""
+    missing = missing_required_acceptance_files(text, snapshot)
+    if missing:
+        raise FileNotFoundError(
+            "The Task requires a test that the project does not have: "
+            f"{', '.join(missing)}. Add it to the project, then start the Task again."
+        )
 
 
 def _attempt_failed_in_planning(records: list[dict[str, Any]]) -> bool:

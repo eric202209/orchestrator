@@ -216,6 +216,65 @@ def test_a_wrong_own_test_stays_visible_beside_the_required_one(planned):
     assert behavior["own_failing_tests"] == [f"{c4.TEST}::test_wrong"]
 
 
+ELECTED = "\n\ndef elected(piles):\n    return sorted(piles)\n"
+OLD_FAILURE = "\n\ndef test_known_gap():\n    assert 1 == 2\n"
+ELECTED_TEST = "\n\ndef test_elected():\n    assert elected(None) == []\n"
+
+
+def test_a_required_test_the_change_does_not_reach_is_corrected(planned):
+    """It fails as before because the change is in the wrong place."""
+
+    facts = planned(
+        c4._repair(c4._replace(c4.BASE_TALLY, c4.FIXED_TALLY, c4.SOURCE)),
+        files={
+            c4.SOURCE: c4.BASE_TALLY + ELECTED,
+            c4.TEST: c4.BASE_TEST.replace("transfer\n", "elected, transfer\n", 1)
+            + OLD_FAILURE,
+            ACCEPTANCE: ACCEPTANCE_TEST,
+        },
+        plan=[
+            {
+                "description": "R1: accept no piles",
+                "ops": [c4._replace("sorted(piles)", "sorted(piles or [])", c4.SOURCE)],
+            },
+            {
+                "description": "R3: test it",
+                "ops": [
+                    {"op": "append_file", "path": c4.TEST, "content": ELECTED_TEST}
+                ],
+            },
+        ],
+    )
+
+    assert len(facts.prompts) == 2
+    assert "test_a_ballot_goes_to_one_candidate" in facts.prompts[1]
+    # An older failure that the Task does not mention is still set aside.
+    assert "E       assert 1 == 2" not in facts.prompts[1]
+    assert facts.status is TaskStatus.DONE, (facts.rejections, facts.error)
+    # The part that was right is kept.
+    assert facts.pytest_runs[-1].files[c4.SOURCE] == (
+        c4.FIXED_TALLY + ELECTED.replace("sorted(piles)", "sorted(piles or [])")
+    )
+    behavior = facts.review["task_behavior_verification"]
+    assert behavior["status"] == "explicit_acceptance_passed"
+
+
+def test_a_missing_required_test_stops_the_task_before_any_request(
+    planned, monkeypatch
+):
+    # The lookup of known failures would contact Qdrant.
+    monkeypatch.setattr(
+        "app.services.orchestration.phases.failure_flow._apply_knowledge_halt",
+        lambda **_kwargs: False,
+    )
+    facts = planned(files={})
+
+    assert facts.status is TaskStatus.FAILED
+    assert facts.prompts == [] and facts.pytest_runs == []
+    assert facts.executions == 1
+    assert f"does not have: {ACCEPTANCE}." in facts.error
+
+
 # --- What is added to a Plan --------------------------------------------------
 
 

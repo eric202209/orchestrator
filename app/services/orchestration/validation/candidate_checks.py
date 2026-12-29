@@ -1541,6 +1541,24 @@ def _verify_independent_acceptance_files(
     }
 
 
+def missing_required_acceptance_files(task_text: str, snapshot: Path) -> list[str]:
+    """Required acceptance files that the pre-run snapshot does not have.
+
+    The model cannot supply them: Completion accepts only what was there before.
+    """
+
+    integrity = _verify_independent_acceptance_files(
+        project_dir=snapshot,
+        change_set={"snapshot_path": str(snapshot)},
+        extraction=independent_acceptance_pytest_commands(task_text),
+    )
+    return [
+        failure["path"]
+        for failure in integrity["failures"]
+        if failure["code"] == "acceptance_file_not_regular"
+    ]
+
+
 def _run_task_acceptance(
     *,
     project_dir: Path,
