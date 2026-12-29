@@ -663,6 +663,24 @@ def validate_runtime_secrets() -> None:
         role_backend = getattr(settings, env_name)
         if role_backend:
             _validate(env_name, role_backend)
+    if settings.LOW_RESOURCE_SINGLE_MODEL:
+        ignored = [
+            name
+            for name in (
+                "PLANNING_REPAIR_BASE_URL",
+                "PLANNING_REPAIR_MODEL",
+                "DEBUG_REPAIR_BASE_URL",
+                "DEBUG_REPAIR_MODEL",
+                "COMPLETION_REPAIR_MODEL",
+            )
+            if getattr(settings, name)
+        ]
+        if ignored:
+            logger.warning(
+                "LOW_RESOURCE_SINGLE_MODEL uses one model for every role and "
+                "ignores: %s",
+                ", ".join(ignored),
+            )
     if (
         settings.REPAIR_BACKEND == "openai_chat_completions"
         and not settings.LOW_RESOURCE_SINGLE_MODEL

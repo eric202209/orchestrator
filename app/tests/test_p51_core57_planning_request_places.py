@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -76,25 +77,50 @@ def test_independent_servers_do_not_wait_for_each_other():
     assert _most_at_once([_server(ONE), _server("https://two.example/v1")]) == 2
 
 
-def test_each_account_has_its_own_lock_files():
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import os; os.getuid = lambda: 4242\n"
-            "from app.services.agents.request_places import _paths\n"
-            "print(_paths('one.example')[0].name)",
-        ],
+def _default_places(tmp_path, code):
+    return subprocess.run(
+        [sys.executable, "-c", code],
         env={
-            key: value
-            for key, value in os.environ.items()
-            if key != "ORCHESTRATOR_OPENCLAW_PLANNING_LOCK"
+            **{
+                key: value
+                for key, value in os.environ.items()
+                if key != "ORCHESTRATOR_OPENCLAW_PLANNING_LOCK"
+            },
+            "TMPDIR": str(tmp_path),
         },
         capture_output=True,
         text=True,
-        check=True,
     )
-    assert result.stdout.startswith("orchestrator-openclaw-planning-4242-")
+
+
+TAKE_ONE_PLACE = (
+    "import asyncio\n"
+    "from app.services.agents.request_places import request_place\n"
+    "async def take():\n"
+    "    async with request_place('http://one.example/v1') as place:\n"
+    "        print(place['planning_lock_path'])\n"
+    "asyncio.run(take())\n"
+)
+
+
+def test_other_accounts_cannot_reach_the_lock_files(tmp_path):
+    result = _default_places(tmp_path, TAKE_ONE_PLACE)
+
+    assert result.returncode == 0, result.stderr
+    directory = Path(result.stdout.strip()).parent
+    assert directory == tmp_path / f"orchestrator-request-places-{os.getuid()}"
+    assert directory.stat().st_mode & 0o777 == 0o700
+
+
+def test_a_directory_open_to_other_accounts_is_refused(tmp_path):
+    directory = tmp_path / f"orchestrator-request-places-{os.getuid()}"
+    directory.mkdir()
+    directory.chmod(0o777)
+
+    result = _default_places(tmp_path, TAKE_ONE_PLACE)
+
+    assert result.returncode != 0
+    assert "ORCHESTRATOR_OPENCLAW_PLANNING_LOCK" in result.stderr
 
 
 def test_two_addresses_of_this_machine_are_one_server():

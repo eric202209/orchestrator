@@ -227,6 +227,9 @@ def test_windows_compose_shares_state_and_does_not_require_qdrant():
     # Pending Change Sets must be visible to both and outlive the containers.
     assert "./data:/app/data" in api["volumes"]
     assert "RUNTIME_ROOT=${RUNTIME_ROOT:-/app/data/runtime}" in api["environment"]
+    # A container has its own /tmp, so the default path would count separately.
+    lock = "ORCHESTRATOR_OPENCLAW_PLANNING_LOCK="
+    assert any(entry.startswith(f"{lock}/app/data/") for entry in api["environment"])
     # Without a password, only this machine may reach them.
     for name in ("redis", "qdrant"):
         ports = compose["services"][name]["ports"]

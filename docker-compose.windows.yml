@@ -19,6 +19,8 @@ x-app: &app
     # Containers must share this state and keep it when they are removed.
     - RUNTIME_ROOT=${RUNTIME_ROOT:-/app/data/runtime}
     - CANDIDATE_CONTENT_DIR=${CANDIDATE_CONTENT_DIR:-/app/data/candidate-content}
+    # Both containers send model requests and must count them together.
+    - ORCHESTRATOR_OPENCLAW_PLANNING_LOCK=/app/data/request-places/planning.lock
     - RUNTIME_PROFILE=${RUNTIME_PROFILE:-medium}
     - AGENT_SECONDARY_BACKEND=${AGENT_SECONDARY_BACKEND:-}
     - OLLAMA_AGENT_MODEL=${OLLAMA_AGENT_MODEL:-}

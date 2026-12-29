@@ -3,6 +3,9 @@
 Every request that this application sends to a model server takes one of the
 server's places. The places are lock files, so the kernel frees them when a
 process ends. ``PLANNING_MAX_PARALLEL_REQUESTS`` declares how many there are.
+
+Only processes that use the same files count together: those of one account on
+one machine. Another account, container or machine has places of its own.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import stat
 import tempfile
 import time
 from typing import Any, Callable, Dict, FrozenSet, List, Optional
@@ -26,14 +30,14 @@ from app.services.workspace.file_lock import fcntl
 
 _logger = logging.getLogger(__name__)
 
+# Private: another account that can open a lock file can also hold its lock.
+_PRIVATE_DIRECTORY = (
+    Path(tempfile.gettempdir()) / f"orchestrator-request-places-{os.getuid()}"
+)
 OPENCLAW_PLANNING_LOCK_PATH = Path(
     os.environ.get(
         "ORCHESTRATOR_OPENCLAW_PLANNING_LOCK",
-        # Per account: another one may not open its files in a shared directory.
-        str(
-            Path(tempfile.gettempdir())
-            / f"orchestrator-openclaw-planning-{os.getuid()}.lock"
-        ),
+        str(_PRIVATE_DIRECTORY / "orchestrator-openclaw-planning.lock"),
     )
 )
 # Another Task's request may use its whole timeout. Giving up earlier would fail
@@ -82,6 +86,22 @@ def _paths(server: str) -> List[Path]:
     ]
 
 
+def _ensure_directory(directory: Path) -> None:
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory != _PRIVATE_DIRECTORY:
+        return
+    found = os.lstat(directory)
+    if (
+        not stat.S_ISDIR(found.st_mode)
+        or found.st_uid != os.getuid()
+        or found.st_mode & 0o077
+    ):
+        raise RuntimeError(
+            f"{directory} must be a directory that only this account can use. "
+            "Remove it, or set ORCHESTRATOR_OPENCLAW_PLANNING_LOCK to another path."
+        )
+
+
 def _longest_wait_seconds() -> float:
     """Others may always be faster. After its workflow's time a request is refused."""
 
@@ -107,7 +127,7 @@ class _Turn:
         """Take a free place and return None, or say how long to sleep."""
 
         if not self._handles:
-            self._paths[0].parent.mkdir(parents=True, exist_ok=True)
+            _ensure_directory(self._paths[0].parent)
             for path in self._paths:
                 self._handles.append(path.open("a", encoding="utf-8"))
         for path, handle in zip(self._paths, self._handles):

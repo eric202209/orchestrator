@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.config import Settings, settings
+from app.config import Settings, settings, validate_runtime_secrets
 from app.services.agents.agent_runtime import (
     BackendRole,
     RuntimeCapabilityError,
@@ -145,6 +145,18 @@ def test_the_setup_template_configures_every_role_once(db_session, monkeypatch):
         assert ready["model"] == "your-model-name"
         if role is not BackendRole.PLANNING:
             assert ready["effective_context_tokens"] == 32768
+
+
+def test_startup_names_the_role_settings_that_one_model_ignores(monkeypatch, caplog):
+    _set_low_resource_settings(monkeypatch, backend="openai_chat_completions")
+    monkeypatch.setattr(settings, "SECRET_KEY", "test-secret")
+    monkeypatch.setattr(settings, "EXECUTION_ENABLED", True)
+
+    with caplog.at_level("WARNING", logger="app.config"):
+        validate_runtime_secrets()
+
+    assert "PLANNING_REPAIR_MODEL, " in caplog.text
+    assert "ignores" in caplog.text
 
 
 def test_low_resource_configuration_fails_closed_on_core_model_mismatch(

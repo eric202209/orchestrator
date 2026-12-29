@@ -14,9 +14,10 @@ The Orchestrator itself needs no GPU and up to 1.5 GB of memory. The model serve
 can run on another computer or be a hosted one. It must offer at least 16,000
 tokens of context for coding Tasks.
 
-Both paths install the API, worker, planning and review. Running generated code
-also needs a sandbox, which is a separate, optional
-[Host setup](#contained-execution-optional).
+Both paths install the API, worker, planning, read-only Tasks and review. Every
+Task that may change files also needs a sandbox, which is a separate
+[Host setup](#contained-execution-optional). It needs root once, for its
+installation. The Orchestrator itself runs as an ordinary account.
 
 ## Linux
 
@@ -724,7 +725,7 @@ together.
 | `PLANNER_MODEL`, `EXECUTION_MODEL`, `DEBUG_REPAIR_MODEL`, `COMPLETION_REPAIR_MODEL` | — | Model for one role. |
 | `PLANNING_REPAIR_MODEL` | — | Model for planning repair, and a fallback for the other repair roles. Required for repair. |
 | `EXECUTION_CONTEXT_TOKENS`, `PLANNING_REPAIR_CONTEXT_TOKENS`, `DEBUG_REPAIR_CONTEXT_TOKENS` | — | Real context size. Debug repair falls back to the planning-repair value. With one server for every role, the first is enough. |
-| `PLANNING_MAX_PARALLEL_REQUESTS` | `1` | How many requests of any kind, not only Planning, one model server gets at once. Raise it only if every configured server can work on that many at the same time. Use the same host name for one server in every setting. Does not apply to `local_openclaw`. |
+| `PLANNING_MAX_PARALLEL_REQUESTS` | `1` | How many requests of any kind, not only Planning, one model server gets at once. Raise it only if every configured server can work on that many at the same time. Use the same host name for one server in every setting. Counts the requests of one account on one machine: if several installations use the server, divide its capacity among them. Does not apply to `local_openclaw`. |
 | `LOW_RESOURCE_SINGLE_MODEL` | `false`; `true` in `.env.example` | One backend and model for every role. Not for `local_openclaw`. |
 | `AGENT_SECONDARY_BACKEND` | — | Stronger planning backend that an operator can select. |
 
