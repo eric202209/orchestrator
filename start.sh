@@ -1100,8 +1100,8 @@ worker_only_check_processes() {
     return 1
 }
 
-# Start one worker attempt for the guarded Phase 39 refresh path. This entry
-# point deliberately does not source .env, use PATH-based command lookup,
+# Start one worker attempt for an operator with an installed Worker pin. This
+# entry point deliberately does not source .env, use PATH-based command lookup,
 # touch worker/Beat PID files, inspect logs, stop processes, or start Beat.
 worker_only_verify_fixed_executable() {
     local executable="$1"

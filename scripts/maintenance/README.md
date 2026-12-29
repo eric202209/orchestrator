@@ -54,8 +54,6 @@ Worker identity and release (Phase 39 protected infrastructure):
 
 - `worker_pin_worksheet.py` - offline Worker candidate-pin worksheet; never
   approves or installs a pin.
-- `phase39_p0b/` - protected release packaging, approval and dependency
-  evidence (see its README).
 - `stage_r/` - Gate 1/Gate 2 checks for an operator-approved pinned
   conventional-Worker restart (see its README).
 
