@@ -39,6 +39,9 @@ LEGACY_PID_FILES = {
     "qdrant": "qdrant.pid",
     "redis": "redis.pid",
 }
+# start.sh starts services through these. Each replaces itself with the next
+# program under the same PID, and already carries the service's arguments.
+LAUNCHERS = frozenset({"setsid", "nohup", "env"})
 
 
 class ProcessIdentityError(RuntimeError):
@@ -333,6 +336,12 @@ def record_process(
     while True:
         try:
             snapshot = read_process(pid, proc_root)
+            # Redis soon replaces its arguments with one title, "redis-server
+            # HOST:PORT". A record made before that would not match later.
+            if Path(snapshot.argv[0]).name in LAUNCHERS or (
+                service == "redis" and len(snapshot.argv) > 1
+            ):
+                raise ProcessIdentityError(f"process {pid} has not started {service}")
             identity = _identity_from_snapshot(
                 service=service,
                 root=root,

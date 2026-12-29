@@ -123,6 +123,51 @@ def test_frontend_identity_accepts_direct_vite_server_process(tmp_path):
     assert pm.process_status(root, "frontend", proc_root=proc_root) is True
 
 
+@pytest.mark.parametrize("launcher", ["setsid", "nohup", "/usr/bin/env"])
+def test_a_service_is_recorded_only_after_its_launcher_is_gone(
+    tmp_path, monkeypatch, launcher
+):
+    root = tmp_path / "checkout"
+    root.mkdir()
+    proc_root = tmp_path / "proc"
+    service = ("venv/bin/uvicorn", "app.main:app")
+    _fake_process(
+        proc_root,
+        root,
+        executable=tmp_path / "launcher",
+        argv=(launcher, *service),
+    )
+    with pytest.raises(pm.ProcessIdentityError, match="has not started backend"):
+        _record(root, proc_root)
+    assert not pm.identity_path(root, "backend").exists()
+
+    # The launcher becomes the service while record_process waits.
+    monkeypatch.setattr(
+        pm.time,
+        "sleep",
+        lambda _: _fake_process(proc_root, root, argv=("python3", *service)),
+    )
+    pm.record_process(root, "backend", PID, proc_root=proc_root, timeout=60)
+
+    assert pm.process_status(root, "backend", proc_root=proc_root) is True
+
+
+def test_redis_is_recorded_only_with_its_final_title(tmp_path):
+    root = tmp_path / "checkout"
+    (root / "run").mkdir(parents=True)
+    proc_root = tmp_path / "proc"
+    redis = {"executable": tmp_path / "redis-server", "cwd": root}
+    started = ("redis-server", "/runtime/redis-startup.conf")
+    _fake_process(proc_root, root, argv=started, **redis)
+    with pytest.raises(pm.ProcessIdentityError, match="has not started redis"):
+        _record(root, proc_root, service="redis")
+
+    _fake_process(proc_root, root, argv=("redis-server 127.0.0.1:6379",), **redis)
+    _record(root, proc_root, service="redis")
+
+    assert pm.process_status(root, "redis", proc_root=proc_root) is True
+
+
 def test_pid_reuse_is_rejected_before_pidfd_or_signal(tmp_path):
     root = tmp_path / "development"
     root.mkdir()

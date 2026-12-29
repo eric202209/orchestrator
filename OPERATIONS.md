@@ -184,6 +184,11 @@ Repeat the checks in [Health and Readiness](#health-and-readiness). Then read
 - **Docker:** `stale_container_check` should be `ok`. `unknown` means that the
   identity values are missing, and `stale` means that you must rebuild.
 
+At each start the Worker also logs which source it loaded, normally with
+`status=IDENTITY_INCONCLUSIVE pin_status=PIN_ABSENT`. This is no error: the source
+is recorded, but nobody approved it in advance. No Task, review or publication of
+a normal installation needs such an approval.
+
 ## Replacing the Host Launcher
 
 `scripts/maintenance/p43_sandbox_bridge_activate.sh` replaces an installed Host

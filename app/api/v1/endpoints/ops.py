@@ -290,7 +290,11 @@ def ops_failure_classes(
     current_user=Depends(get_current_admin_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Terminal failure reason distribution (top 20, last 30 days)."""
+    """Reasons of failed attempts (top 20, last 30 days).
+
+    An attempt can have several reasons, so ``total_classified`` counts reasons,
+    not failed attempts.
+    """
     mc = MetricsCollector(db)
     distribution = mc.failure_class_distribution(days=30)
     return {

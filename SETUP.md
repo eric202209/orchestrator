@@ -606,7 +606,8 @@ Platform support:
 | Platform | Status |
 |---|---|
 | Linux arm64 (one GX10 deployment) | Live-verified with the default pytest image pin. The Host pin above has not been installed there |
-| Linux x86_64 and other architectures | Not verified. The code forces no architecture, and the Host pins its own pytest image |
+| Linux x86_64 | Installation and a contained `pytest` run checked on a new Ubuntu 24.04 machine with its own pytest image. No model server was there, so no coding Task has run |
+| Other architectures | Not verified. The code forces no architecture |
 | Application as a non-root user | Contained execution verified on a Host for a non-root container. The whole application was tested as non-root without Docker only |
 | WSL2 | Not supported for contained execution |
 
