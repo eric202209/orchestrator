@@ -353,7 +353,7 @@ def test_canonical_execution_rejects_invalid_queue_names(tmp_path):
     assert "CELERY_QUEUE_NAME contains unsupported characters" in result.stderr
 
 
-def test_legacy_dispatch_task_and_publisher_follow_configured_queue(monkeypatch):
+def test_worker_task_follows_configured_queue():
     queue_name = "test-queue-routing"
     result = subprocess.run(
         [
@@ -361,9 +361,10 @@ def test_legacy_dispatch_task_and_publisher_follow_configured_queue(monkeypatch)
             "-c",
             (
                 "from app.config import settings; "
-                "from app.tasks.worker import receive_execution_task_dispatch; "
+                "from app.tasks.worker import execute_orchestration_task as task; "
                 f"assert settings.CELERY_QUEUE_NAME == '{queue_name}'; "
-                "assert receive_execution_task_dispatch.queue == settings.CELERY_QUEUE_NAME"
+                "route = task.app.amqp.router.route({}, task.name); "
+                "assert route['queue'].name == settings.CELERY_QUEUE_NAME"
             ),
         ],
         cwd=ROOT,
@@ -373,36 +374,6 @@ def test_legacy_dispatch_task_and_publisher_follow_configured_queue(monkeypatch)
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-
-    from app import celery_app as celery_module
-    from app.config import settings
-    from app.services.execution.execution_task_dispatch_service import (
-        ExecutionTaskDispatchService,
-    )
-
-    calls = []
-    monkeypatch.setattr(settings, "CELERY_QUEUE_NAME", queue_name)
-    monkeypatch.setattr(
-        celery_module.celery_app,
-        "send_task",
-        lambda *args, **kwargs: calls.append((args, kwargs)),
-    )
-    ExecutionTaskDispatchService._publish_to_celery(
-        "broker-id",
-        {"payload": True},
-        "app.tasks.worker.receive_execution_task_dispatch",
-    )
-
-    assert calls == [
-        (
-            ("app.tasks.worker.receive_execution_task_dispatch",),
-            {
-                "args": [{"payload": True}],
-                "task_id": "broker-id",
-                "queue": queue_name,
-            },
-        )
-    ]
 
 
 def test_database_initialization_uses_configured_database_path():

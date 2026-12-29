@@ -56,10 +56,6 @@
           "path": "app/services/agents/subprocess_lifecycle.py"
         },
         {
-          "module": "app.services.execution.execution_task_runtime_ownership_service",
-          "path": "app/services/execution/execution_task_runtime_ownership_service.py"
-        },
-        {
           "module": "app.services.orchestration.execution.executor_workspace_binding",
           "path": "app/services/orchestration/execution/executor_workspace_binding.py"
         }
@@ -167,7 +163,7 @@
     "source_namespace": "app",
     "verifier_compatibility_digest": "sha256:80b91bfa7f2ab9724ab0a6d30ded048cb97fa3747dfc372a8e9001e40a2011a5"
   },
-  "digest": "sha256:8776d0793cd944808adee31a34014fe61ad96221033620f094f396575f6141e5",
+  "digest": "sha256:89edeaeeac2fd3f6a5f3b9fcce0f6ce0f22fcf481e6babf213281f8c5705fe97",
   "issuer_envelope": {
     "kind": "isolated-test-fixture"
   }

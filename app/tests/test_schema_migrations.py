@@ -371,3 +371,159 @@ def test_canonical_init_db_bootstraps_and_replays_empty_sqlite(
             db.close()
     finally:
         engine.dispose()
+
+
+HISTORICAL_EXECUTION_TABLES = 38
+
+
+def _insert(connection, table, **values):
+    columns = ", ".join(values)
+    marks = ", ".join(f":{name}" for name in values)
+    connection.execute(
+        text(f"INSERT INTO {table} ({columns}) VALUES ({marks})"), values
+    )
+
+
+def _historical_rows(engine):
+    with engine.connect() as connection:
+        return {
+            table: [
+                tuple(row) for row in connection.execute(text(f"SELECT * FROM {table}"))
+            ]
+            for table in inspect(engine).get_table_names()
+            if table.startswith("execution_") or table == "task_executions"
+        }
+
+
+def test_historical_execution_records_survive_start_and_stay_loadable(tmp_path):
+    """Records of the retired execution system are kept without its code."""
+
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session as OrmSession
+
+    from app.models import (
+        Base,
+        ExecutionPlan,
+        ExecutionTask,
+        ExecutionTaskAttempt,
+        ExecutionTaskRuntimeLease,
+        TaskExecution,
+    )
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'historical.db'}")
+
+    @event.listens_for(engine, "connect")
+    def _enforce_foreign_keys(connection, _):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    try:
+        Base.metadata.create_all(engine)
+        run_schema_migrations(
+            engine,
+            tuple(item for item in MIGRATIONS if item.version < "051"),
+        )
+        historical = {
+            table
+            for table in inspect(engine).get_table_names()
+            if table.startswith("execution_") and table != "execution_failure_summaries"
+        }
+        assert len(historical) == HISTORICAL_EXECUTION_TABLES
+
+        digest = "a" * 64
+        with engine.begin() as connection:
+            _insert(connection, "projects", id=1, name="Historical")
+            _insert(
+                connection,
+                "planning_sessions",
+                id=1,
+                project_id=1,
+                title="Plan",
+                prompt="Plan",
+                status="completed",
+                source_brain="local",
+                protocol_version="v2",
+                generation_id="generation-1",
+            )
+            _insert(
+                connection,
+                "planning_checkpoints",
+                id=1,
+                planning_session_id=1,
+                stage_name="structured_task_plan",
+                checkpoint_version=1,
+                protocol_version="v2",
+                session_generation_id="generation-1",
+                stage_generation_id="stage-1",
+                attempt_id="attempt-1",
+                fencing_token="fence-1",
+                status="accepted",
+                content_hash=digest,
+                content="{}",
+            )
+            _insert(
+                connection,
+                "planning_commit_manifests",
+                id=1,
+                planning_session_id=1,
+                protocol_version="v2",
+                session_generation_id="generation-1",
+                commit_identity="commit-1",
+                task_provenance="{}",
+            )
+            _insert(
+                connection,
+                "execution_plans",
+                id=1,
+                project_id=1,
+                planning_session_id=1,
+                planning_commit_manifest_id=1,
+                generation=1,
+                protocol_version="v2",
+                source_commit_identity="commit-1",
+                source_plan_checkpoint_id=1,
+                source_plan_hash=digest,
+                status="active",
+            )
+            _insert(
+                connection,
+                "execution_tasks",
+                id=1,
+                execution_plan_id=1,
+                plan_task_id="TASK-001",
+                title="Task",
+                blocking_state="blocking",
+                task_spec="{}",
+                done_when='["keep this text"]',
+                status="running",
+                state_version=2,
+                validation_contract_status="legacy_unstructured",
+            )
+        before = _historical_rows(engine)
+        assert before["execution_tasks"]
+
+        run_schema_migrations(engine)
+        Base.metadata.create_all(engine)
+        run_schema_migrations(engine)
+        assert _historical_rows(engine) == before
+
+        lease_targets = {
+            key["referred_table"]
+            for key in inspect(engine).get_foreign_keys("task_executions")
+            if key["constrained_columns"] == ["runtime_lease_id"]
+        }
+        assert lease_targets == {ExecutionTaskRuntimeLease.__tablename__}
+        assert (
+            TaskExecution.runtime_lease.property.mapper.class_
+            is ExecutionTaskRuntimeLease
+        )
+        with OrmSession(engine) as db:
+            plan = db.get(ExecutionPlan, 1)
+            assert plan.project.name == "Historical"
+            assert db.get(ExecutionTask, 1).done_when == ["keep this text"]
+            assert db.query(ExecutionTaskAttempt).count() == 0
+            db.delete(plan)
+            db.commit()
+            assert db.query(ExecutionTask).count() == 0
+            assert plan.__tablename__ in historical
+    finally:
+        engine.dispose()

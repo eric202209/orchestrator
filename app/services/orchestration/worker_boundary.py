@@ -20,7 +20,6 @@ DISPOSABLE_WORKER_TASK_ALLOWLIST = frozenset(
     {
         "app.tasks.worker.answer_human_intervention_query",
         "app.tasks.worker.execute_orchestration_task",
-        "app.tasks.worker.receive_execution_task_dispatch",
     }
 )
 STRUCTURED_HTTP_BACKENDS = frozenset({"direct_ollama", "openai_chat_completions"})

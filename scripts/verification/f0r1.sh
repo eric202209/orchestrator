@@ -587,7 +587,6 @@ build_app_env() { # RELEASE
         "RUNTIME_ROOT=$STATE/runtime"
         "WORKER_SOURCE_ROOT=$rel"
         "CHECKPOINT_DIR=$STATE/checkpoints"
-        "CANDIDATE_CONTENT_DIR=$STATE/candidate-content"
         "WORKSPACE_ROOT=$STATE/projects"
         "HOST_WORKSPACE_ROOT=$STATE/projects"
         "SECRET_KEY=$secret"

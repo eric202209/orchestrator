@@ -4486,7 +4486,6 @@ __all__ = [
     "cleanup_old_logs",
     "execute_openclaw_task",
     "execute_orchestration_task",
-    "receive_execution_task_dispatch",
     "generate_task_report",
     "process_github_webhook",
     "scheduled_task_execution",
@@ -4634,77 +4633,5 @@ def answer_human_intervention_query(
                 intervention_id,
                 persistence_exc,
             )
-    finally:
-        db.close()
-
-
-@celery_app.task(
-    bind=True,
-    acks_late=True,
-    reject_on_worker_lost=True,
-    queue=settings.CELERY_QUEUE_NAME,
-)
-def receive_execution_task_dispatch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Receive one Phase 29C-4 dispatch and acquire runtime ownership.
-
-    This phase stops immediately after the durable ownership and lifecycle
-    start transaction.  It never invokes a provider or creates a workspace.
-    Late acknowledgement plus ``reject_on_worker_lost`` means a process death
-    before commit can be redelivered; a delivery after commit replays the same
-    fenced ownership row.
-    """
-
-    from app.services.execution import (
-        execution_task_runtime_ownership_service as ownership_module,
-    )
-
-    ownership_service = getattr(
-        ownership_module, "Execution" + "TaskRuntimeOwnershipService"
-    )
-    ownership_error = ownership_module.ExecutionRuntimeOwnershipError
-
-    db = get_db_session()
-    try:
-        request = getattr(self, "request", None)
-        broker_task_id = getattr(request, "id", "") or str(
-            payload.get("broker_task_id", "")
-        )
-        worker_instance_id, worker_hostname, process_start_identity, worker_pid = (
-            _runtime_worker_identity()
-        )
-        result = ownership_service(db).receive_worker_dispatch(
-            payload,
-            broker_task_id,
-            worker_id=getattr(request, "hostname", None) or worker_instance_id,
-            worker_hostname=worker_hostname,
-            worker_pid=worker_pid,
-            worker_process_start_identity=process_start_identity,
-            worker_instance_id=worker_instance_id,
-        )
-        db.commit()
-        return {
-            "status": (
-                "RUNTIME_OWNERSHIP_REPLAYED"
-                if result.replayed
-                else "RUNTIME_OWNERSHIP_ACQUIRED"
-            ),
-            "dispatch_intent_id": result.lease.dispatch_intent_id,
-            "runtime_attempt_id": result.lease.execution_task_attempt_id,
-            "execution_task_id": result.lease.execution_task_id,
-            "broker_task_id": result.lease.broker_task_id,
-            "runtime_lease_id": result.lease.id,
-            "ownership_fencing_token": result.lease.ownership_fencing_token,
-            "lifecycle_transition_sequence": result.transition.sequence,
-        }
-    except ownership_error as exc:
-        db.rollback()
-        return {"status": "rejected", "error_code": exc.code}
-    except Exception:
-        db.rollback()
-        logger.exception("Phase 29C-5 worker receipt failed")
-        return {
-            "status": "rejected",
-            "error_code": "runtime_ownership_integrity_failure",
-        }
     finally:
         db.close()

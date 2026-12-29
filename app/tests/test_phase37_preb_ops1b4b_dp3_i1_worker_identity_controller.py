@@ -1540,8 +1540,8 @@ def test_i9_omitted_direct_package_reexport_is_detected():
     assert omitted in result.missing_modules
 
 
-def test_i9_omitted_worker_dispatch_import_is_detected():
-    omitted = "app.services.execution.execution_task_runtime_ownership_service"
+def test_i9_omitted_reviewed_safety_root_is_detected():
+    omitted = "app.services.agents.runtime_invocation"
     result = inspect_worker_provenance_boundary(
         Path.cwd(), set(DEFAULT_AFFECTED_MODULES) - {omitted}
     )

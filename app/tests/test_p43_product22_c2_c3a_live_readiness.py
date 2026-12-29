@@ -729,6 +729,19 @@ def test_protected_product_fails_closed_when_execution_is_disabled(
     assert "EXECUTION_ENABLED must be 'true'" in result.stderr
 
 
+def test_protected_product_refuses_the_retired_task_with_the_expected_value(
+    tmp_path: Path,
+) -> None:
+    env = _product_entrypoint_env(tmp_path)
+    reviewed = env["WORKER_TASK_ALLOWLIST"]
+    env["WORKER_TASK_ALLOWLIST"] = (
+        reviewed + ",app.tasks.worker.receive_execution_task_dispatch"
+    )
+    result = _run_entrypoint(env, user=pwd.getpwnam("nobody"))
+    assert result.returncode == 78
+    assert f"WORKER_TASK_ALLOWLIST must be '{reviewed}'" in result.stderr
+
+
 def test_protected_product_rejects_disposable_admission_marker(tmp_path: Path) -> None:
     env = _product_entrypoint_env(tmp_path)
     env["C2_DISPOSABLE_EXECUTION_ADMISSION"] = "c2-c3-single-sandbox-slice"

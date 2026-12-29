@@ -74,7 +74,6 @@ ROOT_GROUPS = {
         "app.services.agents.runtime_invocation",
         "app.services.agents.subprocess_lifecycle",
         "app.services.orchestration.execution.executor_workspace_binding",
-        "app.services.execution.execution_task_runtime_ownership_service",
     ),
 }
 LIMITS = {

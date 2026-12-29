@@ -67,21 +67,18 @@ def test_execution_domain_has_no_concrete_orchestration_dependency() -> None:
 
 def test_task_adapter_owns_celery_registration() -> None:
     worker_tree = _tree(WORKER)
-    receive_functions = [
+    task_functions = [
         node
         for node in worker_tree.body
         if isinstance(node, ast.FunctionDef)
-        and node.name == "receive_execution_task_dispatch"
+        and node.name == "execute_orchestration_task"
     ]
-    assert len(receive_functions) == 1
+    assert len(task_functions) == 1
     assert any(
         isinstance(decorator, ast.Call)
         and isinstance(decorator.func, ast.Attribute)
         and decorator.func.attr == "task"
-        for decorator in receive_functions[0].decorator_list
-    )
-    assert "app.services.execution.execution_task_dispatch_service" not in _imports(
-        WORKER
+        for decorator in task_functions[0].decorator_list
     )
 
 

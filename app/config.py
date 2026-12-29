@@ -443,7 +443,6 @@ class Settings(BaseSettings):
     CONTINUATION_RECONCILIATION_INSPECT_TIMEOUT_SECONDS: float = 1.5
     CONTINUATION_RECONCILIATION_MAX_CANDIDATES: int = 50
     CHECKPOINT_DIR: str = str(BASE_DIR / "checkpoints")
-    CANDIDATE_CONTENT_DIR: str = str(BASE_DIR / "candidate-content")
 
     # GitHub
     GITHUB_TOKEN: str = ""

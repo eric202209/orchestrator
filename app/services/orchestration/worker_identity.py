@@ -214,8 +214,6 @@ DEFAULT_AFFECTED_MODULES = (
     "app.services.orchestration.stage_engine",
     "app.services.orchestration.types",
     "app.services.orchestration.validation",
-    # Function-local static import from the Worker dispatch task.
-    "app.services.execution.execution_task_runtime_ownership_service",
     # Source-backed parent package initializers executed before the bounded
     # modules above.  These are a finite package-loading boundary, not a
     # recursive transitive dependency inventory.
@@ -302,7 +300,6 @@ WORKER_PROVENANCE_D37_ROOTS = (
     "app.services.agents.runtime_adapters.openclaw_adapter",
     "app.services.agents.runtime_configuration",
     "app.services.agents.runtime_invocation",
-    "app.services.execution.execution_task_runtime_ownership_service",
 )
 WORKER_PROVENANCE_ANALYSIS_ROOTS = tuple(
     dict.fromkeys(
@@ -311,9 +308,7 @@ WORKER_PROVENANCE_ANALYSIS_ROOTS = tuple(
         + WORKER_PROVENANCE_D37_ROOTS
     )
 )
-WORKER_PROVENANCE_LITERAL_DYNAMIC_MODULES = frozenset(
-    {"app.services.execution.execution_task_runtime_ownership_service"}
-)
+WORKER_PROVENANCE_LITERAL_DYNAMIC_MODULES = frozenset()
 
 EXPECTED_TASK_REGISTRATIONS = frozenset(
     {
@@ -329,7 +324,6 @@ EXPECTED_TASK_REGISTRATIONS = frozenset(
         "app.tasks.planning_tasks.advance_planning_session",
         "app.tasks.worker.answer_human_intervention_query",
         "app.tasks.worker.execute_orchestration_task",
-        "app.tasks.worker.receive_execution_task_dispatch",
     }
 )
 

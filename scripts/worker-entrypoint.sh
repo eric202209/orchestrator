@@ -139,7 +139,7 @@ esac
 require_exact CONTROLLED_WORKER_IDENTITY_REQUIRED true
 require_exact WORKER_IDENTITY_SOURCE container-start
 require_exact PLANNING_PROVIDER direct_openai_compatible
-require_exact WORKER_TASK_ALLOWLIST "app.tasks.worker.answer_human_intervention_query,app.tasks.worker.execute_orchestration_task,app.tasks.worker.receive_execution_task_dispatch"
+require_exact WORKER_TASK_ALLOWLIST "app.tasks.worker.answer_human_intervention_query,app.tasks.worker.execute_orchestration_task"
 
 require_value WORKER_INSTANCE_ID
 case "$(value_of WORKER_INSTANCE_ID)" in

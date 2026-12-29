@@ -6,12 +6,12 @@ import importlib
 
 import pytest
 
-from app.models import ExecutionTaskRuntimeLease
+from app.celery_app import celery_app
+from app.services.orchestration.worker_identity import (
+    EXPECTED_TASK_REGISTRATIONS,
+    classify_task_registrations,
+)
 from app.tasks import worker as worker_tasks
-
-from test_phase29c2_execution_eligibility import _build_context
-from test_phase29c3_scheduler_claim import _ready_root
-from test_phase29c5_runtime_ownership import _submitted
 
 FORMER_EXPORT_TARGETS = (
     "input_manifest",
@@ -41,25 +41,37 @@ def test_former_export_target_modules_import_concretely(module):
     assert imported.__name__ == f"app.services.planning.{module}"
 
 
-def test_worker_dispatch_task_is_registered():
-    task = worker_tasks.receive_execution_task_dispatch
-    assert task.name == "app.tasks.worker.receive_execution_task_dispatch"
+RETIRED_TASK = "app.tasks.worker.receive_execution_task_dispatch"
+
+
+def _registered():
+    celery_app.loader.import_default_modules()
+    return set(celery_app.tasks)
+
+
+def test_worker_execution_task_is_registered():
+    task = worker_tasks.execute_orchestration_task
+    assert task.name == "app.tasks.worker.execute_orchestration_task"
     assert worker_tasks.celery_app.tasks[task.name].name == task.name
     assert task.acks_late is True
     assert task.reject_on_worker_lost is True
 
 
-def test_worker_entry_rejects_tampered_payload_via_ownership_error(
-    monkeypatch, db_session
-):
-    context = _build_context(db_session)
-    task = _ready_root(context)
-    _, _, created = _submitted(db_session, task)
-    monkeypatch.setattr(worker_tasks, "get_db_session", lambda: db_session)
-    payload = dict(created.intent.worker_command_payload)
-    payload["execution_task_id"] = task.id + 1
+def test_registered_tasks_equal_the_reviewed_inventory():
+    registered = _registered()
+    assert {
+        name for name in registered if name.startswith("app.")
+    } == EXPECTED_TASK_REGISTRATIONS
+    result = classify_task_registrations(registered)
+    assert result.unexpected_application_tasks == ()
+    assert result.missing_application_tasks == ()
 
-    result = worker_tasks.receive_execution_task_dispatch.__wrapped__(payload)
 
-    assert result == {"status": "rejected", "error_code": "worker_payload_mismatch"}
-    assert db_session.query(ExecutionTaskRuntimeLease).count() == 0
+def test_retired_and_missing_tasks_are_identity_contradictions():
+    assert RETIRED_TASK not in EXPECTED_TASK_REGISTRATIONS
+    registered = _registered()
+    widened = classify_task_registrations(registered | {RETIRED_TASK})
+    assert widened.unexpected_application_tasks == (RETIRED_TASK,)
+    required = "app.tasks.worker.execute_orchestration_task"
+    narrowed = classify_task_registrations(registered - {required})
+    assert narrowed.missing_application_tasks == (required,)

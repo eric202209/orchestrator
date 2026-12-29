@@ -87,7 +87,7 @@ def _make_contract_fixture(tmp_path: Path) -> dict[str, str]:
         "CONTROLLED_WORKER_IDENTITY_REQUIRED": "true",
         "CONTROLLED_WORKER_NODE_IDENTITY": "orchestrator-worker-c2-c1",
         "WORKER_IDENTITY_SOURCE": "container-start",
-        "WORKER_TASK_ALLOWLIST": "app.tasks.worker.answer_human_intervention_query,app.tasks.worker.execute_orchestration_task,app.tasks.worker.receive_execution_task_dispatch",
+        "WORKER_TASK_ALLOWLIST": "app.tasks.worker.answer_human_intervention_query,app.tasks.worker.execute_orchestration_task",
         "WORKER_INSTANCE_ID": "c2-c1-test-instance",
         "HOSTNAME": "container-hostname",
         "WORKER_QUEUE_NAME": "orchestrator-c2-c1-test",
@@ -226,6 +226,32 @@ def test_worker_entrypoint_rejects_unsafe_contract(
     assert message in result.stderr
 
 
+REVIEWED_TASKS = (
+    "app.tasks.worker.answer_human_intervention_query,"
+    "app.tasks.worker.execute_orchestration_task"
+)
+
+
+@pytest.mark.parametrize(
+    "tasks",
+    [
+        REVIEWED_TASKS + ",app.tasks.worker.receive_execution_task_dispatch",
+        REVIEWED_TASKS + ",app.tasks.worker.unreviewed_task",
+        "app.tasks.worker.execute_orchestration_task",
+        "",
+    ],
+    ids=["retired", "unexpected", "missing", "empty"],
+)
+def test_worker_entrypoint_requires_the_exact_task_list(
+    tmp_path: Path, tasks: str
+) -> None:
+    env = _make_contract_fixture(tmp_path)
+    env["WORKER_TASK_ALLOWLIST"] = tasks
+    result = _run_entrypoint(env, user=pwd.getpwnam("nobody"))
+    assert result.returncode == 78
+    assert f"WORKER_TASK_ALLOWLIST must be '{REVIEWED_TASKS}'" in result.stderr
+
+
 def test_worker_entrypoint_rejects_hostname_reused_as_identity(tmp_path: Path) -> None:
     env = _make_contract_fixture(tmp_path)
     env["HOSTNAME"] = "c2-c1-hostname"
@@ -322,7 +348,7 @@ def test_built_worker_image_is_non_root_and_has_no_privileged_mounts() -> None:
         "-e",
         "CONTROLLED_WORKER_NODE_IDENTITY=orchestrator-worker-c2-c1",
         "-e",
-        "WORKER_TASK_ALLOWLIST=app.tasks.worker.answer_human_intervention_query,app.tasks.worker.execute_orchestration_task,app.tasks.worker.receive_execution_task_dispatch",
+        "WORKER_TASK_ALLOWLIST=app.tasks.worker.answer_human_intervention_query,app.tasks.worker.execute_orchestration_task",
         "-e",
         "WORKER_IDENTITY_SOURCE=container-start",
         "-e",

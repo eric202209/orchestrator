@@ -1812,7 +1812,6 @@ def test_c2_40_self_derived_manifest_never_passes_gate(tree, tmp_path, statement
 
 PLANNING_INIT = REPO / "app/services/planning/__init__.py"
 WORKER = REPO / "app/tasks/worker.py"
-OWNERSHIP = REPO / "app/services/execution/execution_task_runtime_ownership_service.py"
 
 
 def top_level_names(path):
@@ -1868,26 +1867,7 @@ def test_sc2_c1_concrete_planning_submodule_imports_resolve():
     assert checked
 
 
-def receive_dispatch_function():
-    return next(
-        node
-        for node in ast.parse(WORKER.read_text()).body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "receive_execution_task_dispatch"
-    )
-
-
-def test_sc2_c1_w1_ownership_import_is_function_local_and_static():
-    function = receive_dispatch_function()
-    imports = [
-        node for node in function.body if isinstance(node, (ast.Import, ast.ImportFrom))
-    ]
-    assert len(imports) == 1
-    assert imports[0].module == "app.services.execution"
-    assert imports[0].level == 0
-    assert [(a.name, a.asname) for a in imports[0].names] == [
-        ("execution_task_runtime_ownership_service", "ownership_module")
-    ]
+def test_sc2_c1_worker_has_no_dynamic_import_module_use():
     assert not any(
         isinstance(node, ast.Name)
         and node.id == "import_module"
@@ -1895,32 +1875,6 @@ def test_sc2_c1_w1_ownership_import_is_function_local_and_static():
         and node.attr == "import_module"
         for node in ast.walk(ast.parse(WORKER.read_text()))
     )
-    module_imports = [
-        alias.name if isinstance(node, ast.Import) else f"{node.module}.{alias.name}"
-        for node in ast.parse(WORKER.read_text()).body
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-        for alias in node.names
-    ]
-    assert not any(
-        "execution_task_runtime_ownership_service" in name for name in module_imports
-    )
-
-
-def test_sc2_c1_w1_binds_existing_service_and_error():
-    bindings = {
-        node.targets[0].id: node.value
-        for node in receive_dispatch_function().body
-        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-    }
-    service = bindings["ownership_service"]
-    assert isinstance(service, ast.Call) and service.func.id == "getattr"
-    assert service.args[0].id == "ownership_module"
-    name = eval(compile(ast.Expression(service.args[1]), "<w1>", "eval"), {})
-    assert name == "ExecutionTaskRuntimeOwnershipService"
-    error = bindings["ownership_error"]
-    assert isinstance(error, ast.Attribute) and error.value.id == "ownership_module"
-    assert error.attr == "ExecutionRuntimeOwnershipError"
-    assert {name, error.attr} <= top_level_names(OWNERSHIP)
 
 
 def test_sc2_c1_w1_keeps_phase29c_substring_guard_inapplicable():
@@ -1930,19 +1884,20 @@ def test_sc2_c1_w1_keeps_phase29c_substring_guard_inapplicable():
 
 def test_sc2_c1_w1_shape_is_a_normal_verifier_edge(tree):
     root, _ = tree
+    add_module(root, "app.services.execution.example_service")
     add_module(
         root,
         "app.tasks.worker",
         "def receive():\n"
         "    from app.services.execution import (\n"
-        "        execution_task_runtime_ownership_service as ownership_module,\n"
+        "        example_service as ownership_module,\n"
         "    )\n"
         "    service = getattr(ownership_module, 'Execution' + 'TaskX')\n"
-        "    return service, ownership_module.ExecutionRuntimeOwnershipError\n",
+        "    return service, ownership_module.ExampleError\n",
     )
     result = verify(tree)
     assert result.finite_gate_passed, result.reasons
-    assert "app.services.execution.execution_task_runtime_ownership_service" in {
+    assert "app.services.execution.example_service" in {
         edge.target
         for edge in result.derivation.edges
         if edge.source == "app.tasks.worker"
