@@ -364,7 +364,13 @@ def _te412_shaped_plan() -> list[dict]:
     ]
 
 
-def _submit_git_backed(db_factory, plan):
+def _submit_git_backed(
+    db_factory,
+    plan,
+    *,
+    description="Fix the transfer defect and add regression tests.",
+    files=None,
+):
     from app.api.v1.endpoints.projects import create_project
     from app.api.v1.endpoints.sessions import create_session
     from app.api.v1.endpoints.tasks import create_task
@@ -396,6 +402,8 @@ def _submit_git_backed(db_factory, plan):
         (workspace / "pkg" / "__init__.py").write_text("")
         (workspace / "pkg" / "tally.py").write_text(BASE_TALLY)
         (workspace / "tests" / "test_tally.py").write_text(BASE_TEST)
+        for path, content in (files or {}).items():
+            (workspace / path).write_text(content)
         assert _git(workspace, "init", "-q").returncode == 0
         assert _git(workspace, "add", "-A").returncode == 0
         assert _git(workspace, "commit", "-q", "-m", "seed").returncode == 0
@@ -407,9 +415,9 @@ def _submit_git_backed(db_factory, plan):
             TaskCreate(
                 project_id=project.id,
                 title="pollcount transfer defect",
-                description="Fix the transfer defect and add regression tests.",
+                description=description,
                 execution_profile="full_lifecycle",
-                steps=json.dumps(plan),
+                steps=json.dumps(plan) if plan else None,
             ),
             db=db,
             current_user=user,

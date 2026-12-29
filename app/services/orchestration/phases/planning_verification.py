@@ -711,6 +711,11 @@ def admit_baseline_verification(
                     planned=planned,
                     baseline_root=project_dir,
                 )
+                if (outcome, cause) == (
+                    BASELINE_UNUSABLE,
+                    "collection_error",
+                ) and _only_required_tests_do_not_load(ctx, project_dir, output):
+                    outcome, cause = BASELINE_DEFERRED, "required_test_does_not_load"
             result = {
                 "outcome": outcome,
                 "cause": cause,
@@ -750,6 +755,24 @@ def admit_baseline_verification(
         if entry.get("outcome") == BASELINE_UNUSABLE:
             record["unusable"].append(entry)
     return record
+
+
+def _only_required_tests_do_not_load(ctx: Any, project_dir: Path, output: str) -> bool:
+    """Whether every file that fails to load is a test the Task requires.
+
+    It may import what the Task asks for, also through a module the Plan does
+    not change. The model did not choose it and cannot choose another.
+    """
+
+    from app.services.orchestration.planning.plan_checks import required_tests
+
+    text = getattr(ctx, "acceptance_task_prompt", None) or getattr(ctx, "prompt", "")
+    required = {
+        target.partition("::")[0]
+        for target in required_tests(str(text or ""), project_dir)
+    }
+    failing = set(_COLLECTION_ERROR.findall(output))
+    return bool(failing) and failing <= required
 
 
 def baseline_unusable_repair_verdict(verdict: Any, record: dict[str, Any]) -> Any:

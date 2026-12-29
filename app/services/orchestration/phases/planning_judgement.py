@@ -251,6 +251,8 @@ def normalize_plan(
         execution_topology=resolve_execution_topology_for_role(
             getattr(ctx, "db", None)
         ),
+        # The user's own text, never a reviewer's note: as Completion reads it.
+        task_text=str(getattr(ctx, "acceptance_task_prompt", None) or ctx.prompt or ""),
     )
     if settled.get("changed"):
         read.steps, read.output_text = steps, json.dumps(steps, ensure_ascii=False)

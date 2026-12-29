@@ -499,6 +499,20 @@ with 1 MiB per file. Packages without compiled code are sent compressed. Package
 with a compiled file over 1 MiB, such as `pydantic` and `cryptography`, do not
 work yet.
 
+**Tests a Task must pass.** Examples in the Task text guide the model, but nothing
+runs them. To let a test of your own decide, put it into the project before the
+Task starts and end the Task description with this section:
+
+```text
+Independent acceptance contract (required):
+- `python -m pytest tests/test_my_feature.py`
+```
+
+Keep the heading as it is and name a test file in the command. The model sees the
+test but cannot change it. If the test fails, the model may correct its change within
+the usual limits. If it still fails, or the file is missing, the Task fails. A test
+that you only mention elsewhere in the text is not required this way.
+
 **What it protects.** The sandbox contains generated code only. The API, worker,
 database, Redis, model server and Host remain trusted. Anyone who controls the
 worker can use its key. The Launcher has Docker access, which is equivalent to

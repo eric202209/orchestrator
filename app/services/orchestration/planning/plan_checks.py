@@ -60,10 +60,38 @@ def _is_only_a_look(command: str, project_dir: Path) -> bool:
     )
 
 
+def required_tests(task_text: str, project_dir: Path) -> list[str]:
+    """What the Task's required acceptance commands run, as far as it can run here.
+
+    Completion runs these commands itself and decides; it also reports a file
+    that is missing or was changed.
+    """
+
+    from app.services.orchestration.validation.candidate_checks import (
+        independent_acceptance_pytest_commands,
+    )
+
+    targets = [
+        argument
+        for command in independent_acceptance_pytest_commands(task_text).admitted
+        for argument in command.pytest_args
+        if not argument.startswith("-")
+    ]
+    return [
+        target
+        for target in targets
+        if (project_dir / target.partition("::")[0]).is_file()
+        and _runs_tests(f"python -m pytest {target}", project_dir)
+    ]
+
+
 def _tests_left_out(
-    steps: list[dict[str, Any]], commands: list[Any], project_dir: Path
+    steps: list[dict[str, Any]],
+    commands: list[Any],
+    project_dir: Path,
+    required: list[str],
 ) -> list[str]:
-    """The test files this Plan writes and that no command runs completely.
+    """The tests this Plan writes or the Task requires that no command runs.
 
     A failure seen only after the last step is not repaired any more, so a Plan
     may add checks but not leave these out. When it names no test run at all,
@@ -94,13 +122,14 @@ def _tests_left_out(
     tests = [path for path in changed if is_python_test_path(path)]
     if tests and not any(_runs_tests(command, project_dir) for command in commands):
         tests += existing_regression_tests(project_dir, list(changed))
-    complete: list[str] = []
+    tests += required
+    named: list[str] = []
     for command in commands:
         arguments = sandbox_pytest_arguments(str(command or ""), project_dir)
         if arguments is None:
             continue
         targets = [item for item in arguments if not item.startswith("-")]
-        complete += [item.rstrip("/") for item in targets if "::" not in item]
+        named += [item.rstrip("/") for item in targets]
         if not targets:
             return []
     return [
@@ -108,20 +137,21 @@ def _tests_left_out(
         for path in dict.fromkeys(tests)
         if path not in deleted
         and not any(
-            item in {path, "."} or path.startswith(f"{item}/") for item in complete
+            item in {path, "."} or path.startswith((f"{item}/", f"{item}::"))
+            for item in named
         )
     ]
 
 
 def settle_plan_checks(
-    plan: Any, *, project_dir: Path, execution_topology: Any
+    plan: Any, *, project_dir: Path, execution_topology: Any, task_text: str = ""
 ) -> tuple[Any, dict[str, Any]]:
     """Return the Plan with runnable checks only, and what was left out.
 
     Planning is not asked to run the tests that belong to its change; what its
-    own checks leave out of them is added here. A Plan that changes nothing, or
-    that nothing would check, is returned unchanged so that validation states
-    what is missing.
+    own checks leave out of them, or of the tests that ``task_text`` requires,
+    is added here. A Plan that changes nothing, or that nothing would check, is
+    returned unchanged so that validation states what is missing.
     """
 
     from app.services.orchestration.execution.sandbox_gateway import (
@@ -187,7 +217,7 @@ def settle_plan_checks(
         for step in kept
         for command in [*(step.get("commands") or []), step.get("verification")]
     ]
-    tests = _tests_left_out(kept, commands, root)
+    tests = _tests_left_out(kept, commands, root, required_tests(task_text, root))
     command = " ".join(["python -m pytest", *tests])
     if tests and _runs_tests(command, root):
         kept.append(

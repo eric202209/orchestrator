@@ -1953,6 +1953,10 @@ function ProjectDetail() {
                     className="w-full bg-[color:var(--oc-surface-deep)] border border-[color:var(--oc-border)] rounded-md px-3 py-2 text-sm text-white placeholder-slate-600 focus:outline-none focus:ring-1 focus:ring-primary-500/60 resize-none"
                     placeholder="Describe what needs to be done..."
                   />
+                  <p className="text-xs text-slate-500 mt-1">
+                    Examples help: an input and the expected result. To require a test you wrote, see
+                    &quot;Tests a Task must pass&quot; in SETUP.md.
+                  </p>
                 </div>
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
