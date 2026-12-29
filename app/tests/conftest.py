@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from collections import Counter
 from collections.abc import Generator
 
@@ -65,6 +66,10 @@ SLOW_TEST_NODEIDS = {
 def pytest_configure(config):
     # Marker definitions live in pytest.ini so CI, local pytest, and future
     # Codex sessions share one visible test-tier contract.
+    # A Unix socket path holds at most 107 bytes and the tests add up to 80 to
+    # the temporary directory, so a long TMPDIR would fail every socket test.
+    if len(os.fsencode(tempfile.gettempdir())) > 25:
+        os.environ["TMPDIR"] = tempfile.tempdir = "/tmp"
     # P48-BASELINE-01: before collection, so no import, wider-scoped fixture or
     # child process can reach the product's checkpoints. Not opt-out.
     config._checkpoint_isolation = CheckpointIsolation()
