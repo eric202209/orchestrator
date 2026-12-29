@@ -22,10 +22,7 @@ from app.services.orchestration.planning.task_bootstrap_contract import (
 )
 from app.services.orchestration.validation.workspace_guard import normalize_plan
 from scripts.evals.ordinary_coding_contract import materialize_ordinary_coding_sources
-from scripts.maintenance.phase31_certification_runner import (
-    planner_contract_payload_for_scenario,
-)
-from scripts.maintenance.phase31_certification_scenarios import scenario_spec
+from app.tests.registered_planner_contract import registered_planner_contract_payload
 
 
 @pytest.fixture(autouse=True)
@@ -63,7 +60,7 @@ def _ctx(root, contract=None, position=1):
 
 
 def _registered():
-    return planner_contract_payload_for_scenario(scenario_spec("S1-2"))
+    return registered_planner_contract_payload()
 
 
 @pytest.fixture

@@ -1246,6 +1246,33 @@ def test_stub_backends_are_not_production_registered():
     assert "stub_capacity" not in backend_names
 
 
+def test_stub_runtime_accepts_planning_invocation_options():
+    import asyncio
+
+    from app.services.agents.stub_runtime import StubRuntime
+
+    runtime = StubRuntime(None, 1, 1, backend_id="stub_success")
+    result = asyncio.run(
+        runtime.execute_task(
+            "discover",
+            timeout_seconds=5,
+            reuse_task_session=False,
+            diagnostic_label="PLANNING_DISCOVERY",
+            invocation_options=None,
+        )
+    )
+
+    assert result["status"] == "completed"
+
+
+def test_stub_backend_needs_no_capacity_admission(monkeypatch):
+    from app.tasks import worker
+    from app.tasks.worker import _capacity_admission_backend
+
+    monkeypatch.setattr(worker.settings, "ENABLE_TEST_RUNTIME_BACKENDS", True)
+    assert _capacity_admission_backend("stub_success") is None
+
+
 def test_test_stub_provider_contract_is_explicitly_gated(db_session, monkeypatch):
     from app.services.agents import agent_runtime as runtime_module
     from app.services.agents.agent_runtime import (

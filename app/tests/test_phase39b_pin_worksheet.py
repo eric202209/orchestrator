@@ -124,11 +124,11 @@ def _candidate_process(monkeypatch):
     )
 
 
-def _probe(root: Path, script: Path, args=WORKER_ARGS) -> dict:
+def _probe(root: Path, script: Path, args=WORKER_ARGS, cwd=None) -> dict:
     env = {**os.environ, "PYTHONPATH": str(REAL_ROOT), "PROBE_SOURCE_ROOT": str(root)}
     output = subprocess.run(
         [str(script), *args],
-        cwd=root,
+        cwd=cwd or root,
         env=env,
         check=True,
         capture_output=True,
@@ -501,43 +501,29 @@ def test_proposed_pin_matches_worker_equivalent_boot(
     ]
 
 
-def test_development_launch_matches_worksheet_and_controlled_source(
+def test_other_launch_matches_worksheet_and_controlled_source(
     candidate_repo, launcher_script, tmp_path
 ):
-    from scripts import dev_runtime
     from app.services.orchestration.controlled_worker_identity import (
         verify_candidate_pin_source,
     )
 
-    # Execute a harmless manifest-only probe, with the exact development CLI
-    # arguments and isolated cwd. No Celery Worker or approval is activated.
-    config = dev_runtime.RuntimeConfig.for_repo(candidate_repo)
-    command = dev_runtime.development_worker_command(config)
-    assert command[0] == str(candidate_repo / "venv/bin/celery")
-    assert "--pool=solo" in command and "--concurrency=1" in command
+    # Another command line and working directory than start.sh uses. This only
+    # derives a manifest; no Celery Worker or approval is activated.
+    args = [
+        *WORKER_ARGS[:3],
+        "--loglevel=INFO",
+        "--hostname",
+        NODE,
+        "--queues",
+        "other-queue",
+        "--pool=solo",
+        "--concurrency=1",
+    ]
     cwd = tmp_path / "isolated-cwd"
     cwd.mkdir()
-    sheet = _derive(
-        candidate_repo,
-        launcher_script,
-        args=command[1:],
-        cwd=str(cwd),
-        worker_node_identity=config.worker_name,
-    )
-    env = dev_runtime.build_environment(config)
-    env.update(PYTHONPATH=str(REAL_ROOT), PROBE_SOURCE_ROOT=str(candidate_repo))
-    probe = json.loads(
-        subprocess.run(
-            [str(launcher_script), *command[1:]],
-            cwd=cwd,
-            env=env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        .stdout.strip()
-        .splitlines()[-1]
-    )
+    sheet = _derive(candidate_repo, launcher_script, args=args, cwd=str(cwd))
+    probe = _probe(candidate_repo, launcher_script, args=args, cwd=cwd)
     assert sheet["pin_launcher_identity"]["argv"] == probe["process"]["argv"]
     assert sheet["pin_launcher_identity"]["cwd"] == probe["process"]["cwd"]
     assert (

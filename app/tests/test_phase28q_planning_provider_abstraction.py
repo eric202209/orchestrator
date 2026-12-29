@@ -75,8 +75,11 @@ def test_selection_defaults_to_openclaw_and_registers_direct_adapter(
     )
 
 
-def test_selection_rejects_unimplemented_future_provider(db_session, monkeypatch):
-    monkeypatch.setattr(settings, "PLANNING_PROVIDER", "direct-openai-compatible")
+@pytest.mark.parametrize("name", ["direct-openai-compatible", "disabled"])
+def test_selection_rejects_unknown_provider_without_fallback(
+    db_session, monkeypatch, name
+):
+    monkeypatch.setattr(settings, "PLANNING_PROVIDER", name)
 
     with pytest.raises(UnsupportedPlanningProviderError, match="Unsupported"):
         create_planning_provider(db_session)

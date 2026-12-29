@@ -492,6 +492,7 @@ class TestMetricsCollectorWithData:
         for reason, count in [
             ("planning_timeout", 5),
             ("repair_output_contract_violation", 3),
+            ("completed", 7),
         ]:
             for _ in range(count):
                 mem_db.add(
@@ -511,8 +512,9 @@ class TestMetricsCollectorWithData:
         reasons = {item["reason"]: item["count"] for item in result}
         assert reasons["planning_timeout"] == 5
         assert reasons["repair_output_contract_violation"] == 3
-        # Top result is the most frequent
+        # Top result is the most frequent failure; other log reasons do not count.
         assert result[0]["reason"] == "planning_timeout"
+        assert "completed" not in reasons
 
     def test_storage_stats_missing_workspace_path_skipped(self, mem_db):
         user = User(email="s@test.com", hashed_password="x", is_active=True)

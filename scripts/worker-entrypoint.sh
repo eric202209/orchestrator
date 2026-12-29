@@ -379,7 +379,7 @@ esac
 # The controlled identity is the exact Celery node name: the boot manifest
 # records the node, and dispatch binding/ping compare it with this setting.
 # The solo pool runs each task in the master, whose PID the boot manifest and
-# the per-task identity check bind (as scripts/dev_runtime.py does).
+# the per-task identity check bind.
 CONTROLLED_WORKER_NODE_IDENTITY="$(value_of CONTROLLED_WORKER_NODE_IDENTITY)@$(value_of WORKER_INSTANCE_ID)"
 export CONTROLLED_WORKER_NODE_IDENTITY
 

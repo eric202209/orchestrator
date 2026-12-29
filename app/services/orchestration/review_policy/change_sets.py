@@ -52,8 +52,8 @@ def _resolve_registered_contract(
 ) -> dict[str, Any]:
     """Resolve explicit review/publication intent without guessing.
 
-    The Phase 31 runner carries the registered outcome bindings alongside the
-    planner contract.  Legacy planner payloads do not contain those bindings
+    A registered contract carries its outcome bindings alongside the planner
+    contract.  Legacy planner payloads do not contain those bindings
     and remain governed by the existing workspace policy.  A partial or
     contradictory binding is deliberately distinguishable from absence so the
     completion path can fail closed.

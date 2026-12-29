@@ -10,41 +10,10 @@ from types import SimpleNamespace
 import pytest
 
 from app.api.v1.endpoints import tasks as task_endpoints
-from app.models import TaskCheckpoint, TaskStatus
-from app.services.orchestration import worker_identity
+from app.models import TaskCheckpoint
 from app.services.orchestration.state import persistence
 from app.services.orchestration.types import ValidationVerdict
 from app.tasks import worker as worker_tasks
-from scripts import dev_runtime
-
-
-def test_development_runtime_default_layout_is_checkout_local_and_requires_pin_opt_in(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo_root = tmp_path / "checkout"
-    repo_root.mkdir()
-    config = dev_runtime.RuntimeConfig.for_repo(repo_root)
-    runtime_root = config.root / "runtime"
-    runtime_root.mkdir(parents=True)
-
-    assert config.root == (repo_root / ".dev-runtime" / "phase40b-r1").resolve()
-    assert repo_root in config.root.parents
-    assert config.root not in repo_root.parents
-    assert config.repo_root.resolve() == repo_root.resolve()
-    paths = worker_identity.resolve_worker_identity_paths(
-        config.repo_root, runtime_root
-    )
-    assert paths.source_root == repo_root.resolve()
-    assert paths.runtime_root == runtime_root.resolve()
-
-    monkeypatch.delenv(dev_runtime.ACCEPTANCE_VERIFICATION_OPT_IN_ENV, raising=False)
-    env = dev_runtime.build_environment(config, secret_key="test-only")
-    pin = worker_identity.load_candidate_identity_pin(
-        env["WORKER_CANDIDATE_PIN_PATH"],
-        source_root=env["WORKER_SOURCE_ROOT"],
-        runtime_root=env["RUNTIME_ROOT"],
-    )
-    assert pin.status == worker_identity.PIN_ABSENT
 
 
 def test_missing_boot_manifest_becomes_inconclusive_invocation_provenance(
@@ -81,57 +50,6 @@ def test_missing_boot_manifest_becomes_inconclusive_invocation_provenance(
     assert projection["classification"] == "INCONCLUSIVE"
     assert projection["worker_boot_manifest_id"] is None
     assert projection["worker_boot_manifest_digest"] is None
-
-
-def test_launcher_reports_responsive_but_identity_unverified_worker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo_root = tmp_path / "checkout"
-    repo_root.mkdir()
-    config = dev_runtime.RuntimeConfig.for_repo(repo_root)
-    config.root.mkdir(parents=True)
-    dev_runtime._owner_path(config).touch()
-
-    state = {
-        "status": "ready",
-        "processes": {
-            name: {"pid": index}
-            for index, name in enumerate(("api", "redis", "worker"), start=1)
-        },
-        "task_acceptance_verification": {"configured": "true", "opt_in_value": "1"},
-    }
-    monkeypatch.setattr(dev_runtime, "_require_runtime_root", lambda _config: None)
-    monkeypatch.setattr(dev_runtime, "_owner_record", lambda _config: {})
-    monkeypatch.setattr(dev_runtime, "_load_state", lambda _config, _owner: state)
-    monkeypatch.setattr(
-        dev_runtime, "_process_identity", lambda _record: ("owned", "fixture")
-    )
-    monkeypatch.setattr(dev_runtime, "_proc_environ_value", lambda *_args: "true")
-    monkeypatch.setattr(dev_runtime, "_api_ready", lambda _config: True)
-    monkeypatch.setattr(dev_runtime, "_redis_ping", lambda _port: True)
-    monkeypatch.setattr(dev_runtime, "_worker_ping", lambda *_args: True)
-    monkeypatch.setattr(
-        dev_runtime,
-        "_worker_identity_report",
-        lambda *_args: {
-            "worker_identity_verified": False,
-            "identity_status": "IDENTITY_INCONCLUSIVE",
-            "manifest_id": None,
-            "manifest_digest": None,
-            "reasons": ["candidate_pin_unavailable"],
-        },
-    )
-    monkeypatch.setattr(dev_runtime, "_qdrant_ready", lambda _config: False)
-    monkeypatch.setattr(dev_runtime, "build_environment", lambda _config: {})
-    monkeypatch.setattr(dev_runtime, "provider_summary", lambda: "offline fixture")
-
-    report = dev_runtime.status_report(config)
-    assert report["status"] == "ready"
-    assert report["process_ready"] is True
-    assert report["worker_responsive"] is True
-    assert report["worker_identity_verified"] is False
-    assert report["worker_ready"] is False
-    assert report["worker_identity"]["reasons"] == ["candidate_pin_unavailable"]
 
 
 def test_controlled_api_dispatch_rejects_unverified_worker(

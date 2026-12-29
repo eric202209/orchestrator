@@ -8,10 +8,7 @@ from app.services.orchestration.planning.task_bootstrap_contract import (
 from app.services.orchestration.planning.planner_contract_registry import (
     planner_grounding_evidence,
 )
-from scripts.maintenance.phase31_certification_runner import (
-    planner_contract_payload_for_scenario,
-)
-from scripts.maintenance.phase31_certification_scenarios import scenario_spec
+from app.tests.registered_planner_contract import registered_planner_contract_payload
 
 
 def _step(*ops, expected_files=None):
@@ -27,7 +24,7 @@ def _step(*ops, expected_files=None):
 
 
 def test_registered_scenario_facts_arrive_unchanged_at_task1_bootstrap():
-    payload = planner_contract_payload_for_scenario(scenario_spec("S1-2"))
+    payload = registered_planner_contract_payload()
 
     verdict = validate_task1_bootstrap_contract(
         plan=[
@@ -60,7 +57,7 @@ def test_registered_scenario_facts_arrive_unchanged_at_task1_bootstrap():
 
 
 def test_grounding_evidence_proves_authoritative_contract_and_runtime_context():
-    payload = planner_contract_payload_for_scenario(scenario_spec("S1-2"))
+    payload = registered_planner_contract_payload()
 
     evidence = planner_grounding_evidence(
         payload,

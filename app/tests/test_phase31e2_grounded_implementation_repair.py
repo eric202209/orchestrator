@@ -9,10 +9,7 @@ import pytest
 from app.config import settings
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.validation.validator import ValidatorService
-from scripts.maintenance.phase31_certification_runner import (
-    planner_contract_payload_for_scenario,
-)
-from scripts.maintenance.phase31_certification_scenarios import scenario_spec
+from app.tests.registered_planner_contract import registered_planner_contract_payload
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +26,7 @@ def _pin_floor_repair_budget(monkeypatch):
 
 
 def _contract() -> dict:
-    return planner_contract_payload_for_scenario(scenario_spec("S1-2"))
+    return registered_planner_contract_payload()
 
 
 def _concrete_s1_2_plan() -> list[dict]:

@@ -3,7 +3,6 @@ import shlex
 import subprocess
 
 from app.config import BASE_DIR, Settings
-from scripts import dev_runtime
 
 
 def test_repository_defaults_keep_database_and_runtime_inside_checkout() -> None:
@@ -16,18 +15,6 @@ def test_repository_defaults_keep_database_and_runtime_inside_checkout() -> None
         Path(settings.RUNTIME_ROOT).expanduser().resolve()
         == (BASE_DIR / "runtime").resolve()
     )
-
-
-def test_development_runtime_root_stays_inside_checkout(tmp_path: Path) -> None:
-    repo = tmp_path / "checkout"
-    repo.mkdir()
-
-    config = dev_runtime.RuntimeConfig.for_repo(repo)
-
-    assert config.root == (repo / ".dev-runtime" / "phase40b-r1").resolve()
-    assert repo.resolve() in config.root.parents
-    assert config.root.resolve() not in repo.resolve().parents
-    dev_runtime._require_runtime_root(config)
 
 
 def test_startup_validates_the_configured_deployment_contract(tmp_path: Path) -> None:

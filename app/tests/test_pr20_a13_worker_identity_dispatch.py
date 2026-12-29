@@ -14,7 +14,6 @@ import pytest
 
 from app.services.orchestration import worker_identity
 from app.services.orchestration import controlled_worker_identity
-from scripts import dev_runtime
 
 
 NOW = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
@@ -168,123 +167,6 @@ def identity_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         manifest=manifest,
         manifest_path=manifest_path,
     )
-
-
-def test_dev_runtime_root_is_checkout_local_and_exact(tmp_path: Path) -> None:
-    repo = tmp_path / "checkout"
-    repo.mkdir()
-    config = dev_runtime.RuntimeConfig.for_repo(repo)
-
-    assert config.root == (repo / ".dev-runtime" / "phase40b-r1").resolve()
-    assert repo.resolve() in config.root.parents
-    assert config.root not in repo.parents
-    dev_runtime._require_runtime_root(config)
-
-    substituted = dev_runtime.RuntimeConfig(
-        repo_root=repo,
-        root=tmp_path / "unrelated-runtime",
-    )
-    with pytest.raises(dev_runtime.RuntimeToolError, match="trusted.*runtime root"):
-        dev_runtime._require_runtime_root(substituted)
-
-
-def test_runtime_symlink_alias_is_rejected(tmp_path: Path) -> None:
-    repo = tmp_path / "checkout"
-    repo.mkdir()
-    trusted = dev_runtime.RuntimeConfig.for_repo(repo)
-    alias = tmp_path / "runtime-alias"
-    alias.parent.mkdir(parents=True, exist_ok=True)
-    alias.symlink_to(trusted.root, target_is_directory=True)
-    config = dev_runtime.RuntimeConfig(repo_root=repo, root=alias)
-
-    with pytest.raises(dev_runtime.RuntimeToolError, match="symlink|canonical"):
-        dev_runtime._require_runtime_root(config)
-
-
-def test_runtime_contract_rejects_overlapping_source_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo = tmp_path / "checkout"
-    repo.mkdir()
-    overlapping = repo / "other-runtime"
-    substituted = dev_runtime.RuntimeConfig(repo_root=repo, root=overlapping)
-
-    with pytest.raises(dev_runtime.RuntimeToolError, match="trusted.*runtime root"):
-        dev_runtime._require_runtime_root(substituted)
-
-    nested_source = overlapping / "source"
-    nested_source.mkdir(parents=True)
-    with pytest.raises(
-        worker_identity.WorkerIdentityPathError,
-        match="source/runtime root overlap",
-    ):
-        worker_identity.resolve_worker_identity_paths(nested_source, overlapping)
-
-
-def test_source_symlink_alias_uses_canonical_checkout_root(tmp_path: Path) -> None:
-    repo = tmp_path / "checkout"
-    repo.mkdir()
-    alias = tmp_path / "checkout-alias"
-    alias.symlink_to(repo, target_is_directory=True)
-
-    config = dev_runtime.RuntimeConfig.for_repo(alias)
-
-    assert config.repo_root == repo.resolve()
-    assert config.root == dev_runtime._trusted_runtime_root(repo.resolve())
-    assert repo in config.root.parents
-
-
-def test_stale_owner_contract_is_rejected(tmp_path: Path) -> None:
-    repo = tmp_path / "checkout"
-    repo.mkdir()
-    config = dev_runtime.RuntimeConfig.for_repo(repo)
-    config.root.mkdir(parents=True)
-    dev_runtime._owner_path(config).write_text(
-        json.dumps(
-            {
-                "schema": dev_runtime.SCHEMA_VERSION,
-                "instance_id": "old-owner",
-                "repo_root": str(repo),
-                "runtime_root": str(config.root),
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    with pytest.raises(dev_runtime.RuntimeToolError, match="ownership evidence"):
-        dev_runtime._owner_record(config)
-
-
-def test_preflight_refuses_missing_operator_candidate_pin(tmp_path: Path) -> None:
-    repo = tmp_path / "checkout"
-    repo.mkdir()
-    config = dev_runtime.RuntimeConfig.for_repo(repo)
-
-    with pytest.raises(
-        dev_runtime.RuntimeToolError,
-        match="controlled Worker candidate pin refused: candidate_pin_unavailable",
-    ):
-        dev_runtime.preflight(config)
-
-
-def test_cleanup_of_new_root_preserves_historical_a11_runtime(
-    tmp_path: Path,
-) -> None:
-    repo = tmp_path / "checkout"
-    repo.mkdir()
-    legacy = repo / ".dev-runtime" / "phase40b-r1-legacy"
-    legacy.mkdir(parents=True)
-    sentinel = legacy / "database" / "a11-preserved.txt"
-    sentinel.parent.mkdir()
-    sentinel.write_text("historical evidence", encoding="utf-8")
-
-    config = dev_runtime.RuntimeConfig.for_repo(repo)
-    dev_runtime._ensure_owner(config)
-    dev_runtime._make_directories(config)
-    result = dev_runtime.cleanup_runtime(config)
-
-    assert result["status"] == "cleaned"
-    assert sentinel.read_text(encoding="utf-8") == "historical evidence"
 
 
 def test_candidate_pin_must_be_outside_entire_controlled_runtime(

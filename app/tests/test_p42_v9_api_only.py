@@ -13,7 +13,6 @@ from app.config import settings
 from app.database import get_db
 from app.models import User, Project, Task, TaskExecution, PlanningSession
 from app.dev_api_only import validate_api_only_settings
-from scripts import dev_runtime
 
 
 @pytest.fixture
@@ -277,63 +276,3 @@ def test_direct_production_and_missing_database_configuration_refused(
     Path(tmp_path / "database" / "orchestrator-dev.sqlite3").unlink()
     with pytest.raises(RuntimeError, match="never initializes"):
         validate_api_only_settings()
-
-
-def test_api_only_launcher_starts_only_api_and_frontend(tmp_path, monkeypatch):
-    repo = tmp_path / "checkout"
-    repo.mkdir()
-    config = dev_runtime.RuntimeConfig.for_repo(repo)
-    with pytest.raises(dev_runtime.RuntimeToolError):
-        dev_runtime.run_api_only(config)
-    assert not config.root.exists()
-    # Fixture-only owned directories, not persistent development initialization.
-    dev_runtime._ensure_owner(config)
-    dev_runtime._make_directories(config)
-    config.database_file.touch()
-    (repo / "frontend" / "node_modules").mkdir(parents=True)
-    monkeypatch.setattr(dev_runtime, "validate_api_only_state", lambda _config: None)
-    monkeypatch.setattr(dev_runtime, "_port_available", lambda _port: True)
-    monkeypatch.setattr(dev_runtime, "_which_required", lambda name: f"/bin/{name}")
-    calls = []
-
-    class FakeProcess:
-        def poll(self):
-            return None
-
-    def fake_spawn(config, state, kind, command, env, expected_cmdline, **kwargs):
-        calls.append((kind, command, env, kwargs.get("cwd")))
-        state["processes"][kind] = {"kind": kind}
-        return FakeProcess()
-
-    monkeypatch.setattr(dev_runtime, "_spawn", fake_spawn)
-    monkeypatch.setattr(dev_runtime, "_wait_until", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        dev_runtime,
-        "_stop_processes",
-        lambda config, state, child_processes=None: [],
-    )
-    monkeypatch.setattr(
-        dev_runtime.time,
-        "sleep",
-        lambda _seconds: (_ for _ in ()).throw(KeyboardInterrupt),
-    )
-    assert dev_runtime.run_api_only(config) == 0
-    assert [call[0] for call in calls] == ["api", "frontend"]
-    assert calls[0][1][1:4] == ["-m", "uvicorn", "app.main:app"]
-    assert calls[0][2]["DEV_API_ONLY"] == "true"
-    assert calls[0][2]["CELERY_BROKER_URL"] == "redis://127.0.0.1:16379/0"
-    assert calls[1][1] == ["/bin/pnpm", "dev"]
-    assert calls[1][2]["ORCHESTRATOR_DEV_API_TARGET"] == config.api_url
-    assert calls[1][3] == repo / "frontend"
-    assert not (config.root / "logs" / "worker.log").exists()
-    monkeypatch.setattr(
-        dev_runtime, "_load_state", lambda *args: {"processes": {"worker": {}}}
-    )
-    monkeypatch.setattr(
-        dev_runtime, "_process_identity", lambda record: ("unknown", "fixture")
-    )
-    with pytest.raises(
-        dev_runtime.RuntimeToolError, match="recorded runtime processes stopped"
-    ):
-        dev_runtime.run_api_only(config)
-    assert len(calls) == 2

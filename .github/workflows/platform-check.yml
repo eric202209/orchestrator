@@ -1,0 +1,114 @@
+# Installs the product on a new x86_64 machine, as SETUP.md describes it.
+# Started by hand only: the parts it covers change rarely. No model server is
+# used, so no Task runs.
+name: Platform check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  EMAIL: check@example.com
+  PASSWORD: only-for-this-throwaway-machine
+
+jobs:
+  containers:
+    name: Containers (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      COMPOSE_FILE: docker-compose.windows.yml
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Configure
+      run: |
+        mkdir -p "$HOME/projects" data logs checkpoints
+        touch orchestrator.db orchestrator.db-wal orchestrator.db-shm
+        sed -e "s/^SECRET_KEY=.*/SECRET_KEY=$(openssl rand -hex 32)/" \
+            -e "s/^ADMIN_EMAILS=.*/ADMIN_EMAILS=$EMAIL/" \
+            -e "s|^WORKSPACE_ROOT=.*|WORKSPACE_ROOT=$HOME/projects|" .env.example > .env
+
+    - name: Start
+      run: |
+        docker compose up -d --build
+        timeout 120 sh -c 'until curl -fsS http://127.0.0.1:8080/health; do sleep 2; done'
+
+    - name: Check, remove the containers, start again
+      run: |
+        check() { python3 scripts/verification/installation_check.py http://127.0.0.1:8080 "$EMAIL" "$PASSWORD" "$1"; }
+        check first
+        docker compose down
+        docker compose up -d
+        timeout 120 sh -c 'until curl -fsS http://127.0.0.1:8080/health; do sleep 2; done'
+        check again
+
+    - name: Logs
+      if: failure()
+      run: docker compose logs --tail 100
+
+  host:
+    name: Native with sandbox (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ACCOUNT: orchestrator
+      APP: /home/orchestrator/orchestrator
+      # Root-owned, and out of the account's reach.
+      SOURCE: /srv/orchestrator-source
+      INSTALLER: /srv/orchestrator-source/scripts/maintenance/p43_sandbox_bridge_host.sh
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Install as an ordinary account without Docker access
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y redis-server git ripgrep python3-venv
+        (cd frontend && npm ci && VITE_API_URL= npm run build)
+        sudo useradd --create-home --shell /bin/bash "$ACCOUNT"
+        sudo git clone -q "$GITHUB_WORKSPACE" "$APP"
+        sudo cp -r frontend/dist "$APP/frontend/dist"
+        sed -e "s/^SECRET_KEY=.*/SECRET_KEY=$(openssl rand -hex 32)/" \
+            -e "s/^ADMIN_EMAILS=.*/ADMIN_EMAILS=$EMAIL/" \
+            -e "s|^WORKSPACE_ROOT=.*|WORKSPACE_ROOT=/home/$ACCOUNT/projects|" .env.example \
+          | sudo tee "$APP/.env" > /dev/null
+        sudo chown -R "$ACCOUNT:" "$APP"
+        sudo -iu "$ACCOUNT" sh -c "cd '$APP' && python3 -m venv venv && venv/bin/pip install -q -r requirements.txt"
+
+    - name: Start, check, restart
+      run: |
+        check() { python3 scripts/verification/installation_check.py http://127.0.0.1:8080 "$EMAIL" "$PASSWORD" "$1"; }
+        sudo -iu "$ACCOUNT" "$APP/start.sh" < /dev/null
+        check first
+        sudo -iu "$ACCOUNT" "$APP/stop_all.sh"
+        sudo -iu "$ACCOUNT" "$APP/start.sh" < /dev/null
+        check again
+
+    - name: Install the sandbox
+      run: |
+        sudo git clone -q "$GITHUB_WORKSPACE" "$SOURCE"
+        sudo docker pull -q "$(sed -n 's/^IMAGE = "\(.*\)"$/\1/p' app/services/sandbox_bridge/docker_executor.py)"
+        image="$(sudo docker build -q "$SOURCE/scripts/sandbox/pytest-image")"
+        run() { sudo env P43_SANDBOX_CLIENT="$ACCOUNT" P43_SANDBOX_PYTEST_IMAGE="$image" "$INSTALLER" "$@"; }
+        run preflight
+        run install --operator-approved
+        run verify
+
+    - name: Run a real pytest through the application's Gateway
+      run: |
+        sudo -iu "$ACCOUNT" sh -c "cd '$APP' && env \
+          SANDBOX_BRIDGE_SOCKET=/var/lib/p43-sandbox-bridge/socket/launcher.sock \
+          SANDBOX_BRIDGE_KEY_FILE=/etc/p43-sandbox-bridge/client.key \
+          venv/bin/python3 -B - pytest" < scripts/maintenance/p43_sandbox_bridge_app_check.py
+
+    - name: Logs
+      if: failure()
+      run: |
+        sudo sh -c "tail -n 60 '$APP'/logs/*.log" || true
+        sudo journalctl -u p43-sandbox-bridge.service -n 60 --no-pager || true

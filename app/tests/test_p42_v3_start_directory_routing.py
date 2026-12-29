@@ -3,7 +3,6 @@
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import time
 
 import pytest
@@ -26,17 +25,6 @@ def test_dev_route_is_retired_before_any_bootstrap(tmp_path):
     assert not (repo / "logs").exists()
     assert not (repo / "run").exists()
     assert not (repo / "orchestrator.db").exists()
-
-
-def test_direct_dev_runtime_entrypoint_is_retired(tmp_path):
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/dev_runtime.py"), "start"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 78
-    assert "retired" in result.stderr
 
 
 @pytest.mark.parametrize(

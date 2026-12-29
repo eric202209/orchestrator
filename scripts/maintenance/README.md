@@ -1,16 +1,14 @@
 # Maintenance Scripts
 
-Operator-run tools, deployment helpers and the remaining historical
-certification support. These files are not application entry points unless a
-deployment script (`start.sh`, `dogfood_deploy.sh`, the Worker image) names
-them.
+Operator-run tools and deployment helpers. These files are not application
+entry points unless a deployment script (`start.sh`, `dogfood_deploy.sh`, the
+Worker image) names them.
 
 ## Retention policy
 
 A script stays because a current consumer needs it: a deployment or startup
 path, the C2 contained-execution procedure, an operator diagnostic or
-recovery tool, the evaluation scorer, or production code and tests that use
-it as a contract builder.
+recovery tool, the evaluation scorer, or production code that uses it.
 
 A dedicated test does not by itself justify keeping a script. When the
 script's purpose is complete or superseded, retire the script, its dedicated
@@ -72,12 +70,3 @@ Diagnostics and evaluation:
 - `apply_openclaw_c1_patch.py` - version-pinned, reversible OpenClaw/pi-ai
   empty-tools compatibility patch; `scripts/evals/runtime3_serializer_regression.py`
   checks the patched serializer.
-
-Phase 31 certification (retained):
-
-- `phase31_certification_*.py` and `phase31_launch_precondition_f1{0,1,2}_*.py`
-  - the Phase 31 certification runner and its scenario contracts. Production
-  still accepts the `registered_scenario_contract` planner-contract shape
-  this runner produces (`planner_contract` is a public retry-request field),
-  and several lifecycle tests build their contracts through it. Retiring it
-  needs those tests moved to direct contract fixtures first.

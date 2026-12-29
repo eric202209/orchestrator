@@ -39,7 +39,9 @@ from app.services.orchestration.security_policy.workspace_quota import (
 # Import terminal reason set so failure_class_distribution filters to real
 # terminal failures only — not repair attempts, warnings, or diagnostics.
 try:
-    from scripts.failure_taxonomy import REPORT_TERMINAL_REASONS as _TERMINAL_REASONS
+    from scripts.session_and_replay.failure_taxonomy import (
+        REPORT_TERMINAL_REASONS as _TERMINAL_REASONS,
+    )
 except Exception:
     _TERMINAL_REASONS: frozenset[str] = frozenset()  # type: ignore[misc]
 
