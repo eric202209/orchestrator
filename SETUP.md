@@ -532,6 +532,32 @@ Host, or is not built on the pinned base. The installer stores the ID in a
 root-owned systemd setting and keeps it on later installs, until you give another
 one. The Launcher never pulls an image and refuses an ID that is not exact.
 
+### Installation for an application on the same Host
+
+These are all steps for an Orchestrator that runs directly on the Host under an
+ordinary account. That account must not be in the `docker` group. Work as root and
+use the application's version:
+
+```bash
+git clone <repository-url> /opt/orchestrator-source
+cd /opt/orchestrator-source
+git checkout <commit of the application>
+docker pull "$(sed -n 's/^IMAGE = "\(.*\)"$/\1/p' app/services/sandbox_bridge/docker_executor.py)"
+export P43_SANDBOX_CLIENT=<account>
+export P43_SANDBOX_PYTEST_IMAGE="$(docker build -q scripts/sandbox/pytest-image)"
+scripts/maintenance/p43_sandbox_bridge_host.sh preflight
+```
+
+Continue only after `PREFLIGHT=READY`:
+
+```bash
+scripts/maintenance/p43_sandbox_bridge_host.sh install --operator-approved
+scripts/maintenance/p43_sandbox_bridge_host.sh verify
+```
+
+`verify` must end with `C1_VERIFY=PASS`. Then add the [settings](#settings) with
+the Host paths to the application's `.env`, and restart it as the ordinary account.
+
 ### Application identity
 
 The Launcher serves exactly one user ID, checked by the Host kernel on every
