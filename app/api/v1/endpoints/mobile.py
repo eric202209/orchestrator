@@ -1,10 +1,7 @@
-"""Mobile API — clawmobile integration via OpenClaw Gateway
+"""Mobile API for the ClawMobile app and for OpenClaw tools.
 
-These endpoints are called by OpenClaw as tools, not directly by the mobile app.
-Access is restricted to OpenClaw/Gateway using a shared API key.
-
-Flow:
-  clawmobile → OpenClaw Gateway → OpenClaw agent → these endpoints
+Access needs the shared mobile gateway key. The key names no user, so these
+routes cannot authorize what needs one, such as publishing deletions.
 """
 
 import secrets
@@ -130,6 +127,7 @@ from app.services.orchestration.lifecycle.authority import derive_lifecycle_auth
 from app.services.session.session_lifecycle_service import (
     pause_session_lifecycle,
     resume_session_lifecycle,
+    start_session_lifecycle,
     stop_session_lifecycle,
 )
 
@@ -418,6 +416,7 @@ def get_mobile_connection_info(
             f"{mobile_base_url}/sessions/{{session_id}}/checkpoints",
             f"{mobile_base_url}/sessions/{{session_id}}/checkpoint/load",
             f"{mobile_base_url}/sessions/{{session_id}}/checkpoints/{{checkpoint_name}}",
+            f"{mobile_base_url}/sessions/{{session_id}}/start",
             f"{mobile_base_url}/sessions/{{session_id}}/resume",
             f"{mobile_base_url}/sessions/{{session_id}}/stop",
             f"{mobile_base_url}/sessions/{{session_id}}/pause",
@@ -436,9 +435,6 @@ def get_mobile_connection_info(
             f"{mobile_base_url}/tasks/{{task_id}}/review",
             f"{mobile_base_url}/tasks/{{task_id}}/change-set",
             f"{mobile_base_url}/tasks/{{task_id}}/change-set/reject",
-            f"{mobile_base_url}/permissions",
-            f"{mobile_base_url}/permissions/{{request_id}}/approve",
-            f"{mobile_base_url}/permissions/{{request_id}}/reject",
         ],
     }
 
@@ -925,6 +921,30 @@ async def stop_mobile_session(
     )
 
 
+@router.post("/mobile/sessions/{session_id}/start")
+async def start_mobile_session(
+    session_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Start a pending or stopped session through the mobile API."""
+    _log_mobile_request(request, "start_session", session_id=session_id)
+    project = (
+        db.query(Project)
+        .join(SessionModel, SessionModel.project_id == Project.id)
+        .filter(
+            SessionModel.id == session_id,
+            SessionModel.deleted_at.is_(None),
+            Project.deleted_at.is_(None),
+        )
+        .first()
+    )
+    if not project:
+        raise HTTPException(status_code=404, detail="Session not found")
+    assert_project_launch_eligible(project)
+    return await start_session_lifecycle(db, session_id)
+
+
 @router.post("/mobile/sessions/{session_id}/resume")
 async def resume_mobile_session(
     session_id: int,
@@ -1251,34 +1271,29 @@ async def create_mobile_session(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Create a new session via mobile — proxies to SessionCreate service (T022)."""
+    """Create a new session via mobile; it stays pending until it is started."""
     _log_mobile_request(request, "create_session", project_id=body.project_id)
     from app.schemas import SessionCreate
-    from app.api.v1.endpoints.sessions import create_session
+    from app.api.v1.endpoints.sessions import create_project_session
 
+    project = (
+        db.query(Project)
+        .filter(Project.id == body.project_id, Project.deleted_at.is_(None))
+        .first()
+    )
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
     session_create = SessionCreate(
         project_id=body.project_id,
         name=body.name,
         task_id=body.task_id,
     )
-    result = create_session(session=session_create, db=db, current_user=None)
-    if isinstance(result, dict):
-        orchestration_state = result.get("orchestration_state")
-    else:
-        orchestration_state = getattr(result, "orchestration_state", None)
+    created = create_project_session(db, project, session_create)
     return {
-        "session_id": result["id"] if isinstance(result, dict) else result.id,
-        "status": (
-            result.get("status", "pending")
-            if isinstance(result, dict)
-            else getattr(result, "status", "pending")
-        ),
-        "name": (
-            result.get("name", body.name)
-            if isinstance(result, dict)
-            else getattr(result, "name", body.name)
-        ),
-        "orchestration_state": orchestration_state,
+        "session_id": created.id,
+        "status": created.status,
+        "name": created.name,
+        "orchestration_state": created.orchestration_state,
     }
 
 
@@ -1804,7 +1819,7 @@ def trigger_mobile_replan(
 # P50-CORE-20 / P50-CORE-20-R1: the mobile PermissionRequest routes (list,
 # approve, reject) are retired. The shared gateway key names no actor and
 # grants no project authority, so an unscoped list disclosed every project's
-# requests; no production client consumed it. Project-scoped reads remain at
+# requests. ClawMobile no longer has its approval screen. Project-scoped reads remain at
 # /api/v1/permissions under the authenticated web actor.
 
 

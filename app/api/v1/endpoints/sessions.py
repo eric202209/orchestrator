@@ -199,6 +199,14 @@ def create_session(
     """Create a new orchestration session."""
     # Verify project exists and is accessible to this user.
     project = get_project_for_user(db, session.project_id, current_user)
+    return create_project_session(db, project, session)
+
+
+def create_project_session(
+    db: Session, project: Project, session: SessionCreate
+) -> SessionModel:
+    """Create a session in a project the caller was authorized for."""
+
     assert_project_launch_eligible(project)
     target_task = None
     if session.task_id is not None:

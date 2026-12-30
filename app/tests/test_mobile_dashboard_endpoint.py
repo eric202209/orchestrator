@@ -124,6 +124,7 @@ def test_connection_info_advertises_operator_workflow_endpoints(
     for suffix in (
         "/projects/{project_id}/tree",
         "/providers/status",
+        "/sessions/{session_id}/start",
         "/sessions/{session_id}/events",
         "/sessions/{session_id}/failure-summary",
         "/sessions/{session_id}/operator-feedback",
@@ -132,6 +133,87 @@ def test_connection_info_advertises_operator_workflow_endpoints(
         "/sessions/{session_id}/interventions",
     ):
         assert f"{base_url}{suffix}" in endpoints
+
+
+def test_connection_info_advertises_only_routes_that_exist(
+    api_app, db_session, monkeypatch
+):
+    _enable_mobile_key(monkeypatch)
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/v1/mobile-admin/connection-info",
+            "headers": [],
+            "query_string": b"",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "root_path": "",
+        }
+    )
+    body = get_mobile_connection_info(
+        request, SimpleNamespace(email="operator@example.com"), db_session
+    )
+    served = {getattr(route, "path", "") for route in api_app.routes}
+
+    advertised = {
+        "/api/v1/mobile" + url.removeprefix(body["mobile_base_url"])
+        for url in body["available_endpoints"]
+    }
+    assert advertised - served == set()
+
+
+def test_mobile_start_uses_the_session_lifecycle(api_client, db_session, monkeypatch):
+    _enable_mobile_key(monkeypatch)
+    project = _make_project(db_session)
+    session = _make_session(db_session, project.id)
+    started = []
+
+    async def _start(_db, session_id):
+        started.append(session_id)
+        return {"status": "started", "session_id": session_id}
+
+    monkeypatch.setattr("app.api.v1.endpoints.mobile.start_session_lifecycle", _start)
+    url = f"/api/v1/mobile/sessions/{session.id}/start"
+
+    assert api_client.post(url).status_code == 401
+    response = api_client.post(url, headers=MOBILE_HEADERS)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "started"
+
+    project.deleted_at = datetime.now(timezone.utc)
+    db_session.commit()
+    assert api_client.post(url, headers=MOBILE_HEADERS).status_code == 404
+    assert started == [session.id]
+
+
+def test_mobile_creates_a_session_for_the_chosen_task(
+    api_client, db_session, monkeypatch
+):
+    """The shared key names no user, so no project is visible "to the user"."""
+
+    _enable_mobile_key(monkeypatch)
+    project = _make_project(db_session, user_id=7)
+    other = _make_project(db_session, name="Other")
+    task = _make_task(db_session, project.id)
+    url = "/api/v1/mobile/sessions"
+    body = {"project_id": project.id, "name": "from phone", "task_id": task.id}
+
+    response = api_client.post(url, json=body, headers=MOBILE_HEADERS)
+    assert response.status_code == 200, response.text
+    created = db_session.get(SessionModel, response.json()["session_id"])
+    assert (created.project_id, created.status) == (project.id, "pending")
+    assert [link.task_id for link in created.tasks] == [task.id]
+
+    foreign_task = {**body, "project_id": other.id}
+    response = api_client.post(url, json=foreign_task, headers=MOBILE_HEADERS)
+    assert response.status_code == 404
+
+    other.deleted_at = datetime.now(timezone.utc)
+    db_session.commit()
+    body = {"project_id": other.id, "name": "x"}
+    response = api_client.post(url, json=body, headers=MOBILE_HEADERS)
+    assert response.status_code == 404
 
 
 def test_dashboard_zero_counts(api_client, db_session, monkeypatch):
