@@ -36,7 +36,10 @@ from app.services.orchestration.review_policy.change_sets import (
     own_failing_tests,
     own_failing_tests_of_verdict,
 )
-from app.services.orchestration.state.persistence import load_accepted_path_authority
+from app.services.orchestration.state.persistence import (
+    load_accepted_path_authority,
+    load_task_scope_authority,
+)
 from app.services.orchestration.validation.candidate_checks import (
     candidate_delta_identity,
 )
@@ -45,6 +48,9 @@ from app.services.orchestration.validation.path_authority import (
     PathAuthorityError,
     declare,
     publication_scope_violations,
+)
+from app.services.orchestration.validation.task_scope_authority import (
+    TaskScopeAuthority,
 )
 from app.services.workspace.canonical_mutation_service import CanonicalMutationService
 from app.services.workspace.project_mutation_lock import (
@@ -620,24 +626,32 @@ class BaselinePromotionService:
                 "publication_plan_invalid",
                 "Task plan cannot be decoded for publication binding",
             ) from exc
-        if not isinstance(plan, list):
-            raise PathAuthorityError(
-                "publication_plan_missing",
-                "Task has no accepted executable Plan for publication binding",
-            )
         captured_workspace = change_set.get("target_path")
-        authority = load_accepted_path_authority(
-            self.db,
-            task_id=task.id,
-            session_id=int(execution.session_id),
-            task_execution_id=task_execution_id,
-            plan=plan,
-            workspace_identity=(
-                str(Path(str(captured_workspace)).resolve())
-                if captured_workspace
-                else None
-            ),
+        workspace_identity = (
+            str(Path(str(captured_workspace)).resolve()) if captured_workspace else None
         )
+        # An attempt without a Plan has the scope recorded for it.
+        authority: Any = (
+            load_task_scope_authority(
+                self.db, task_execution=execution, workspace_identity=workspace_identity
+            )
+            if plan is None
+            else None
+        )
+        if authority is None:
+            if not isinstance(plan, list):
+                raise PathAuthorityError(
+                    "publication_plan_missing",
+                    "Task has no accepted executable Plan for publication binding",
+                )
+            authority = load_accepted_path_authority(
+                self.db,
+                task_id=task.id,
+                session_id=int(execution.session_id),
+                task_execution_id=task_execution_id,
+                plan=plan,
+                workspace_identity=workspace_identity,
+            )
         violations = publication_scope_violations(
             authority,
             added_paths=change_set.get("added_files") or [],
@@ -876,6 +890,38 @@ class BaselinePromotionService:
             )
 
     @staticmethod
+    def _require_operator_approval(
+        publication_authority: dict[str, Any] | None,
+        approval: Optional[dict[str, Any]],
+    ) -> None:
+        """Refuse a candidate without a Plan that no operator approved.
+
+        For Plan-backed candidates the callers decide this, by review policy. A
+        candidate without a Plan has no such policy: only the review routes hold
+        an approval, and it names one attempt and the content that was reviewed.
+        """
+
+        authority = (publication_authority or {}).get("_authority")
+        if not isinstance(authority, TaskScopeAuthority):
+            return
+        if not (approval or {}).get("approved_by"):
+            raise PathAuthorityError(
+                "publication_approval_required",
+                "a candidate without a Plan is published only by an operator's approval",
+            )
+        mismatched = [
+            key
+            for key in ("task_execution_id", "candidate_delta_identity")
+            if approval.get(key) != publication_authority[key]
+        ]
+        if mismatched:
+            raise PathAuthorityError(
+                "publication_approval_mismatch",
+                "the approval is for another attempt or content: "
+                + ", ".join(mismatched),
+            )
+
+    @staticmethod
     def deletion_scope(change_set: dict[str, Any]) -> list[str]:
         """The complete, normalized deletion scope of one Change Set."""
 
@@ -976,6 +1022,7 @@ class BaselinePromotionService:
         *,
         lock_already_held: bool = False,
         deletion_consent: Optional[dict[str, Any]] = None,
+        approval: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         project_root = self.get_project_root(project)
         task_execution_id = int(change_set["task_execution_id"])
@@ -986,7 +1033,11 @@ class BaselinePromotionService:
             # reentrant, so re-acquiring here would self-conflict and fail
             # the promotion.
             result = self.promote_change_set_into_baseline_unlocked(
-                project, task, change_set, deletion_consent=deletion_consent
+                project,
+                task,
+                change_set,
+                deletion_consent=deletion_consent,
+                approval=approval,
             )
         else:
             result = self.canonical_mutations.run_locked(
@@ -995,7 +1046,11 @@ class BaselinePromotionService:
                 operation="promote_change_set",
                 owner=f"task:{task.id}:execution:{task_execution_id}",
                 fn=lambda: self.promote_change_set_into_baseline_unlocked(
-                    project, task, change_set, deletion_consent=deletion_consent
+                    project,
+                    task,
+                    change_set,
+                    deletion_consent=deletion_consent,
+                    approval=approval,
                 ),
             )
         self._trigger_engineering_context_generation(project)
@@ -1008,6 +1063,7 @@ class BaselinePromotionService:
         change_set: dict[str, Any],
         *,
         deletion_consent: Optional[dict[str, Any]] = None,
+        approval: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         task_execution_id = int(change_set["task_execution_id"])
         source_dir = self._change_set_source_dir(project, change_set)
@@ -1021,6 +1077,7 @@ class BaselinePromotionService:
             change_set=change_set,
             source_dir=source_dir,
         )
+        self._require_operator_approval(publication_authority, approval)
         self._require_no_failing_own_tests(own_failing_tests(change_set))
         baseline_dir = self.get_project_baseline_dir(project)
 

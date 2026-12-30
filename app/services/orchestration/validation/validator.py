@@ -55,6 +55,7 @@ from .accepted_path_authority import (
     plan_deletion_paths,
     plan_mutation_paths,
 )
+from .task_scope_authority import TaskScopeAuthority
 from .path_authority import (
     GrantClass,
     PathAuthorityError,
@@ -4162,6 +4163,9 @@ class ValidatorService:
                 "No effective implementation change was produced relative to the baseline"
             )
             details["effective_change_count"] = 0
+        # Authority from the Task instead of a Plan: permission to change a file
+        # says nothing about whether it was or should be changed.
+        task_scoped = isinstance(accepted_path_authority, TaskScopeAuthority)
         observed_scope: tuple[str, ...] = ()
         authorized_scope: tuple[str, ...] = ()
         verification_scope: tuple[str, ...] = ()
@@ -4175,20 +4179,26 @@ class ValidatorService:
                 authorized_scope = _apa_mutation_scope(accepted_path_authority)
                 # Mutable APA grants are the deterministic expected-mutation
                 # boundary.  Read-only source grants are intentionally absent.
-                verification_scope = _candidate_verification_scope(
-                    authorized_scope, observed_scope
+                verification_scope = (
+                    observed_scope
+                    if task_scoped
+                    else _candidate_verification_scope(authorized_scope, observed_scope)
                 )
                 details["accepted_path_authority_identity"] = (
                     accepted_path_authority.authority_identity
                 )
                 details["authorized_scope"] = list(authorized_scope)
                 details["verification_scope"] = list(verification_scope)
-                details["missing_authorized_paths"] = sorted(
-                    set(authorized_scope).difference(observed_scope)
-                )
+                if not task_scoped:
+                    details["missing_authorized_paths"] = sorted(
+                        set(authorized_scope).difference(observed_scope)
+                    )
                 try:
-                    if accepted_plan_identity(plan) != (
-                        accepted_path_authority.accepted_plan_identity
+                    if (
+                        bool(plan)
+                        if task_scoped
+                        else accepted_plan_identity(plan)
+                        != accepted_path_authority.accepted_plan_identity
                     ):
                         authority_invariant_failure = CandidateFinding(
                             rule_id="candidate_authority_plan_identity_mismatch",
@@ -4215,6 +4225,20 @@ class ValidatorService:
                 unauthorized_observed = sorted(
                     set(observed_scope).difference(authorized_scope)
                 )
+                if task_scoped:
+                    # Also the kind of change: a file that may be edited may not
+                    # be deleted. A Plan's operations settle that earlier.
+                    details["authority_violations"] = list(
+                        publication_scope_violations(
+                            accepted_path_authority,
+                            added_paths=change_set.get("added_files") or [],
+                            modified_paths=change_set.get("modified_files") or [],
+                            deleted_paths=change_set.get("deleted_files") or [],
+                        )
+                    )[:20]
+                    unauthorized_observed = sorted(
+                        {item["path"] for item in details["authority_violations"]}
+                    )
                 if unauthorized_observed:
                     details["candidate_authority_invariant_failed"] = True
                     details["candidate_authority_invariant_role"] = (
@@ -4281,6 +4305,42 @@ class ValidatorService:
             )
             details["authorized_scope"] = list(authorized_scope)
             details["verification_scope"] = list(verification_scope)
+        candidate_checks = None
+        if completion_evidence.get("run_candidate_checks") and change_set is not None:
+            candidate_checks = validate_candidate_delta(
+                project_dir=project_dir,
+                change_set=change_set,
+                plan=plan,
+                task_prompt=task_prompt,
+                acceptance_task_prompt=acceptance_task_prompt,
+                acceptance_authority_status=acceptance_authority_status,
+                include_static_checks=bool(
+                    completion_evidence.get("include_static_checks", True)
+                ),
+                allow_broad_fallback=bool(
+                    completion_evidence.get("allow_broad_verification_fallback", False)
+                ),
+                observed_scope=observed_scope,
+                verification_scope=(
+                    verification_scope
+                    if accepted_path_authority is not None
+                    else observed_scope
+                ),
+                task_acceptance_enabled=bool(
+                    completion_evidence.get("run_task_acceptance_checks", False)
+                ),
+                results_cache=completion_evidence.get("candidate_results_cache"),
+                always_reviewed=task_scoped,
+            )
+        if task_scoped:
+            # No Plan declares a check. What ran on this candidate and passed is
+            # the evidence; anything else is none.
+            focused = getattr(candidate_checks, "focused_pytest_result", None)
+            best_command_quality = applicable_command_quality = (
+                classify_verification_command(focused["command"])
+                if focused and focused["returncode"] == 0
+                else "missing"
+            )
         pre_existing_tests = pre_existing_python_test_files(project_dir, change_set)
         pre_existing_sources = pre_existing_source_files(project_dir, change_set)
         has_independent_regression_test = (
@@ -4438,7 +4498,9 @@ class ValidatorService:
         if requires_independent_evidence:
             if applicable_command_quality in {"missing", "insufficient"}:
                 verification_insufficient = True
-                rejected.append(
+                # Without a Plan nothing failed to declare a check, and nothing
+                # is published without a reviewer.
+                (warnings if task_scoped else rejected).append(
                     "Repair task verification is insufficient: verification ran only before a later mutation of the Candidate"
                     if verification_invalidated_by_later_mutation
                     else "Repair task verification is insufficient: no meaningful independent verification command ran"
@@ -4549,7 +4611,12 @@ class ValidatorService:
 
         if (
             profile == "implementation"
-            and not candidate_files
+            and not (
+                # What was changed, not what the Task or a Plan names.
+                source_mutation_paths or declared_deletions.intersection(observed_scope)
+                if task_scoped
+                else candidate_files
+            )
             and not mutation_completion["supported"]
             and not artifact_only_completion
         ):
@@ -4676,34 +4743,9 @@ class ValidatorService:
                 )
             )
         candidate_identity = None
-        candidate_checks = None
-        if completion_evidence.get("run_candidate_checks") and change_set is not None:
+        if candidate_checks is not None:
             candidate_identity = candidate_delta_identity(
                 change_set, project_dir=project_dir
-            )
-            candidate_checks = validate_candidate_delta(
-                project_dir=project_dir,
-                change_set=change_set,
-                plan=plan,
-                task_prompt=task_prompt,
-                acceptance_task_prompt=acceptance_task_prompt,
-                acceptance_authority_status=acceptance_authority_status,
-                include_static_checks=bool(
-                    completion_evidence.get("include_static_checks", True)
-                ),
-                allow_broad_fallback=bool(
-                    completion_evidence.get("allow_broad_verification_fallback", False)
-                ),
-                observed_scope=observed_scope,
-                verification_scope=(
-                    verification_scope
-                    if accepted_path_authority is not None
-                    else observed_scope
-                ),
-                task_acceptance_enabled=bool(
-                    completion_evidence.get("run_task_acceptance_checks", False)
-                ),
-                results_cache=completion_evidence.get("candidate_results_cache"),
             )
             candidate_findings.extend(candidate_checks.findings)
             details["focused_test_selection"] = {
@@ -4815,6 +4857,14 @@ class ValidatorService:
                         "task_behavior_verification": task_behavior_verification,
                     },
                 )
+            )
+        if task_scoped and task_behavior_verification["status"] == (
+            "verification_failed"
+        ):
+            # The Step loop ends such an attempt earlier; here nothing did.
+            verification_insufficient = True
+            warnings.append(
+                "Verification failed: " + str(task_behavior_verification["limitation"])
             )
         # P51-CORE-40: an admitted style gate that was not executed is missing
         # verification, so it must not release automatic promotion.

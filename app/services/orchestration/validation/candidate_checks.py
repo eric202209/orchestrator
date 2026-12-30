@@ -820,7 +820,7 @@ def _known_endless_run(project_dir: Path, command: str) -> tuple[None, str] | No
 
 
 def _failures_left_to_review(
-    project_dir: Path, command: str, output: str
+    project_dir: Path, command: str, output: str, *, always_reviewed: bool = False
 ) -> dict[str, Any] | None:
     """The comparison, when every failure is older, the attempt's own or gone.
 
@@ -828,6 +828,10 @@ def _failures_left_to_review(
     is left to the review here. The absence of new failures is not evidence for
     the change, so beside other failures at least one test the candidate added
     must pass. Otherwise None: the run failed.
+
+    ``always_reviewed``: nothing publishes this candidate without a reviewer. Then
+    failures that are all as old as the project are named to the reviewer, also
+    without an added test and also when the change may reach them.
     """
 
     from app.services.orchestration.execution.baseline_comparison import (
@@ -851,14 +855,24 @@ def _failures_left_to_review(
         output=output,
         repair_is_over=True,
     )
-    if (
-        comparison is None
-        or not comparison.may_continue
-        or not (comparison.added_passed or comparison.unsteady)
+    if comparison is None:
+        return None
+    if always_reviewed and (comparison.established or comparison.relevant):
+        if comparison.new or comparison.not_run:
+            return None
+    elif not comparison.may_continue or not (
+        comparison.added_passed or comparison.unsteady
     ):
         return None
+    summary = describe_established(comparison)
+    if comparison.relevant:
+        summary = (
+            f"{len(comparison.relevant)} test(s) the change may affect fail exactly "
+            f"as they did before this Task: {', '.join(comparison.relevant[:5])}"
+            + (f". {summary}" if comparison.established else "")
+        )
     return {
-        "summary": describe_established(comparison),
+        "summary": summary,
         "baseline_comparison": comparison.to_dict(),
     }
 
@@ -1913,6 +1927,7 @@ def validate_candidate_delta(
     verification_scope: Sequence[str] | None = None,
     task_acceptance_enabled: bool = False,
     results_cache: dict[tuple[str, str], Any] | None = None,
+    always_reviewed: bool = False,
 ) -> CandidateCheckRun:
     """Run candidate-owned checks and return typed, attributed findings.
 
@@ -2027,7 +2042,10 @@ def validate_candidate_delta(
         elif returncode is None and not (
             (
                 compared := _failures_left_to_review(
-                    project_dir, selection.command, output
+                    project_dir,
+                    selection.command,
+                    output,
+                    always_reviewed=always_reviewed,
                 )
             )
             and compared["baseline_comparison"]["own_failures"]
@@ -2052,7 +2070,10 @@ def validate_candidate_delta(
             returncode == 1
             and (
                 compared := _failures_left_to_review(
-                    project_dir, selection.command, output
+                    project_dir,
+                    selection.command,
+                    output,
+                    always_reviewed=always_reviewed,
                 )
             )
         ):

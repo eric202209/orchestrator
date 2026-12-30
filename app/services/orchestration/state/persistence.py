@@ -23,6 +23,7 @@ from app.models import (
     Task,
     TaskCheckpoint,
     TaskExecution,
+    TaskStatus,
 )
 from app.services.workspace.control_state_paths import (
     FAMILY_EVENTS,
@@ -1729,6 +1730,123 @@ def read_legacy_orchestration_events(
     return read_orchestration_events(legacy_root, session_id, task_id)
 
 
+def record_task_scope_authority(
+    db: Session,
+    *,
+    project: Any,
+    task: Any,
+    task_execution: TaskExecution,
+    project_root: Path,
+    workspace: Path,
+):
+    """Fix the scope of a running attempt without a Plan, once.
+
+    Called after the workspace is prepared and before anything changes it. The
+    caller commits.
+    """
+
+    from app.services.orchestration.validation.path_authority import PathGrantError
+    from app.services.orchestration.validation.task_scope_authority import (
+        CHECKPOINT_TYPE,
+        build_task_scope_authority,
+    )
+
+    if (
+        task_execution.task_id != task.id
+        or task.project_id != project.id
+        or task_execution.status != TaskStatus.RUNNING
+    ):
+        raise PathGrantError(
+            "authority_execution_context_mismatch",
+            "a Task scope belongs to a running attempt of this Task and project",
+        )
+    if _task_scope_records(db, task_execution):
+        raise PathGrantError(
+            "task_scope_already_recorded", "this attempt already has a Task scope"
+        )
+    authority = build_task_scope_authority(
+        project_id=project.id,
+        task_id=task.id,
+        session_id=task_execution.session_id,
+        task_execution_id=task_execution.id,
+        description=str(task.description or ""),
+        project_root=project_root,
+        workspace=workspace,
+    )
+    db.add(
+        TaskCheckpoint(
+            task_id=task.id,
+            session_id=task_execution.session_id,
+            checkpoint_type=CHECKPOINT_TYPE,
+            description=f"task_scope:execution:{task_execution.id}",
+            state_snapshot=json.dumps(authority.to_dict()),
+        )
+    )
+    db.flush()
+    return authority
+
+
+def _task_scope_records(db: Session, task_execution: TaskExecution) -> list[Any]:
+    """This attempt's own scope records; an unreadable one refuses."""
+
+    from app.services.orchestration.validation.path_authority import PathAuthorityError
+    from app.services.orchestration.validation.task_scope_authority import (
+        CHECKPOINT_TYPE,
+        TaskScopeAuthority,
+    )
+
+    found = []
+    for (snapshot,) in db.query(TaskCheckpoint.state_snapshot).filter(
+        TaskCheckpoint.task_id == task_execution.task_id,
+        TaskCheckpoint.session_id == task_execution.session_id,
+        TaskCheckpoint.checkpoint_type == CHECKPOINT_TYPE,
+    ):
+        try:
+            authority = TaskScopeAuthority.from_dict(json.loads(snapshot or ""))
+        except ValueError as exc:
+            raise PathAuthorityError(
+                "authority_record_invalid", "Task scope record is not valid JSON"
+            ) from exc
+        if authority.task_execution_id == task_execution.id:
+            found.append(authority)
+    return found
+
+
+def load_task_scope_authority(
+    db: Session, *, task_execution: TaskExecution, workspace_identity: str | None
+):
+    """The scope recorded for exactly this attempt, or None if it has none."""
+
+    from app.services.orchestration.validation.path_authority import PathAuthorityError
+
+    found = _task_scope_records(db, task_execution)
+    if not found:
+        return None
+    if len(found) != 1:
+        raise PathAuthorityError(
+            "authority_ambiguous", "this attempt has more than one Task scope"
+        )
+    authority = found[0]
+    project_id = (
+        db.query(Task.project_id).filter(Task.id == task_execution.task_id).scalar()
+    )
+    if (authority.project_id, authority.task_id, authority.session_id) != (
+        project_id,
+        task_execution.task_id,
+        task_execution.session_id,
+    ):
+        raise PathAuthorityError(
+            "authority_execution_context_mismatch",
+            "Task scope belongs to another project, Task or Session",
+        )
+    if authority.workspace_identity != workspace_identity:
+        raise PathAuthorityError(
+            "authority_workspace_mismatch",
+            "Task scope belongs to a different workspace",
+        )
+    return authority
+
+
 def load_accepted_path_authority(
     db: Session,
     *,
@@ -1752,6 +1870,9 @@ def load_accepted_path_authority(
     is applied before the conflict check: another attempt's authority neither
     conflicts with nor substitutes for this attempt's.  Without a workspace,
     every record of the Plan is compared.
+
+    An attempt without a Plan has the scope recorded for it instead
+    (``TaskScopeAuthority``), never one that was granted to a Plan.
     """
 
     from app.services.orchestration.validation.accepted_path_authority import (
@@ -1776,6 +1897,12 @@ def load_accepted_path_authority(
                 "authority_execution_context_mismatch",
                 "TaskExecution is not bound to the requested task/session",
             )
+        if not plan:
+            task_scope = load_task_scope_authority(
+                db, task_execution=execution, workspace_identity=workspace_identity
+            )
+            if task_scope is not None:
+                return task_scope
 
     try:
         expected_plan_identity = accepted_plan_identity(plan)

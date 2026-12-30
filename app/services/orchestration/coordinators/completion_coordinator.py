@@ -70,6 +70,9 @@ from app.services.orchestration.validation.candidate_checks import (
     task_prompt_requires_independent_acceptance,
 )
 from app.services.orchestration.validation.path_authority import PathAuthorityError
+from app.services.orchestration.validation.task_scope_authority import (
+    TaskScopeAuthority,
+)
 from app.services.orchestration.validation.validator import ValidatorService
 from app.services.orchestration.prompt_templates import OrchestrationStatus
 from app.services.workspace.project_isolation_service import (
@@ -956,6 +959,23 @@ class CompletionCoordinator:
             "verification_insufficient": verification_insufficient,
             "task_behavior_verification": task_behavior_verification,
         }
+
+        # Without a Plan every candidate waits for the operator, whatever the
+        # review policy says. The publisher refuses it without an approval too.
+        if task_change_set and isinstance(candidate_authority, TaskScopeAuthority):
+            review_decision = {
+                **review_decision,
+                "outcome": "hold_for_review",
+                "held_for_review": True,
+                "review_required": True,
+                "reason": (
+                    review_decision.get("reason")
+                    if should_hold_for_review
+                    else "task_scope_requires_review"
+                ),
+                "publication_eligible": False,
+            }
+            should_hold_for_review = True
 
         # A provider-free isolated runtime may execute directly in the
         # canonical project root when no disposable Runtime Workspace is

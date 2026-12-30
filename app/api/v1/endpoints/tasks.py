@@ -915,6 +915,7 @@ def _publish_accepted_change_set(
     change_set: dict,
     task_execution_id: int,
     deletion_consent: Optional[dict],
+    operator: Optional[str],
 ) -> dict:
     """Publish an accepted Change Set through the shared mutation owner.
 
@@ -922,6 +923,8 @@ def _publish_accepted_change_set(
     publication share one hold of the project mutation lock.
     """
 
+    # What the operator decided on: the content the held review names.
+    reviewed = (change_set.get("review_decision") or {}).get("candidate_validation")
     try:
         return task_service.promote_change_set_into_baseline(
             project,
@@ -929,6 +932,11 @@ def _publish_accepted_change_set(
             change_set,
             lock_already_held=True,
             deletion_consent=deletion_consent,
+            approval={
+                "approved_by": operator,
+                "task_execution_id": task_execution_id,
+                "candidate_delta_identity": (reviewed or {}).get("candidate_identity"),
+            },
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -2366,6 +2374,7 @@ def accept_latest_task_change_set(
             change_set=change_set,
             task_execution_id=task_execution_id,
             deletion_consent=deletion_consent,
+            operator=_operator_identifier(current_user),
         )
         disposition_record = task_service.mark_task_execution_change_set_disposition(
             task_execution_id=task_execution_id,
@@ -2643,6 +2652,7 @@ def accept_task_candidate(
                 change_set=change_set,
                 task_execution_id=task_execution_id,
                 deletion_consent=deletion_consent,
+                operator=operator,
             )
             locked_service.apply_reviewed_task_state(
                 task,
