@@ -258,6 +258,8 @@ DEFAULT_AFFECTED_MODULES = (
     "app.services.workspace.overwrite_protection_service",
     "app.tasks",
     "app.tasks.worker_support",
+    # Imported only for a Task that the iterative experiment names.
+    "app.services.orchestration.execution.iterative_executor",
 )
 
 EVALUATOR_MODULE_NAME = "app.services.orchestration.phases.completion_flow"

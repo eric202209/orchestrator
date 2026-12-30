@@ -57,6 +57,10 @@ class RuntimeInvocationOptions:
     # when a shared runtime serves it (P51-HARNESS-37). Set only by trusted
     # orchestration code; unset means the runtime's own role.
     output_policy_role: str | None = None
+    # The complete message list of a multi-turn invocation and the tools it
+    # offers (P52-EXEC-06). The answer is then the assistant message as JSON.
+    conversation: tuple[Mapping[str, object], ...] | None = None
+    tools: tuple[Mapping[str, object], ...] | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("timeout_seconds", "no_output_timeout_seconds"):
@@ -153,6 +157,7 @@ class RuntimeInvocationOptions:
                 self.system_prompt,
                 self.extra_provider_options,
                 self.response_schema,
+                self.conversation,
             )
         )
 

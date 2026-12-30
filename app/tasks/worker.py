@@ -3424,8 +3424,16 @@ def execute_orchestration_task(
             _write_project_state_snapshot(db, project, task, session_id)
             return {"status": "failed", "reason": "virtual_merge_gate_failed"}
 
+        # P52-EXEC-06: off unless this Task is named in the setting.
+        iterative = settings.uses_iterative_executor(task_id)
+        if iterative:
+            _refuse_without_generated_code_execution(
+                execution_profile, emit_live=emit_live
+            )
+            _refuse_without_required_tests(run_ctx)
         if (
-            not resumed_from_checkpoint
+            not iterative
+            and not resumed_from_checkpoint
             and task
             and task.steps
             and not orchestration_state.plan
@@ -3512,7 +3520,11 @@ def execute_orchestration_task(
                     stored_plan_error,
                 )
 
-        if not resumed_from_checkpoint and not orchestration_state.plan:
+        if (
+            not iterative
+            and not resumed_from_checkpoint
+            and not orchestration_state.plan
+        ):
             # P48-ARCH-02: no Discovery or Planning request when the Task
             # needs generated-code execution this deployment cannot provide.
             _refuse_without_generated_code_execution(
@@ -3825,15 +3837,25 @@ def execute_orchestration_task(
             },
         ) as execution_phase_observation:
             active_failure_phase = "execution"
-            step_loop_result = _execute_step_loop(
-                ctx=run_ctx,
-                extract_structured_text=_extract_structured_text,
-                normalize_step=_normalize_step,
-                normalize_plan_with_live_logging=_normalize_plan_with_live_logging,
-                workspace_violation_error_cls=TaskWorkspaceViolationError,
-                write_project_state_snapshot_fn=_write_project_state_snapshot,
-                record_live_log_fn=_record_live_log,
-            )
+            if iterative:
+                from app.services.orchestration.execution.iterative_executor import (
+                    execute_iterative_attempt,
+                )
+
+                step_loop_result = execute_iterative_attempt(
+                    ctx=run_ctx,
+                    project_root=task_service.get_project_baseline_dir(project),
+                )
+            else:
+                step_loop_result = _execute_step_loop(
+                    ctx=run_ctx,
+                    extract_structured_text=_extract_structured_text,
+                    normalize_step=_normalize_step,
+                    normalize_plan_with_live_logging=_normalize_plan_with_live_logging,
+                    workspace_violation_error_cls=TaskWorkspaceViolationError,
+                    write_project_state_snapshot_fn=_write_project_state_snapshot,
+                    record_live_log_fn=_record_live_log,
+                )
             update_langfuse_observation(
                 execution_phase_observation,
                 output=step_loop_result,

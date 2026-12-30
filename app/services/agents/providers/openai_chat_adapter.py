@@ -571,6 +571,8 @@ class OpenAIChatCompletionsRuntime:
                 messages.insert(
                     0, {"role": "system", "content": invocation_options.system_prompt}
                 )
+            if invocation_options.conversation is not None:
+                messages = [dict(item) for item in invocation_options.conversation]
             payload = {
                 "model": self._model_name(),
                 "messages": messages,
@@ -615,6 +617,8 @@ class OpenAIChatCompletionsRuntime:
                         ]
                     ),
                 }
+            if invocation_options.tools is not None:
+                payload["tools"] = [dict(tool) for tool in invocation_options.tools]
             if invocation_options.response_schema is not None:
                 payload["response_format"] = _structured_response_format(
                     dict(invocation_options.response_schema)
@@ -669,6 +673,9 @@ class OpenAIChatCompletionsRuntime:
             )
             or "provider_invocation",
             runtime_role=str(self.backend_role or "legacy"),
+            max_input_bytes=getattr(
+                getattr(self, "workflow_identity", None), "max_input_bytes", None
+            ),
         )
         configured_policy = getattr(
             self.runtime_configuration,
@@ -1189,6 +1196,15 @@ class OpenAIChatCompletionsRuntime:
             ),
         }
         lease.finish(ReservationStatus.COMPLETED, outcome_code="provider_completed")
+        if invocation_options is not None and invocation_options.tools is not None:
+            choice = (body.get("choices") or [{}])[0]
+            return json.dumps(
+                {
+                    "content": content,
+                    "tool_calls": (choice.get("message") or {}).get("tool_calls"),
+                    "finish_reason": choice.get("finish_reason"),
+                }
+            )
         return content if exact_contract else _strip_thinking(content)
 
     async def create_session(

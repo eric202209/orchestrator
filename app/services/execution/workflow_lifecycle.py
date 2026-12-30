@@ -123,6 +123,10 @@ WORKFLOW_INPUT_LIMIT_EXCEEDED = "workflow_input_limit_exceeded"
 # bounded allowance without turning the limit into an unbounded setting.
 MAX_ENFORCED_PROVIDER_INPUT_BYTES = WORKFLOW_INPUT_BYTES_MAX
 DEFAULT_ENFORCED_PROVIDER_INPUT_BYTES = WORKFLOW_INPUT_BYTES_DEFAULT
+# P52-EXEC-06: limits of the iterative experiment. They belong to the Tasks named
+# in ITERATIVE_EXECUTOR_TASK_IDS and leave every other Task's policy alone.
+ITERATIVE_POLICY_ID = "p52-iterative-experiment"
+ITERATIVE_MAX_INPUT_BYTES = WORKFLOW_INPUT_BYTES_MAX
 OPAQUE_ENFORCEMENT_BACKENDS = frozenset({"local_openclaw", "remote_openclaw_gateway"})
 
 
@@ -223,8 +227,12 @@ def require_provider_input_bound(
     *,
     stage: str,
     runtime_role: str,
+    max_input_bytes: int | None = None,
 ) -> int:
-    """Refuse an oversized final serialized request before admission/transport."""
+    """Refuse an oversized final serialized request before admission/transport.
+
+    ``max_input_bytes`` is the bound of the workflow's own policy, if it has one.
+    """
 
     if isinstance(payload, str):
         size = len(payload.encode("utf-8"))
@@ -232,7 +240,8 @@ def require_provider_input_bound(
         size = len(payload)
     if not enforcement_enabled():
         return size
-    max_input_bytes = configured_provider_input_limit()
+    if max_input_bytes is None:
+        max_input_bytes = configured_provider_input_limit()
     if size > max_input_bytes:
         raise WorkflowInputLimitExceeded(
             input_bytes=size,
@@ -273,6 +282,8 @@ def _require_current_policy_snapshot(workflow: Any) -> None:
     except (TypeError, ValueError) as exc:
         raise WorkflowLifecycleError("workflow_policy_invalid") from exc
     policy = active_policy(kind)
+    if workflow.policy_id == ITERATIVE_POLICY_ID:
+        policy = _iterative_policy() if settings.ITERATIVE_EXECUTOR_TASK_IDS else None
     if policy is None or any(
         (
             workflow.policy_id != policy.policy_id,
@@ -714,6 +725,8 @@ class WorkflowRuntimeIdentity:
     planning_session_id: int | None = None
     planning_generation_id: str | None = None
     role: str | None = None
+    # Input bound of the workflow's own policy; None is the configured bound.
+    max_input_bytes: int | None = None
 
 
 def enforcement_enabled() -> bool:
@@ -751,6 +764,17 @@ def active_policy(kind: WorkflowKind) -> WorkflowBudgetPolicy | None:
     return policy
 
 
+def _iterative_policy() -> WorkflowBudgetPolicy:
+    return WorkflowBudgetPolicy(
+        policy_id=ITERATIVE_POLICY_ID,
+        policy_version=f"1.i{ITERATIVE_MAX_INPUT_BYTES}",
+        workflow_kind=WorkflowKind.TASK_EXECUTION,
+        max_requests=16,
+        max_duration_seconds=600,
+        enforcement_mode=EnforcementMode.ENFORCED,
+    )
+
+
 def _log_outcome(action: str, outcome: BudgetOutcome, **identity: Any) -> None:
     accepted = {
         BudgetOutcome.CREATED,
@@ -780,6 +804,12 @@ def bind_new_root(
         return None
     try:
         policy = active_policy(WorkflowKind.TASK_EXECUTION)
+        if settings.ITERATIVE_EXECUTOR_TASK_IDS and settings.uses_iterative_executor(
+            db.query(TaskExecution.task_id)
+            .filter(TaskExecution.id == task_execution_id)
+            .scalar()
+        ):
+            policy = _iterative_policy()
         result = create_task_execution_workflow(
             db,
             policy,
@@ -1924,6 +1954,11 @@ def require_dispatch_identity(
         session_instance_id=binding.session_instance_id,
         task_id=binding.task_id,
         task_execution_id=binding.task_execution_id,
+        max_input_bytes=(
+            ITERATIVE_MAX_INPUT_BYTES
+            if workflow.policy_id == ITERATIVE_POLICY_ID
+            else None
+        ),
     )
 
 
