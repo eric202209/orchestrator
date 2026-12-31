@@ -65,6 +65,10 @@ from app.services.orchestration.worker_boundary import (
 )
 from app.task_intent import normalize_task_intent
 from app.services.tasks.service import TaskService
+from app.services.execution.coding_workflow import (
+    new_attempt_workflow,
+    unsupported_reason,
+)
 from app.services.execution.workflow_lifecycle import (
     BindingKind,
     WorkflowLifecycleError,
@@ -614,6 +618,14 @@ def queue_task_for_session(
                 f"Open session {active_link.session_id} to monitor it."
             ),
         )
+
+    unsupported = unsupported_reason(
+        db,
+        new_attempt_workflow(db, task, recovery_parent_task_execution_id),
+        execution_profile=task.execution_profile,
+    )
+    if unsupported:
+        raise HTTPException(status_code=409, detail=unsupported)
 
     blocking_tasks = TaskService(db).get_queue_blocking_tasks(
         task,

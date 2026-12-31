@@ -270,6 +270,38 @@ describe('describeVerificationEvidence', () => {
     expect(line.tests).toEqual(['tests/t.py::test_run']);
   });
 
+  it('separates new failures from older ones and names what is missing', () => {
+    const lines = describeBehavior({
+      ...generated,
+      new_failures: ['tests/t.py::test_new'],
+      failures_before_task: {
+        count: 2,
+        tests: ['tests/t.py::test_run'],
+        missing: ['fixture data_regression'],
+        may_be_affected: ['tests/t.py::test_run'],
+      },
+    });
+    const line = (label: string) => lines.find((item) => item.label === label);
+    expect(line('New failures')?.tests).toEqual(['tests/t.py::test_new']);
+    const older = line('Tests that already failed before');
+    expect(older?.result).toContain('may affect 1 of them');
+    expect(older?.result).toContain('Not available here: fixture data_regression');
+  });
+
+  it('shows what the original version of changed tests says, and the request', () => {
+    const line = (status: string) =>
+      describeBehavior({
+        ...generated,
+        original_test_versions: { status, files: ['tests/t.py'], tests: ['tests/t.py::test_a'] },
+      }).find((item) => item.label === 'Their original version on the changed code');
+    expect(line('conflict')?.result).toContain('Only you can decide');
+    expect(line('conflict')?.tests).toEqual(['tests/t.py::test_a']);
+    expect(line('pass')?.result).toContain('does not show that the Task is complete');
+    expect(line('not_established')?.result).toContain('Not known');
+    const asked = describeBehavior({ ...generated, reviewer_request: 'Keep the old name' });
+    expect(asked.find((item) => item.label === 'You asked for')?.result).toBe('Keep the old name (Not checked automatically)');
+  });
+
   it('names changed test setup that original tests depend on', () => {
     const line = (status: string) =>
       describeBehavior({

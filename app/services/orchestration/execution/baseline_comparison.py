@@ -35,6 +35,7 @@ from app.services.workspace.workspace_paths import RUNTIME_METADATA_FILENAME
 # The line ``sandbox_outcome_report`` adds to a run that was asked for outcomes.
 _OUTCOMES_LINE = re.compile(r"(?m)^test-outcomes:(\S+)$")
 _MAX_OUTCOMES_BYTES = 32 * 1024 * 1024
+_MISSING_FIXTURE = re.compile(r"fixture '(.+)' not found")
 _LISTED_TESTS = 20
 _OWN_REPORT_CHARS = 2000
 
@@ -121,11 +122,18 @@ class BaselineComparison:
     own_report: str = ""
     # Why a repair for those tests was not applied, for the reviewer.
     repair_not_applied: str = ""
+    # Modules and fixtures that older failures miss here, before and after.
+    missing: tuple[str, ...] = ()
+    # Original tests that are gone under their name because the attempt edited
+    # them. What they checked is asked of their original version, not of this run.
+    rewritten: tuple[str, ...] = ()
 
     @property
     def no_regression(self) -> bool:
-        return bool(self.established) and not (
-            self.relevant or self.new or self.not_run
+        return (
+            bool(self.established)
+            and self.relation != "indeterminate"
+            and not (self.relevant or self.new or self.not_run)
         )
 
     @property
@@ -133,6 +141,14 @@ class BaselineComparison:
         """The attempt goes on, to a review: no case is a passed check."""
 
         return self.no_regression or bool(self.unsteady or self.own_failures)
+
+    @property
+    def only_older_failures(self) -> bool:
+        """No failure is new, whether or not the change may reach the old ones."""
+
+        return bool(self.established or self.relevant) and not (
+            self.new or self.not_run or self.own_failures or self.unsteady
+        )
 
     def to_dict(self) -> dict[str, Any]:
         def rows(tests: Iterable[str]) -> list[list[str]]:
@@ -156,6 +172,9 @@ class BaselineComparison:
             "own_failures": rows(self.own_failures),
             "own_failure_report": self.own_report,
             "repair_not_applied": self.repair_not_applied,
+            "missing": list(self.missing[:_LISTED_TESTS]),
+            "rewritten": rows(self.rewritten),
+            "only_older_failures": self.only_older_failures,
         }
 
 
@@ -170,8 +189,15 @@ def compare_reports(
     relevant = unchanged & set(relevant_tests)
     new = set(after.failures) - unchanged
     known = before.passed | set(before.failures)
-    not_run = known - after.passed - set(after.failures)
-    resolved = set(before.failures) & after.passed
+    ran = after.passed | set(after.failures)
+    # A file that could not be imported before, and whose tests now run.
+    imported = {
+        test
+        for test in set(before.failures) - ran
+        if "::" not in test and any(item.startswith(f"{test}::") for item in ran)
+    }
+    not_run = known - ran - imported
+    resolved = set(before.failures) & after.passed | imported
     return BaselineComparison(
         relation="changed_failures" if new or not_run or resolved else "same_failures",
         established=tuple(sorted(unchanged - relevant)),
@@ -180,6 +206,23 @@ def compare_reports(
         not_run=tuple(sorted(not_run)),
         resolved=tuple(sorted(resolved)),
         added_passed=tuple(sorted(after.passed - known)),
+        missing=tuple(
+            sorted(
+                {
+                    *(
+                        f"module {module}"
+                        for test in unchanged
+                        for module in after.missing_modules.get(test, ())
+                    ),
+                    *(
+                        f"fixture {found[1]}"
+                        for test in unchanged
+                        for _outcome, error in after.failures[test]
+                        if (found := _MISSING_FIXTURE.fullmatch(error))
+                    ),
+                }
+            )
+        ),
         errors={
             test: ", ".join(sorted({error for _outcome, error in found if error}))
             for report in (before, after)
@@ -337,6 +380,8 @@ def tests_reaching_changes(
 
     def reaches(test: str) -> bool:
         path, _, name = test.partition("[")[0].partition("::")
+        if not name:
+            return True  # a file that could not be imported: any reason may do
         return (path, name) in reached or name.rpartition("::")[2] in words
 
     return {test for test in tests if reaches(test)}
@@ -349,11 +394,12 @@ def _need_an_absent_module(
     *,
     task_text: str,
 ) -> set[str]:
-    """Tests that only miss a module which neither state of the project has.
+    """Tests that only miss a module or fixture neither state of the project has.
 
     The Sandbox does not install the project, so a plugin it registers by name
-    is missing there too. No edit of the change corrects that. A module or test
-    the Task names, or a module where an import finds it, is not such a case.
+    is missing there too. No edit of the change corrects that. A module, fixture
+    or test the Task names, or a module where an import finds it, is not such a
+    case.
     """
 
     words = set(re.findall(r"\w+", task_text))
@@ -365,12 +411,31 @@ def _need_an_absent_module(
             (root / name).exists() or (root / f"{name}.py").exists() for root in roots
         )
 
+    def fixtures(report: PytestReport, test: str) -> set[str]:
+        """The fixtures pytest did not find, when that is all the test reports."""
+
+        found = [
+            _MISSING_FIXTURE.fullmatch(error)
+            for _outcome, error in report.failures.get(test, ())
+        ]
+        return {match[1] for match in found if match} if all(found) else set()
+
     return {
         test
-        for test, modules in after.missing_modules.items()
-        if before.missing_modules.get(test) == modules
-        and test.partition("[")[0].rpartition("::")[2] not in words
-        and all(map(absent, modules))
+        for test in after.failures
+        if test.partition("[")[0].rpartition("::")[2] not in words
+        and (
+            (
+                (modules := after.missing_modules.get(test))
+                and before.missing_modules.get(test) == modules
+                and all(map(absent, modules))
+            )
+            or (
+                (names := fixtures(after, test))
+                and fixtures(before, test) == names
+                and not names & words
+            )
+        )
     }
 
 
@@ -537,6 +602,41 @@ def failures_beside_hanging_test(
     )
 
 
+def _without_rewritten(
+    comparison: BaselineComparison,
+    after: PytestReport,
+    *,
+    original: Path,
+    project_dir: Path,
+) -> BaselineComparison:
+    """Tell a test the attempt renamed, moved or merged from one that broke.
+
+    Such a test has no result under its old name. That is not a pass: Completion
+    runs its original version on the changed code. A test that is still there and
+    is skipped now did not move.
+    """
+
+    from app.services.orchestration.validation.integrity import generated_tests
+
+    paths = {test.partition("::")[0] for test in comparison.not_run}
+    edited = generated_tests(original, project_dir, paths)
+
+    def rewritten(test: str) -> bool:
+        path, _, name = test.partition("[")[0].partition("::")
+        return (path, name.replace("::", ".")) in edited and not any(
+            item.partition("[")[0] == f"{path}::{name}" for item in after.other
+        )
+
+    found = tuple(filter(rewritten, comparison.not_run))
+    if not found:
+        return comparison
+    return replace(
+        comparison,
+        not_run=tuple(test for test in comparison.not_run if test not in found),
+        rewritten=found,
+    )
+
+
 def _only_own_tests_fail(
     comparison: BaselineComparison,
     before: PytestReport,
@@ -560,8 +660,8 @@ def _only_own_tests_fail(
         not comparison.new
         or comparison.relevant
         or comparison.not_run
-        or not before.other <= after.passed | after.other
-        or not before.passed <= after.passed
+        or not before.other <= after.passed | after.other | set(comparison.rewritten)
+        or not before.passed <= after.passed | set(comparison.rewritten)
         or known & set(comparison.new)
     ):
         return False
@@ -649,15 +749,21 @@ def compare_with_original_project(
         return None if ran is None else ran[:2]
 
     def run_and_name(place: Path, selected: list[str]) -> Optional[tuple]:
+        # One file that cannot be imported must not hide what the others show.
+        arguments = [
+            *selected,
+            *(["--continue-on-collection-errors"] if repair_is_over else []),
+        ]
+
         def produce() -> Optional[tuple]:
-            ran = contained(place, selected, report_outcomes=True)
+            ran = contained(place, arguments, report_outcomes=True)
             if ran is None:
                 return None
             stopped = ran[0] is None
             hanging = hanging_own_test(ran[1], original, root) if stopped else ""
             return ran[0], parse_report(ran[1]), hanging, ran[1] if hanging else ""
 
-        key = (context.task_execution_id, entries[place][1], tuple(selected))
+        key = (context.task_execution_id, entries[place][1], tuple(arguments))
         return _remembered(key, produce)
 
     unfinished = _known_unfinished(context, entries[root][1]) if repair_is_over else {}
@@ -721,12 +827,17 @@ def compare_with_original_project(
         exit_code, after = run_candidate() or (None, None)
         if exit_code != 1 or after is None:
             return result
-        reviewed = left_to_review(compare_reports(before, after))
-        return replace(reviewed, relation=relation) if reviewed else result
+        compared = _without_rewritten(
+            compare_reports(before, after), after, original=original, project_dir=root
+        )
+        return replace(left_to_review(compared) or compared, relation=relation)
     if exit_code != 1:
         # Not collected, not started or out of time: it says nothing.
         return BaselineComparison("no_comparable_baseline")
-    if before is None or not before.passed:
+    # Nothing passed there: the place itself may be broken. For the review the
+    # equal failures are still named, but they allow nothing to continue.
+    conclusive = before is not None and bool(before.passed)
+    if before is None or not (conclusive or (repair_is_over and before.failures)):
         return BaselineComparison("indeterminate")
     candidate = run_candidate()
     if candidate is None:
@@ -773,6 +884,15 @@ def compare_with_original_project(
             ),
         },
     )
+    comparison = _without_rewritten(
+        comparison, after, original=original, project_dir=root
+    )
+    if not conclusive:
+        return replace(
+            comparison,
+            relation="indeterminate",
+            new=tuple(sorted({*comparison.new, *unfinished})),
+        )
     alone = _broken_by_older_failures(comparison, before, after)
     result = run(root, alone) if alone else None
     if (
@@ -1081,6 +1201,148 @@ def describe_established(comparison: BaselineComparison) -> str:
             "fail after those, with the same kind of error"
         )
     return line
+
+
+def original_versions_of_changed_tests(
+    original: Path,
+    project_dir: Path,
+    changed: Iterable[str],
+    run: Callable[[tuple[str, ...], Path], tuple[int | None, str]],
+) -> Optional[dict[str, Any]]:
+    """What the project's tests, as they were, say about the changed code.
+
+    An attempt may rename, move, merge or rewrite tests that its scope covers.
+    Their new version is its own evidence, so the original one is asked as well,
+    in a copy with the original test files and what they build on. A test that
+    passed before and does not now is a conflict: the Task may ask for the new
+    behavior, or the change is wrong. Only the reviewer can tell. None when no
+    original test was edited or removed.
+    """
+
+    from app.services.orchestration.planning.orientation_import_facts import (
+        is_test_path,
+    )
+    from app.services.orchestration.validation.integrity import (
+        generated_tests,
+        is_python_test_path,
+    )
+
+    existing = [path for path in changed if (original / path).is_file()]
+    tests = tuple(
+        path
+        for path in existing
+        if is_python_test_path(path, original)
+        and generated_tests(original, project_dir, [path])
+    )
+    if not tests:
+        return None
+    support = changed_test_support(original, project_dir, existing)
+    restored = {*tests, *support, *filter(is_test_path, existing)}
+    record: dict[str, Any] = {"status": "not_established", "files": list(tests)}
+    try:
+        with original_with_tests(project_dir, original, restored) as root:
+            now = run(tests, root)
+        then = run(tests, original)
+    except OSError:
+        return record
+    before, after = (
+        parse_report(output) if exit_code in {0, 1} else None
+        for exit_code, output in (then, now)
+    )
+    if before is None or after is None or not before.passed:
+        return record
+    conflicts = sorted(before.passed - after.passed)
+    return {
+        **record,
+        "status": "conflict" if conflicts else "pass",
+        "count": len(conflicts) or len(before.passed),
+        "tests": conflicts[:_LISTED_TESTS],
+    }
+
+
+def _named(count: int, what: str, tests: Iterable[str]) -> str:
+    # One name per function: a parameter can be a whole document.
+    shown = list(dict.fromkeys(test.partition("[")[0] for test in tests))
+    more = ", ..." if len(shown) > 5 else ""
+    return f"{count} {what}: {', '.join(shown[:5])}{more}"
+
+
+def describe_comparison(comparison: Optional[BaselineComparison]) -> str:
+    """What failed tests mean for the change, for the operator who reviews it."""
+
+    if comparison is None:
+        return (
+            "They could not be compared with the original project, so whether the "
+            "change caused them is not known"
+        )
+    parts = []
+    if comparison.new:
+        parts.append(
+            _named(
+                len(comparison.new),
+                "new failure(s) that the original project does not have",
+                comparison.new,
+            )
+        )
+    if comparison.not_run:
+        parts.append(
+            _named(
+                len(comparison.not_run),
+                "test(s) of the original project no longer ran or passed",
+                comparison.not_run,
+            )
+        )
+    if comparison.relevant:
+        parts.append(
+            _named(
+                len(comparison.relevant),
+                "test(s) the change may affect fail exactly as they did before this "
+                "Task",
+                comparison.relevant,
+            )
+        )
+    if comparison.established or comparison.unsteady or comparison.own_failures:
+        parts.append(describe_established(comparison))
+    if comparison.missing:
+        parts.append(
+            f"The Sandbox does not have {', '.join(comparison.missing[:5])}, which "
+            "older failures need"
+        )
+    if parts:
+        return ". ".join(parts)
+    if comparison.relation == "baseline_passed":
+        return "The original project passes the same tests, so the change causes this"
+    return (
+        "The original project gave no result to compare with, so whether the change "
+        "caused them is not known"
+    )
+
+
+def comparison_evidence(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The parts of a recorded comparison that a review shows by name."""
+
+    def tests(name: str) -> list[str]:
+        return [
+            f"{path}::{test}" if test else path
+            for path, test, _error in record.get(name) or ()
+        ]
+
+    found: dict[str, Any] = {}
+    # A record from before ``only_older_failures`` has ``no_regression`` alone.
+    if record.get("no_regression") or tests("failures"):
+        found["failures_before_task"] = {
+            "count": record["failure_count"],
+            "tests": tests("failures"),
+            **({"missing": record["missing"]} if record.get("missing") else {}),
+            **({"may_be_affected": tests("relevant")} if tests("relevant") else {}),
+        }
+    new = [*tests("new"), *tests("not_run")]
+    if new:
+        found["new_failures"] = new
+    if tests("own_failures"):
+        found["own_failing_tests"] = tests("own_failures")
+        found["own_failure_report"] = record.get("own_failure_report") or ""
+    return found
 
 
 def failures_to_repair(

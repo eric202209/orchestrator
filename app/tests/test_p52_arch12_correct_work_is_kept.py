@@ -143,8 +143,8 @@ BEFORE = {"tests/test_plugin.py::test_loads": ("plugin_mod",)}
 
 def _absent(places, *, before=BEFORE, after=BEFORE, task_text="Fix the title"):
     return bc._need_an_absent_module(
-        SimpleNamespace(missing_modules=before),
-        SimpleNamespace(missing_modules=after),
+        SimpleNamespace(missing_modules=before, failures=dict.fromkeys(before, ())),
+        SimpleNamespace(missing_modules=after, failures=dict.fromkeys(after, ())),
         places,
         task_text=task_text,
     )

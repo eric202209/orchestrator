@@ -80,6 +80,15 @@ from app.services.execution.workflow_budget import (  # noqa: F401 - also the us
     validate_budget_policy,
 )
 
+from app.services.execution.coding_workflow import (
+    INVOCATION_KEY,
+    ITERATIVE,
+    ITERATIVE_POLICY_ID,
+    PLAN,
+    attempt_workflow,
+    new_attempt_workflow,
+)
+
 logger = logging.getLogger(__name__)
 
 DISPATCH_PENDING_BINDING = "PENDING_BINDING"
@@ -123,10 +132,8 @@ WORKFLOW_INPUT_LIMIT_EXCEEDED = "workflow_input_limit_exceeded"
 # bounded allowance without turning the limit into an unbounded setting.
 MAX_ENFORCED_PROVIDER_INPUT_BYTES = WORKFLOW_INPUT_BYTES_MAX
 DEFAULT_ENFORCED_PROVIDER_INPUT_BYTES = WORKFLOW_INPUT_BYTES_DEFAULT
-# P52-EXEC-06: limits of the iterative executor. They belong to the Tasks named in
-# ITERATIVE_EXECUTOR_TASK_IDS and leave every other Task's policy alone. The size of
-# one request has the product's own ceiling; the rest is configured.
-ITERATIVE_POLICY_ID = "p52-iterative-experiment"
+# Limits of the iterative workflow. They leave the policy of every other attempt
+# alone. The size of one request has the product's own ceiling; the rest is configured.
 ITERATIVE_MAX_INPUT_BYTES = WORKFLOW_INPUT_BYTES_MAX
 OPAQUE_ENFORCEMENT_BACKENDS = frozenset({"local_openclaw", "remote_openclaw_gateway"})
 
@@ -284,7 +291,7 @@ def _require_current_policy_snapshot(workflow: Any) -> None:
         raise WorkflowLifecycleError("workflow_policy_invalid") from exc
     policy = active_policy(kind)
     if workflow.policy_id == ITERATIVE_POLICY_ID:
-        policy = _iterative_policy() if settings.ITERATIVE_EXECUTOR_TASK_IDS else None
+        policy = _iterative_policy()
     if policy is None or any(
         (
             workflow.policy_id != policy.policy_id,
@@ -809,11 +816,8 @@ def bind_new_root(
         return None
     try:
         policy = active_policy(WorkflowKind.TASK_EXECUTION)
-        if settings.ITERATIVE_EXECUTOR_TASK_IDS and settings.uses_iterative_executor(
-            db.query(TaskExecution.task_id)
-            .filter(TaskExecution.id == task_execution_id)
-            .scalar()
-        ):
+        attempt = db.get(TaskExecution, task_execution_id)
+        if attempt is not None and attempt_workflow(db, attempt) == ITERATIVE:
             policy = _iterative_policy()
         result = create_task_execution_workflow(
             db,
@@ -1057,6 +1061,7 @@ def configure_task_execution_dispatch(
         dispatch_context[CONTROLLED_WORKER_IDENTITY_CONTEXT_KEY] = binding
         context = dispatch_context
 
+    workflow = new_attempt_workflow(db, task, parent_task_execution_id)
     invocation = {
         "version": 1,
         "session_id": session.id,
@@ -1074,6 +1079,7 @@ def configure_task_execution_dispatch(
             else {}
         ),
         **({"resume": resume} if resume is not None else {}),
+        **({INVOCATION_KEY: workflow} if workflow != PLAN else {}),
         "continuation": (
             {
                 "task_id": continuation_task_id,

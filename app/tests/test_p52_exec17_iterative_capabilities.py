@@ -46,6 +46,7 @@ from app.services.orchestration.validation.task_scope_authority import (
 )
 from app.services.sandbox_bridge.contract import ExecutionResult
 from app.tests.test_p52_exec06_iterative_executor import (  # noqa: F401
+    choose,
     AREA,
     DONE,
     GOOD,
@@ -234,34 +235,26 @@ def test_only_a_declared_file_is_deleted_and_publishing_needs_consent(lab):
 # ------------------------------------------------------------ tests as evidence
 
 
-def test_an_original_test_keeps_its_checks(lab):
-    gone = edit(
-        "    area(2, 3)\n", "    assert area(2, 3) == 6\n", "tests/test_area.py"
-    )
-    back = edit(
-        "    assert area(2, 3) == 6\n", "    area(2, 3)\n", "tests/test_area.py"
-    )
-    lab.work(edit(), gone, DONE, back, DONE)
-    assert "may not lose checks" in lab.model.seen(4)
-    assert "tests/test_area.py: Test test_area" in lab.model.seen(4)
-    done = latest(lab)
-    assert done.status is TaskStatus.DONE and done.change["modified"] == [
-        "shapes/area.py"
-    ]
-
-
-def test_completion_refuses_a_weaker_original_test_by_itself(lab, monkeypatch):
-    monkeypatch.setattr(
-        iterative_executor._Workspace, "require_kept_tests", lambda _self: None
-    )
+def test_a_weaker_original_test_is_held_with_its_original_result(lab):
     gone = edit(
         "    area(2, 3)\n", "    assert area(2, 3) == 6\n", "tests/test_area.py"
     )
     lab.work(edit("width + height"), gone, DONE)
-    ended = latest(lab)
-    assert ended.status is TaskStatus.FAILED
-    assert "fewer assertions" in ended.error
-    assert accept(lab, ended.id).status_code == 409
+    done = latest(lab)
+    assert done.status is TaskStatus.DONE, done.error
+    assert done.review["held_for_review"] and not done.review["publication_eligible"]
+    behavior = done.review["task_behavior_verification"]
+    assert behavior["changed_original_tests"] == ["tests/test_area.py::test_area"]
+    # The changed test passes; what it checked before is asked separately.
+    assert behavior["original_test_versions"] == {
+        "status": "conflict",
+        "files": ["tests/test_area.py"],
+        "count": 1,
+        "tests": ["tests/test_area.py::test_area"],
+    }
+    assert "fail on the changed code in their original version" in (
+        behavior["limitation"]
+    )
 
 
 def test_a_changed_expectation_of_an_original_test_reaches_the_reviewer(lab):
@@ -370,14 +363,14 @@ def test_an_exhausted_change_is_continued_to_its_end(lab, monkeypatch):
 def test_a_change_made_with_a_plan_is_continued_without_one(lab, monkeypatch):
     from app.tasks import worker
 
-    chosen, real = settings.ITERATIVE_EXECUTOR_TASK_IDS, worker.create_agent_runtime
-    monkeypatch.setattr(settings, "ITERATIVE_EXECUTOR_TASK_IDS", "")
+    real = worker.create_agent_runtime
+    choose(lab, "plan")
     monkeypatch.setattr(worker, "create_agent_runtime", lambda *a, **k: lab.provider)
     describe(lab, "Make calculator.value return 2 instead of 1.")
     lab.run()
     planned = latest(lab)
     assert planned.change["modified"] == ["calculator.py"], lab.outcome
-    monkeypatch.setattr(settings, "ITERATIVE_EXECUTOR_TASK_IDS", chosen)
+    choose(lab, "iterative")
     monkeypatch.setattr(worker, "create_agent_runtime", real)
     _, second = send_back(
         lab,

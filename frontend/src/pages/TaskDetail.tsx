@@ -3,9 +3,11 @@ import { apiErrorMessage } from '@/lib/apiError';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { projectsAPI, tasksAPI } from '@/api/client';
-import type { Project, Task } from '@/types/api';
+import type { CodingWorkflow, Project, Task } from '@/types/api';
 import { describeAttemptUsage } from '@/lib/attemptFacts';
 import {
+  CODING_WORKFLOW_HELP,
+  CODING_WORKFLOWS,
   deriveDeletionReview,
   deriveReviewActions,
   deriveRunStateFromTask,
@@ -61,6 +63,7 @@ function TaskDetail() {
   const [editForm, setEditForm] = useState({
     title: '',
     description: '',
+    coding_workflow: 'plan' as CodingWorkflow,
     steps: '',
     current_step: 0
   });
@@ -92,6 +95,7 @@ function TaskDetail() {
       setEditForm({
         title: response.data?.title || '',
         description: response.data?.description || '',
+        coding_workflow: response.data?.coding_workflow || 'plan',
         steps: steps,
         current_step: response.data?.current_step || 0
       });
@@ -160,6 +164,9 @@ function TaskDetail() {
       await tasksAPI.update(Number(taskId), {
         title: editForm.title,
         description: editForm.description,
+        ...(editForm.coding_workflow !== (task?.coding_workflow || 'plan')
+          ? { coding_workflow: editForm.coding_workflow }
+          : {}),
         steps: stepsJson,
         current_step: editForm.current_step
       });
@@ -414,6 +421,27 @@ function TaskDetail() {
   const executedChecks = taskBehaviorVerification?.executed_commands || [];
   const stepResults = taskBehaviorVerification?.step_verification_results || [];
   const verificationEvidence = describeVerificationEvidence(reviewDecision);
+  const evidenceList = verificationEvidence.length > 0 && (
+                    <div className="mt-3 text-xs text-amber-100/80">
+                      <p className="font-medium text-amber-200">Verification evidence</p>
+                      <dl className="mt-1 space-y-1">
+                        {verificationEvidence.map(({ label, result, tests, report }) => (
+                          <div key={label}>
+                            <dt className="inline font-medium">{label}: </dt>
+                            <dd className="inline">{result}</dd>
+                            {tests && tests.length > 0 && (
+                              <dd className="break-all font-mono text-amber-100/60">{tests.join(', ')}</dd>
+                            )}
+                            {report && (
+                              <dd>
+                                <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-amber-100/60">{report}</pre>
+                              </dd>
+                            )}
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                  );
   const renderChangeSetFiles = (label: string, files: string[]) => {
     if (!files.length) return null;
     return (
@@ -584,6 +612,25 @@ function TaskDetail() {
             </div>
 
             <div>
+              <label htmlFor="coding-workflow" className="block text-sm font-medium text-slate-300 mb-2">
+                Workflow
+              </label>
+              <select
+                id="coding-workflow"
+                value={editForm.coding_workflow}
+                onChange={(e) => setEditForm({ ...editForm, coding_workflow: e.target.value as CodingWorkflow })}
+                className="w-full px-3 py-2 bg-[color:var(--oc-surface-deep)] border border-[color:var(--oc-border-soft)] rounded-lg text-white focus:outline-none focus:ring-1 focus:ring-primary-500/60"
+              >
+                {CODING_WORKFLOWS.map(({ value, label }) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+              <p className="mt-1 text-xs text-slate-500">
+                {CODING_WORKFLOW_HELP} The choice applies to the next new run. A resumed run keeps its own.
+              </p>
+            </div>
+
+            <div>
               <label className="block text-sm font-medium text-slate-300 mb-2">
                 Step-by-Step Plan (JSON)
               </label>
@@ -682,6 +729,14 @@ function TaskDetail() {
 
             <div className="rounded-lg border border-[color:var(--oc-border)] bg-[color:var(--oc-surface-raised)] p-4">
               <div className="flex flex-wrap items-center gap-2">
+                {task.coding_workflow === 'iterative' && (
+                  <span
+                    className="rounded-full border border-[color:var(--oc-border-soft)] px-3 py-1 text-xs text-slate-300"
+                    title={CODING_WORKFLOW_HELP}
+                  >
+                    Iterative workflow, no plan steps
+                  </span>
+                )}
                 {task.latest_attempt && (
                   <span className="text-xs text-slate-300">
                     {[
@@ -756,27 +811,7 @@ function TaskDetail() {
                       <p className="mt-1 text-red-100/80">The candidate remains available for operator review and approval.</p>
                     </div>
                   )}
-                  {verificationEvidence.length > 0 && (
-                    <div className="mt-3 text-xs text-amber-100/80">
-                      <p className="font-medium text-amber-200">Verification evidence</p>
-                      <dl className="mt-1 space-y-1">
-                        {verificationEvidence.map(({ label, result, tests, report }) => (
-                          <div key={label}>
-                            <dt className="inline font-medium">{label}: </dt>
-                            <dd className="inline">{result}</dd>
-                            {tests && tests.length > 0 && (
-                              <dd className="break-all font-mono text-amber-100/60">{tests.join(', ')}</dd>
-                            )}
-                            {report && (
-                              <dd>
-                                <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-amber-100/60">{report}</pre>
-                              </dd>
-                            )}
-                          </div>
-                        ))}
-                      </dl>
-                    </div>
-                  )}
+                  {evidenceList}
                   {(executedChecks.length > 0 || stepResults.length > 0) && (
                     <div className="mt-3 text-xs text-amber-100/80">
                       <p className="font-medium text-amber-200">Checks run</p>
@@ -787,7 +822,7 @@ function TaskDetail() {
                           ))}
                         </ul>
                       )}
-                      {stepResults.length > 0 && (
+                      {stepResults.length > 0 && task.coding_workflow !== 'iterative' && (
                         <p className="mt-1">
                           {stepResults
                             .map((result) => `Step ${result.step_number}: ${result.status}`)
@@ -894,9 +929,12 @@ function TaskDetail() {
                       This attempt did not finish. Its changes are kept, but they are not verified
                       and cannot be accepted.
                       {reviewActions?.canRequestChanges &&
-                        ' Use Request Changes to continue from them.'}
+                        ' Use Request Changes to continue from them. If the change is already complete, a note such as "finish it as it is" is enough. The result is then held for your review.'}
                     </p>
                   )}
+                {latestChangeSet.changed_count > 0 &&
+                  reviewDecision?.outcome === 'execution_not_completed' &&
+                  evidenceList}
                 {latestChangeSet.changed_count === 0 && (
                   <p className="mt-3 text-sm text-slate-400">
                     No file changes were recorded for this execution.

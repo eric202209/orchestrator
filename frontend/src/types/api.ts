@@ -10,6 +10,9 @@ export interface Project {
   updated_at: string | null;
 }
 
+/** How a run works: step by step from a Plan, or by acting and observing. */
+export type CodingWorkflow = 'plan' | 'iterative';
+
 export interface Task {
   id: number;
   project_id: number;
@@ -19,6 +22,7 @@ export interface Task {
   description: string | null;
   status: TaskStatus;
   execution_profile: ExecutionProfile;
+  coding_workflow?: CodingWorkflow | null;
   priority: number;
   estimated_effort?: string | null;
   plan_position?: number | null;
@@ -75,7 +79,19 @@ export interface ChangeSetReviewDecision {
     verification_command_quality?: string | null;
     executed_commands?: string[];
     checks_not_executed?: string[];
-    failures_before_task?: { count: number; tests: string[] };
+    failures_before_task?: {
+      count: number;
+      tests: string[];
+      missing?: string[];
+      may_be_affected?: string[];
+    };
+    new_failures?: string[];
+    original_test_versions?: {
+      status: 'pass' | 'conflict' | 'not_established';
+      files: string[];
+      tests?: string[];
+    };
+    reviewer_request?: string;
     unsteady_tests?: string[];
     own_failing_tests?: string[];
     own_failure_report?: string;

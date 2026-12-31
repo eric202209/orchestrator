@@ -44,6 +44,7 @@ from app.services.orchestration.worker_boundary import (
     provider_free_stored_plan_context_matches,
 )
 from app.services.execution.process_identity import current_worker_identity
+from app.services.execution.coding_workflow import ITERATIVE, attempt_workflow
 from app.services.execution.workflow_lifecycle import (
     attach_workflow_identity,
     close_task_workflow,
@@ -3329,8 +3330,7 @@ def execute_orchestration_task(
             _write_project_state_snapshot(db, project, task, session_id)
             return {"status": "failed", "reason": "virtual_merge_gate_failed"}
 
-        # P52-EXEC-06: off unless this Task is named in the setting.
-        iterative = settings.uses_iterative_executor(task_id)
+        iterative = attempt_workflow(db, task_execution) == ITERATIVE
         if iterative:
             _refuse_without_generated_code_execution(
                 execution_profile, emit_live=emit_live

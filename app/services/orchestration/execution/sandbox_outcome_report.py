@@ -18,14 +18,22 @@ _STDERR = os.dup(2)  # before pytest captures it
 # Below the Sandbox's 64 KiB per stream, with room for messages of the project.
 _LIMIT = 60_000
 _MISSING = re.compile(r"ModuleNotFoundError: No module named '([\w.]+)'")
+_COLLECT_ERROR = re.compile(r"(?m)^E +([A-Za-z_][\w.]*(?:Error|Exception)\b.*)$")
 _finished = []
 
 
 def _failure(report):
     """The exception type, and the module it did not find when that is all."""
 
-    crash = getattr(getattr(report, "longrepr", None), "reprcrash", None)
-    message = (getattr(crash, "message", "") or "").partition("\n")[0]
+    shown = getattr(report, "longrepr", None)
+    if type(shown).__name__ == "FixtureLookupErrorRepr":
+        return [f"fixture {str(shown.argname)[:80]!r} not found", ""]
+    message = getattr(getattr(shown, "reprcrash", None), "message", "") or ""
+    if type(shown).__name__ == "CollectErrorRepr":
+        # A file that could not be imported has only its text.
+        found = _COLLECT_ERROR.findall(str(shown.longrepr))
+        message = found[-1] if found else ""
+    message = message.partition("\n")[0]
     kind = re.match(r"[A-Za-z_][\w.]*", message)
     missing = _MISSING.fullmatch(message)
     return [kind.group(0) if kind else "", missing.group(1) if missing else ""]

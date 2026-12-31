@@ -89,6 +89,8 @@ class Task(Base):
         default="default",
         server_default="default",
     )
+    # "plan" or "iterative"; NULL: the operator has not chosen.
+    coding_workflow = Column(String(20), nullable=True)
     workflow_stage = Column(String(30), nullable=True)
     priority = Column(Integer, default=0)  # Higher = more important
     plan_position = Column(Integer, nullable=True, index=True)

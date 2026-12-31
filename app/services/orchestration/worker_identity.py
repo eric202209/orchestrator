@@ -155,6 +155,7 @@ DEFAULT_AFFECTED_MODULES = (
     "app.services.session.execution_policy",
     "app.services.session.session_execution_service",
     "app.services.session.session_runtime_service",
+    "app.services.execution.coding_workflow",
     "app.services.execution.process_identity",
     # 40E-4R3B-1: Worker admission/lifecycle binding and its R3A service.
     "app.services.execution.workflow_lifecycle",
@@ -251,7 +252,7 @@ DEFAULT_AFFECTED_MODULES = (
     "app.services.workspace.overwrite_protection_service",
     "app.tasks",
     "app.tasks.worker_support",
-    # Imported only for a Task that the iterative experiment names.
+    # Imported only for an attempt in the iterative workflow.
     "app.services.orchestration.execution.iterative_executor",
 )
 

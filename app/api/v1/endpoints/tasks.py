@@ -61,6 +61,10 @@ from app.services.tasks.execution import (
     create_task_execution,
     project_execution_serialization_admission,
 )
+from app.services.execution.coding_workflow import (
+    task_workflow,
+    unsupported_reason,
+)
 from app.services.execution.workflow_lifecycle import (
     WorkflowLifecycleError,
     bind_new_root,
@@ -455,6 +459,16 @@ def _resume_automatic_chain_after_promotion(
             expected_session_instance_id=session.instance_id,
             task_execution_id=next_execution.id,
         )
+
+
+def _require_supported_workflow(
+    db: Session, workflow: Optional[str], execution_profile: Optional[str]
+) -> None:
+    reason = workflow and unsupported_reason(
+        db, workflow, execution_profile=execution_profile
+    )
+    if reason:
+        raise HTTPException(status_code=409, detail=reason)
 
 
 def _operator_identifier(current_user) -> Optional[str]:
@@ -1394,6 +1408,7 @@ def _queue_task_retry(
         selected_session.instance_id = str(uuid.uuid4())
 
     db.flush()
+    _require_supported_workflow(db, task_workflow(db, task), task.execution_profile)
 
     blocking_tasks = TaskService(db).get_queue_blocking_tasks(
         task,
@@ -1858,6 +1873,7 @@ def create_task(
                 detail=f"Unknown workflow template: {task.template_id!r}",
             )
 
+    _require_supported_workflow(db, task.coding_workflow, task.execution_profile)
     task_data = task.model_dump()
     task_data["intent_mode"] = normalize_task_intent(task_data.get("intent_mode"))
     task_data["title"] = humanize_display_name(task_data.get("title", ""))
@@ -2072,6 +2088,7 @@ def get_task(
     # Add session_id to task response
     task_dict = task.__dict__.copy()
     task_dict["session_id"] = session_id
+    task_dict["coding_workflow"] = task_workflow(db, task)
     latest_execution = (
         db.query(TaskExecution)
         .filter(TaskExecution.task_id == task_id)
@@ -2896,6 +2913,7 @@ def update_task(
         "title",
         "description",
         "intent_mode",
+        "coding_workflow",
         "priority",
         "steps",
         "current_step",
@@ -2924,6 +2942,26 @@ def update_task(
                 ),
             )
         update_data["intent_mode"] = requested_intent
+
+    if "coding_workflow" in update_data and (
+        update_data["coding_workflow"] != task.coding_workflow
+    ):
+        active = (
+            db.query(TaskExecution.id)
+            .filter(
+                TaskExecution.task_id == task.id,
+                TaskExecution.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING]),
+            )
+            .first()
+        )
+        if active or task.status == TaskStatus.RUNNING:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The workflow cannot change while an attempt is active",
+            )
+        _require_supported_workflow(
+            db, update_data["coding_workflow"], task.execution_profile
+        )
 
     if "current_step" in update_data and update_data["current_step"] is not None:
         requested_step = int(update_data["current_step"])

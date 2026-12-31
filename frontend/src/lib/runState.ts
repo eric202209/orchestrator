@@ -1,6 +1,7 @@
 import type {
   ChangeSetDiffResponse,
   ChangeSetReviewDecision,
+  CodingWorkflow,
   DeletionConfirmation,
   Session,
   Task,
@@ -9,7 +10,7 @@ import type {
 
 /** What Request Changes does, for every place that offers it. */
 export const REQUEST_CHANGES_EFFECT =
-  'The new run continues from the changes you reviewed and follows your note. If they no longer fit the present project files, it plans again from those files. Nothing is published until you accept it.';
+  'The new run continues from the changes you reviewed and follows your note. If they no longer fit the present project files, the Plan workflow plans again from those files and the iterative workflow stops and says so. Nothing is published until you accept it.';
 
 /** The reviewer's own words in a promotion note, without the lines the product adds. */
 export function reviewerNote(note?: string | null): string {
@@ -359,6 +360,15 @@ const CANDIDATE_TEST_RESULT: Record<string, string> = {
   environment_blocked: 'Could not complete',
 };
 
+export const CODING_WORKFLOWS: { value: CodingWorkflow; label: string }[] = [
+  { value: 'plan', label: 'Plan (default)' },
+  { value: 'iterative', label: 'Iterative' },
+];
+
+export const CODING_WORKFLOW_HELP =
+  'Plan: the model writes a plan first and carries out its steps. ' +
+  'Iterative: the model reads, edits and tests in turns, without a plan; every result waits for your review.';
+
 const NOT_CORRECTNESS = 'This does not show that the Task is complete';
 
 /** The recorded verification facts, one line each. Presentation only. */
@@ -414,11 +424,25 @@ export function describeVerificationEvidence(
     });
   }
 
+  const newFailures = behavior?.new_failures || [];
+  if (newFailures.length > 0) {
+    lines.push({
+      label: 'New failures',
+      result: 'These pass on the original code and fail, or no longer run, on the changed code',
+      tests: newFailures,
+    });
+  }
+
   const olderFailures = behavior?.failures_before_task;
   if (olderFailures) {
+    const affected = olderFailures.may_be_affected?.length;
+    const missing = olderFailures.missing?.length;
     lines.push({
       label: 'Tests that already failed before',
-      result: `${olderFailures.count} failed the same way on the original code and were not judged`,
+      result:
+        `${olderFailures.count} failed the same way on the original code and were not judged` +
+        (affected ? `. The change may affect ${affected} of them` : '') +
+        (missing ? `. Not available here: ${olderFailures.missing?.join(', ')}` : ''),
       tests: olderFailures.tests,
     });
   }
@@ -460,6 +484,27 @@ export function describeVerificationEvidence(
       label: 'Original tests that were changed',
       result: 'They no longer show the original behavior. Check that the Task asks for each change',
       tests: rewritten,
+    });
+  }
+
+  const originals = behavior?.original_test_versions;
+  if (originals) {
+    lines.push({
+      label: 'Their original version on the changed code',
+      result: {
+        pass: `Still passes. ${NOT_CORRECTNESS}`,
+        conflict:
+          'Fails. Either the Task asks for the new behavior, or the change is wrong. Only you can decide this',
+        not_established: 'Not known. The original tests could not be run on the changed code',
+      }[originals.status],
+      tests: originals.status === 'conflict' ? originals.tests : originals.files,
+    });
+  }
+
+  if (behavior?.reviewer_request) {
+    lines.push({
+      label: 'You asked for',
+      result: `${behavior.reviewer_request} (Not checked automatically)`,
     });
   }
 

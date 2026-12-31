@@ -1,5 +1,6 @@
 import axios from "axios";
 import type {
+  CodingWorkflow,
   Project,
   Task,
   Session,
@@ -430,6 +431,7 @@ export const tasksAPI = {
     title: string;
     description?: string;
     priority?: number;
+    coding_workflow?: CodingWorkflow;
   }) => apiClient.post<Task>("/tasks", data),
 
   getByProject: (projectId: number, params?: TaskFilters) =>

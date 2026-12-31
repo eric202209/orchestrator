@@ -386,12 +386,14 @@ def test_older_failures_are_named_and_new_ones_still_fail(
     )
 
     def left(**options):
-        return candidate_checks._failures_left_to_review(tmp_path, "", "", **options)
+        return candidate_checks._compared_failures(tmp_path, "", "", **options)
 
     # With a Plan: only what the change cannot have caused.
-    assert (left() is None) is (bool(new) or relation == "relevant")
+    assert left()["left_to_review"] is not (bool(new) or relation == "relevant")
     kept = left(always_reviewed=True)
-    assert (kept is None) if new else (known in kept["summary"])
+    assert kept["left_to_review"] is not bool(new)
+    # Either way the reviewer reads which failures are new and which are old.
+    assert known in kept["summary"]
 
 
 # ---------------------------------------------------- review and publication

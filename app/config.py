@@ -167,10 +167,7 @@ class Settings(BaseSettings):
     # Final serialized provider-request bound. The lifecycle policy version
     # snapshots this value for every admitted workflow.
     WORKFLOW_BUDGET_MAX_INPUT_BYTES: int = WORKFLOW_INPUT_BYTES_DEFAULT
-    # P52-EXEC-06 experiment: Task IDs, separated by commas, that the iterative
-    # executor works on instead of Planning. Empty switches it off.
-    ITERATIVE_EXECUTOR_TASK_IDS: str = ""
-    # Its limits for one attempt. Input tokens are the sum over all requests, also
+    # Limits of one attempt in the iterative workflow, which is chosen per Task. Input tokens are the sum over all requests, also
     # those the server had cached; the default is above every measured attempt.
     ITERATIVE_EXECUTOR_MAX_REQUESTS: int = Field(default=16, ge=1, le=64)
     ITERATIVE_EXECUTOR_MAX_DURATION_SECONDS: int = Field(default=600, ge=60, le=3600)
@@ -525,21 +522,6 @@ class Settings(BaseSettings):
                 f"{WORKFLOW_INPUT_BYTES_MIN}, {WORKFLOW_INPUT_BYTES_MAX}]"
             )
         return value
-
-    @field_validator("ITERATIVE_EXECUTOR_TASK_IDS")
-    @classmethod
-    def validate_iterative_executor_task_ids(cls, value: str) -> str:
-        if value.strip() and not all(
-            part.strip().isdecimal() for part in value.split(",")
-        ):
-            raise ValueError("ITERATIVE_EXECUTOR_TASK_IDS must be Task IDs")
-        return value
-
-    def uses_iterative_executor(self, task_id: Any) -> bool:
-        listed = self.ITERATIVE_EXECUTOR_TASK_IDS
-        return bool(listed.strip()) and task_id in {
-            int(part) for part in listed.split(",")
-        }
 
     @field_validator("PLANNING_MAX_PARALLEL_REQUESTS")
     @classmethod

@@ -160,6 +160,21 @@ Values can come from three places:
 `PLANNING_BACKEND`, `EXECUTION_BACKEND` and `REPAIR_BACKEND` set, the default
 `local_openclaw` does not require an OpenClaw installation.
 
+### Plan or Iterative workflow
+
+Each Task uses one of two workflows. Choose it when you create or edit the Task.
+
+- **Plan** (default): the model writes a plan and carries out its steps.
+- **Iterative**: the model reads, edits and tests in turns, without a plan. Every
+  result waits for your review.
+
+The iterative workflow needs `EXECUTION_BACKEND=openai_chat_completions` with a
+server and model that support tool calls, [Contained Execution](#contained-execution-optional),
+and enforced request limits (`WORKFLOW_BUDGET_ENFORCEMENT_ENABLED=true` and the
+other `WORKFLOW_BUDGET_` values in `config/env.reference.example`). For Ollama, use
+its `/v1` address. If something is missing, the Task is refused with the reason. It
+never changes to the other workflow by itself.
+
 ### Recommended: one OpenAI-compatible server
 
 One server and one model do all work. This is what `.env.example` contains:

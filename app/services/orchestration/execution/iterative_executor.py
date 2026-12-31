@@ -1,7 +1,7 @@
 """One model works on a Task by acting and observing (P52-EXEC-06, P52-EXEC-17).
 
-Experimental and off by default: only Tasks named in
-``ITERATIVE_EXECUTOR_TASK_IDS`` come here. There is no Plan. The attempt's own
+Only attempts whose recorded workflow is ``iterative`` come here; the operator
+chooses it per Task and the Plan workflow is the default. There is no Plan. The attempt's own
 scope is recorded before anything changes, each action goes through the owner
 that a Plan-backed attempt uses for it, and the result is an ordinary candidate
 for Completion and its mandatory review. Nothing here publishes.
@@ -30,7 +30,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.config import settings
+from app.services.agents.agent_runtime import configured_context_tokens
 from app.services.agents.interfaces import AgentRuntimeError
+from app.services.agents.runtime_configuration import BackendRole
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 from app.services.execution.workflow_lifecycle import (
     ITERATIVE_MAX_INPUT_BYTES,
@@ -41,6 +43,10 @@ from app.services.execution.workflow_lifecycle import (
     resolve_task_execution_workflow,
 )
 from app.services.orchestration.execution.baseline_comparison import (
+    BaselineComparison,
+    compare_with_original_project,
+    comparison_evidence,
+    describe_comparison,
     original_with_tests,
 )
 from app.services.orchestration.execution.executor import ExecutorService
@@ -71,7 +77,10 @@ from app.services.orchestration.context.assembly import (
     _recent_operator_guidance,
     render_active_human_guidance_section,
 )
-from app.services.orchestration.phases.reviewed_change import sent_back_change
+from app.services.orchestration.phases.reviewed_change import (
+    reviewer_request,
+    sent_back_change,
+)
 from app.services.orchestration.prompt_templates import StepResult
 from app.services.orchestration.run_state.transitions import TaskCompletionRejected
 from app.services.orchestration.state.persistence import (
@@ -82,10 +91,7 @@ from app.services.orchestration.validation.candidate_checks import (
     candidate_delta_identity,
     existing_regression_tests,
 )
-from app.services.orchestration.validation.integrity import (
-    check_test_preservation,
-    is_python_test_path,
-)
+from app.services.orchestration.validation.integrity import is_python_test_path
 from app.services.orchestration.validation.path_authority import (
     EntryType,
     GrantClass,
@@ -512,37 +518,34 @@ class _Workspace:
             changed.append(path)
         return changed
 
-    def require_kept_tests(self) -> None:
-        """Say now what Completion would refuse; the model can still restore it."""
-
-        findings = check_test_preservation(
-            {
-                "modified_files": [
-                    path
-                    for path in self.changed_files()
-                    if (self.original / path).is_file() and (self.root / path).is_file()
-                ],
-                "snapshot_path": str(self.original),
-            },
-            self.root,
-        )
-        weaker = [
-            f"{item.path}: {item.message}"
-            for item in findings
-            if item.code == "test_weakened_or_removed"
-        ]
-        if weaker:
-            raise _Refused(
-                "the project's own tests may not lose checks. Restore them: "
-                + "; ".join(weaker[:5])
-            )
-
     def content(self, paths: list[str]) -> dict[str, str | None]:
         return {
             path: observe(self.root, declare(path)).content_sha256 for path in paths
         }
 
-    def final_checks(self, changed: list[str]) -> str:
+    def compared_failures(self) -> BaselineComparison | None:
+        """The failed test runs on the final change, against the original project."""
+
+        failed = {
+            selection: output
+            for selection, (passed, output) in self.checks.items()
+            if passed is False
+        }
+        paths = dict.fromkeys(
+            path for selection in failed for path in selection.split()
+        )
+        try:
+            return compare_with_original_project(
+                self.context,
+                project_dir=self.root,
+                pytest_args=["-q", *paths],
+                output=next(iter(failed.values())) if len(failed) == 1 else "",
+                repair_is_over=True,
+            )
+        except SandboxLateResult as exc:
+            raise TaskCompletionRejected(str(exc)) from exc
+
+    def final_checks(self, changed: list[str]) -> tuple[str, BaselineComparison | None]:
         """One bounded run on the change as it is, without the model."""
 
         if not self.checks:
@@ -550,21 +553,30 @@ class _Workspace:
             tests = [path for path in tests if (self.root / path).is_file()]
             tests += existing_regression_tests(self.root, changed)
             if not tests:
-                return "No test is known to cover the change, so none was run."
+                return "No test is known to cover the change, so none was run.", None
             try:
                 self.run_tests(list(dict.fromkeys(tests)))
             except (_Refused, IterativeStop) as exc:
-                return f"Its tests did not run: {exc}."
+                return f"Its tests did not run: {exc}.", None
         if not self.checks:
-            return "Its test files hold no test that pytest runs."
+            return "Its test files hold no test that pytest runs.", None
+        return self.judged_checks()
+
+    def judged_checks(self) -> tuple[str, BaselineComparison | None]:
+        """What the runs on the final change show, and the comparison behind it."""
+
         said = {True: "Passed", False: "Failed", None: "Stopped before its end"}
-        return (
+        text = (
             "; ".join(
                 f"{said[passed]}: {selection}"
                 for selection, (passed, _) in self.checks.items()
             )
             + "."
         )
+        if not any(passed is False for passed, _ in self.checks.values()):
+            return text, None
+        comparison = self.compared_failures()
+        return f"{text} {describe_comparison(comparison)}.", comparison
 
 
 _ARGUMENTS: dict[str, dict[str, tuple[type, bool]]] = {
@@ -605,10 +617,21 @@ def _arguments(name: str, raw: Any) -> dict[str, Any]:
     return given
 
 
+def _input_bytes_limit() -> int:
+    """The product's ceiling, or less for a model with a smaller context.
+
+    A quarter of the declared context is left for the answer. Three bytes to a
+    token is a careful estimate for code; only the server counts exactly.
+    """
+
+    declared = configured_context_tokens(BackendRole.EXECUTION)
+    return min(ITERATIVE_MAX_INPUT_BYTES, (declared or 1_000_000) * 3 // 4 * 3)
+
+
 def _fit(messages: list[dict[str, Any]]) -> None:
     """Drop the oldest tool output until the request fits its input limit."""
 
-    limit = ITERATIVE_MAX_INPUT_BYTES - _REQUEST_OVERHEAD_BYTES
+    limit = _input_bytes_limit() - _REQUEST_OVERHEAD_BYTES
 
     def size() -> int:
         return len(json.dumps([messages, TOOLS]))
@@ -764,7 +787,6 @@ def _work(ctx: Any, workspace: _Workspace, background: str) -> str:
             try:
                 given = _arguments(name, raw)
                 if name == "finish":
-                    workspace.require_kept_tests()
                     return given["summary"]
                 observation, done = actions[name](**given), True
                 if name in {"list_files", "read_file", "search"} and _still_shown(
@@ -1097,7 +1119,7 @@ def _kept_change(workspace: _Workspace, reason: str) -> dict[str, Any] | None:
         # Nothing new: the recorded change stays with the attempt that made it.
         return None
     workspace.require_attempt()
-    checks = workspace.final_checks(changed)
+    checks, comparison = workspace.final_checks(changed)
     # A stop during that run ends the attempt as a stop.
     workspace.require_attempt()
     return {
@@ -1112,6 +1134,8 @@ def _kept_change(workspace: _Workspace, reason: str) -> dict[str, Any] | None:
             "status": "attempt_incomplete",
             "task_specific": False,
             "limitation": f"The attempt ended early ({reason}). {checks}",
+            **(comparison_evidence(comparison.to_dict()) if comparison else {}),
+            **reviewer_request(workspace.ctx),
         },
     }
 
@@ -1164,13 +1188,25 @@ def execute_iterative_attempt(*, ctx: Any, project_root: Path) -> dict[str, Any]
             "failure_category": category,
             "kept_change_review": kept,
         }
+    said, comparison = workspace.judged_checks() if workspace.checks else ("", None)
+    # The comparison takes time in which the operator can stop the attempt.
+    workspace.require_attempt()
     failed = [output for passed, output in workspace.checks.values() if not passed]
+    stopped = any(passed is None for passed, _ in workspace.checks.values())
+    # Older failures and the attempt's own tests are named to the reviewer, as
+    # Completion does for its own run. Neither is a passed check.
+    judged = comparison is not None and (
+        comparison.may_continue or comparison.only_older_failures
+    )
+    broken = bool(failed) and (stopped or not judged)
     outputs = failed or [output for _, output in workspace.checks.values()]
     ctx.orchestration_state.execution_results = [
         StepResult(
             step_number=1,
-            status="failed" if failed else "success",
+            status="failed" if broken else "success",
             output=summary[:2000],
+            error_message=said if broken else "",
+            baseline_comparison=comparison.to_dict() if comparison else None,
             # Only runs on the final content; none means none.
             verification_output="\n".join(outputs)[-4000:],
             files_changed=changed,

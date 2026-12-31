@@ -84,6 +84,8 @@ class CandidateCheckRun:
     generated_test_baseline: dict[str, Any] | None = None
     # Changed statements that none of the candidate's selected tests executes.
     untested_changes: dict[str, Any] | None = None
+    # What the original version of edited or removed tests says of the change.
+    original_test_versions: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -876,15 +878,16 @@ def _ended_by_environment(
     )
 
 
-def _failures_left_to_review(
+def _compared_failures(
     project_dir: Path, command: str, output: str, *, always_reviewed: bool = False
-) -> dict[str, Any] | None:
-    """The comparison, when every failure is older, the attempt's own or gone.
+) -> dict[str, Any]:
+    """The comparison, and whether it leaves the failures to the review.
 
-    Nothing is repaired after Completion, so a failing test the candidate added
-    is left to the review here. The absence of new failures is not evidence for
-    the change: Completion holds every such candidate for review, as it does one
-    that no test covers. Otherwise None: the run failed.
+    That is so when every failure is older, the attempt's own or gone. Nothing is
+    repaired after Completion, so a failing test the candidate added is left to
+    the review here. The absence of new failures is not evidence for the change:
+    Completion holds every such candidate for review, as it does one that no test
+    covers. Otherwise the run failed. Empty when nothing could be compared.
 
     ``always_reviewed``: nothing publishes this candidate without a reviewer. Then
     failures that are all as old as the project are named to the reviewer, also
@@ -893,7 +896,7 @@ def _failures_left_to_review(
 
     from app.services.orchestration.execution.baseline_comparison import (
         compare_with_original_project,
-        describe_established,
+        describe_comparison,
     )
     from app.services.orchestration.execution.sandbox_gateway import (
         current_sandbox_execution_context,
@@ -904,7 +907,7 @@ def _failures_left_to_review(
     context = current_sandbox_execution_context()
     arguments = sandbox_pytest_arguments(command, project_dir)
     if context is None or not arguments or not sandbox_c2_mode_enabled():
-        return None
+        return {}
     comparison = compare_with_original_project(
         context,
         project_dir=project_dir,
@@ -913,21 +916,11 @@ def _failures_left_to_review(
         repair_is_over=True,
     )
     if comparison is None:
-        return None
-    if always_reviewed and (comparison.established or comparison.relevant):
-        if comparison.new or comparison.not_run:
-            return None
-    elif not comparison.may_continue:
-        return None
-    summary = describe_established(comparison)
-    if comparison.relevant:
-        summary = (
-            f"{len(comparison.relevant)} test(s) the change may affect fail exactly "
-            f"as they did before this Task: {', '.join(comparison.relevant[:5])}"
-            + (f". {summary}" if comparison.established else "")
-        )
+        return {}
     return {
-        "summary": summary,
+        "summary": describe_comparison(comparison),
+        "left_to_review": comparison.may_continue
+        or (always_reviewed and comparison.only_older_failures),
         "baseline_comparison": comparison.to_dict(),
     }
 
@@ -2063,6 +2056,7 @@ def validate_candidate_delta(
     start_error: OSError | None = None
     focused_seconds = 0.0
     left_to_review = False
+    compared: dict[str, Any] = {}
     if selection.command:
         commands_run.append(selection.command)
         started = time.monotonic()
@@ -2082,6 +2076,14 @@ def validate_candidate_delta(
                 "returncode": returncode,
                 "output": output[-2000:],
             }
+        if start_error is None and returncode in {None, 1}:
+            compared = _compared_failures(
+                project_dir,
+                selection.command,
+                output,
+                always_reviewed=always_reviewed,
+            )
+            left_to_review = bool(compared) and compared.pop("left_to_review")
         if start_error is not None:
             findings.append(
                 CandidateFinding(
@@ -2099,16 +2101,9 @@ def validate_candidate_delta(
                 )
             )
         elif returncode is None and not (
-            (
-                compared := _failures_left_to_review(
-                    project_dir,
-                    selection.command,
-                    output,
-                    always_reviewed=always_reviewed,
-                )
-            )
-            and compared["baseline_comparison"]["own_failures"]
+            left_to_review and compared["baseline_comparison"]["own_failures"]
         ):
+            left_to_review = False
             findings.append(
                 CandidateFinding(
                     rule_id="focused_pytest_infrastructure_failure",
@@ -2125,18 +2120,7 @@ def validate_candidate_delta(
                     },
                 )
             )
-        elif returncode is None or (
-            returncode == 1
-            and (
-                compared := _failures_left_to_review(
-                    project_dir,
-                    selection.command,
-                    output,
-                    always_reviewed=always_reviewed,
-                )
-            )
-        ):
-            left_to_review = True
+        elif left_to_review:
             unsteady = bool(compared["baseline_comparison"]["unsteady"])
             own = bool(compared["baseline_comparison"]["own_failures"])
             findings.append(
@@ -2192,11 +2176,13 @@ def validate_candidate_delta(
                     severity="error",
                     attribution="candidate_introduced",
                     repairable=True,
-                    message="Focused candidate pytest failed",
+                    message="Focused candidate pytest failed"
+                    + (f": {compared['summary']}" if compared else ""),
                     evidence={
                         "command": selection.command,
                         "returncode": returncode,
                         "output": output,
+                        **compared,
                     },
                 )
             )
@@ -2271,6 +2257,28 @@ def validate_candidate_delta(
         )
         if support_finding is not None:
             findings.append(support_finding)
+
+    original_test_versions = None
+    snapshot_path = change_set.get("snapshot_path")
+    if (
+        sandbox_c2_mode_enabled()
+        and isinstance(snapshot_path, str)
+        and Path(snapshot_path).is_dir()
+        and not any(finding.severity == "error" for finding in findings)
+    ):
+        from app.services.orchestration.execution.baseline_comparison import (
+            original_versions_of_changed_tests,
+        )
+
+        original_test_versions = original_versions_of_changed_tests(
+            Path(snapshot_path).resolve(),
+            project_dir.resolve(),
+            candidate_observed_paths(change_set),
+            lambda paths, root: run_on_baseline(
+                _pytest_selection(project_dir, paths, source="original_tests").command,
+                root,
+            ),
+        )
 
     generated_test_baseline = None
     if (focused_returncode == 0 or left_to_review) and sandbox_c2_mode_enabled():
@@ -2572,4 +2580,5 @@ def validate_candidate_delta(
         commands_reused=tuple(commands_reused),
         generated_test_baseline=generated_test_baseline,
         untested_changes=untested,
+        original_test_versions=original_test_versions,
     )

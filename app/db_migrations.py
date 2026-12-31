@@ -6528,6 +6528,25 @@ def _migration_060_task_execution_dispatch(engine: Engine) -> None:
     _verify_060_task_execution_dispatch(engine)
 
 
+def _migration_062_task_coding_workflow(engine: Engine) -> None:
+    """Add the operator's choice of coding workflow. No existing row gets one."""
+
+    if "tasks" in _table_names(engine) and not _has_column(
+        engine, "tasks", "coding_workflow"
+    ):
+        with engine.begin() as connection:
+            connection.execute(
+                text("ALTER TABLE tasks ADD COLUMN coding_workflow VARCHAR(20)")
+            )
+
+
+def _verify_062_task_coding_workflow(engine: Engine) -> None:
+    if "tasks" in _table_names(engine) and not _has_column(
+        engine, "tasks", "coding_workflow"
+    ):
+        raise RuntimeError("062 tasks schema is missing coding_workflow")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version="001_runtime_columns",
@@ -6860,6 +6879,12 @@ MIGRATIONS: tuple[Migration, ...] = (
         description=("Add the SQLite insert-only request-changes issuance witness"),
         upgrade=_migration_061_request_changes_issuance_witness,
         verify=_verify_061_request_changes_issuance_witness,
+    ),
+    Migration(
+        version="062_task_coding_workflow",
+        description="Add the optional Task coding workflow choice",
+        upgrade=_migration_062_task_coding_workflow,
+        verify=_verify_062_task_coding_workflow,
     ),
 )
 

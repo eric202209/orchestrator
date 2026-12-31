@@ -375,8 +375,11 @@ def test_migration_061_is_registered_recorded_and_exactly_verified(
     db_session_factory,
 ):
     engine = _bind(db_session_factory)
-    assert MIGRATIONS[-1].version == "061_request_changes_issuance_witness"
-    assert MIGRATIONS[-1].verify is _verify_061_request_changes_issuance_witness
+    registered = {item.version: item.verify for item in MIGRATIONS}
+    assert (
+        registered["061_request_changes_issuance_witness"]
+        is _verify_061_request_changes_issuance_witness
+    )
     with engine.connect() as connection:
         recorded = connection.execute(
             text("SELECT version FROM schema_migrations WHERE version = :v"),

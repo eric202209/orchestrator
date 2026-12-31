@@ -3,7 +3,7 @@ import { apiErrorMessage } from '@/lib/apiError';
 import { useState, useEffect, useCallback } from 'react';
 import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { projectsAPI, tasksAPI, sessionsAPI } from '../api/client';
-import type { ChangeSetReviewDecision, Project, Task, Session, Page } from '../types/api';
+import type { ChangeSetReviewDecision, CodingWorkflow, Project, Task, Session, Page } from '../types/api';
 import { ProjectPlannerPanel } from '../components/ProjectPlannerPanel';
 import { HumanGuidanceDashboard } from '../components/HumanGuidanceDashboard';
 import { isLegacyTaskExecutionSession } from '../lib/sessionIdentity';
@@ -16,6 +16,8 @@ import {
   getRunStateDisplay,
   taskNeedsReview,
   type DeletionReview,
+  CODING_WORKFLOW_HELP,
+  CODING_WORKFLOWS,
 } from '../lib/runState';
 import {
   GitBranch,
@@ -118,6 +120,7 @@ function ProjectDetail() {
   const [taskTitle, setTaskTitle] = useState('');
   const [taskDescription, setTaskDescription] = useState('');
   const [taskSteps, setTaskSteps] = useState('');
+  const [taskWorkflow, setTaskWorkflow] = useState<CodingWorkflow>('plan');
   const [generatingSteps, setGeneratingSteps] = useState(false);
   const [creatingTask, setCreatingTask] = useState(false);
   const [editingTaskId, setEditingTaskId] = useState<number | null>(null);
@@ -649,6 +652,7 @@ function ProjectDetail() {
       description: taskDescription || null,
       status: 'pending',
       execution_profile: 'full_lifecycle',
+      coding_workflow: taskWorkflow,
       priority: 0,
       steps: taskSteps.trim() ? taskSteps : null,
       current_step: 0,
@@ -675,6 +679,7 @@ function ProjectDetail() {
         title: string;
         description?: string;
         steps?: string;
+        coding_workflow?: CodingWorkflow;
       } = {
         project_id: Number(id),
         title: taskTitle,
@@ -683,6 +688,9 @@ function ProjectDetail() {
 
       if (taskSteps.trim()) {
         payload.steps = taskSteps;
+      }
+      if (taskWorkflow !== 'plan') {
+        payload.coding_workflow = taskWorkflow;
       }
 
       const response = await tasksAPI.create(payload);
@@ -696,7 +704,7 @@ function ProjectDetail() {
       setTaskSteps(optimisticTask.steps || '');
       setShowCreateTask(true);
       console.error('Failed to create task:', error);
-      alert('Failed to create task. Please try again.');
+      alert(apiErrorMessage(error, 'Failed to create task. Please try again.'));
     } finally {
       setCreatingTask(false);
     }
@@ -1957,6 +1965,22 @@ function ProjectDetail() {
                     Examples help: an input and the expected result. To require a test you wrote, see
                     &quot;Tests a Task must pass&quot; in SETUP.md.
                   </p>
+                </div>
+                <div>
+                  <label htmlFor="task-workflow" className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Workflow
+                  </label>
+                  <select
+                    id="task-workflow"
+                    value={taskWorkflow}
+                    onChange={(e) => setTaskWorkflow(e.target.value as CodingWorkflow)}
+                    className="w-full bg-[color:var(--oc-surface-deep)] border border-[color:var(--oc-border)] rounded-md px-3 py-2 text-sm text-white focus:outline-none focus:ring-1 focus:ring-primary-500/60"
+                  >
+                    {CODING_WORKFLOWS.map(({ value, label }) => (
+                      <option key={value} value={value}>{label}</option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-slate-500 mt-1">{CODING_WORKFLOW_HELP}</p>
                 </div>
                 <div>
                   <div className="flex items-center justify-between mb-1.5">

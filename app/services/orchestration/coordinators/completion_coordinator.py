@@ -44,6 +44,7 @@ from app.services.orchestration.phases.completion_deterministic_repair import (
 from app.services.orchestration.phases.completion_workspace import (
     _scope_workspace_consistency_to_task_changes,
 )
+from app.services.orchestration.phases.reviewed_change import reviewer_request
 from app.services.orchestration.review_policy import decide_change_set_review
 from app.services.orchestration.run_state import mark_task_attempt_failed
 from app.services.orchestration.run_state.transitions import (
@@ -957,7 +958,11 @@ class CompletionCoordinator:
         review_decision = {
             **review_decision,
             "verification_insufficient": verification_insufficient,
-            "task_behavior_verification": task_behavior_verification,
+            "task_behavior_verification": (
+                {**task_behavior_verification, **reviewer_request(ctx)}
+                if isinstance(task_behavior_verification, dict)
+                else task_behavior_verification
+            ),
         }
 
         # Without a Plan every candidate waits for the operator, whatever the
@@ -1643,7 +1648,12 @@ class CompletionCoordinator:
         )
         emit_live(
             "INFO",
-            f"[ORCHESTRATION] Task {task_id} completed successfully with {len(orchestration_state.plan)} steps",
+            f"[ORCHESTRATION] Task {task_id} completed successfully "
+            + (
+                "without a Plan"
+                if isinstance(candidate_authority, TaskScopeAuthority)
+                else f"with {len(orchestration_state.plan)} steps"
+            ),
             metadata={
                 "phase": "completed",
                 "steps": len(orchestration_state.plan),

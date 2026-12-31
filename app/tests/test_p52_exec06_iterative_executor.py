@@ -189,6 +189,7 @@ def lab(world, monkeypatch, tmp_path):  # noqa: F811
     with world.factory() as db:
         task = db.get(Task, world.task_id)
         task.title, task.description = TEXT.splitlines()[0], TEXT
+        task.coding_workflow = "iterative"
         db.commit()
     for name, value in (
         ("WORKFLOW_BUDGET_ENFORCEMENT_ENABLED", True),
@@ -197,7 +198,6 @@ def lab(world, monkeypatch, tmp_path):  # noqa: F811
         ("WORKFLOW_BUDGET_MAX_REQUESTS", 6),
         ("WORKFLOW_BUDGET_MAX_DURATION_SECONDS", 600),
         ("OPENAI_CHAT_COMPLETIONS_BASE_URL", "http://model.invalid/v1"),
-        ("ITERATIVE_EXECUTOR_TASK_IDS", str(world.task_id)),
     ):
         monkeypatch.setattr(settings, name, value)
     monkeypatch.setattr(worker, "create_agent_runtime", REAL_RUNTIME)
@@ -317,13 +317,20 @@ def test_breaking_an_original_test_is_no_candidate(lab):
     assert _source(lab) == AREA
 
 
-def test_failure_older_than_the_task_is_held_as_a_failed_check(lab):
+def _older_failures(lab):
+    with lab.factory() as db:
+        review = db.query(TaskExecutionChangeSet).one().review_decision
+    return review["task_behavior_verification"]["failures_before_task"]["tests"]
+
+
+def test_failure_older_than_the_task_is_named_as_older_and_held(lab):
     older = call("run_tests", paths=["test_calculator.py"])
     state = lab.work(edit(), older, DONE)
     assert lab.model.seen(3).startswith("FAILED")
     assert state["review"]["held_for_review"] is True
     assert state["review"]["verification_insufficient"]
-    assert _verification(lab) == "verification_failed"
+    assert _verification(lab) != "verification_failed"
+    assert _older_failures(lab) == ["test_calculator.py::test_value"]
 
 
 def temporary(*lines):
@@ -413,7 +420,8 @@ def test_temporary_test_does_not_replace_a_failed_check(lab):
     state = lab.work(edit(), older, EXACT, DONE)
     assert lab.model.seen(4).startswith("Temporary test: PASSED")
     assert state["review"]["verification_insufficient"]
-    assert _verification(lab) == "verification_failed"
+    assert _verification(lab) != "verification_failed"
+    assert _older_failures(lab) == ["test_calculator.py::test_value"]
 
 
 def test_failing_temporary_test_is_no_finding_about_the_candidate(lab):
@@ -732,8 +740,15 @@ def test_oldest_output_is_dropped_to_keep_the_request_within_its_limit(lab):
     assert state["review"]["held_for_review"] is True
 
 
-def test_unlisted_task_keeps_planning_and_the_normal_limits(lab, monkeypatch):
-    monkeypatch.setattr(settings, "ITERATIVE_EXECUTOR_TASK_IDS", str(lab.task_id + 1))
+def choose(lab, workflow):
+    with lab.factory() as db:
+        db.get(Task, lab.task_id).coding_workflow = workflow
+        db.commit()
+
+
+@pytest.mark.parametrize("workflow", [None, "plan"])
+def test_other_task_keeps_planning_and_the_normal_limits(lab, monkeypatch, workflow):
+    choose(lab, workflow)
     monkeypatch.setattr(
         iterative_executor,
         "execute_iterative_attempt",
@@ -751,13 +766,10 @@ def test_unlisted_task_keeps_planning_and_the_normal_limits(lab, monkeypatch):
     assert all("tools" not in request for request in lab.model.requests)
 
 
-def test_switching_the_experiment_off_ends_its_attempts(lab, monkeypatch):
-    def off():
-        monkeypatch.setattr(settings, "ITERATIVE_EXECUTOR_TASK_IDS", "")
-
-    state = lab.work(edit(), DONE, hooks={1: off})
-    _failed(lab, state, "iterative_provider_failed")
-    assert len(lab.model.requests) == 1
+def test_a_running_attempt_keeps_the_workflow_it_was_started_with(lab):
+    state = lab.work(edit(), DONE, hooks={1: lambda: choose(lab, "plan")})
+    assert state["task"] is TaskStatus.DONE
+    assert len(lab.model.requests) == 2
 
 
 def test_unsupported_attempts_are_refused_by_name(lab, monkeypatch):
@@ -768,12 +780,3 @@ def test_unsupported_attempts_are_refused_by_name(lab, monkeypatch):
     assert not lab.model.requests
     with lab.factory() as db:
         assert db.query(LogEntry).count()
-
-
-@pytest.mark.parametrize("value", ["", " ", "7", "7, 8"])
-def test_setting_accepts_task_ids_only(value):
-    chosen = Settings(ITERATIVE_EXECUTOR_TASK_IDS=value)
-    assert chosen.uses_iterative_executor(7) is ("7" in value)
-    assert not chosen.uses_iterative_executor(None)
-    with pytest.raises(ValueError):
-        Settings(ITERATIVE_EXECUTOR_TASK_IDS="all")

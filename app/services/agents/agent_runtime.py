@@ -157,7 +157,7 @@ def _low_resource_canonical_model_family(
     return planning_model
 
 
-def _configured_context_tokens(role: BackendRole) -> Optional[int]:
+def configured_context_tokens(role: BackendRole) -> Optional[int]:
     if role is BackendRole.EXECUTION:
         value = getattr(settings, "EXECUTION_CONTEXT_TOKENS", None)
     elif role is BackendRole.DEBUG_REPAIR:
@@ -293,7 +293,7 @@ def validate_runtime_capabilities(
         )
     resolved_context = effective_context_tokens
     if resolved_context is None:
-        resolved_context = _configured_context_tokens(role)
+        resolved_context = configured_context_tokens(role)
     role_requires_context = role in {
         BackendRole.EXECUTION,
         BackendRole.REPAIR,
@@ -553,7 +553,7 @@ def validate_runtime_provider_contract(
                 else None
             ),
             "required_execution_capabilities": [],
-            "effective_context_tokens": _configured_context_tokens(role),
+            "effective_context_tokens": configured_context_tokens(role),
             "required_context_tokens": (
                 MIN_EXECUTION_CONTEXT_TOKENS
                 if role is BackendRole.EXECUTION
@@ -567,7 +567,7 @@ def validate_runtime_provider_contract(
     readiness = validate_runtime_capabilities(
         descriptor,
         role,
-        effective_context_tokens=_configured_context_tokens(role),
+        effective_context_tokens=configured_context_tokens(role),
         dispatch=dispatch,
     )
     result: dict[str, Any] = {
@@ -1208,7 +1208,7 @@ def create_agent_runtime(
         validate_runtime_capabilities(
             descriptor,
             role,
-            effective_context_tokens=_configured_context_tokens(role),
+            effective_context_tokens=configured_context_tokens(role),
             dispatch=False,
             defer_context_validation=role is BackendRole.EXECUTION,
         )
@@ -1309,9 +1309,7 @@ def invoke_runtime_prompt(
                 validate_runtime_capabilities(
                     descriptor,
                     normalized_role,
-                    effective_context_tokens=_configured_context_tokens(
-                        normalized_role
-                    ),
+                    effective_context_tokens=configured_context_tokens(normalized_role),
                 )
 
     if project_id is not None and hasattr(runtime, "project_id"):

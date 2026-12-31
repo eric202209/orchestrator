@@ -1358,6 +1358,23 @@ def _generated_test_limitation(observation: Any) -> str | None:
     )
 
 
+def _original_versions_limitation(observed: Any) -> str:
+    """What the original version of edited tests shows, for the reviewer."""
+
+    if not isinstance(observed, dict) or observed.get("status") == "not_established":
+        return (
+            "whether their original version passes on the changed code is not "
+            "established"
+        )
+    if observed["status"] == "pass":
+        return "their original version still passes on the changed code"
+    return (
+        f"{observed['count']} original test(s) fail on the changed code in their "
+        "original version. Either the Task asks for the new behavior or the change "
+        f"is wrong: {', '.join(observed['tests'][:5])}"
+    )
+
+
 def _task_behavior_verification_continuity(
     *,
     requirement_present: bool,
@@ -1409,6 +1426,9 @@ def _task_behavior_verification_continuity(
     untested_changes = getattr(candidate_checks, "untested_changes", None)
     if untested_changes:
         base["untested_changes"] = untested_changes
+    original_versions = getattr(candidate_checks, "original_test_versions", None)
+    if original_versions:
+        base["original_test_versions"] = original_versions
     checks_not_executed = [
         finding.source
         for finding in getattr(candidate_checks, "findings", ()) or ()
@@ -1421,10 +1441,14 @@ def _task_behavior_verification_continuity(
             base["changed_test_support"] = finding.evidence["changed_test_support"]
     # What a Step's check left open stays open when a later check passes; for
     # older failures the last comparison is the one that applies.
+    from app.services.orchestration.execution.baseline_comparison import (
+        comparison_evidence,
+    )
+
     comparisons = [
         result.get("baseline_comparison")
         for result in (step_verification_results or [])
-        if isinstance(result, dict) and result.get("status") == "success"
+        if isinstance(result, dict)
     ] + [
         finding.evidence.get("baseline_comparison")
         for finding in getattr(candidate_checks, "findings", ()) or ()
@@ -1433,24 +1457,21 @@ def _task_behavior_verification_continuity(
     own_failures: list[str] = []
     own_report = ""
     repair_not_applied = ""
+    new_failures: dict[str, None] = {}
     for comparison in filter(None, comparisons):
         repair_not_applied = comparison.get("repair_not_applied") or repair_not_applied
+        evidence = comparison_evidence(comparison)
         # A record from before this field has none. The last run applies.
-        own_failures = [
-            f"{path}::{name}"
-            for path, name, _error in comparison.get("own_failures") or ()
-        ] or own_failures
-        own_report = comparison.get("own_failure_report") or own_report
+        own_failures = evidence.get("own_failing_tests") or own_failures
+        own_report = evidence.get("own_failure_report") or own_report
+        new_failures.update(dict.fromkeys(evidence.get("new_failures") or ()))
         unsteady.update(
             (f"{path}::{name}", None) for path, name, _error in comparison["unsteady"]
         )
-        if comparison["no_regression"]:
-            base["failures_before_task"] = {
-                "count": comparison["failure_count"],
-                "tests": [
-                    f"{path}::{name}" for path, name, _error in comparison["failures"]
-                ],
-            }
+        if "failures_before_task" in evidence:
+            base["failures_before_task"] = evidence["failures_before_task"]
+    if new_failures:
+        base["new_failures"] = list(new_failures)
     if unsteady:
         base["unsteady_tests"] = list(unsteady)
     if own_failures:
@@ -1486,12 +1507,17 @@ def _task_behavior_verification_continuity(
         }
         for result in step_results[:20]
     ]
-    if any(str(result.get("status") or "") == "failed" for result in step_results):
+    failed_steps = [
+        result for result in step_results if str(result.get("status") or "") == "failed"
+    ]
+    if failed_steps:
+        reason = str(failed_steps[-1].get("error_message") or "")
         return {
             **base,
             "status": "verification_failed",
             "evidence_source": "step_execution",
-            "limitation": "the declared verification command failed",
+            "limitation": "the declared verification command failed"
+            + (f". {reason}" if reason else ""),
         }
     infrastructure_failure = any(
         finding.severity == "error" and finding.category == "infrastructure"
@@ -4560,8 +4586,7 @@ class ValidatorService:
                     )
         elif integrity_blockers:
             for finding in integrity_blockers[:5]:
-                # No accepted Plan chose to touch this test, so a Task scope,
-                # which covers every file, does not settle that it may shrink.
+                # A test file that is gone without the operator's declaration.
                 if task_scoped and finding.code == "test_weakened_or_removed":
                     rejected.append(
                         f"Verification integrity blocker: {finding.message}"
@@ -4917,6 +4942,7 @@ class ValidatorService:
             for name in (
                 "checks_not_executed",
                 "failures_before_task",
+                "new_failures",
                 "unsteady_tests",
                 "own_failing_tests",
                 "changed_test_support",
@@ -4947,7 +4973,7 @@ class ValidatorService:
             )
         rewritten_tests = (
             changed_original_tests(change_set, project_dir)
-            if task_scoped and isinstance(change_set, dict)
+            if isinstance(change_set, dict)
             else []
         )
         if rewritten_tests:
@@ -4958,6 +4984,9 @@ class ValidatorService:
                     "the candidate changed test(s) the project already had, so they "
                     "no longer show the original behavior: "
                     + ", ".join(rewritten_tests[:5]),
+                    _original_versions_limitation(
+                        task_behavior_verification.get("original_test_versions")
+                    ),
                     symbol_limitation,
                 )
                 if text

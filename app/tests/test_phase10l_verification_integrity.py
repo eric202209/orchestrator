@@ -689,7 +689,7 @@ def test_explicit_repair_intent_in_empty_workspace_accepts_bootstrap_evidence(
     assert evidence["verification_insufficient"] is False
 
 
-def test_mature_project_test_rewrite_remains_rejected(tmp_path: Path):
+def test_mature_project_test_rewrite_is_held_for_review(tmp_path: Path):
     snapshot_dir = tmp_path / "snapshot"
     project_dir = tmp_path / "project"
     before_test = snapshot_dir / "tests" / "test_app.py"
@@ -735,10 +735,13 @@ def test_mature_project_test_rewrite_remains_rejected(tmp_path: Path):
         },
     )
 
-    assert verdict.accepted is False
     evidence = verdict.details["validation_evidence"]
     assert evidence["requires_independent_evidence"] is True
-    assert "test_preservation_violation" in evidence["semantic_violation_codes"]
+    # Named to the reviewer and never released without one.
+    assert evidence["verification_insufficient"] is True
+    assert "test_weakened_or_removed" in evidence["semantic_violation_codes"]
+    behavior = evidence["task_behavior_verification"]
+    assert behavior["changed_original_tests"] == ["tests/test_app.py::test_status"]
 
 
 # ---------------------------------------------------------------------------

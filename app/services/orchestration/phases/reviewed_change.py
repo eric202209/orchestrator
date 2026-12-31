@@ -207,6 +207,19 @@ def _problems(note: str, change: dict, steps: list[dict[str, Any]]) -> list[str]
     return problems
 
 
+def reviewer_request(ctx: OrchestrationRunContext) -> dict[str, str]:
+    """What the reviewer asked this attempt for, kept with the change it made.
+
+    Nothing here checks it: that the attempt ended does not say it was done.
+    """
+
+    note = str(getattr(ctx.task, "promotion_note", None) or "").strip()
+    asked = getattr(ctx, "acceptance_authority_status", None)
+    if asked != "verified_request_changes" or not note:
+        return {}
+    return {"reviewer_request": note}
+
+
 def sent_back_change(ctx: OrchestrationRunContext) -> tuple[Any, dict] | None:
     """The record of what this attempt was asked to correct, and that change."""
 

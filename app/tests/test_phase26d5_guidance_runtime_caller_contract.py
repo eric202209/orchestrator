@@ -127,6 +127,7 @@ def _run_worker_handoff(monkeypatch, tmp_path, *, mixed_lane, legacy_nulls=False
         escalation_backend_id=None,
     )
     task = SimpleNamespace(
+        coding_workflow=None,
         id=79,
         title="bounded seam task",
         description="bounded seam task",

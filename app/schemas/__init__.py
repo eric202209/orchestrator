@@ -112,6 +112,7 @@ class TaskBase(BaseModel):
     description: Optional[str] = None
     execution_profile: Optional[str] = "full_lifecycle"
     intent_mode: TaskIntentMode = TaskIntentMode.DEFAULT
+    coding_workflow: Optional[Literal["plan", "iterative"]] = None
     workflow_stage: Optional[str] = None
     priority: Optional[int] = 0
     plan_position: Optional[int] = None
@@ -130,6 +131,7 @@ class TaskUpdate(BaseModel):
     description: Optional[str] = None
     execution_profile: Optional[str] = None
     intent_mode: Optional[TaskIntentMode] = None
+    coding_workflow: Optional[Literal["plan", "iterative"]] = None
     workflow_stage: Optional[str] = None
     priority: Optional[int] = None
     plan_position: Optional[int] = None

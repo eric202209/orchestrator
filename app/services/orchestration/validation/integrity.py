@@ -594,7 +594,7 @@ def check_test_preservation(
             findings.append(
                 IntegrityFinding(
                     code="test_weakened_or_removed",
-                    message="Repair deleted an existing Python test file",
+                    message="An existing Python test file was deleted",
                     path=path,
                     severity="error",
                     confidence="high",
@@ -779,7 +779,7 @@ def _modified_test_files(
 
 
 def changed_original_tests(change_set: dict[str, Any], project_dir: Path) -> list[str]:
-    """Tests the project already had and the candidate wrote differently.
+    """Tests the project already had and the candidate wrote differently or removed.
 
     Their result says nothing about the behavior they checked before. Whether the
     Task asked for that change is the reviewer's decision.
@@ -800,9 +800,15 @@ def changed_original_tests(change_set: dict[str, Any], project_dir: Path) -> lis
     snapshot_raw = str(change_set.get("snapshot_path") or "").strip()
     if not snapshot_raw:
         return []
-    changed = []
+    snapshot = Path(snapshot_raw)
+    changed = [
+        f"{path}::{test}"
+        for path in map(str, change_set.get("deleted_files") or [])
+        if is_python_test_path(path, snapshot) and (snapshot / path).is_file()
+        for test in tests(snapshot / path)
+    ]
     for name, before_path, after_path in _modified_test_files(
-        change_set, Path(snapshot_raw), project_dir
+        change_set, snapshot, project_dir
     ):
         after = tests(after_path)
         changed += [
@@ -817,6 +823,13 @@ def _scan_assertion_drops(
     change_set: dict[str, Any],
     project_dir: str | Path,
 ) -> list[IntegrityFinding]:
+    """Tests with fewer assertions under their name than before.
+
+    A notice for the reviewer, no verdict: a rename, a move, a merge and a helper
+    look the same as a weaker test, and some weaker tests do not show up at all.
+    Every such candidate is held, and the original version of the tests is run.
+    """
+
     snapshot_raw = str(change_set.get("snapshot_path") or "").strip()
     if not snapshot_raw:
         return []
@@ -838,12 +851,12 @@ def _scan_assertion_drops(
                     IntegrityFinding(
                         code="test_weakened_or_removed",
                         message=(
-                            f"Test {test_name} has fewer assertions after repair "
+                            f"Test {test_name} has fewer assertions under its name "
                             f"({before_count} -> {after_count})"
                         ),
                         path=rel_path,
-                        severity="error",
-                        confidence="high",
+                        severity="warning",
+                        confidence="low",
                     )
                 )
     return findings
