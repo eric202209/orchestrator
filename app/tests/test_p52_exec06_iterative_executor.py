@@ -38,6 +38,7 @@ from app.models import (
     TaskStatus,
     WorkflowBudget,
 )
+from app.services.agents.agent_backends import get_backend_descriptor
 from app.services.agents.providers import openai_chat_adapter
 from app.services.execution import workflow_budget
 from app.services.orchestration.execution import iterative_executor
@@ -66,6 +67,7 @@ FILES = {
         "def test_area():\n    assert area(2, 3) == 6\n"
     ),
     ".env": "TOKEN=hidden-value\n",
+    ".github/ci.yml": "on: main\n",
 }
 
 
@@ -258,7 +260,7 @@ def test_read_edit_check_finish_is_held_and_published_only_after_approval(lab):
     assert TEXT in first["messages"][1]["content"]
     assert {t["function"]["name"] for t in first["tools"]} == {
         *("list_files", "read_file", "search", "edit_file", "run_tests"),
-        *("run_temporary_test", "finish"),
+        *("create_file", "delete_file", "run_temporary_test", "finish"),
     }
 
     with lab.factory() as db:
@@ -499,8 +501,22 @@ def test_file_keeps_its_windows_line_endings(lab):
 @pytest.mark.parametrize(
     ("action", "refusal"),
     [
-        (edit("7", "6", "tests/test_area.py"), "no existing_mutable grant"),
-        (edit("2", "1", "calculator.py"), "no existing_mutable grant"),
+        (edit("shown", "hidden", ".env"), "credentials"),
+        (edit("push", "main", ".github/ci.yml"), "no existing_mutable grant"),
+        (call("create_file", path=".env.local", content=""), "no creation_auth"),
+        (call("create_file", path=".github/b.yml", content=""), "no creation_auth"),
+        (call("create_file", path="deploy.key", content=""), "no creation_auth"),
+        (call("create_file", path="Shapes/Area.py", content=""), "no creation_auth"),
+        (call("create_file", path="shapes/area.py/x", content=""), "path_"),
+        (call("create_file", path="shapes/area.py", content=""), "path exists"),
+        (call("create_file", path="../outside.py", content=""), "path_"),
+        (call("create_file", path="/tmp/outside.py", content=""), "path_"),
+        (call("create_file", path=".git/hooks/x", content=""), "path_"),
+        (call("create_file", path="venv/x.py", content=""), "no creation_auth"),
+        (call("create_file", path="a.py", content="\ud800"), "unicodeencodeerror"),
+        (call("delete_file", path="calculator.py"), "not deletion_authorized"),
+        (call("delete_file", path="shapes"), "discovery_path"),
+        (call("delete_file", path="../outside.py"), "discovery_path"),
         (edit("a", "b", "shapes/new.py"), "discovery_path_missing"),
         (edit("a", "b", "../outside.py"), "discovery_path_observation_failed"),
         (edit("a", "b", "/etc/passwd"), "discovery_path_observation_failed"),
@@ -606,7 +622,7 @@ def test_budget_owner_refuses_a_request_after_the_deadline(lab, monkeypatch):
 
 
 def test_running_request_is_cut_off_at_the_time_limit(lab, monkeypatch):
-    now, later = workflow_budget._trusted_utc_now, timedelta(seconds=598)
+    now, later = workflow_budget._trusted_utc_now, timedelta(seconds=535)
 
     def nearly_over():
         monkeypatch.setattr(workflow_budget, "_trusted_utc_now", lambda: now() + later)
@@ -745,11 +761,10 @@ def test_switching_the_experiment_off_ends_its_attempts(lab, monkeypatch):
 
 
 def test_unsupported_attempts_are_refused_by_name(lab, monkeypatch):
-    with lab.factory() as db:
-        db.get(Task, lab.task_id).steps = json.dumps([{"step_number": 1}])
-        db.commit()
+    lab.provider.backend_descriptor = get_backend_descriptor("direct_ollama")
+    monkeypatch.setattr(worker, "create_agent_runtime", lambda *a, **k: lab.provider)
     state = lab.work(DONE)
-    _failed(lab, state, "iterative_plan_present")
+    _failed(lab, state, "iterative_backend_unsupported")
     assert not lab.model.requests
     with lab.factory() as db:
         assert db.query(LogEntry).count()

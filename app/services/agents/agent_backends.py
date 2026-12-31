@@ -82,6 +82,11 @@ class BackendCapabilities:
     # (output limit, temperature, reasoning) that Planning Repair and Debug
     # Repair always send. False means that their calls are refused.
     supports_invocation_options: bool = False
+    # supports_tool_conversation: the adapter sends a whole conversation with tool
+    # definitions and returns the model's tool calls, in the form described at
+    # ``RuntimeInvocationOptions.conversation``. It says nothing about the model:
+    # one that does not call tools is noticed when it answers.
+    supports_tool_conversation: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -612,6 +617,7 @@ _BACKEND_REGISTRY: Dict[str, _BackendRegistration] = {
                 supports_step_reasoning=True,
                 supports_agent_workspace_binding=False,
                 supports_invocation_options=True,
+                supports_tool_conversation=True,
             ),
             lane_traits=BackendLaneTraits(
                 structured_output_reliability="variable",

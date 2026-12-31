@@ -627,8 +627,13 @@ def select_candidate_verification(
     allow_broad_fallback: bool = False,
     observed_scope: Sequence[str] | None = None,
     verification_scope: Sequence[str] | None = None,
+    without_plan: bool = False,
 ) -> CandidateVerificationSelection:
-    """Select the smallest deterministic test scope owned by the candidate."""
+    """Select the smallest deterministic test scope owned by the candidate.
+
+    A Plan's own steps ran the project's tests of the changed source.
+    ``without_plan`` nothing did, so they run beside the tests that changed.
+    """
 
     observed_paths = tuple(
         candidate_observed_paths(change_set)
@@ -646,9 +651,12 @@ def select_candidate_verification(
         if is_python_test_path(path, project_dir) and (project_dir / path).is_file()
     )
     if changed_python_tests:
+        beside = (
+            existing_regression_tests(project_dir, scoped_paths) if without_plan else []
+        )
         return _pytest_selection(
             project_dir,
-            changed_python_tests,
+            tuple(dict.fromkeys((*changed_python_tests, *beside))),
             source="candidate_changed_python_tests",
         )
 
@@ -2036,6 +2044,7 @@ def validate_candidate_delta(
             allow_broad_fallback=allow_broad_fallback,
             observed_scope=observed_scope,
             verification_scope=verification_scope,
+            without_plan=always_reviewed,
         )
     except ProjectPythonResolutionError as exc:
         findings.append(_python_unavailable_finding(exc))

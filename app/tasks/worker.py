@@ -4272,6 +4272,15 @@ def execute_orchestration_task(
                                 getattr(task, "status", None), "value", None
                             ),
                             commit=False,
+                            # An iterative attempt that ran out says what is
+                            # known about the change it leaves.
+                            review_decision=(
+                                (locals().get("step_loop_result") or {}).get(
+                                    "kept_change_review"
+                                )
+                                if not completion_rejected
+                                else None
+                            ),
                             # Terminal re-capture keeps the coordinator's final
                             # Review projection for the same candidate (FPS).
                             preserve_review_decision=True,

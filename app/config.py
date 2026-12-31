@@ -3,7 +3,7 @@
 import os
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import model_validator, field_validator
+from pydantic import Field, model_validator, field_validator
 from typing import Any, List, Optional
 from pathlib import Path
 
@@ -170,6 +170,13 @@ class Settings(BaseSettings):
     # P52-EXEC-06 experiment: Task IDs, separated by commas, that the iterative
     # executor works on instead of Planning. Empty switches it off.
     ITERATIVE_EXECUTOR_TASK_IDS: str = ""
+    # Its limits for one attempt. Input tokens are the sum over all requests, also
+    # those the server had cached; the default is above every measured attempt.
+    ITERATIVE_EXECUTOR_MAX_REQUESTS: int = Field(default=16, ge=1, le=64)
+    ITERATIVE_EXECUTOR_MAX_DURATION_SECONDS: int = Field(default=600, ge=60, le=3600)
+    ITERATIVE_EXECUTOR_MAX_INPUT_TOKENS: int = Field(
+        default=200_000, ge=10_000, le=2_000_000
+    )
 
     @field_validator("DATABASE_URL")
     @classmethod

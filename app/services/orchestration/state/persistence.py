@@ -1787,7 +1787,19 @@ def record_task_scope_authority(
 
 
 def _task_scope_records(db: Session, task_execution: TaskExecution) -> list[Any]:
-    """This attempt's own scope records; an unreadable one refuses."""
+    """This attempt's own scope records."""
+
+    return [
+        scope
+        for scope in _task_scopes(
+            db, task_id=task_execution.task_id, session_id=task_execution.session_id
+        )
+        if scope.task_execution_id == task_execution.id
+    ]
+
+
+def _task_scopes(db: Session, *, task_id: int, session_id: int) -> list[Any]:
+    """The Task scopes recorded in one Session; an unreadable one refuses."""
 
     from app.services.orchestration.validation.path_authority import PathAuthorityError
     from app.services.orchestration.validation.task_scope_authority import (
@@ -1797,8 +1809,8 @@ def _task_scope_records(db: Session, task_execution: TaskExecution) -> list[Any]
 
     found = []
     for (snapshot,) in db.query(TaskCheckpoint.state_snapshot).filter(
-        TaskCheckpoint.task_id == task_execution.task_id,
-        TaskCheckpoint.session_id == task_execution.session_id,
+        TaskCheckpoint.task_id == task_id,
+        TaskCheckpoint.session_id == session_id,
         TaskCheckpoint.checkpoint_type == CHECKPOINT_TYPE,
     ):
         try:
@@ -1807,8 +1819,7 @@ def _task_scope_records(db: Session, task_execution: TaskExecution) -> list[Any]
             raise PathAuthorityError(
                 "authority_record_invalid", "Task scope record is not valid JSON"
             ) from exc
-        if authority.task_execution_id == task_execution.id:
-            found.append(authority)
+        found.append(authority)
     return found
 
 
@@ -1999,7 +2010,7 @@ def load_accepted_path_authority(
 def recorded_original_hashes(
     db: Session, *, task_id: int, session_id: int, workspace_identity: str
 ) -> dict[str, str]:
-    """SHA-256 of the files one attempt's accepted Plans were grounded on.
+    """SHA-256 of the files one attempt's accepted Plans or Task scope started from.
 
     Evidence of what the project held then, and no authority: ``workspace_identity``
     names the attempt, and each of its Plans was made for the same project files.
@@ -2028,6 +2039,13 @@ def recorded_original_hashes(
             hashes.update(
                 (grant.path.value, grant.baseline_content_hash)
                 for grant in authority.grants
+                if grant.baseline_content_hash
+            )
+    for scope in _task_scopes(db, task_id=task_id, session_id=session_id):
+        if scope.workspace_identity == workspace_identity:
+            hashes.update(
+                (grant.path.value, grant.baseline_content_hash)
+                for grant in scope.grants
                 if grant.baseline_content_hash
             )
     return hashes

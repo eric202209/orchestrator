@@ -123,8 +123,9 @@ WORKFLOW_INPUT_LIMIT_EXCEEDED = "workflow_input_limit_exceeded"
 # bounded allowance without turning the limit into an unbounded setting.
 MAX_ENFORCED_PROVIDER_INPUT_BYTES = WORKFLOW_INPUT_BYTES_MAX
 DEFAULT_ENFORCED_PROVIDER_INPUT_BYTES = WORKFLOW_INPUT_BYTES_DEFAULT
-# P52-EXEC-06: limits of the iterative experiment. They belong to the Tasks named
-# in ITERATIVE_EXECUTOR_TASK_IDS and leave every other Task's policy alone.
+# P52-EXEC-06: limits of the iterative executor. They belong to the Tasks named in
+# ITERATIVE_EXECUTOR_TASK_IDS and leave every other Task's policy alone. The size of
+# one request has the product's own ceiling; the rest is configured.
 ITERATIVE_POLICY_ID = "p52-iterative-experiment"
 ITERATIVE_MAX_INPUT_BYTES = WORKFLOW_INPUT_BYTES_MAX
 OPAQUE_ENFORCEMENT_BACKENDS = frozenset({"local_openclaw", "remote_openclaw_gateway"})
@@ -767,10 +768,14 @@ def active_policy(kind: WorkflowKind) -> WorkflowBudgetPolicy | None:
 def _iterative_policy() -> WorkflowBudgetPolicy:
     return WorkflowBudgetPolicy(
         policy_id=ITERATIVE_POLICY_ID,
-        policy_version=f"1.i{ITERATIVE_MAX_INPUT_BYTES}",
+        # A limit that changes while an attempt runs ends it, also this one.
+        policy_version=(
+            f"2.i{ITERATIVE_MAX_INPUT_BYTES}"
+            f".t{settings.ITERATIVE_EXECUTOR_MAX_INPUT_TOKENS}"
+        ),
         workflow_kind=WorkflowKind.TASK_EXECUTION,
-        max_requests=16,
-        max_duration_seconds=600,
+        max_requests=settings.ITERATIVE_EXECUTOR_MAX_REQUESTS,
+        max_duration_seconds=settings.ITERATIVE_EXECUTOR_MAX_DURATION_SECONDS,
         enforcement_mode=EnforcementMode.ENFORCED,
     )
 

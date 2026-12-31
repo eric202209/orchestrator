@@ -1,4 +1,4 @@
-"""P52-EXEC-06: one model works on a Task by acting and observing.
+"""One model works on a Task by acting and observing (P52-EXEC-06, P52-EXEC-17).
 
 Experimental and off by default: only Tasks named in
 ``ITERATIVE_EXECUTOR_TASK_IDS`` come here. There is no Plan. The attempt's own
@@ -9,6 +9,13 @@ for Completion and its mandatory review. Nothing here publishes.
 The model never runs a command. Project code runs only as pytest in the
 Sandbox, on a copy of the workspace. A temporary test of the model's own exists
 only in such a copy (P52-VERIFY-07): it informs the model and counts nowhere.
+
+After Request Changes the attempt starts from the recorded change. It is written
+into the new workspace under the new attempt's own scope, like any other edit;
+no authority, approval or verdict of the earlier attempt is carried over.
+
+An attempt that reaches a limit fails and says which one. Its change is kept,
+checked once more without the model when time is left, and can be continued.
 """
 
 from __future__ import annotations
@@ -17,6 +24,7 @@ import asyncio
 import json
 import os
 from dataclasses import dataclass, field, replace
+from difflib import unified_diff
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -59,39 +67,72 @@ from app.services.orchestration.planning.read_only_discovery import (
     _validate_search_scope,
     execute_discovery_request,
 )
+from app.services.orchestration.context.assembly import (
+    _recent_operator_guidance,
+    render_active_human_guidance_section,
+)
+from app.services.orchestration.phases.reviewed_change import sent_back_change
 from app.services.orchestration.prompt_templates import StepResult
 from app.services.orchestration.run_state.transitions import TaskCompletionRejected
-from app.services.orchestration.state.persistence import record_task_scope_authority
+from app.services.orchestration.state.persistence import (
+    record_task_scope_authority,
+    recorded_original_hashes,
+)
+from app.services.orchestration.validation.candidate_checks import (
+    candidate_delta_identity,
+    existing_regression_tests,
+)
+from app.services.orchestration.validation.integrity import (
+    check_test_preservation,
+    is_python_test_path,
+)
 from app.services.orchestration.validation.path_authority import (
     EntryType,
+    GrantClass,
     PathAuthorityError,
+    declare,
     observe,
+    publication_scope_violations,
 )
+from app.services.orchestration.validation.task_scope_authority import _project_files
+from app.services.workspace.changeset_service import EXECUTION_NOT_COMPLETED_OUTCOME
 from app.services.workspace.workspace_paths import is_hydration_excluded_path
 
-BACKEND = "openai_chat_completions"
 STAGE = "iterative_execution"
 REQUEST_SECONDS = 240
 TEST_SECONDS = 60
 TEMPORARY_STAGE = "iterative_temporary_test"
 TEMPORARY_TEST = "test_temporary_check.py"
 MAX_OBSERVATION_CHARS = 10_000
+MAX_PASSED_CHARS = 1_000
+MAX_CONTEXT_CHARS = 4_000
+# Time kept from the model for the checks at a time limit: this much, or a tenth
+# of the whole allowance if that is less.
+FINISH_SECONDS = 60
+# The model is told what is left when only this many requests remain.
+FEW_REQUESTS = 4
+MAX_ANSWERS_WITHOUT_CALL = 3
 MAX_READ_LINES = 400
 MAX_LISTED_FILES = 200
 # What the request holds besides the conversation and the tools.
 _REQUEST_OVERHEAD_BYTES = 2_048
 _REMOVED = "[Earlier output removed to save space. Repeat the action if you need it.]"
 
-SYSTEM = """You fix one Task in an existing Python project.
+SYSTEM = """You work on one Task in a project.
 
 Work in small steps: look at the relevant source, reproduce the problem with a \
 temporary test, change the source, run the temporary test again and the existing \
-tests that cover the change, and correct your change from what you observe.
+tests that cover the change, and correct your change from what you observe. When a \
+test contradicts what you expect, look at the source again before you decide which \
+of them is wrong.
 
 Rules:
 - Every answer is a tool call.
-- You can change existing Python source of the project's packages. You cannot \
-change tests, configuration or documentation, and cannot add or delete files.
+- You can change and add files where the Task needs it, also tests, data and \
+project configuration. Add a test to the project when the Task asks for one or \
+nothing existing checks the change. Do not weaken existing tests.
+- You can delete only files that the Task declares for deletion, and files you \
+added yourself.
 - run_tests and run_temporary_test are the only ways to execute code. Both use a \
 copy of the project, without network. An existing test can also fail without your \
 change.
@@ -124,10 +165,12 @@ TOOLS = (
     _tool("list_files", "List project files below a folder.", "path", path="string"),
     _tool(
         "read_file",
-        f"Read a file, at most {MAX_READ_LINES} lines from start_line (default 1).",
+        f"Read a file from start_line (default 1) to end_line, at most "
+        f"{MAX_READ_LINES} lines.",
         "path",
         path="string",
         start_line="integer",
+        end_line="integer",
     ),
     _tool(
         "search",
@@ -139,7 +182,7 @@ TOOLS = (
     ),
     _tool(
         "edit_file",
-        "Replace text in an existing source file. old must be copied exactly, "
+        "Replace text in an existing file. old must be copied exactly, "
         "with its indentation, and occur exactly once.",
         "path old new",
         path="string",
@@ -147,8 +190,17 @@ TOOLS = (
         new="string",
     ),
     _tool(
+        "create_file",
+        "Add a new text file with its complete content. Missing folders are made.",
+        "path content",
+        path="string",
+        content="string",
+    ),
+    _tool("delete_file", "Delete a file.", "path", path="string"),
+    _tool(
         "run_tests",
-        "Run existing test files, folders or single tests (path::name) with pytest.",
+        "Run the project's test files, folders or single tests (path::name) with "
+        "pytest.",
         "paths",
         paths={"type": "array", "items": {"type": "string"}},
     ),
@@ -163,6 +215,16 @@ TOOLS = (
     _tool(
         "finish", "End the work; the change is complete.", "summary", summary="string"
     ),
+)
+
+
+# Ends that say nothing against the change made so far.
+_KEEPS_THE_CHANGE = frozenset(
+    {
+        "resource_exhaustion",
+        "provider_failure",
+        "provider_request_contract_rejected",
+    }
 )
 
 
@@ -195,6 +257,13 @@ class _Workspace:
     root: Path
     scope: Any
     deadline_at: datetime
+    original: Path
+    # Kept free of model requests; see ``FINISH_SECONDS``.
+    reserve_seconds: float = 0
+    # The recorded change this attempt continues, as {path: content hash}.
+    continued: dict[str, str | None] = field(default_factory=dict)
+    # Whether the attempt it comes from had finished its work.
+    continues_finished: bool = False
     # The last outcome of each test selection since the last edit.
     checks: dict[str, tuple[bool, str]] = field(default_factory=dict)
 
@@ -215,6 +284,18 @@ class _Workspace:
                 "resource_exhaustion",
             )
         return left
+
+    def request_seconds(self) -> int:
+        """How long the next model request may take."""
+
+        left = int(self.seconds_left() - self.reserve_seconds)
+        if left < 1:
+            raise IterativeStop(
+                "iterative_time_limit",
+                "The time for model requests was used before the work was finished",
+                "resource_exhaustion",
+            )
+        return min(REQUEST_SECONDS, left)
 
     def list_files(self, path: str) -> str:
         scope = _validate_search_scope(path)
@@ -240,17 +321,23 @@ class _Workspace:
                 return "\n".join([*found[:MAX_LISTED_FILES], rest])
         return "\n".join(found) or "No files."
 
-    def read_file(self, path: str, start_line: int = 1) -> str:
+    def _readable(self, path: str) -> Any:
         if _credential_like(Path(path).name):
             raise _Refused("this file may hold credentials and is not shown")
-        seen = _observe_entry(self.root, path, require_file=True)
+        return _observe_entry(self.root, path, require_file=True)
+
+    def read_file(self, path: str, start_line: int = 1, end_line: int = 0) -> str:
+        seen = self._readable(path)
         name = seen.path.value
         descriptor = os.open(self.root / name, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(descriptor, encoding="utf-8", errors="replace") as handle:
             lines = handle.read().splitlines(keepends=True)
         first = max(1, start_line)
+        end = first - 1 + MAX_READ_LINES
+        if end_line >= first:
+            end = min(end, end_line)
         shown, size = [], 0
-        for line in lines[first - 1 : first - 1 + MAX_READ_LINES]:
+        for line in lines[first - 1 : end]:
             size += len(line)
             if size > MAX_OBSERVATION_CHARS and shown:
                 break
@@ -278,7 +365,7 @@ class _Workspace:
         return "\n".join(lines) or "No matches."
 
     def edit_file(self, path: str, old: str, new: str) -> str:
-        seen = _observe_entry(self.root, path, require_file=True)
+        seen = self._readable(path)
         source = (self.root / seen.path.value).read_bytes().decode("utf-8")
         if "\r\n" in source:
             # read_file shows plain line ends; the file keeps its own.
@@ -288,17 +375,34 @@ class _Workspace:
         count = source.count(old)
         if not old or count != 1:
             raise _Refused(f"old occurs {count if old else 0} times, not exactly once")
+        # Whole content: replace_in_file also accepts near matches and rewrites
+        # line ends.
+        self._apply(
+            {"op": "write_file", "path": path, "content": source.replace(old, new)}
+        )
+        return f"Changed {seen.path.value}. Earlier test results no longer count."
+
+    def create_file(self, path: str, content: str) -> str:
+        name = declare(path)
+        if os.path.lexists(self.root / name.value):
+            raise _Refused("this path exists; change a file with edit_file")
+        self._apply({"op": "write_file", "path": path, "content": content})
+        return f"Added {name.value}. Earlier test results no longer count."
+
+    def delete_file(self, path: str) -> str:
+        name = _observe_entry(self.root, path, require_file=True).path
+        self._apply({"op": "delete_file", "path": path})
+        return f"Deleted {name.value}. Earlier test results no longer count."
+
+    def _apply(self, *operations: dict[str, str]) -> None:
+        """Write through the owner of mutations, or raise and say why not."""
+
+        for operation in operations:
+            # Refused before the file is opened, which would already empty it.
+            operation.get("content", "").encode("utf-8")
         result = ExecutorService.execute_file_ops(
             self.root,
-            # Whole content: replace_in_file also accepts near matches and
-            # rewrites line ends. Without a creation grant this adds no file.
-            [
-                {
-                    "op": "write_file",
-                    "path": path,
-                    "content": source.replace(old, new),
-                }
-            ],
+            list(operations),
             accepted_path_authority=self.scope,
             authority_check=lambda: _reserve_mutation_authority(
                 self.ctx.db, self.ctx.session_id, self.ctx.task_id
@@ -312,7 +416,6 @@ class _Workspace:
         if not result.get("success"):
             raise _Refused(str(result.get("output")))
         self.checks.clear()
-        return f"Changed {seen.path.value}. Earlier test results no longer count."
 
     def run_tests(self, paths: list[str]) -> str:
         if not paths or any(
@@ -329,6 +432,8 @@ class _Workspace:
         )
         if code != 5:
             self.checks[selection] = (code == 0, output)
+        if code == 0 and len(output) > MAX_PASSED_CHARS:
+            return f"{result}\n[...]\n{output[-MAX_PASSED_CHARS:]}"
         return f"{result}\n{_clip(output, keep_end=True)}"
 
     def run_temporary_test(self, code: str) -> str:
@@ -374,20 +479,90 @@ class _Workspace:
         return code, result, output
 
     def changed_files(self) -> list[str]:
-        """Authorized files whose content differs from the original project."""
+        """Files that differ from the original project, each within the scope."""
+
+        def unsafe(path: str) -> IterativeStop:
+            return IterativeStop(
+                "iterative_workspace_unsafe",
+                f"{path} is no longer a regular file",
+                "validation_failure",
+            )
 
         changed = []
         for grant in self.scope.grants:
+            path = grant.path.value
             seen = observe(self.root, grant.path)
-            if seen.entry_type is not EntryType.REGULAR_FILE:
-                raise IterativeStop(
-                    "iterative_workspace_unsafe",
-                    f"{grant.path.value} is no longer a regular file",
-                    "validation_failure",
-                )
-            if seen.content_sha256 != grant.baseline_content_hash:
-                changed.append(grant.path.value)
+            if seen.entry_type is EntryType.MISSING and not seen.symlink_segment:
+                if grant.grant_class is GrantClass.DELETION_AUTHORIZED:
+                    changed.append(path)
+                elif grant.grant_class is not GrantClass.CREATION_AUTHORIZED:
+                    raise unsafe(path)
+            elif seen.entry_type is not EntryType.REGULAR_FILE:
+                raise unsafe(path)
+            elif seen.content_sha256 != grant.baseline_content_hash:
+                changed.append(path)
+        known = {grant.path.value for grant in self.scope.grants}
+        known.update(self.scope.withheld or ())
+        for path, content in _project_files(self.root).items():
+            if path in known:
+                continue
+            if content.startswith("not_grantable:"):
+                raise unsafe(path)
+            changed.append(path)
         return changed
+
+    def require_kept_tests(self) -> None:
+        """Say now what Completion would refuse; the model can still restore it."""
+
+        findings = check_test_preservation(
+            {
+                "modified_files": [
+                    path
+                    for path in self.changed_files()
+                    if (self.original / path).is_file() and (self.root / path).is_file()
+                ],
+                "snapshot_path": str(self.original),
+            },
+            self.root,
+        )
+        weaker = [
+            f"{item.path}: {item.message}"
+            for item in findings
+            if item.code == "test_weakened_or_removed"
+        ]
+        if weaker:
+            raise _Refused(
+                "the project's own tests may not lose checks. Restore them: "
+                + "; ".join(weaker[:5])
+            )
+
+    def content(self, paths: list[str]) -> dict[str, str | None]:
+        return {
+            path: observe(self.root, declare(path)).content_sha256 for path in paths
+        }
+
+    def final_checks(self, changed: list[str]) -> str:
+        """One bounded run on the change as it is, without the model."""
+
+        if not self.checks:
+            tests = [path for path in changed if is_python_test_path(path, self.root)]
+            tests = [path for path in tests if (self.root / path).is_file()]
+            tests += existing_regression_tests(self.root, changed)
+            if not tests:
+                return "No test is known to cover the change, so none was run."
+            try:
+                self.run_tests(list(dict.fromkeys(tests)))
+            except (_Refused, IterativeStop) as exc:
+                return f"Its tests did not run: {exc}."
+        if not self.checks:
+            return "Its test files hold no test that pytest runs."
+        return (
+            "; ".join(
+                f"{'Passed' if passed else 'Failed'}: {selection}"
+                for selection, (passed, _) in self.checks.items()
+            )
+            + "."
+        )
 
 
 _ARGUMENTS: dict[str, dict[str, tuple[type, bool]]] = {
@@ -409,7 +584,8 @@ def _arguments(name: str, raw: Any) -> dict[str, Any]:
     if declared is None:
         raise _Refused(f"there is no tool {name!r}; use {', '.join(_ARGUMENTS)}")
     try:
-        given = json.loads(raw or "")
+        # Some servers send the arguments as text, some already decoded.
+        given = raw if isinstance(raw, dict) else json.loads(raw or "")
     except (TypeError, ValueError):
         raise _Refused("the arguments are not valid JSON") from None
     if not isinstance(given, dict):
@@ -452,14 +628,14 @@ def _fit(messages: list[dict[str, Any]]) -> None:
         )
 
 
-def _ask(ctx: Any, messages: list[dict[str, Any]]) -> dict[str, Any]:
+def _ask(ctx: Any, messages: list[dict[str, Any]], seconds: int) -> dict[str, Any]:
     """One request through the product's client, which counts and limits it."""
 
     try:
         result = asyncio.run(
             ctx.runtime_service.execute_task(
                 ctx.prompt,
-                timeout_seconds=REQUEST_SECONDS,
+                timeout_seconds=seconds,
                 diagnostic_label=STAGE,
                 diagnostic_metadata={"stage": STAGE},
                 invocation_options=RuntimeInvocationOptions(
@@ -477,13 +653,39 @@ def _ask(ctx: Any, messages: list[dict[str, Any]]) -> dict[str, Any]:
         }.get(exc.outcome, "iterative_request_refused")
         raise IterativeStop(limit, str(exc), "resource_exhaustion") from exc
     except (AgentRuntimeError, WorkflowLifecycleError) as exc:
+        if getattr(exc, "provider_failure_classification", None) == (
+            "provider_request_contract_rejected"
+        ):
+            raise IterativeStop(
+                "iterative_tool_calls_unsupported",
+                "The model server refused a request that offers tools. This way of "
+                f"working needs a server and model with tool calls: {exc}"[:500],
+                "provider_request_contract_rejected",
+            ) from exc
         raise IterativeStop(
             "iterative_provider_failed", str(exc)[:500], "provider_failure"
         ) from exc
     return json.loads(result["output"])
 
 
-def _work(ctx: Any, workspace: _Workspace) -> str:
+def _allowance(ctx: Any, sizes: list[int]) -> tuple[int, int]:
+    """Requests left, and input tokens used, by the budget owner's own records.
+
+    The total counts every input token a request carried, cached or not: caching
+    changes what a server computes, not what the model was given. A server that
+    reports no usage is counted by size, four bytes to a token.
+    """
+
+    from app.models import TaskExecution
+
+    budget = resolve_task_execution_workflow(ctx.db, ctx.task_execution_id)
+    attempt = ctx.db.get(TaskExecution, ctx.task_execution_id)
+    ctx.db.refresh(attempt)
+    used = max(attempt.tokens_in or 0, 0) or sum(sizes) // 4
+    return budget.max_requests - budget.reserved_requests, used
+
+
+def _work(ctx: Any, workspace: _Workspace, background: str) -> str:
     """Ask, act and observe until the model finishes; returns its summary."""
 
     actions: dict[str, Callable[..., str]] = {
@@ -493,27 +695,49 @@ def _work(ctx: Any, workspace: _Workspace) -> str:
         {"role": "system", "content": SYSTEM},
         {
             "role": "user",
-            "content": f"Task:\n{ctx.prompt}\n\nProject files:\n"
+            "content": f"Task:\n{ctx.prompt}\n\n{background}Project files:\n"
             + _clip(workspace.list_files(".")),
         },
     ]
+    sizes: list[int] = []
+    used = last = without_call = 0
     while True:
         workspace.require_attempt()
-        workspace.seconds_left()
+        seconds = workspace.request_seconds()
         _fit(messages)
+        # The conversation only grows, so the next request is as large at least.
+        if used + last > settings.ITERATIVE_EXECUTOR_MAX_INPUT_TOKENS:
+            raise IterativeStop(
+                "iterative_input_token_limit",
+                f"The model was given {used} input tokens, and another request "
+                "would exceed the limit",
+                "resource_exhaustion",
+            )
         # The budget writes on its own connection; hold no read snapshot open.
         ctx.db.commit()
+        sizes.append(len(json.dumps([messages, TOOLS])))
         try:
-            answer = _ask(ctx, messages)
+            answer = _ask(ctx, messages, seconds)
         except IterativeStop:
             # Say what really ended the work: a stop closes the budget as well,
             # and the budget cuts a request off at the time limit.
             workspace.require_attempt()
-            workspace.seconds_left()
+            workspace.request_seconds()
             raise
+        before = used
+        requests_left, used = _allowance(ctx, sizes)
+        last = used - before
         calls = answer.get("tool_calls") or []
         cut_off = answer.get("finish_reason") == "length"
         messages.append({"role": "assistant", "content": answer.get("content") or ""})
+        without_call = 0 if calls else without_call + 1
+        if without_call == MAX_ANSWERS_WITHOUT_CALL:
+            raise IterativeStop(
+                "iterative_tool_calls_unsupported",
+                f"The model answered {without_call} times in a row without a tool "
+                "call. This way of working needs a model that calls tools",
+                "provider_request_contract_rejected",
+            )
         if not calls:
             messages.append(
                 {
@@ -537,8 +761,13 @@ def _work(ctx: Any, workspace: _Workspace) -> str:
             try:
                 given = _arguments(name, raw)
                 if name == "finish":
+                    workspace.require_kept_tests()
                     return given["summary"]
                 observation, done = actions[name](**given), True
+                if name in {"list_files", "read_file", "search"} and _still_shown(
+                    messages, observation
+                ):
+                    observation = "Unchanged. The same output is still shown above."
             except (_Refused, DiscoveryContractError, PathAuthorityError) as exc:
                 observation = f"Not done: {exc}"
             except (OSError, UnicodeError) as exc:
@@ -568,6 +797,11 @@ def _work(ctx: Any, workspace: _Workspace) -> str:
             messages.append(
                 {"role": "tool", "tool_call_id": identity, "content": observation}
             )
+            if index == len(calls) - 1 and requests_left <= FEW_REQUESTS:
+                messages[-1]["content"] += (
+                    f"\n[{requests_left} requests left. Call finish when the change "
+                    "is complete.]"
+                )
             ctx.emit_live(
                 "INFO",
                 f"[ITERATIVE] {name or 'unknown tool'}: {'done' if done else 'not done'}",
@@ -580,6 +814,197 @@ def _work(ctx: Any, workspace: _Workspace) -> str:
             )
 
 
+def _still_shown(messages: list[dict[str, Any]], observation: str) -> bool:
+    return len(observation) > 400 and any(
+        message["role"] == "tool" and message["content"].startswith(observation)
+        for message in messages
+    )
+
+
+def _continue(ctx: Any, workspace: _Workspace) -> str:
+    """Start from the change the reviewer sent back; says what it is.
+
+    Refused, each by its reason, when the project's files are no longer those the
+    change was made on, when the recorded content is not what was reviewed, and
+    when this attempt's own scope does not cover it.
+    """
+
+    from app.models import TaskExecution, TaskStatus
+
+    found = sent_back_change(ctx)
+    if found is None:
+        return ""
+    witness, change = found
+    lists = {
+        name: [str(path) for path in change.get(f"{name}_files") or []]
+        for name in ("added", "modified", "deleted")
+    }
+    files = Path(str(change.get("artifact_path") or ""))
+
+    def refuse(reason: str, message: str) -> IterativeStop:
+        return IterativeStop(f"iterative_{reason}", message, "validation_failure")
+
+    review = change.get("review_decision") or {}
+    reviewed = (review.get("candidate_validation") or {}).get("candidate_identity")
+    if not files.is_dir() or (
+        reviewed and candidate_delta_identity(change, project_dir=files) != reviewed
+    ):
+        raise refuse(
+            "continuation_content_mismatch",
+            "The recorded change is missing or is not the content that was reviewed",
+        )
+    original = recorded_original_hashes(
+        ctx.db,
+        task_id=ctx.task_id,
+        session_id=witness.source_session_id,
+        workspace_identity=str(change.get("target_path") or ""),
+    )
+    present = {grant.path.value: grant for grant in workspace.scope.grants}
+    present.update(dict.fromkeys(workspace.scope.withheld or ()))
+    stale = [path for path in lists["added"] if path in present]
+    stale += [
+        path
+        for path in (*lists["modified"], *lists["deleted"])
+        if path not in original
+        or path not in present
+        or (
+            present[path] is not None
+            and present[path].baseline_content_hash != original[path]
+        )
+    ]
+    if stale:
+        raise refuse(
+            "continuation_stale",
+            "The project changed since the recorded change was made: "
+            + ", ".join(stale[:8]),
+        )
+    outside = publication_scope_violations(
+        workspace.scope, **{f"{name}_paths": paths for name, paths in lists.items()}
+    )
+    if outside:
+        raise refuse(
+            "continuation_outside_scope",
+            "The recorded change is outside what this attempt may change: "
+            + ", ".join(sorted({item["path"] for item in outside})[:8]),
+        )
+    before, after = {}, {}
+    try:
+        for path in (*lists["added"], *lists["modified"], *lists["deleted"]):
+            before[path] = after[path] = ""
+            if path not in lists["added"]:
+                before[path] = (workspace.root / path).read_bytes().decode("utf-8")
+            if path not in lists["deleted"]:
+                if observe(files, declare(path)).entry_type is not (
+                    EntryType.REGULAR_FILE
+                ):
+                    raise OSError(path)
+                after[path] = (files / path).read_bytes().decode("utf-8")
+        workspace._apply(
+            *(
+                (
+                    {"op": "delete_file", "path": path}
+                    if path in lists["deleted"]
+                    else {"op": "write_file", "path": path, "content": after[path]}
+                )
+                for path in after
+            )
+        )
+    except (OSError, UnicodeError, _Refused) as exc:
+        raise refuse(
+            "continuation_unsupported",
+            f"The recorded change cannot be written again: {exc}",
+        ) from exc
+    workspace.continued = workspace.content(list(after))
+    source = ctx.db.get(TaskExecution, witness.source_task_execution_id)
+    workspace.continues_finished = bool(source and source.status is TaskStatus.DONE)
+    ctx.emit_live(
+        "INFO",
+        "[ITERATIVE] Continuing the recorded change of attempt "
+        f"{witness.source_task_execution_id}",
+        metadata={
+            "phase": STAGE,
+            "reason": "recorded_change_continued",
+            "source_task_execution_id": witness.source_task_execution_id,
+            "change_set_id": witness.change_set_id,
+            "files": len(after),
+        },
+    )
+    difference = "".join(
+        line if line.endswith("\n") else f"{line}\n"
+        for path in after
+        for line in unified_diff(
+            before[path].splitlines(keepends=True),
+            after[path].splitlines(keepends=True),
+            path,
+            path,
+        )
+    )
+    behavior = review.get("task_behavior_verification") or {}
+    failing = behavior.get("own_failing_tests") or []
+    known = [
+        "" if workspace.continues_finished else "The earlier attempt was not finished.",
+        str(behavior.get("limitation") or ""),
+        f"Its own tests that fail: {', '.join(failing[:10])}." if failing else "",
+        str(behavior.get("own_failure_report") or "")[:MAX_CONTEXT_CHARS],
+    ]
+    return "\n".join(
+        (
+            "An earlier attempt made the change below. It is already in the project "
+            "files. The reviewer sent it back with this request:",
+            str(ctx.task.promotion_note or "").strip(),
+            "",
+            "Do what the request says and keep the rest of the change as it is.",
+            *(text for text in known if text),
+            "",
+            "Change so far:",
+            _clip(difference),
+            "",
+        )
+    )
+
+
+def _background(ctx: Any) -> str:
+    """The operator's guidance, and a stored Plan as what it is here: advice."""
+
+    runtime = ctx.runtime_service
+    metadata = (
+        runtime.get_backend_metadata()
+        if hasattr(runtime, "get_backend_metadata")
+        else {}
+    )
+    rules = render_active_human_guidance_section(
+        ctx.db,
+        getattr(ctx.project, "id", None),
+        ctx.session_id,
+        ctx.task_id,
+        getattr(ctx.project, "user_id", None),
+        metadata.get("backend"),
+        metadata.get("model_family"),
+        "execution",
+        MAX_CONTEXT_CHARS,
+    )
+    remarks = _recent_operator_guidance(
+        ctx.db, session_id=ctx.session_id, task_id=ctx.task_id
+    )
+    try:
+        stored = json.loads(ctx.task.steps or "[]")
+    except (TypeError, ValueError):
+        stored = []
+    steps = [
+        f"- {str(step.get('description') or '').strip()}"
+        for step in (stored if isinstance(stored, list) else [])
+        if isinstance(step, dict) and step.get("description")
+    ]
+    parts = (
+        rules,
+        remarks and f"Remarks of the operator:\n{remarks}",
+        steps
+        and "A Plan stored for this Task. It is advice; the Task decides:\n"
+        + "\n".join(steps)[:MAX_CONTEXT_CHARS],
+    )
+    return "".join(f"{part}\n\n" for part in parts if part)
+
+
 def _prepare(ctx: Any, project_root: Path) -> _Workspace:
     """Refuse what this route does not support, then fix the attempt's scope."""
 
@@ -587,20 +1012,43 @@ def _prepare(ctx: Any, project_root: Path) -> _Workspace:
 
     attempt = ctx.db.get(TaskExecution, ctx.task_execution_id)
     budget = resolve_task_execution_workflow(ctx.db, ctx.task_execution_id)
-    backend = getattr(
-        getattr(ctx.runtime_service, "backend_descriptor", None), "name", None
-    )
-    for supported, reason in (
-        (budget and budget.policy_id == ITERATIVE_POLICY_ID, "budget_missing"),
-        (backend == BACKEND, "backend_unsupported"),
-        (ctx.runtime_workspace_used, "workspace_not_isolated"),
-        (ctx.execution_profile == "full_lifecycle", "profile_unsupported"),
-        (not ctx.task.steps and not ctx.orchestration_state.plan, "plan_present"),
+    backend = getattr(ctx.runtime_service, "backend_descriptor", None)
+    for supported, reason, message in (
+        (
+            budget and budget.policy_id == ITERATIVE_POLICY_ID,
+            "budget_missing",
+            "it has no request budget of its own",
+        ),
+        (
+            getattr(
+                getattr(backend, "capabilities", None),
+                "supports_tool_conversation",
+                False,
+            ),
+            "backend_unsupported",
+            f"the backend {getattr(backend, 'name', None)!r} has no conversation with "
+            "tool calls",
+        ),
+        (
+            ctx.runtime_workspace_used,
+            "workspace_not_isolated",
+            "it has no workspace of its own",
+        ),
+        (
+            ctx.execution_profile == "full_lifecycle",
+            "profile_unsupported",
+            f"the execution profile {ctx.execution_profile!r} is not supported",
+        ),
+        (
+            not ctx.orchestration_state.plan,
+            "plan_in_progress",
+            "it resumes a Plan that was already being carried out",
+        ),
     ):
         if not supported:
             raise IterativeStop(
                 f"iterative_{reason}",
-                "The iterative executor does not support this attempt",
+                f"The iterative executor cannot work on this attempt: {message}",
                 "validation_failure",
             )
     root = Path(ctx.orchestration_state.project_dir).resolve()
@@ -612,7 +1060,15 @@ def _prepare(ctx: Any, project_root: Path) -> _Workspace:
         session_instance_id=ctx.claimed_session_instance_id,
         verification_stage=STAGE,
     )
-    workspace = _Workspace(ctx, context, root, None, budget.deadline_at)
+    workspace = _Workspace(
+        ctx,
+        context,
+        root,
+        None,
+        budget.deadline_at,
+        Path(project_root),
+        min(FINISH_SECONDS, budget.max_duration_seconds / 10),
+    )
     workspace.require_attempt()
     workspace.scope = record_task_scope_authority(
         ctx.db,
@@ -626,18 +1082,53 @@ def _prepare(ctx: Any, project_root: Path) -> _Workspace:
     return workspace
 
 
+def _kept_change(workspace: _Workspace, reason: str) -> dict[str, Any] | None:
+    """What an attempt that ran out left behind, as its review record."""
+
+    try:
+        changed = workspace.changed_files()
+    except (IterativeStop, PathAuthorityError):
+        return None
+    if not changed or workspace.content(changed) == workspace.continued:
+        # Nothing new: the recorded change stays with the attempt that made it.
+        return None
+    workspace.require_attempt()
+    checks = workspace.final_checks(changed)
+    # A stop during that run ends the attempt as a stop.
+    workspace.require_attempt()
+    return {
+        "outcome": EXECUTION_NOT_COMPLETED_OUTCOME,
+        "held_for_review": False,
+        "publication_eligible": False,
+        "verification_insufficient": True,
+        "reason": reason,
+        "changed_count": len(changed),
+        "warning_flags": [],
+        "task_behavior_verification": {
+            "status": "attempt_incomplete",
+            "task_specific": False,
+            "limitation": f"The attempt ended early ({reason}). {checks}",
+        },
+    }
+
+
 def execute_iterative_attempt(*, ctx: Any, project_root: Path) -> dict[str, Any]:
     """Produce a candidate for Completion, or end the attempt with its reason."""
 
+    workspace = kept = None
     try:
         workspace = _prepare(ctx, project_root)
-        summary = _work(ctx, workspace)
+        background = _background(ctx) + _continue(ctx, workspace)
+        summary = _work(ctx, workspace, background)
         workspace.require_attempt()
         changed = workspace.changed_files()
-        if not changed:
+        if not changed or (
+            workspace.continues_finished
+            and workspace.content(changed) == workspace.continued
+        ):
             raise IterativeStop(
                 "iterative_no_effective_change",
-                "The model finished without changing the project's source",
+                "The model finished without changing the project",
             )
     except (IterativeStop, PathAuthorityError) as exc:
         reason = getattr(exc, "reason", None) or getattr(
@@ -645,16 +1136,30 @@ def execute_iterative_attempt(*, ctx: Any, project_root: Path) -> dict[str, Any]
         )
         category = getattr(exc, "category", "validation_failure")
         ctx.db.rollback()
+        if workspace and category in _KEEPS_THE_CHANGE:
+            kept = _kept_change(workspace, reason)
+        message = f"{reason}: {exc}"
+        if kept:
+            message += (
+                f". The change so far is kept ({kept['changed_count']} files). "
+                f"{kept['task_behavior_verification']['limitation']} "
+                "Use Request Changes to continue it."
+            )
         _persist_terminal_execution_failure(
             db=ctx.db,
             session=ctx.session,
             task=ctx.task,
             session_task_link=ctx.session_task_link,
             task_execution_id=ctx.task_execution_id,
-            error_message=f"{reason}: {exc}",
+            error_message=message,
             failure_category=category,
         )
-        return {"status": "failed", "reason": reason, "failure_category": category}
+        return {
+            "status": "failed",
+            "reason": reason,
+            "failure_category": category,
+            "kept_change_review": kept,
+        }
     failed = [output for passed, output in workspace.checks.values() if not passed]
     outputs = failed or [output for _, output in workspace.checks.values()]
     ctx.orchestration_state.execution_results = [

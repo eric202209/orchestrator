@@ -454,6 +454,19 @@ export function describeVerificationEvidence(
     });
   }
 
+  const rewritten = behavior?.changed_original_tests || [];
+  if (rewritten.length > 0) {
+    lines.push({
+      label: 'Original tests that were changed',
+      result: 'They no longer show the original behavior. Check that the Task asks for each change',
+      tests: rewritten,
+    });
+  }
+
+  if (behavior?.status === 'attempt_incomplete' && behavior.limitation) {
+    lines.push({ label: 'Attempt not finished', result: behavior.limitation });
+  }
+
   const notExecuted = behavior?.checks_not_executed || [];
   if (notExecuted.length > 0) {
     lines.push({

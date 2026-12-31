@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import CodeType
-from typing import Any, Iterable, Literal, Optional
+from typing import Any, Iterable, Iterator, Literal, Optional
 
 CommandQuality = Literal[
     "behavioral", "regression_test", "smoke_only", "insufficient", "missing"
@@ -758,6 +758,61 @@ def _scan_test_evidence(
     return found
 
 
+def _modified_test_files(
+    change_set: dict[str, Any], snapshot_root: Path, target_root: Path
+) -> Iterator[tuple[str, Path, Path]]:
+    """Each changed test file by name, before and after."""
+
+    for raw_path in change_set.get("modified_files") or []:
+        rel_path = str(raw_path).replace("\\", "/").lstrip("./")
+        if not is_python_test_path(rel_path, snapshot_root):
+            continue
+        before_path = (snapshot_root / rel_path).resolve()
+        after_path = (target_root / rel_path).resolve()
+        if (
+            before_path.is_relative_to(snapshot_root.resolve())
+            and after_path.is_relative_to(target_root.resolve())
+            and before_path.is_file()
+            and after_path.is_file()
+        ):
+            yield rel_path, before_path, after_path
+
+
+def changed_original_tests(change_set: dict[str, Any], project_dir: Path) -> list[str]:
+    """Tests the project already had and the candidate wrote differently.
+
+    Their result says nothing about the behavior they checked before. Whether the
+    Task asked for that change is the reviewer's decision.
+    """
+
+    def tests(path: Path) -> dict[str, str]:
+        try:
+            tree = ast.parse(path.read_bytes())
+        except (SyntaxError, ValueError):
+            return {}
+        return {
+            node.name: ast.dump(node)
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("test")
+        }
+
+    snapshot_raw = str(change_set.get("snapshot_path") or "").strip()
+    if not snapshot_raw:
+        return []
+    changed = []
+    for name, before_path, after_path in _modified_test_files(
+        change_set, Path(snapshot_raw), project_dir
+    ):
+        after = tests(after_path)
+        changed += [
+            f"{name}::{test}"
+            for test, body in tests(before_path).items()
+            if after.get(test) != body
+        ]
+    return changed
+
+
 def _scan_assertion_drops(
     change_set: dict[str, Any],
     project_dir: str | Path,
@@ -771,22 +826,9 @@ def _scan_assertion_drops(
         return []
 
     findings: list[IntegrityFinding] = []
-    for raw_path in change_set.get("modified_files") or []:
-        rel_path = str(raw_path).replace("\\", "/").lstrip("./")
-        if not is_python_test_path(rel_path, snapshot_root):
-            continue
-        before_path = (snapshot_root / rel_path).resolve()
-        after_path = (target_root / rel_path).resolve()
-        try:
-            if not before_path.is_relative_to(snapshot_root.resolve()):
-                continue
-            if not after_path.is_relative_to(target_root.resolve()):
-                continue
-        except ValueError:
-            continue
-        if not before_path.is_file() or not after_path.is_file():
-            continue
-
+    for rel_path, before_path, after_path in _modified_test_files(
+        change_set, snapshot_root, target_root
+    ):
         before_counts = _assertion_counts_by_test(before_path)
         after_counts = _assertion_counts_by_test(after_path)
         for test_name, before_count in sorted(before_counts.items()):

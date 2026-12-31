@@ -53,6 +53,9 @@ from app.services.orchestration.validation.path_authority import (
     declare,
     observe,
 )
+from app.services.orchestration.validation.task_scope_authority import (
+    TaskScopeAuthority,
+)
 from app.services.orchestration.planning.orientation_import_facts import is_test_path
 
 
@@ -525,7 +528,21 @@ class ExecutorService:
             ):
                 return declared.value
 
-        if op_name == "delete_file":
+        # A Task scope knows every original file. A file it lets the attempt add is
+        # the attempt's own: writing it again or removing it touches nothing else.
+        own_new_file = isinstance(
+            accepted_path_authority, TaskScopeAuthority
+        ) and accepted_path_authority.may_create(declared)
+        if own_new_file and op_name in {"write_file", "delete_file"}:
+            required_class = GrantClass.CREATION_AUTHORIZED
+            if observation.exists and observation.entry_type is not (
+                EntryType.REGULAR_FILE
+            ):
+                raise PathAuthorityError(
+                    "path_target_type_invalid",
+                    f"{op_name} target is not a regular file: {declared.value}",
+                )
+        elif op_name == "delete_file":
             required_class = GrantClass.DELETION_AUTHORIZED
         elif op_name == "replace_in_file":
             required_class = GrantClass.EXISTING_MUTABLE

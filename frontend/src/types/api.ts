@@ -81,6 +81,7 @@ export interface ChangeSetReviewDecision {
     own_failure_report?: string;
     changed_test_support?: { status: 'hidden' | 'not_established'; paths: string[]; tests: string[] };
     retired_tests?: string[];
+    changed_original_tests?: string[];
     untested_changes?:
       | { status: 'not_established'; cause: string }
       | {

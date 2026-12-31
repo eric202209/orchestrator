@@ -58,7 +58,10 @@ class RuntimeInvocationOptions:
     # orchestration code; unset means the runtime's own role.
     output_policy_role: str | None = None
     # The complete message list of a multi-turn invocation and the tools it
-    # offers (P52-EXEC-06). The answer is then the assistant message as JSON.
+    # offers (P52-EXEC-06), written as chat-completions messages and function
+    # tools. This is the product's own form: an adapter for a server with another
+    # one translates both ways. The answer is then JSON with ``content``,
+    # ``tool_calls`` and ``finish_reason`` ("length" when it was cut off).
     conversation: tuple[Mapping[str, object], ...] | None = None
     tools: tuple[Mapping[str, object], ...] | None = None
 

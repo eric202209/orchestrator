@@ -288,6 +288,13 @@ def declare(text: Any, *, context: DeclarationContext | None = None) -> Canonica
     return CanonicalPath("/".join(segments), tuple(segments))
 
 
+def folded_parents(path: CanonicalPath) -> list[str]:
+    """The case-folded key of every folder above ``path``."""
+
+    parts = path.fold_key.split("/")
+    return ["/".join(parts[:end]) for end in range(1, len(parts))]
+
+
 def paths_conflict(left: CanonicalPath, right: CanonicalPath) -> bool:
     """True when two grants cannot coexist in one authority.
 
@@ -705,28 +712,30 @@ class AcceptedPathAuthority:
                 raise PathGrantError(
                     "grant_invalid", "grants must be PathGrant instances"
                 )
-        # Grant counts are bounded by the plan's requested scope (a few dozen),
-        # so the pairwise conflict scan is deliberately simple and exhaustive
-        # rather than relying on sort adjacency, which does not detect all
-        # nesting pairs.
-        for left_index, left in enumerate(ordered):
-            for right in ordered[left_index + 1 :]:
-                if left.path.value == right.path.value:
-                    raise PathGrantError(
-                        "duplicate_grant_path",
-                        f"duplicate grant for path: {left.path.value}",
-                    )
-                if left.path.fold_key == right.path.fold_key:
-                    raise PathGrantError(
-                        "path_alias_conflict",
-                        "case-aliased grants: "
-                        f"{left.path.value} and {right.path.value}",
-                    )
-                if paths_conflict(left.path, right.path):
+        # A Task scope grants every file of a project, so this looks each path
+        # and its parent folders up instead of comparing all pairs. It finds
+        # what ``paths_conflict`` finds.
+        by_key: dict[str, CanonicalPath] = {}
+        for grant in ordered:
+            other = by_key.setdefault(grant.path.fold_key, grant.path)
+            if other is grant.path:
+                continue
+            if other.value == grant.path.value:
+                raise PathGrantError(
+                    "duplicate_grant_path",
+                    f"duplicate grant for path: {grant.path.value}",
+                )
+            raise PathGrantError(
+                "path_alias_conflict",
+                f"case-aliased grants: {other.value} and {grant.path.value}",
+            )
+        for grant in ordered:
+            for parent in folded_parents(grant.path):
+                if parent in by_key:
                     raise PathGrantError(
                         "path_conflict",
-                        f"nested grants conflict: {left.path.value} "
-                        f"and {right.path.value}",
+                        f"nested grants conflict: {by_key[parent].value} "
+                        f"and {grant.path.value}",
                     )
         return tuple(sorted(ordered, key=lambda item: (item.path.fold_key,)))
 

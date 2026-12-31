@@ -256,14 +256,10 @@ def _code(call) -> str:
 # --------------------------------------------------------------- the record
 
 
-def test_scope_is_the_projects_own_source_and_claims_no_plan(attempt):
+def test_scope_is_the_projects_own_content_and_claims_no_plan(attempt):
     authority = attempt.record()
 
-    assert [str(grant.path) for grant in authority.grants] == [
-        "shapes/__init__.py",
-        "shapes/area.py",
-        "shapes/other.py",
-    ]
+    assert [str(grant.path) for grant in authority.grants] == sorted(PROJECT)
     assert {g.grant_class.value for g in authority.grants} == {"existing_mutable"}
     assert authority.accepted_plan_identity is None
     stored = attempt.db.query(TaskCheckpoint).one()
@@ -348,9 +344,11 @@ def test_changed_source_is_the_evidence_not_a_named_file(attempt):
 @pytest.mark.parametrize(
     "change",
     [
-        {"modified_files": ["tests/test_area.py"]},
-        {"modified_files": ["setup.cfg"]},
-        {"added_files": ["shapes/new.py"]},
+        {"modified_files": [".env"]},
+        {"modified_files": ["shapes/new.py"]},
+        {"added_files": ["shapes/area.py"]},
+        {"added_files": [".github/ci.yml"]},
+        {"added_files": ["venv/new.py"]},
         {"deleted_files": ["shapes/other.py"]},
     ],
 )

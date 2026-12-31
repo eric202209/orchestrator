@@ -207,24 +207,34 @@ def _problems(note: str, change: dict, steps: list[dict[str, Any]]) -> list[str]
     return problems
 
 
-def reviewed_change(ctx: OrchestrationRunContext) -> ReviewedChange | None:
-    """The change this attempt was asked to correct, when it can be continued."""
+def sent_back_change(ctx: OrchestrationRunContext) -> tuple[Any, dict] | None:
+    """The record of what this attempt was asked to correct, and that change."""
 
     if getattr(ctx, "acceptance_authority_status", None) != "verified_request_changes":
         return None
     from app.models import RequestChangesIssuanceWitness, TaskExecutionChangeSet
-    from app.services.orchestration.validation.path_authority import (
-        PathAuthorityError,
-    )
 
     # The Worker verified this insert-only row under the project lock when it
     # admitted the attempt; the Task's review state has moved on since then.
     witness = ctx.db.get(RequestChangesIssuanceWitness, ctx.task_execution_id)
     if witness is None:
         return None
-    change = ctx.task_service.changesets.record_payload(
+    return witness, ctx.task_service.changesets.record_payload(
         ctx.db.get(TaskExecutionChangeSet, witness.change_set_id)
     )
+
+
+def reviewed_change(ctx: OrchestrationRunContext) -> ReviewedChange | None:
+    """The change this attempt was asked to correct, when it can be continued."""
+
+    from app.services.orchestration.validation.path_authority import (
+        PathAuthorityError,
+    )
+
+    found = sent_back_change(ctx)
+    if found is None:
+        return None
+    witness, change = found
     try:
         steps = _steps(ctx, change, witness.source_session_id)
     except (ValueError, OSError, PathAuthorityError) as exc:

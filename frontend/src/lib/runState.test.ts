@@ -281,6 +281,17 @@ describe('describeVerificationEvidence', () => {
     expect(line('not_established')?.result).toContain('could not be established');
   });
 
+  it('names original tests that were changed, and an attempt that ended early', () => {
+    const lines = describeBehavior({
+      status: 'attempt_incomplete',
+      limitation: 'The attempt ended early (iterative_request_limit).',
+      changed_original_tests: ['tests/t.py::test_old'],
+    });
+    const line = (label: string) => lines.find((item) => item.label === label);
+    expect(line('Original tests that were changed')?.tests).toEqual(['tests/t.py::test_old']);
+    expect(line('Attempt not finished')?.result).toContain('iterative_request_limit');
+  });
+
   it('names tests that failed once and passed when repeated', () => {
     const line = describeBehavior({ ...generated, unsteady_tests: ['tests/t.py::test_speed'] })[1];
     expect(line.label).toBe('Tests with changing results');

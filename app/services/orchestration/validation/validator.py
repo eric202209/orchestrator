@@ -70,6 +70,7 @@ from .candidate_checks import (
     validate_candidate_delta,
 )
 from .integrity import (
+    changed_original_tests,
     check_test_preservation,
     classify_verification_command,
     is_product_source_path,
@@ -4208,7 +4209,10 @@ class ValidatorService:
                 details["accepted_path_authority_identity"] = (
                     accepted_path_authority.authority_identity
                 )
-                details["authorized_scope"] = list(authorized_scope)
+                # A Task scope is every file of the project, on its own record.
+                details["authorized_scope"] = (
+                    [] if task_scoped else list(authorized_scope)
+                )
                 details["verification_scope"] = list(verification_scope)
                 if not task_scoped:
                     details["missing_authorized_paths"] = sorted(
@@ -4279,7 +4283,7 @@ class ValidatorService:
                         ),
                         evidence={
                             "observed_scope": list(observed_scope),
-                            "authorized_scope": list(authorized_scope),
+                            "authorized_scope": details["authorized_scope"],
                             "unauthorized_observed_paths": unauthorized_observed[:20],
                             "enforcement_owner": "execution",
                             "validator_role": "defensive_invariant_check",
@@ -4448,6 +4452,15 @@ class ValidatorService:
             for finding in integrity_findings
             if finding.severity == "error" and finding.confidence == "high"
         ]
+        if task_scoped:
+            # The operator's own declaration covers deleting a test file.
+            declared = operator_deletion_declaration(description).authorized
+            integrity_blockers = [
+                finding
+                for finding in integrity_blockers
+                if finding.path not in declared
+                or finding.path not in (change_set or {}).get("deleted_files", ())
+            ]
         verification_insufficient = False
         semantic_violation_codes: List[str] = []
         if best_command_quality == "missing":
@@ -4546,10 +4559,17 @@ class ValidatorService:
                         f"Verification integrity blocker: {finding.message}"
                     )
         elif integrity_blockers:
-            warnings.extend(
-                f"Verification integrity warning: {finding.message}"
-                for finding in integrity_blockers[:5]
-            )
+            for finding in integrity_blockers[:5]:
+                # No accepted Plan chose to touch this test, so a Task scope,
+                # which covers every file, does not settle that it may shrink.
+                if task_scoped and finding.code == "test_weakened_or_removed":
+                    rejected.append(
+                        f"Verification integrity blocker: {finding.message}"
+                    )
+                else:
+                    warnings.append(
+                        f"Verification integrity warning: {finding.message}"
+                    )
         # PHASE36-MAINT-VSA: minimum evidence floor.  Source mutation without
         # applicable verification may complete but must not auto-promote.
         # Smoke-only stays governed by the repair class above (Phase 10L).
@@ -4925,8 +4945,27 @@ class ValidatorService:
                 )
                 if text
             )
+        rewritten_tests = (
+            changed_original_tests(change_set, project_dir)
+            if task_scoped and isinstance(change_set, dict)
+            else []
+        )
+        if rewritten_tests:
+            task_behavior_verification["changed_original_tests"] = rewritten_tests[:20]
+            symbol_limitation = "; ".join(
+                text
+                for text in (
+                    "the candidate changed test(s) the project already had, so they "
+                    "no longer show the original behavior: "
+                    + ", ".join(rewritten_tests[:5]),
+                    symbol_limitation,
+                )
+                if text
+            )
         if symbol_limitation and (
-            retired_tests or not task_behavior_verification["task_specific"]
+            retired_tests
+            or rewritten_tests
+            or not task_behavior_verification["task_specific"]
         ):
             details["validation_evidence"]["verification_insufficient"] = True
             details["validation_evidence"]["task_behavior_verification"] = {

@@ -630,13 +630,10 @@ class BaselinePromotionService:
         workspace_identity = (
             str(Path(str(captured_workspace)).resolve()) if captured_workspace else None
         )
-        # An attempt without a Plan has the scope recorded for it.
-        authority: Any = (
-            load_task_scope_authority(
-                self.db, task_execution=execution, workspace_identity=workspace_identity
-            )
-            if plan is None
-            else None
+        # An attempt that ran without a Plan has the scope recorded for it, also
+        # when the Task holds a Plan that this attempt did not use.
+        authority: Any = load_task_scope_authority(
+            self.db, task_execution=execution, workspace_identity=workspace_identity
         )
         if authority is None:
             if not isinstance(plan, list):
