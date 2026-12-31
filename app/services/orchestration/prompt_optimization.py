@@ -33,16 +33,6 @@ class PerformanceTracker:
             return duration
         return 0.0
 
-    def get_average(self, name: str) -> float:
-        if name in self.timings and len(self.timings[name]) > 1:
-            # Calculate average duration between starts and ends
-            durations = []
-            for i in range(0, len(self.timings[name]) - 1, 2):
-                if i + 1 < len(self.timings[name]):
-                    durations.append(self.timings[name][i + 1] - self.timings[name][i])
-            return sum(durations) / len(durations) if durations else 0
-        return 0.0
-
 
 # Global performance tracker
 perf_tracker = PerformanceTracker()

@@ -77,36 +77,6 @@ def verify_session_token(token: str, *, require_active: bool = True) -> Optional
         return None
 
 
-def generate_ws_ticket() -> str:
-    """Generate a short-lived, one-time WebSocket ticket.
-
-    The ticket is a signed JWT valid for ~2 minutes. Used to authenticate
-    WebSocket connections without exposing a long-lived bearer token in
-    query params.
-    """
-    ticket_id = secrets.token_urlsafe(12)
-    expire = datetime.now(timezone.utc) + timedelta(minutes=2)
-
-    payload = {
-        "tid": ticket_id,
-        "exp": expire,
-        "type": "ws_ticket",
-    }
-    token = jwt.encode(payload, _get_secret_key(), algorithm=ALGORITHM)
-    return token
-
-
-def verify_ws_ticket(token: str) -> Optional[dict]:
-    """Verify and decode a WebSocket ticket. Returns payload or None."""
-    try:
-        payload = jwt.decode(token, _get_secret_key(), algorithms=[ALGORITHM])
-        if payload.get("type") != "ws_ticket":
-            return None
-        return payload
-    except Exception:
-        return None
-
-
 # ── Server-side session store (in-memory, backed by token sid) ──
 
 _session_store: dict[str, dict] = {}

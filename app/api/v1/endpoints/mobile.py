@@ -4,7 +4,7 @@ Access needs the shared mobile gateway key. The key names no user, so these
 routes cannot authorize what needs one, such as publishing deletions.
 """
 
-import secrets
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
@@ -20,9 +20,11 @@ from fastapi import (
     Request,
     WebSocket,
     WebSocketDisconnect,
+    WebSocketException,
     status,
 )
 from sqlalchemy.orm import Session
+from starlette.requests import HTTPConnection
 from pydantic import BaseModel
 from typing import Any
 
@@ -104,7 +106,13 @@ from app.services.observability.streaming_health import (
     register_stream_connection,
     unregister_stream_connection,
 )
-from app.services.workspace.system_settings import get_effective_mobile_gateway_key
+from app.services.workspace.mobile_connection import (
+    MOBILE_KEY_HEADER,
+    describe_mobile_key,
+    get_mobile_key,
+    mobile_base_url as get_mobile_base_url,
+    mobile_key_matches,
+)
 from app.schemas import TaskPromotionRequest
 from app.services.project.lifecycle import assert_project_launch_eligible
 from app.services.tasks.service import TaskService
@@ -207,7 +215,7 @@ def _build_task_counts(tasks: list[Task]) -> dict[str, int]:
 
 
 def require_mobile_gateway_key(
-    request: Request,
+    request: HTTPConnection,
     x_openclaw_api_key: str | None = Header(default=None, alias="X-OpenClaw-API-Key"),
     authorization: str | None = Header(default=None, alias="Authorization"),
     db: Session = Depends(get_db),
@@ -218,12 +226,11 @@ def require_mobile_gateway_key(
     Accepted headers:
     - X-OpenClaw-API-Key: <key>
     - Authorization: Bearer <key>
+
+    An HTTPConnection is a request or a WebSocket; a WebSocket route has no Request.
     """
-    configured_key, _ = get_effective_mobile_gateway_key(
-        settings.MOBILE_GATEWAY_API_KEY,
-        settings.OPENCLAW_API_KEY,
-        db=db,
-    )
+    configured_key, _ = get_mobile_key(db)
+    is_websocket = request.scope["type"] == "websocket"
 
     if not configured_key:
         logger.warning(
@@ -231,6 +238,8 @@ def require_mobile_gateway_key(
             request.url.path,
             request.client.host if request.client else "unknown",
         )
+        if is_websocket:
+            raise WebSocketException(code=status.WS_1011_INTERNAL_ERROR)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Mobile gateway API key is not configured",
@@ -242,7 +251,7 @@ def require_mobile_gateway_key(
         if scheme.lower() == "bearer" and token:
             presented_key = token
 
-    if not presented_key or not secrets.compare_digest(presented_key, configured_key):
+    if not mobile_key_matches(configured_key, presented_key):
         logger.warning(
             "Mobile API auth failed path=%s client=%s auth_header=%s api_key_header=%s",
             request.url.path,
@@ -250,6 +259,8 @@ def require_mobile_gateway_key(
             bool(authorization),
             bool(x_openclaw_api_key),
         )
+        if is_websocket:
+            raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing mobile gateway API key",
@@ -345,35 +356,6 @@ router = APIRouter(dependencies=[Depends(require_mobile_gateway_key)])
 admin_router = APIRouter(prefix="/mobile-admin", tags=["mobile-admin"])
 
 
-def _get_mobile_shared_key(db: Session) -> tuple[str, str] | tuple[None, None]:
-    return get_effective_mobile_gateway_key(
-        settings.MOBILE_GATEWAY_API_KEY, settings.OPENCLAW_API_KEY, db=db
-    )
-
-
-def _mask_secret(secret: str | None) -> str | None:
-    if not secret:
-        return None
-    if len(secret) <= 8:
-        return "*" * len(secret)
-    return f"{secret[:8]}...{secret[-4:]}"
-
-
-def _derive_mobile_base_url(request: Request) -> str:
-    configured = (settings.MOBILE_BASE_URL or "").strip().rstrip("/")
-    if configured:
-        if configured.endswith("/api/v1"):
-            return f"{configured}/mobile"
-        if configured.endswith("/api/v1/mobile"):
-            return configured
-        if configured.endswith("/mobile"):
-            return configured
-        return f"{configured}/api/v1/mobile"
-
-    base_url = str(request.base_url).rstrip("/")
-    return f"{base_url}{settings.API_V1_STR}/mobile"
-
-
 @admin_router.get("/connection-info")
 def get_mobile_connection_info(
     request: Request,
@@ -381,17 +363,14 @@ def get_mobile_connection_info(
     db: Session = Depends(get_db),
 ):
     """Return recommended mobile connection details for authenticated users."""
-    shared_key, key_source = _get_mobile_shared_key(db)
-    mobile_base_url = _derive_mobile_base_url(request)
+    mobile_base_url = get_mobile_base_url(request.base_url)
     return {
         "user_email": current_user.email,
         "mobile_base_url": mobile_base_url,
         "dashboard_url": mobile_base_url.removesuffix("/api/v1/mobile"),
-        "required_header": "X-OpenClaw-API-Key",
+        "required_header": MOBILE_KEY_HEADER,
         "authorization_header_supported": True,
-        "api_key_configured": bool(shared_key),
-        "api_key_preview": _mask_secret(shared_key),
-        "api_key_source": key_source,
+        **describe_mobile_key(db),
         "available_endpoints": [
             f"{mobile_base_url}/dashboard",
             f"{mobile_base_url}/projects",
@@ -445,14 +424,11 @@ def reveal_mobile_connection_secret(
     db: Session = Depends(get_db),
 ):
     """Return setup metadata without exposing the raw mobile shared key."""
-    shared_key, key_source = _get_mobile_shared_key(db)
     return {
         "user_email": current_user.email,
-        "header_name": "X-OpenClaw-API-Key",
+        "header_name": MOBILE_KEY_HEADER,
         "api_key": None,
-        "api_key_configured": bool(shared_key),
-        "api_key_preview": _mask_secret(shared_key),
-        "api_key_source": key_source,
+        **describe_mobile_key(db),
         "detail": "Raw mobile gateway secrets are not returned by the API",
     }
 
@@ -1312,26 +1288,13 @@ async def pause_mobile_session(
 async def mobile_log_stream(
     session_id: int,
     websocket: WebSocket,
-    api_key: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
 ):
     """Stream live log entries for a session via WebSocket (T024).
 
-    Auth: X-OpenClaw-API-Key header or ?api_key= query param (fallback for WebSocket clients).
+    Auth: the headers of require_mobile_gateway_key; a key in the URL would be logged.
     Closes on terminal session state (stopped/failed/done).
     """
-    configured_key, _ = get_effective_mobile_gateway_key(
-        settings.MOBILE_GATEWAY_API_KEY, settings.OPENCLAW_API_KEY, db=db
-    )
-    presented_key = api_key or websocket.headers.get("X-OpenClaw-API-Key")
-    if (
-        not configured_key
-        or not presented_key
-        or not secrets.compare_digest(presented_key, configured_key)
-    ):
-        await websocket.close(code=4001)
-        return
-
     await websocket.accept()
     register_stream_connection("mobile_session_logs")
     last_log_id = 0
@@ -1370,9 +1333,12 @@ async def mobile_log_stream(
                 last_log_id = log.id
 
             db.expire_all()
-            import asyncio
-
-            await asyncio.sleep(1)
+            try:
+                message = await asyncio.wait_for(websocket.receive(), timeout=1)
+            except asyncio.TimeoutError:
+                continue
+            if message["type"] == "websocket.disconnect":
+                break
     except WebSocketDisconnect:
         pass
     except Exception as exc:

@@ -12,7 +12,6 @@ from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.models import (
-    LogEntry,
     Project,
     RequestChangesIssuanceWitness,
     Session as SessionModel,
@@ -2281,46 +2280,3 @@ class TaskService:
             .all()
         }
         return [item for item in blocking_tasks if item.id in owned_task_ids]
-
-    def mark_step_complete(self, task_id: int, step_num: int):
-        """Mark a step as complete and update current_step"""
-        task = self.get_task(task_id)
-        if not task:
-            raise ValueError(f"Task {task_id} not found")
-
-        task.current_step = step_num
-        self.db.commit()
-        self.db.refresh(task)
-        return task
-
-    def log_task_event(
-        self,
-        task_id: int,
-        session_id: int,
-        session_instance_id: str,
-        level: str,
-        message: str,
-        metadata: dict = None,
-    ):
-        """Log an event for a task with proper instance isolation
-
-        Args:
-            task_id: Task ID
-            session_id: Session ID (new parameter for proper isolation)
-            session_instance_id: Instance UUID (new parameter for proper isolation)
-            level: Log level
-            message: Log message
-            metadata: Optional metadata dict
-        """
-        # Insert log entry with instance tracking
-        log = LogEntry(
-            session_id=session_id,
-            session_instance_id=session_instance_id,  # ✅ Critical for isolation
-            task_id=task_id,
-            level=level,
-            message=message,
-            metadata=metadata,
-        )
-        self.db.add(log)
-        self.db.commit()
-        return log

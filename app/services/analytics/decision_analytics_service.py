@@ -14,7 +14,7 @@ All recommendations are advisory only.
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import and_, case, func as sa_func
@@ -30,13 +30,9 @@ from app.models import (
     TaskExecution,
     TaskStatus,
 )
+from app.services.analytics.windows import windowed_response
 from app.services.orchestration.events.event_types import EventType
 
-_WINDOW_DAYS: Dict[str, Optional[int]] = {
-    "7d": 7,
-    "30d": 30,
-    "all_time": None,
-}
 
 _FAILURE_LIKE_EVENTS = {
     EventType.TOOL_FAILED,
@@ -171,21 +167,19 @@ class DecisionAnalyticsService:
     def compute(self) -> Dict[str, Any]:
         now = datetime.now(UTC)
         events = self._collect_event_records()
-        windows: Dict[str, Any] = {}
-        for label, days in _WINDOW_DAYS.items():
-            since = (now - timedelta(days=days)) if days is not None else None
-            window_events = [
-                e
-                for e in events
-                if since is None
-                or (e.get("timestamp") is not None and e["timestamp"] >= since)
-            ]
-            windows[label] = self._compute_window(since, window_events)
-        return {
-            "windows": windows,
-            "generated_at": now.isoformat(),
-            "metrics_version": 1,
-        }
+
+        def window(_label: str, since: Optional[datetime]) -> Dict[str, Any]:
+            return self._compute_window(
+                since,
+                [
+                    e
+                    for e in events
+                    if since is None
+                    or (e.get("timestamp") is not None and e["timestamp"] >= since)
+                ],
+            )
+
+        return windowed_response(now, window)
 
     def drilldown(
         self,

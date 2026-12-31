@@ -7,19 +7,17 @@ Does not write to any table.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Dict, Optional
 
-from sqlalchemy import func as sa_func
 from sqlalchemy.orm import Session as DbSession
 
 from app.models import Session as SessionModel, Task, TaskExecution, TaskStatus
+from app.services.analytics.windows import (
+    failure_category_distribution,
+    windowed_response,
+)
 
-_WINDOW_DAYS: Dict[str, Optional[int]] = {
-    "7d": 7,
-    "30d": 30,
-    "all_time": None,
-}
 
 # Terminal task execution statuses used in first-attempt rate denominator.
 _TERMINAL_STATUSES = (TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED)
@@ -37,15 +35,7 @@ class OperationalAnalyticsService:
 
     def compute(self) -> Dict[str, Any]:
         now = datetime.now(UTC)
-        windows: Dict[str, Any] = {}
-        for label, days in _WINDOW_DAYS.items():
-            since = (now - timedelta(days=days)) if days is not None else None
-            windows[label] = self._compute_window(since)
-        return {
-            "windows": windows,
-            "generated_at": now.isoformat(),
-            "metrics_version": 1,
-        }
+        return windowed_response(now, lambda _label, since: self._compute_window(since))
 
     # ── private helpers ────────────────────────────────────────────────────────
 
@@ -55,7 +45,9 @@ class OperationalAnalyticsService:
         return {
             "session_success_rate": s["success_rate"],
             "first_attempt_success_rate": t["first_attempt_success_rate"],
-            "failure_category_distribution": self._failure_category_distribution(since),
+            "failure_category_distribution": failure_category_distribution(
+                self._db, since
+            ),
             "sessions_started": s["started"],
             "sessions_completed": s["completed"],
             "sessions_failed": s["failed"],
@@ -96,19 +88,3 @@ class OperationalAnalyticsService:
         succeeded = sum(1 for ex in first_attempts if ex.status == TaskStatus.DONE)
         rate: Optional[float] = round(succeeded / total, 4) if total > 0 else None
         return {"first_attempt_success_rate": rate}
-
-    def _failure_category_distribution(
-        self, since: Optional[datetime]
-    ) -> Dict[str, int]:
-        q = (
-            self._db.query(
-                TaskExecution.failure_category,
-                sa_func.count(TaskExecution.id).label("cnt"),
-            )
-            .filter(TaskExecution.failure_category.isnot(None))
-            .group_by(TaskExecution.failure_category)
-            .order_by(sa_func.count(TaskExecution.id).desc())
-        )
-        if since is not None:
-            q = q.filter(TaskExecution.created_at >= since)
-        return {row.failure_category: row.cnt for row in q.all()}

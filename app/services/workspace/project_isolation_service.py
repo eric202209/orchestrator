@@ -4,13 +4,12 @@ Provides path validation and safety checks for project isolation.
 Ensures all operations stay within project boundaries.
 """
 
-import json
 import logging
 import re
 from pathlib import Path
 from typing import Optional, Dict, Any
 from sqlalchemy.orm import Session
-from app.models import Project, LogEntry
+from app.models import Project
 from app.services.workspace.system_settings import get_effective_workspace_root
 
 logger = logging.getLogger(__name__)
@@ -213,62 +212,6 @@ class ProjectIsolationService:
             logger.error(error_msg)
             raise ProjectIsolationError(error_msg)
 
-    def validate_operation(
-        self,
-        project_id: int,
-        operation_type: str,
-        target_path: str,
-        action: str = "execute",
-    ) -> Dict[str, Any]:
-        """
-        Validate an operation before execution
-
-        Args:
-            project_id: Project ID
-            operation_type: Type of operation (file_read, file_write, shell_command, etc.)
-            target_path: Target path for the operation
-            action: Action to take on violation ("warn" or "block")
-
-        Returns:
-            Validation result with warning if outside bounds
-
-        Raises:
-            ProjectIsolationError: If action="block" and path is outside bounds
-        """
-        try:
-            validation = self.validate_path(project_id, target_path)
-
-            result = {
-                "operation_type": operation_type,
-                "target_path": target_path,
-                "validation": validation,
-                "allowed": validation["is_within_bounds"],
-            }
-
-            if not validation["is_within_bounds"]:
-                if action == "block":
-                    raise ProjectIsolationError(
-                        f"Operation '{operation_type}' on '{target_path}' blocked: "
-                        f"outside project boundaries"
-                    )
-                else:
-                    # Soft isolation: warn but allow
-                    result["warning"] = (
-                        f"⚠️  Operation '{operation_type}' on '{target_path}' "
-                        f"is outside project '{validation['project_root']}' "
-                        f"boundaries. This may affect other projects."
-                    )
-                    logger.warning(result["warning"])
-
-            return result
-
-        except ProjectIsolationError:
-            raise
-        except Exception as e:
-            error_msg = f"Operation validation failed: {str(e)}"
-            logger.error(error_msg)
-            raise ProjectIsolationError(error_msg)
-
     def get_safety_prompt(self, project_id: int) -> str:
         """
         Generate a safety prompt to inject into LLM tasks
@@ -315,75 +258,6 @@ Do NOT attempt to break the isolation - it's already enforced.
         except Exception as e:
             logger.error(f"Failed to generate safety prompt: {str(e)}")
             return "Project isolation safety prompt generation failed"
-
-    def log_isolation_attempt(
-        self,
-        project_id: int,
-        session_id: int,
-        session_instance_id: str,
-        path: str,
-        operation: str,
-        result: str,
-        is_violation: bool = False,
-    ) -> LogEntry:
-        """
-        Log an isolation check attempt with instance tracking
-
-        Args:
-            project_id: Project ID
-            session_id: Session ID
-            session_instance_id: Instance UUID (new parameter for isolation)
-            path: Path that was validated
-            operation: Operation type
-            result: Result message
-            is_violation: Whether this was a violation
-
-        Returns:
-            Created LogEntry
-        """
-        level = "WARNING" if is_violation else "INFO"
-
-        log_entry = LogEntry(
-            session_id=session_id,
-            session_instance_id=session_instance_id,  # ✅ Critical for isolation
-            level=level,
-            message=f"Project isolation check: {operation} on '{path}' -> {result}",
-            log_metadata=json.dumps(
-                {
-                    "project_id": project_id,
-                    "operation": operation,
-                    "path": path,
-                    "is_violation": is_violation,
-                    "session_instance_id": session_instance_id,
-                }
-            ),
-        )
-        self.db.add(log_entry)
-        self.db.commit()
-
-        return log_entry
-
-    def sanitize_path(self, path: str) -> str:
-        """
-        Sanitize a path to prevent directory traversal attacks
-
-        Args:
-            path: Path to sanitize
-
-        Returns:
-            Sanitized path
-        """
-        # Remove any null bytes
-        path = path.replace("\x00", "")
-
-        # Normalize path separators
-        path = path.replace("\\", "/")
-
-        # Remove multiple slashes
-        while "//" in path:
-            path = path.replace("//", "/")
-
-        return path
 
     def safe_test_path(self, project_id: int, test_path: str) -> Dict[str, Any]:
         """

@@ -431,42 +431,6 @@ class ToolTrackingService:
             "avg_execution_times_ms": avg_times,
         }
 
-    def get_active_executions(self, session_id: int) -> List[Dict[str, Any]]:
-        """Get currently active (running) tool executions"""
-        active = []
-        for exec_id, execution in self.active_executions.items():
-            if execution.session_id == session_id:
-                active.append({"execution_id": exec_id, **execution.to_dict()})
-        return active
-
-    def cleanup_old_executions(self, max_age_hours: int = 24) -> int:
-        """
-        Clean up old execution records from active_executions
-
-        Args:
-            max_age_hours: Maximum age in hours
-
-        Returns:
-            Number of executions cleaned up
-        """
-        cutoff = datetime.utcnow() - timedelta(hours=max_age_hours)
-        cleaned = 0
-
-        execution_ids = [
-            exec_id
-            for exec_id, exec_obj in self.active_executions.items()
-            if exec_obj.timestamp < cutoff
-        ]
-
-        for exec_id in execution_ids:
-            del self.active_executions[exec_id]
-            cleaned += 1
-
-        if cleaned > 0:
-            logger.info(f"Cleaned up {cleaned} old executions")
-
-        return cleaned
-
 
 # ---------------------------------------------------------------------------
 # Dynamic Tool Curation

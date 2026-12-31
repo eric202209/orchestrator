@@ -421,33 +421,6 @@ class PermissionApprovalService:
 
         return query.limit(limit).all()
 
-    def cleanup_expired_permissions(self) -> int:
-        """
-        Clean up expired permission requests
-
-        Returns:
-            Number of expired requests removed
-        """
-        from app.models import PermissionRequest
-        from datetime import datetime
-
-        expired_count = (
-            self.db.query(PermissionRequest)
-            .filter(
-                PermissionRequest.status == PermissionStatus.PENDING.value,
-                PermissionRequest.expires_at < datetime.now(UTC),
-            )
-            .update(
-                {"status": PermissionStatus.EXPIRED.value},
-                synchronize_session=False,
-            )
-        )
-
-        self.db.commit()
-        logger.info(f"Cleaned up {expired_count} expired permission requests")
-
-        return expired_count
-
     def get_permission_history(self, project_id: int, limit: int = 100) -> List:
         """
         Get permission history for a project

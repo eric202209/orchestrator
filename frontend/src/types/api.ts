@@ -399,11 +399,6 @@ export interface LogEntry {
   session_instance_id?: string | null;
 }
 
-export interface AuthTokens {
-  access_token: string;
-  refresh_token: string;
-}
-
 export interface User {
   id: number;
   email: string;
@@ -411,17 +406,6 @@ export interface User {
   is_active: boolean;
   created_at: string;
   updated_at: string | null;
-}
-
-// API Response Types
-// Overwrite Protection Types
-export interface OverwriteCheckResult {
-  safe_to_proceed: boolean;
-  workspace_exists: boolean;
-  file_count: number;
-  would_overwrite: boolean;
-  warning_message?: string;
-  conflicting_files: string[];
 }
 
 // Checkpoint Types
@@ -883,21 +867,7 @@ export interface TaskFilters {
   order_dir?: string;
 }
 
-export interface ProjectFilters {
-  search?: string;
-  page?: number;
-  per_page?: number;
-  order_by?: string;
-  order_dir?: string;
-}
-
 export type Log = LogEntry;
-export interface LogFilters {
-  level?: string;
-  session_id?: number;
-  task_id?: number;
-}
-
 export interface KnowledgeUsageEntry {
   knowledge_item_id: string;
   title: string;

@@ -510,33 +510,6 @@ def validate_runtime_workspace_context(context: RuntimeExecutorContext) -> None:
         )
 
 
-def _find_template_agent_id(config: Dict[str, Any], workspace: Path) -> Optional[str]:
-    """Preserve the legacy F12 audit matcher; never use it for dispatch.
-
-    Phase 31's read-only launch-precondition report still needs to identify
-    historical ProjectRoot registrations. Normal execution must use
-    ``select_runtime_owned_openclaw_template`` and never call this helper.
-    """
-
-    project_root = Path(workspace).expanduser().resolve(strict=False)
-    matches = [
-        str(agent.get("id") or "").strip()
-        for agent in _configured_agent_list(config)
-        if isinstance(agent, dict)
-        and str(agent.get("id") or "").strip()
-        and str(agent.get("workspace") or "").strip()
-        and Path(str(agent.get("workspace") or "")).expanduser().resolve(strict=False)
-        == project_root
-    ]
-    if len(matches) > 1:
-        raise ExecutorWorkspaceBindingError(
-            "Multiple OpenClaw agents are configured with a workspace matching "
-            f"Project Workspace {project_root}: {matches}; refusing heuristic "
-            "selection."
-        )
-    return matches[0] if matches else None
-
-
 def validate_runtime_owned_openclaw_agent(
     config: Dict[str, Any],
     *,

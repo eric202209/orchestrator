@@ -111,17 +111,6 @@ async def start_agent_session_payload(
     )
 
 
-# BACKEND_COUPLING: function name encodes OpenClaw as the transport; kept for backward-compat
-async def start_openclaw_session_payload(
-    db: Session, session_id: int, *, task_description: str
-) -> Dict[str, Any]:
-    """Backward-compatible alias for callers still using the old name."""
-
-    return await start_session_payload(
-        db, session_id, task_description=task_description
-    )
-
-
 def update_execution_failure_metadata(
     db: Session,
     task_execution_id: int,

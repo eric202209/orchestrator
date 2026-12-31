@@ -40,11 +40,16 @@ from app.services.orchestration.policy import (
     get_policy_profile,
     list_policy_profiles,
 )
+from app.services.workspace.mobile_connection import (
+    MOBILE_KEY_HEADER,
+    describe_mobile_key,
+    mobile_base_url,
+    set_mobile_key,
+)
 from app.services.workspace.system_settings import (
     ADAPTATION_PROFILE_KEY,
     AGENT_BACKEND_KEY,
     AGENT_MODEL_FAMILY_KEY,
-    MOBILE_API_KEY_KEY,
     ORCHESTRATION_POLICY_PROFILE_KEY,
     PLANNING_ADAPTATION_PROFILE_KEY,
     PLANNING_MODEL_FAMILY_KEY,
@@ -53,36 +58,15 @@ from app.services.workspace.system_settings import (
     get_effective_adaptation_profile,
     get_effective_agent_backend,
     get_effective_agent_model_family,
-    get_effective_mobile_gateway_key,
     get_effective_policy_profile,
     get_effective_workspace_review_policy,
     get_effective_workspace_root,
     get_setting_value,
-    generate_mobile_gateway_key,
     normalize_workspace_review_policy,
     set_setting_value,
 )
 
 router = APIRouter(prefix="/settings", tags=["settings"])
-
-
-def _mask_secret(secret: str | None) -> str | None:
-    if not secret:
-        return None
-    if len(secret) <= 8:
-        return "*" * len(secret)
-    return f"{secret[:8]}...{secret[-4:]}"
-
-
-def _derive_mobile_base_url(request: Request) -> str:
-    configured = (settings.MOBILE_BASE_URL or "").strip().rstrip("/")
-    if configured:
-        if configured.endswith("/api/v1/mobile"):
-            return configured
-        if configured.endswith("/api/v1"):
-            return f"{configured}/mobile"
-        return f"{configured}/api/v1/mobile"
-    return f"{str(request.base_url).rstrip('/')}{settings.API_V1_STR}/mobile"
 
 
 def _log_system_setting_change(
@@ -197,11 +181,6 @@ def get_app_settings(
     effective_workspace_review_policy = get_effective_workspace_review_policy(
         settings.WORKSPACE_REVIEW_POLICY, db=db
     )
-    mobile_key, key_source = get_effective_mobile_gateway_key(
-        settings.MOBILE_GATEWAY_API_KEY,
-        settings.OPENCLAW_API_KEY,
-        db=db,
-    )
     return {
         "account": {
             "email": current_user.email,
@@ -209,10 +188,11 @@ def get_app_settings(
         },
         "system": {
             "workspace_root": str(get_effective_workspace_root(db=db)),
-            "mobile_base_url": _derive_mobile_base_url(request),
-            "mobile_api_key_configured": bool(mobile_key),
-            "mobile_api_key_preview": _mask_secret(mobile_key),
-            "mobile_api_key_source": key_source,
+            "mobile_base_url": mobile_base_url(request.base_url),
+            **{
+                f"mobile_{name}": value
+                for name, value in describe_mobile_key(db).items()
+            },
             "openclaw_gateway_url": settings.OPENCLAW_GATEWAY_URL,
             "agent_backend": backend.name,
             "agent_model_family": effective_model_family,
@@ -308,32 +288,13 @@ def update_system_settings(
         )
 
     if payload.rotate_mobile_api_key or payload.mobile_api_key is not None:
-        _, previous_key_source = get_effective_mobile_gateway_key(
-            settings.MOBILE_GATEWAY_API_KEY,
-            settings.OPENCLAW_API_KEY,
-            db=db,
-        )
-        if payload.rotate_mobile_api_key:
-            mobile_key = generate_mobile_gateway_key()
-            change_target = "generated"
-        else:
-            mobile_key = (payload.mobile_api_key or "").strip()
-            if not mobile_key:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Mobile API key must not be blank",
-                )
-            change_target = "custom"
-        set_setting_value(
-            db,
-            MOBILE_API_KEY_KEY,
-            mobile_key,
-            description="Operator-selected mobile gateway API key",
-        )
-        changes["mobile_api_key"] = {
-            "from": previous_key_source,
-            "to": change_target,
-        }
+        custom_key = (payload.mobile_api_key or "").strip()
+        if not payload.rotate_mobile_api_key and not custom_key:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Mobile API key must not be blank",
+            )
+        changes["mobile_api_key"] = set_mobile_key(db, custom_key or None)
 
     next_backend_name = _effective_next_backend(payload, db)
     next_workspace_root = (
@@ -583,21 +544,14 @@ def reveal_mobile_secret(
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
-    mobile_key, key_source = get_effective_mobile_gateway_key(
-        settings.MOBILE_GATEWAY_API_KEY,
-        settings.OPENCLAW_API_KEY,
-        db=db,
-    )
-
+    key = describe_mobile_key(db)
     return {
         "user_email": current_user.email,
-        "header_name": "X-OpenClaw-API-Key",
-        "api_key_configured": bool(mobile_key),
-        "api_key_preview": _mask_secret(mobile_key),
-        "api_key_source": key_source,
+        "header_name": MOBILE_KEY_HEADER,
+        **key,
         "detail": (
             "Raw mobile gateway secrets are not returned by the API"
-            if mobile_key
+            if key["api_key_configured"]
             else "No mobile API key is configured"
         ),
     }

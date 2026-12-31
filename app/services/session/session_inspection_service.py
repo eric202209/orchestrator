@@ -61,6 +61,7 @@ from app.services.orchestration.state.persistence import (
 )
 from app.services.orchestration.events.event_types import EventType
 from app.services.orchestration.events.observability import (
+    _parse_timestamp,
     build_execution_dag,
     build_focus_mode_payload,
     build_mobile_interruption_cards,
@@ -251,19 +252,6 @@ def _pick_event_project_dir(
     if project_id is None:
         return chosen
     return project_control_state_location(chosen, project_id, db=db)
-
-
-def _parse_timestamp(raw_value: Any) -> Optional[datetime]:
-    text = str(raw_value or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed
 
 
 def _extract_failure_summary(

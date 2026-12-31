@@ -24,20 +24,16 @@ Phase duration note:
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import func as sa_func
 from sqlalchemy.orm import Session as DbSession
 
 from app.models import TaskExecution
+from app.services.analytics.windows import window_starts, windowed_response
 from app.services.orchestration.events.event_types import EventType
 
-_WINDOW_DAYS: Dict[str, Optional[int]] = {
-    "7d": 7,
-    "30d": 30,
-    "all_time": None,
-}
 
 _PHASE_STARTED = EventType.PHASE_STARTED
 _PHASE_FINISHED = EventType.PHASE_FINISHED
@@ -127,16 +123,10 @@ class ExecutionAnalyticsService:
 
     def compute(self) -> Dict[str, Any]:
         now = datetime.now(UTC)
-        phase_windows = self._collect_phase_duration_windows(now)
-        windows: Dict[str, Any] = {}
-        for label, days in _WINDOW_DAYS.items():
-            since = (now - timedelta(days=days)) if days is not None else None
-            windows[label] = self._compute_window(since, phase_windows[label])
-        return {
-            "windows": windows,
-            "generated_at": now.isoformat(),
-            "metrics_version": 1,
-        }
+        phases = self._collect_phase_duration_windows(now)
+        return windowed_response(
+            now, lambda label, since: self._compute_window(since, phases[label])
+        )
 
     # ── private helpers ────────────────────────────────────────────────────────
 
@@ -156,12 +146,6 @@ class ExecutionAnalyticsService:
             "backend_distribution": self._backend_distribution(since),
             "phase_duration_seconds": phase_durations,
         }
-
-    def _base(self, since: Optional[datetime]):
-        q = self._db.query(TaskExecution)
-        if since is not None:
-            q = q.filter(TaskExecution.created_at >= since)
-        return q
 
     def _execution_count(self, since: Optional[datetime]) -> int:
         q = self._db.query(sa_func.count(TaskExecution.id))
@@ -234,11 +218,7 @@ class ExecutionAnalyticsService:
             load_event_journal_targets,
         )
 
-        thresholds: Dict[str, Optional[datetime]] = {
-            "7d": now - timedelta(days=7),
-            "30d": now - timedelta(days=30),
-            "all_time": None,
-        }
+        thresholds = window_starts(now)
         # per_window[label][phase] = list of duration floats
         per_window: Dict[str, Dict[str, List[float]]] = {
             label: {} for label in thresholds

@@ -402,35 +402,6 @@ class SessionResponse(SessionBase):
     orchestration_state: Optional[OrchestrationStateResponse] = None
 
 
-# Log Entry Schemas
-class LogEntryBase(BaseModel):
-    level: str
-    message: str
-    metadata: Optional[str] = None
-
-
-class LogEntryCreate(LogEntryBase):
-    session_id: Optional[int] = None
-    task_id: Optional[int] = None
-
-
-class LogEntryResponse(LogEntryBase):
-    id: int
-
-
-# Task Execute Schema
-class TaskExecuteRequest(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    task: str
-    timeout_seconds: int = (
-        600  # Increased from 300 to 600 (10 minutes) for complex tasks
-    )
-    session_id: Optional[int] = None
-    task_id: Optional[int] = None
-    created_at: Optional[datetime] = None
-
-
 # Auth Schemas (moved from auth.py to avoid circular imports)
 class Token(BaseModel):
     access_token: str

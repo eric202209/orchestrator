@@ -90,7 +90,6 @@ from app.runtime_naming import (
     BOUNDED_DEBUG_REPAIR_DIAGNOSTIC_LABEL,
     canonical_diagnostic_label,
 )
-from app.services.orchestration.events.event_types import EventType
 from app.services.orchestration.state.persistence import append_orchestration_event
 from app.services.observability import (
     build_text_trace_payload,
@@ -108,7 +107,6 @@ from app.services.observability.openclaw_diagnostics import (
 from app.services.observability.planning_provider_evidence import (
     begin_planning_provider_evidence_from_runtime,
 )
-from app.services.permissions.approval import PermissionApprovalService
 from app.services.orchestration.prompt_optimization import (
     optimize_prompt,
     perf_tracker,
@@ -3133,96 +3131,6 @@ class OpenClawSessionService:
             "prompt is too long for the model",
         )
         return any(marker in lowered for marker in markers)
-
-    async def _check_and_request_permission(
-        self,
-        operation_type: str,
-        target_path: Optional[str] = None,
-        command: Optional[str] = None,
-        description: Optional[str] = None,
-    ) -> bool:
-        """
-        Check if permission is required and request if needed
-
-        Args:
-            operation_type: Type of operation
-            target_path: Target path
-            command: Shell command
-            description: User-friendly description
-
-        Returns:
-            True if permission granted or not required
-        """
-        if not self.session_model or not self.session_model.project_id:
-            return True  # No project context, skip permission check
-
-        try:
-            permission_service = PermissionApprovalService(self.db)
-
-            # Check if permission is required
-            if not permission_service.check_permission_required(
-                operation_type, target_path
-            ):
-                self._log_entry(
-                    "INFO", f"Permission not required for: {operation_type}"
-                )
-                return True
-
-            # Check if already granted
-            if permission_service.is_permission_granted(
-                self.session_model.project_id,
-                operation_type,
-                target_path or "",
-                self.session_model.id,
-            ):
-                self._log_entry(
-                    "INFO", f"Permission already granted for: {operation_type}"
-                )
-                return True
-
-            # Request permission
-            self._log_entry(
-                "WARN",
-                f"Permission required for: {operation_type} on {target_path or command}",
-            )
-
-            permission = permission_service.create_permission_request(
-                project_id=self.session_model.project_id,
-                session_id=self.session_model.id,
-                task_id=self.task_model.id if self.task_model else None,
-                operation_type=operation_type,
-                target_path=target_path,
-                command=command,
-                description=description,
-                expires_in_minutes=30,
-            )
-
-            self._log_entry(
-                "INFO",
-                f"Permission request created: {permission.id}, waiting for approval",
-            )
-            self._append_runtime_event(
-                EventType.WAITING_FOR_INPUT,
-                {
-                    "kind": "permission_request",
-                    "permission_request_id": permission.id,
-                    "operation_type": operation_type,
-                    "target_path": target_path,
-                    "command": command,
-                    "description": description,
-                },
-            )
-
-            # Return False to indicate permission is pending
-            return False
-
-        except (ValueError, TypeError, AttributeError) as e:
-            self._log_entry(
-                "ERROR",
-                f"Permission check failed and operation was allowed: {str(e)}",
-            )
-            # Fail open - allow operation if permission system fails
-            return True
 
     async def _execute_demo_mode(self, prompt: str) -> Dict[str, Any]:
         """

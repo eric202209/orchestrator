@@ -224,11 +224,6 @@ class OrchestrationState:
             control_root=Path(self._control_root_cache),
         )
 
-    @property
-    def session_manifest_path(self) -> Path:
-        """Path where the session JSON manifest is saved on close."""
-        return self.project_dir / ".agent" / f"session_{self.session_id}.json"
-
     # ── convenience helpers ──────────────────────────────────────────────────
 
     @property
@@ -985,66 +980,6 @@ Examples:
         }
 
         return cls.render("debugging", **context)
-
-    @classmethod
-    def build_task_prompt(
-        cls,
-        task_description: str,
-        project_context: Optional[str] = None,
-        recent_logs: Optional[List[Dict[str, Any]]] = None,
-        available_tools: Optional[List[str]] = None,
-    ) -> str:
-        """
-        Build a prompt for task execution (legacy single-mode method).
-
-        This is kept for backward compatibility but the new orchestration
-        workflow uses build_change_prompt() + build_execution_prompt() + build_debugging_prompt().
-
-        Args:
-            task_description: The task to execute.
-            project_context: Additional context about the project.
-            recent_logs: Recent activity logs (last 5 used).
-            available_tools: List of available tool names.
-
-        Returns:
-            Prompt string ready for LLM call.
-        """
-        project_ctx = project_context or "No additional context provided."
-
-        logs_context = ""
-        if recent_logs:
-            logs_context = "\n\n**Recent Activity:**\n" + "\n".join(
-                f"- [{log.get('level', 'INFO')}] {log.get('message', '')}"
-                for log in recent_logs[-5:]
-            )
-
-        tools_list = available_tools or [
-            "File operations",
-            "Git operations",
-            "Code execution",
-            "API calls",
-            "Database queries",
-        ]
-
-        context = {
-            "task_description": task_description,
-            "project_context": project_ctx,
-            "recent_activity": logs_context,
-            "available_tools": "\n".join(f"- {tool}" for tool in tools_list),
-        }
-
-        return cls.render("task_execution", **context)
-
-    @classmethod
-    def build_orchestrator_mobile_assistant_prompt(
-        cls,
-        script_path: str = "./scripts/developer_utilities/orchestrator-mobile-api.sh",
-    ) -> str:
-        """Build a copy-paste prompt for OpenClaw mobile orchestration queries."""
-        return cls.render(
-            "orchestrator_mobile_assistant",
-            script_path=script_path,
-        )
 
     @classmethod
     def build_task_summary(

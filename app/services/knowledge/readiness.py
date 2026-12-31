@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict
@@ -14,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.config import BASE_DIR, settings
 from app.models import KnowledgeItem
 from app.services.knowledge.knowledge_service import embedding_client
+from app.services.workspace.system_settings import _running_in_container
 
 
 def _count_candidate_knowledge_files(root: Path) -> int:
@@ -82,14 +82,6 @@ def _embedding_status() -> Dict[str, Any]:
             "dimension": None,
             "error": str(exc),
         }
-
-
-def _running_in_container() -> bool:
-    return Path("/.dockerenv").exists() or os.environ.get("ORCHESTRATOR_IN_DOCKER") in {
-        "1",
-        "true",
-        "yes",
-    }
 
 
 def _recommended_ingest_command() -> str:

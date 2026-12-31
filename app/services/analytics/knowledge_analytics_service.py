@@ -11,7 +11,7 @@ Does not modify knowledge retrieval behavior. No runtime changes.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import and_, case
@@ -19,12 +19,8 @@ from sqlalchemy import func as sa_func
 from sqlalchemy.orm import Session as DbSession
 
 from app.models import KnowledgeItem, KnowledgeUsageLog
+from app.services.analytics.windows import windowed_response
 
-_WINDOW_DAYS: Dict[str, Optional[int]] = {
-    "7d": 7,
-    "30d": 30,
-    "all_time": None,
-}
 
 # Maximum items returned in top_items list.
 _TOP_ITEMS_LIMIT = 10
@@ -48,15 +44,7 @@ class KnowledgeAnalyticsService:
 
     def compute(self) -> Dict[str, Any]:
         now = datetime.now(UTC)
-        windows: Dict[str, Any] = {}
-        for label, days in _WINDOW_DAYS.items():
-            since = (now - timedelta(days=days)) if days is not None else None
-            windows[label] = self._compute_window(since)
-        return {
-            "windows": windows,
-            "generated_at": now.isoformat(),
-            "metrics_version": 1,
-        }
+        return windowed_response(now, lambda _label, since: self._compute_window(since))
 
     # ── private helpers ────────────────────────────────────────────────────────
 

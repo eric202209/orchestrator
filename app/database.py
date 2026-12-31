@@ -84,13 +84,3 @@ def get_pool_status() -> dict:
 
 
 # ============= TEST DATABASE HELPERS =============
-
-
-def create_test_database(test_engine):
-    """Create test database tables"""
-    Base.metadata.create_all(bind=test_engine)
-
-
-def cleanup_test_database(test_engine):
-    """Drop all test database tables"""
-    Base.metadata.drop_all(bind=test_engine)

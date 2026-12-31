@@ -8,11 +8,11 @@ from app.services.orchestration.policy import (
     should_restore_workspace_on_failure,
 )
 from app.services.orchestration.validation.validator import ValidatorService
+from app.services.workspace.mobile_connection import MOBILE_API_KEY_KEY
 from app.services.workspace.system_settings import (
     ADAPTATION_PROFILE_KEY,
     AGENT_BACKEND_KEY,
     LEGACY_WORKSPACE_ROOT_KEY,
-    MOBILE_API_KEY_KEY,
     ORCHESTRATION_POLICY_PROFILE_KEY,
     PLANNING_ADAPTATION_PROFILE_KEY,
     WORKSPACE_REVIEW_POLICY_KEY,

@@ -34,6 +34,10 @@ handled by `../start.sh`; service logs are written directly to `../logs/`.
 - `security_check.sh` - scan tracked source-like files for likely secret exposure.
 - `orchestrator-mobile-api.sh` - call mobile API endpoints using local env credentials.
 
+## Verification
+
+- `verification/disposable_storage.py` - give a check that runs real code outside pytest its own database, runtime, checkpoint and project folders; it stops when one of them would be elsewhere.
+
 ## Maintenance
 
 See `scripts/maintenance/README.md` for the current contents and the

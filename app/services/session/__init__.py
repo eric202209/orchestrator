@@ -25,7 +25,6 @@ from .session_execution_service import (
     get_session_statistics_payload,
     get_tool_execution_history_payload,
     start_agent_session_payload,
-    start_openclaw_session_payload,
     start_session_payload,
     track_tool_execution_payload,
 )
@@ -131,7 +130,6 @@ __all__ = [
     "get_session_statistics_payload",
     "get_tool_execution_history_payload",
     "start_agent_session_payload",
-    "start_openclaw_session_payload",
     "start_session_payload",
     "track_tool_execution_payload",
     "derive_orchestration_state_block",

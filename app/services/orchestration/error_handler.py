@@ -733,15 +733,6 @@ class EnhancedErrorHandler:
         logger.info("[RETRY] Error text does not exclude a retry for %s", step_name)
         return True
 
-    def create_retry_error(
-        self, original_error: Exception, step_name: str = "step"
-    ) -> Exception:
-        """Create a retry error with context."""
-        return RuntimeError(
-            f"{step_name} failed: {str(original_error)}. "
-            f"Retry in {self.retry_delay}s"
-        )
-
 
 # Singleton instance for reuse
 error_handler = EnhancedErrorHandler()

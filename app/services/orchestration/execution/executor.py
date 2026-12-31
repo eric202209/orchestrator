@@ -474,10 +474,6 @@ class ExecutorService:
         return resolved
 
     @staticmethod
-    def _resolve_write_file_path(project_dir: Path, raw_path: str) -> Path:
-        return ExecutorService._resolve_op_path(project_dir, raw_path, "write_file")
-
-    @staticmethod
     def _authorize_file_op(
         project_dir: Path,
         operation: Dict[str, Any],

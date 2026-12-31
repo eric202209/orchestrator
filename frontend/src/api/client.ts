@@ -727,9 +727,6 @@ export const dashboardAPI = {
   getAttention: () => apiClient.get<DashboardAttention>("/dashboard/attention"),
 };
 
-export const adminAPI = {
-};
-
 export const guidanceAPI = {
   getReadiness: (
     projectId: number,

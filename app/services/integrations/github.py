@@ -71,45 +71,6 @@ class GitHubService:
         }
         return await self._request("POST", f"/repos/{owner}/{repo}/issues", json=data)
 
-    async def create_pull_request(
-        self,
-        owner: str,
-        repo: str,
-        title: str,
-        body: str,
-        head: str,
-        base: str = "main",
-    ) -> Dict[str, Any]:
-        """Create a GitHub pull request"""
-        data = {"title": title, "body": body, "head": head, "base": base}
-        return await self._request("POST", f"/repos/{owner}/{repo}/pulls", json=data)
-
-    async def list_issues(
-        self,
-        owner: str,
-        repo: str,
-        state: str = "open",
-        labels: Optional[List[str]] = None,
-    ) -> List[Dict[str, Any]]:
-        """List issues in a repository"""
-        params = {"state": state}
-        if labels:
-            params["labels"] = ",".join(labels)
-
-        return await self._request(
-            "GET", f"/repos/{owner}/{repo}/issues", params=params
-        )
-
-    async def add_comment_to_issue(
-        self, owner: str, repo: str, issue_number: int, body: str
-    ) -> Dict[str, Any]:
-        """Add a comment to an issue"""
-        return await self._request(
-            "POST",
-            f"/repos/{owner}/{repo}/issues/{issue_number}/comments",
-            json={"body": body},
-        )
-
     async def get_pull_request(
         self, owner: str, repo: str, pr_number: int
     ) -> Dict[str, Any]:

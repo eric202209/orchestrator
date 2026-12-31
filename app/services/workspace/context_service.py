@@ -381,35 +381,6 @@ class ContextPreservationService:
             "error_info": error_info,
         }
 
-    # Auto-Snapshot Management
-    def should_auto_snapshot(self, session_id: int) -> bool:
-        """
-        Check if auto-snapshot should be triggered
-
-        Args:
-            session_id: Session ID
-
-        Returns:
-            True if snapshot should be taken
-        """
-        state = self.load_session_state(session_id)
-        return state is not None
-
-    def auto_snapshot_session(self, session_id: int) -> Optional[SessionState]:
-        """
-        Trigger auto-snapshot for session
-
-        Args:
-            session_id: Session ID
-
-        Returns:
-            Saved state or None
-        """
-        # This would be called from orchestration workflow
-        # For now, return placeholder
-        logger.info(f"Auto-snapshot triggered for session {session_id}")
-        return None
-
     # Full Context Export/Import
     def export_session_context(self, session_id: int) -> Dict[str, Any]:
         """

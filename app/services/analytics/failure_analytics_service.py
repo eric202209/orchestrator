@@ -17,20 +17,20 @@ Window note for event-journal fields:
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Dict, Optional
 
 from sqlalchemy import func as sa_func
 from sqlalchemy.orm import Session as DbSession
 
-from app.models import Session as SessionModel, TaskExecution
+from app.models import Session as SessionModel
+from app.services.analytics.windows import (
+    failure_category_distribution,
+    window_starts,
+    windowed_response,
+)
 from app.services.orchestration.events.event_types import EventType
 
-_WINDOW_DAYS: Dict[str, Optional[int]] = {
-    "7d": 7,
-    "30d": 30,
-    "all_time": None,
-}
 
 _RECOVERY_ATTEMPT = EventType.EXECUTION_RECOVERY_ATTEMPTED
 _RECOVERY_SUCCESS = EventType.EXECUTION_RECOVERY_SUCCEEDED
@@ -71,16 +71,10 @@ class FailureAnalyticsService:
 
     def compute(self) -> Dict[str, Any]:
         now = datetime.now(UTC)
-        event_windows = self._collect_event_journal_windows(now)
-        windows: Dict[str, Any] = {}
-        for label, days in _WINDOW_DAYS.items():
-            since = (now - timedelta(days=days)) if days is not None else None
-            windows[label] = self._compute_window(since, event_windows[label])
-        return {
-            "windows": windows,
-            "generated_at": now.isoformat(),
-            "metrics_version": 1,
-        }
+        events = self._collect_event_journal_windows(now)
+        return windowed_response(
+            now, lambda label, since: self._compute_window(since, events[label])
+        )
 
     # ── private helpers ────────────────────────────────────────────────────────
 
@@ -101,7 +95,9 @@ class FailureAnalyticsService:
             "recovery_success_rate": success_rate,
             "budget_exhaustion_count": event_totals["budget_exhaustion_count"],
             "churn_guard_activations": self._churn_guard_activations(since),
-            "failure_category_distribution": self._failure_category_distribution(since),
+            "failure_category_distribution": failure_category_distribution(
+                self._db, since
+            ),
             # Per-category recovery outcomes require correlating ATTEMPTED events
             # with their outcome events by a shared execution ID, which the current
             # event schema does not expose. Returning {} until that field is added.
@@ -118,22 +114,6 @@ class FailureAnalyticsService:
         result = q.scalar()
         return int(result) if result is not None else 0
 
-    def _failure_category_distribution(
-        self, since: Optional[datetime]
-    ) -> Dict[str, int]:
-        q = (
-            self._db.query(
-                TaskExecution.failure_category,
-                sa_func.count(TaskExecution.id).label("cnt"),
-            )
-            .filter(TaskExecution.failure_category.isnot(None))
-            .group_by(TaskExecution.failure_category)
-            .order_by(sa_func.count(TaskExecution.id).desc())
-        )
-        if since is not None:
-            q = q.filter(TaskExecution.created_at >= since)
-        return {row.failure_category: row.cnt for row in q.all()}
-
     def _collect_event_journal_windows(
         self, now: datetime
     ) -> Dict[str, Dict[str, int]]:
@@ -149,11 +129,7 @@ class FailureAnalyticsService:
             load_event_journal_targets,
         )
 
-        thresholds: Dict[str, Optional[datetime]] = {
-            "7d": now - timedelta(days=7),
-            "30d": now - timedelta(days=30),
-            "all_time": None,
-        }
+        thresholds = window_starts(now)
         per_window: Dict[str, Dict[str, int]] = {
             label: _empty_event_bucket() for label in thresholds
         }

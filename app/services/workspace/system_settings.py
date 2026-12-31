@@ -21,7 +21,6 @@ WORKSPACE_ROOT_KEY = "workspace_root"
 # read WORKSPACE_ROOT_KEY only; (3) OPENCLAW_WORKSPACE fallback in
 # _host_workspace_root_fallback() is also removed.
 LEGACY_WORKSPACE_ROOT_KEY = "openclaw_workspace_root"
-MOBILE_API_KEY_KEY = "mobile_gateway_api_key"
 AGENT_BACKEND_KEY = "orchestrator_agent_backend"
 AGENT_MODEL_FAMILY_KEY = "orchestrator_agent_model_family"
 ADAPTATION_PROFILE_KEY = "orchestrator_adaptation_profile"
@@ -165,23 +164,6 @@ def get_effective_workspace_root(db: Optional[Session] = None) -> Path:
         finally:
             runtime_db.close()
     return Path(_coerce_workspace_root_for_runtime(value)).expanduser().resolve()
-
-
-def get_effective_mobile_gateway_key(
-    env_mobile_key: str, env_openclaw_key: str, db: Optional[Session] = None
-) -> tuple[Optional[str], Optional[str]]:
-    override_key = get_setting_value_runtime(MOBILE_API_KEY_KEY, db=db)
-    if override_key:
-        return override_key, MOBILE_API_KEY_KEY
-    if env_mobile_key:
-        return env_mobile_key, "MOBILE_GATEWAY_API_KEY"
-    if env_openclaw_key:
-        return env_openclaw_key, "OPENCLAW_API_KEY"
-    return None, None
-
-
-def generate_mobile_gateway_key() -> str:
-    return secrets.token_hex(32)
 
 
 def get_effective_agent_backend(env_backend: str, db: Optional[Session] = None) -> str:

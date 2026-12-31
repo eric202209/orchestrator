@@ -86,10 +86,6 @@ def normalize_stage_target(target_stage: str | None) -> str | None:
     return normalized
 
 
-class StageOwnershipError(StageEngineError):
-    """The session does not have a usable current owner fence."""
-
-
 class StageStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"

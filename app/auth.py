@@ -99,40 +99,20 @@ def verify_ed25519_signature(message: bytes, signature: str, public_key: str) ->
     """
     try:
         try:
-            signature_bytes = nacl.encoding.Base64.decode(signature)
-            public_key_bytes = nacl.encoding.Base64.decode(public_key)
+            signature_bytes = nacl.encoding.Base64Encoder.decode(signature)
+            public_key_bytes = nacl.encoding.Base64Encoder.decode(public_key)
         except (ValueError, TypeError) as exc:
             if isinstance(exc, TypeError):
                 logger.warning("Invalid Ed25519 signature input type: %s", exc)
             return False
 
         # Create verifiable key and verify
-        verifiable_key = nacl.signing.VerifiableKey(public_key_bytes)
+        verifiable_key = nacl.signing.VerifyKey(public_key_bytes)
         verifiable_key.verify(message, signature_bytes)
 
         return True
     except (VerifyError, ValueError):
         return False
-
-
-def sign_ed25519_message(message: bytes, private_key: str) -> str:
-    """
-    Sign a message with Ed25519.
-
-    Args:
-        message: The message to sign as bytes
-        private_key: Base64-encoded private key string
-
-    Returns:
-        Base64-encoded signature string
-    """
-    try:
-        private_key_bytes = nacl.encoding.Base64.decode(private_key)
-        signing_key = nacl.signing.SigningKey(private_key_bytes)
-        signed = signing_key.sign(message)
-        return nacl.encoding.Base64.encode(signed.signature).decode("utf-8")
-    except Exception as e:
-        raise ValueError(f"Failed to sign message: {e}")
 
 
 def generate_ed25519_keypair() -> tuple[str, str]:

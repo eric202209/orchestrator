@@ -23,19 +23,15 @@ Does not write to any table. Does not emit events. No runtime behavior changes.
 from __future__ import annotations
 
 import statistics
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import func as sa_func
 from sqlalchemy.orm import Session as DbSession
 
 from app.models import InterventionRequest, Session as SessionModel
+from app.services.analytics.windows import windowed_response
 
-_WINDOW_DAYS: Dict[str, Optional[int]] = {
-    "7d": 7,
-    "30d": 30,
-    "all_time": None,
-}
 
 _TERMINAL_STATUSES = ("completed", "stopped")
 
@@ -52,15 +48,7 @@ class OperatorAnalyticsService:
 
     def compute(self) -> Dict[str, Any]:
         now = datetime.now(UTC)
-        windows: Dict[str, Any] = {}
-        for label, days in _WINDOW_DAYS.items():
-            since = (now - timedelta(days=days)) if days is not None else None
-            windows[label] = self._compute_window(since)
-        return {
-            "windows": windows,
-            "generated_at": now.isoformat(),
-            "metrics_version": 1,
-        }
+        return windowed_response(now, lambda _label, since: self._compute_window(since))
 
     # ── private helpers ────────────────────────────────────────────────────────
 
