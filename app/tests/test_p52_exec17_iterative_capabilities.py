@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from itertools import product
@@ -28,7 +29,8 @@ from app.models import (
     TaskExecutionChangeSet,
     TaskStatus,
 )
-from app.services.orchestration.execution import iterative_executor
+from app.services.agents import subprocess_lifecycle
+from app.services.orchestration.execution import iterative_executor, sandbox_gateway
 from app.services.orchestration.validation.path_authority import (
     AcceptedPathAuthority,
     GrantClass,
@@ -42,6 +44,7 @@ from app.services.orchestration.validation.task_scope_authority import (
     TaskScopeAuthority,
     build_task_scope_authority,
 )
+from app.services.sandbox_bridge.contract import ExecutionResult
 from app.tests.test_p52_exec06_iterative_executor import (  # noqa: F401
     AREA,
     DONE,
@@ -468,11 +471,66 @@ def test_a_failed_final_check_is_said_and_not_repaired(lab, monkeypatch):
     assert "Failed: tests/test_area.py" in _kept(lab, "iterative_request_limit")
 
 
+def test_a_final_check_without_an_end_is_not_called_a_failure(lab, monkeypatch):
+    monkeypatch.setattr(settings, "ITERATIVE_EXECUTOR_MAX_REQUESTS", 2)
+    lab.launcher.execute = lambda request: ExecutionResult(
+        request.request_id, "TIMEOUT", None, "", ""
+    )
+    lab.work(edit(), LOOK)
+    limitation = _kept(lab, "iterative_request_limit")
+    assert "Stopped before its end: tests/test_area.py" in limitation
+
+
 def test_the_input_token_limit_ends_before_it_is_exceeded(lab, monkeypatch):
     monkeypatch.setattr(settings, "ITERATIVE_EXECUTOR_MAX_INPUT_TOKENS", 350)
     lab.work(edit(), LOOK)
     assert "Passed" in _kept(lab, "iterative_input_token_limit")
     assert len(lab.model.requests) == 3  # 100 reported for each
+
+
+def _usage(monkeypatch, tokens, reported):
+    """The server says ``tokens`` for the requests that ``reported`` accepts."""
+
+    from app.tests.test_p52_exec06_iterative_executor import Model
+
+    real = Model.post
+
+    async def post(self, *args, **options):
+        response = await real(self, *args, **options)
+        body = response.json()
+        body["usage"] = {"prompt_tokens": tokens, "completion_tokens": 10}
+        if not reported(len(self.requests)):
+            del body["usage"]
+        response.json = lambda: body
+        return response
+
+    monkeypatch.setattr(Model, "post", post)
+
+
+@pytest.mark.parametrize(
+    "reported",
+    [lambda n: n == 1, lambda n: n > 1, lambda n: n % 2, lambda n: False],
+    ids=["then_never", "not_the_first", "every_second", "never"],
+)
+def test_a_request_without_reported_usage_counts_by_its_size(
+    lab, monkeypatch, reported
+):
+    # One request of this project is about 5,700 bytes, so about 1,400 tokens.
+    _usage(monkeypatch, 1_400, reported)
+    monkeypatch.setattr(settings, "ITERATIVE_EXECUTOR_MAX_INPUT_TOKENS", 10_000)
+    lab.work(edit(), LOOK)
+    _kept(lab, "iterative_input_token_limit")
+    assert 5 <= len(lab.model.requests) <= 7
+
+
+def test_the_next_request_is_estimated_with_what_it_adds(lab, monkeypatch):
+    commit(lab, **{"shapes/big.py": "".join(f"V{n} = {n}\n" for n in range(900))})
+    _usage(monkeypatch, 2_000, lambda _number: True)
+    monkeypatch.setattr(settings, "ITERATIVE_EXECUTOR_MAX_INPUT_TOKENS", 6_500)
+    lab.work(edit(), call("read_file", path="shapes/big.py"))
+    # Counted like the last request, a third one would still have been sent.
+    _kept(lab, "iterative_input_token_limit")
+    assert len(lab.model.requests) == 2
 
 
 def _later(monkeypatch, seconds):
@@ -491,6 +549,50 @@ def test_no_project_code_runs_after_the_deadline(lab, monkeypatch):
     lab.work(edit(), LOOK, hooks={2: lambda: _later(monkeypatch, 601)})
     assert "did not run" in _kept(lab, "iterative_time_limit")
     assert not lab.launcher.requests
+
+
+def test_a_run_that_waited_for_the_launcher_does_not_start_after_the_deadline(
+    lab, monkeypatch
+):
+    monkeypatch.setattr(settings, "ITERATIVE_EXECUTOR_MAX_REQUESTS", 2)
+    clock = SimpleNamespace(later=0.0)
+    asked = []
+
+    def busy(request):
+        asked.append(request.timeout_seconds)
+        clock.later += 25
+        return ExecutionResult(
+            request.request_id, "REJECTED", None, "", "", error_code="launcher_busy"
+        )
+
+    class Gateway(sandbox_gateway.SandboxExecutionGateway):
+        def __init__(self, client):
+            super().__init__(client, clock=lambda: time.time() + clock.later)
+
+    lab.launcher.execute = busy
+    monkeypatch.setattr(sandbox_gateway, "SandboxExecutionGateway", Gateway)
+    monkeypatch.setattr(sandbox_gateway, "_BUSY_POLL_SECONDS", 0)
+    lab.work(edit(), LOOK, hooks={2: lambda: setattr(clock, "later", 540)})
+    assert "attempt_deadline_reached" in _kept(lab, "iterative_request_limit")
+    # About 60, then 35, then 10 seconds are left; each keeps 3 to end the run.
+    assert [seconds // 10 for seconds in asked] == [5, 3, 0]
+
+
+def test_a_stopped_worker_process_ends_its_run(lab):
+    cancelled = []
+    lab.launcher.cancel = lambda *identity: cancelled.append(identity)
+
+    def terminated(_number):
+        for cleanup in list(subprocess_lifecycle._active_cleanup_callbacks):
+            cleanup()
+
+    lab.launcher.hook = terminated
+    lab.work(edit(), TESTS, DONE)
+    assert cancelled == [
+        (request.request_id, request.cancellation_token)
+        for request in lab.launcher.requests
+    ]
+    assert not subprocess_lifecycle._active_cleanup_callbacks
 
 
 def test_a_stop_during_the_final_checks_is_a_stop(lab, monkeypatch):

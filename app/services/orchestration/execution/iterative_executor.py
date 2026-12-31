@@ -264,8 +264,9 @@ class _Workspace:
     continued: dict[str, str | None] = field(default_factory=dict)
     # Whether the attempt it comes from had finished its work.
     continues_finished: bool = False
-    # The last outcome of each test selection since the last edit.
-    checks: dict[str, tuple[bool, str]] = field(default_factory=dict)
+    # The last outcome of each test selection since the last edit; None when the
+    # run was stopped before its end.
+    checks: dict[str, tuple[bool | None, str]] = field(default_factory=dict)
 
     def require_attempt(self) -> None:
         """This Worker still owns a running attempt, or everything ends here."""
@@ -431,7 +432,7 @@ class _Workspace:
             self.context, *operation, self.root, command
         )
         if code != 5:
-            self.checks[selection] = (code == 0, output)
+            self.checks[selection] = (None if code is None else code == 0, output)
         if code == 0 and len(output) > MAX_PASSED_CHARS:
             return f"{result}\n[...]\n{output[-MAX_PASSED_CHARS:]}"
         return f"{result}\n{_clip(output, keep_end=True)}"
@@ -556,9 +557,10 @@ class _Workspace:
                 return f"Its tests did not run: {exc}."
         if not self.checks:
             return "Its test files hold no test that pytest runs."
+        said = {True: "Passed", False: "Failed", None: "Stopped before its end"}
         return (
             "; ".join(
-                f"{'Passed' if passed else 'Failed'}: {selection}"
+                f"{said[passed]}: {selection}"
                 for selection, (passed, _) in self.checks.items()
             )
             + "."
@@ -668,12 +670,10 @@ def _ask(ctx: Any, messages: list[dict[str, Any]], seconds: int) -> dict[str, An
     return json.loads(result["output"])
 
 
-def _allowance(ctx: Any, sizes: list[int]) -> tuple[int, int]:
-    """Requests left, and input tokens used, by the budget owner's own records.
+def _allowance(ctx: Any) -> tuple[int, int]:
+    """Requests left, and the input tokens the server reported so far.
 
-    The total counts every input token a request carried, cached or not: caching
-    changes what a server computes, not what the model was given. A server that
-    reports no usage is counted by size, four bytes to a token.
+    Both are the budget owner's own records.
     """
 
     from app.models import TaskExecution
@@ -681,8 +681,7 @@ def _allowance(ctx: Any, sizes: list[int]) -> tuple[int, int]:
     budget = resolve_task_execution_workflow(ctx.db, ctx.task_execution_id)
     attempt = ctx.db.get(TaskExecution, ctx.task_execution_id)
     ctx.db.refresh(attempt)
-    used = max(attempt.tokens_in or 0, 0) or sum(sizes) // 4
-    return budget.max_requests - budget.reserved_requests, used
+    return budget.max_requests - budget.reserved_requests, attempt.tokens_in or 0
 
 
 def _work(ctx: Any, workspace: _Workspace, background: str) -> str:
@@ -699,23 +698,27 @@ def _work(ctx: Any, workspace: _Workspace, background: str) -> str:
             + _clip(workspace.list_files(".")),
         },
     ]
-    sizes: list[int] = []
-    used = last = without_call = 0
+    # Input tokens count whether cached or not: caching changes what a server
+    # computes, not what the model was given. A request without reported usage is
+    # counted by its size, four bytes to a token.
+    used = reported = last = last_size = without_call = 0
     while True:
         workspace.require_attempt()
         seconds = workspace.request_seconds()
         _fit(messages)
-        # The conversation only grows, so the next request is as large at least.
-        if used + last > settings.ITERATIVE_EXECUTOR_MAX_INPUT_TOKENS:
+        size = len(json.dumps([messages, TOOLS]))
+        # An estimate from the last request: the exact count is known only after
+        # the server has answered, and the first request has nothing to go by.
+        expected = last * size // last_size if last_size else 0
+        if used + expected > settings.ITERATIVE_EXECUTOR_MAX_INPUT_TOKENS:
             raise IterativeStop(
                 "iterative_input_token_limit",
-                f"The model was given {used} input tokens, and another request "
-                "would exceed the limit",
+                f"The model was given {used} input tokens, and the next request, "
+                f"about {expected}, would exceed the limit",
                 "resource_exhaustion",
             )
         # The budget writes on its own connection; hold no read snapshot open.
         ctx.db.commit()
-        sizes.append(len(json.dumps([messages, TOOLS])))
         try:
             answer = _ask(ctx, messages, seconds)
         except IterativeStop:
@@ -724,9 +727,9 @@ def _work(ctx: Any, workspace: _Workspace, background: str) -> str:
             workspace.require_attempt()
             workspace.request_seconds()
             raise
-        before = used
-        requests_left, used = _allowance(ctx, sizes)
-        last = used - before
+        requests_left, total = _allowance(ctx)
+        last, last_size, reported = total - reported or size // 4, size, total
+        used += last
         calls = answer.get("tool_calls") or []
         cut_off = answer.get("finish_reason") == "length"
         messages.append({"role": "assistant", "content": answer.get("content") or ""})
@@ -1059,6 +1062,7 @@ def _prepare(ctx: Any, project_root: Path) -> _Workspace:
         task_id=ctx.task_id,
         session_instance_id=ctx.claimed_session_instance_id,
         verification_stage=STAGE,
+        deadline_at=budget.deadline_at,
     )
     workspace = _Workspace(
         ctx,

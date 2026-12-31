@@ -45,6 +45,9 @@ import time
 import uuid
 from typing import Any, Callable, Iterator, Sequence
 
+from app.services.agents.subprocess_lifecycle import (
+    register_forced_termination_cleanup,
+)
 from app.services.sandbox_bridge.authorization import (
     AUTHORIZATION_VERSION,
     execution_ref,
@@ -93,6 +96,8 @@ C2_SANDBOX_TIMEOUT_CAP_SECONDS = 10
 # Without the lock nobody waits for the run. The Launcher itself allows 120 s.
 C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS = 60
 _BUSY_POLL_SECONDS = 2
+# What the Launcher may need to end a run that used its whole time.
+_STOP_GRACE_SECONDS = 3
 # Refusals that mean the contained route itself was unavailable, as opposed
 # to a policy, authority or request refusal (P47-CORE-22 attribution).
 SANDBOX_INFRASTRUCTURE_REFUSALS = frozenset(
@@ -305,6 +310,8 @@ class SandboxExecutionContext:
     session_instance_id: str | None
     # What a candidate command run under this context verifies.
     verification_stage: str = "completion"
+    # No run of this attempt starts or lasts beyond it; None leaves only the caps.
+    deadline_at: datetime | None = None
 
 
 # Bound by the Worker lifecycle around completion so candidate validation can
@@ -1357,6 +1364,12 @@ class SandboxExecutionGateway:
         # meanwhile. Wait for that run, but never while holding the lock.
         give_up_at = time.monotonic() + (0 if locked else cap)
         while True:
+            if context.deadline_at is not None:
+                # Read again for each submission: waiting has used some of it.
+                left = context.deadline_at.timestamp() - self.clock()
+                timeout = min(timeout, int(left) - _STOP_GRACE_SECONDS)
+                if timeout < 1:
+                    return SandboxGatewayOutcome(False, "attempt_deadline_reached")
             outcome = self._submit(
                 context, profile, code, timeout, snapshot, snapshot_sha256
             )
@@ -1419,6 +1432,10 @@ class SandboxExecutionGateway:
             authorization=authorization,
             workspace_snapshot=snapshot,
         )
+        # Stop ends this process with SIGTERM; the run must not outlive it.
+        finished = register_forced_termination_cleanup(
+            lambda: self.client.cancel(request_id, request.cancellation_token)
+        )
         try:
             result = self.client.execute(request)
         except RequestNotSubmitted as exc:
@@ -1427,6 +1444,8 @@ class SandboxExecutionGateway:
             return SandboxGatewayOutcome(
                 False, f"bridge_result_invalid:{exc}", authorization=authorization
             )
+        finally:
+            finished()
         # Identifiers only: correlates this attempt with the Launcher journal
         # and ledger, which record the request ID but not the binding.
         logger.info(
