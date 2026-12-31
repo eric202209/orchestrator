@@ -181,8 +181,9 @@ export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
     taskExecutionId != null &&
     (disposition === '' || disposition === 'captured');
   // Kept to be corrected, not to be published (backend 409).
-  const ownTestsFail =
-    (reviewDecision?.task_behavior_verification?.own_failing_tests || []).length > 0;
+  const behavior = reviewDecision?.task_behavior_verification;
+  const knownFailures =
+    (behavior?.own_failing_tests || []).length > 0 || (behavior?.new_failures || []).length > 0;
   const legacyWorkspace = !hasChanges && Boolean(task.task_subfolder);
 
   // Request Changes withdraws the candidate from acceptance (backend 409).
@@ -193,7 +194,7 @@ export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
       done &&
       !published &&
       !withdrawn &&
-      ((candidateOpen && !reviewDecision?.evaluator_pending && !ownTestsFail) || legacyWorkspace),
+      ((candidateOpen && !reviewDecision?.evaluator_pending && !knownFailures) || legacyWorkspace),
     canRequestChanges:
       !published &&
       ((candidateOpen && changeSet?.snapshot_exists === true && (done || ended)) ||
@@ -428,8 +429,46 @@ export function describeVerificationEvidence(
   if (newFailures.length > 0) {
     lines.push({
       label: 'New failures',
-      result: 'These pass on the original code and fail, or no longer run, on the changed code',
+      result:
+        'These pass on the original code and fail on the changed code, so it cannot be accepted. Use Request Changes to have the change corrected, or the test if the Task asks for the new behavior',
       tests: newFailures,
+    });
+  }
+
+  const noLongerRun = behavior?.tests_no_longer_run || [];
+  if (noLongerRun.length > 0) {
+    lines.push({
+      label: 'Tests that no longer run',
+      result: 'These pass on the original code and give no result on the changed code. Check that the Task asks for this',
+      tests: noLongerRun,
+    });
+  }
+
+  const withoutModule = behavior?.tests_without_module;
+  if (withoutModule) {
+    lines.push({
+      label: 'Tests that cannot run here',
+      result: `The change needs ${withoutModule.missing.join(', ')}, which is not available here. Whether it works is not known`,
+      tests: withoutModule.tests,
+    });
+  }
+
+  const earlier = behavior?.earlier_failures;
+  if (earlier) {
+    const attempts = earlier.attempts.map((item) => item.task_execution_id).join(', ');
+    lines.push({
+      label: 'Failures of the earlier change',
+      result:
+        [
+          earlier.pass_now.length > 0 ? `${earlier.pass_now.length} pass now` : '',
+          earlier.still_fail.length > 0 ? `${earlier.still_fail.length} still fail` : '',
+          earlier.not_known.length > 0
+            ? `${earlier.not_known.length} gave no result on this change, so their state is not known`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('; ') + ` (found in execution ${attempts})`,
+      tests: [...earlier.still_fail, ...earlier.not_known],
     });
   }
 

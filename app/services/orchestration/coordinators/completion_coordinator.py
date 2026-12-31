@@ -44,7 +44,10 @@ from app.services.orchestration.phases.completion_deterministic_repair import (
 from app.services.orchestration.phases.completion_workspace import (
     _scope_workspace_consistency_to_task_changes,
 )
-from app.services.orchestration.phases.reviewed_change import reviewer_request
+from app.services.orchestration.phases.reviewed_change import (
+    earlier_failures,
+    reviewer_request,
+)
 from app.services.orchestration.review_policy import decide_change_set_review
 from app.services.orchestration.run_state import mark_task_attempt_failed
 from app.services.orchestration.run_state.transitions import (
@@ -486,6 +489,7 @@ class CompletionCoordinator:
         # One Completion's completed contained checks, keyed by exact candidate
         # content: the post-capture validation reuses what has not changed.
         candidate_results_cache: Dict[tuple[str, str], tuple[int, str]] = {}
+        failed_earlier = earlier_failures(ctx)
 
         def _gating_completion_evidence(*, rebuild: bool = False) -> Dict[str, Any]:
             if rebuild:
@@ -516,6 +520,7 @@ class CompletionCoordinator:
                 "run_candidate_checks": True,
                 "include_static_checks": True,
                 "candidate_results_cache": candidate_results_cache,
+                "earlier_failures": failed_earlier,
             }
             if (
                 settings.TASK_ACCEPTANCE_VERIFICATION_ENABLED
@@ -797,6 +802,7 @@ class CompletionCoordinator:
                         "run_candidate_checks": True,
                         "include_static_checks": True,
                         "candidate_results_cache": candidate_results_cache,
+                        "earlier_failures": failed_earlier,
                         **(
                             {"run_task_acceptance_checks": True}
                             if (

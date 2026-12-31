@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models import ProviderRequestReservation, TaskExecution, TaskStatus
+from app.services.execution.coding_workflow import attempt_workflow
 
 # By the recorded failure category. The recorded message stays the detail.
 _FAILURE_EXPLANATIONS = {
@@ -145,6 +146,10 @@ def attempt_facts(
         "status": execution.status.value,
         "backend": execution.execution_backend,
         "model": execution.executor_model,
+        # Its own, whatever the Task is set to now; an unmanaged one has no record.
+        "coding_workflow": (
+            attempt_workflow(db, execution) if execution.dispatch_invocation else None
+        ),
         "duration_seconds": _duration_seconds(execution),
         "model_requests": _model_requests(db, execution),
         "tokens_in": execution.tokens_in,

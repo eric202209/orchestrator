@@ -343,6 +343,37 @@ describe('describeVerificationEvidence', () => {
     expect(actions).toEqual({ canAccept: false, canRequestChanges: true, canReject: true });
   });
 
+  it('does not offer Accept for a known new failure', () => {
+    const allowed = (evidence: object) =>
+      deriveReviewActions({
+        task: { status: 'done', workspace_status: 'ready', task_subfolder: null },
+        changeSet: { changed_count: 1, snapshot_exists: true, disposition: 'captured' },
+        taskExecutionId: 7,
+        reviewDecision: { held_for_review: true, task_behavior_verification: evidence },
+      }).canAccept;
+    expect(allowed({ new_failures: ['tests/t.py::test_a'] })).toBe(false);
+    expect(allowed({ failures_before_task: { count: 1, tests: ['tests/t.py::test_a'] } })).toBe(true);
+    expect(allowed({ tests_no_longer_run: ['tests/t.py::test_a'] })).toBe(true);
+  });
+
+  it('says what is known now of the failures of an earlier change', () => {
+    const lines = describeBehavior({
+      ...generated,
+      tests_without_module: { tests: ['tests/t.py::test_m'], missing: ['httpx'] },
+      earlier_failures: {
+        attempts: [{ task_execution_id: 12, candidate_identity: 'sha256:a', tests: ['a', 'b', 'c'] }],
+        pass_now: ['a'],
+        still_fail: ['b'],
+        not_known: ['c'],
+      },
+    });
+    const line = lines.find((item) => item.label === 'Failures of the earlier change');
+    expect(line?.result).toContain('1 pass now; 1 still fail; 1 gave no result');
+    expect(line?.result).toContain('execution 12');
+    expect(line?.tests).toEqual(['b', 'c']);
+    expect(lines.find((item) => item.label === 'Tests that cannot run here')?.result).toContain('httpx');
+  });
+
   it('names new tests that still fail and claims no pass', () => {
     const lines = describeBehavior({
       status: 'generated_tests_failing',

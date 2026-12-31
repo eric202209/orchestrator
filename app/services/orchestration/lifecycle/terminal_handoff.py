@@ -44,16 +44,6 @@ class TerminalAttemptHandoffError(RuntimeError):
         self.expected_session_instance_id = expected_session_instance_id
         self.expected_task_execution_id = task_execution_id
 
-    def to_facts(self) -> dict[str, Any]:
-        return {
-            "failure_category": self.failure_category,
-            "failure_reason": self.failure_reason,
-            "terminal_failure": self.terminal_failure,
-            "session_id": self.session_id,
-            "task_execution_id": self.task_execution_id,
-            "expected_session_instance_id": self.expected_session_instance_id,
-        }
-
 
 def terminal_attempt_handoff_from_planning_result(
     result: dict[str, Any],

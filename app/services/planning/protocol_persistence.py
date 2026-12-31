@@ -52,10 +52,8 @@ from app.services.planning.structured_task_plan import (
     STRUCTURED_TASK_PLAN_VALIDATOR_VERSION,
     DEFAULT_TASK_PLAN_POLICY,
     StructuredTaskPlan,
-    StructuredTaskPlanCompatibilityProjection,
     StructuredTaskPlanValidation,
     StructuredTaskPlanSchemaError,
-    project_structured_task_plan,
     validate_structured_task_plan,
 )
 
@@ -928,14 +926,6 @@ class PlanningProtocolPersistenceService:
         return task_plan
 
     load_accepted_task_plan = load_accepted_structured_task_plan
-
-    def structured_task_plan_compatibility_projection(
-        self, session_id: int
-    ) -> StructuredTaskPlanCompatibilityProjection | None:
-        task_plan = self.load_accepted_structured_task_plan(session_id)
-        if task_plan is None:
-            return None
-        return project_structured_task_plan(task_plan)
 
     def planning_brief_compatibility_projection(
         self, session_id: int, *, task_plan: str | None = None

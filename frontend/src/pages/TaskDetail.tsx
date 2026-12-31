@@ -420,6 +420,9 @@ function TaskDetail() {
   const publicationUnresolved = changeSet?.publication_unresolved ?? null;
   const executedChecks = taskBehaviorVerification?.executed_commands || [];
   const stepResults = taskBehaviorVerification?.step_verification_results || [];
+  // How the attempt shown here worked, whatever the Task is set to now.
+  const iterativeAttempt =
+    (task?.latest_attempt ? task.latest_attempt.coding_workflow : task?.coding_workflow) === 'iterative';
   const verificationEvidence = describeVerificationEvidence(reviewDecision);
   const evidenceList = verificationEvidence.length > 0 && (
                     <div className="mt-3 text-xs text-amber-100/80">
@@ -729,7 +732,7 @@ function TaskDetail() {
 
             <div className="rounded-lg border border-[color:var(--oc-border)] bg-[color:var(--oc-surface-raised)] p-4">
               <div className="flex flex-wrap items-center gap-2">
-                {task.coding_workflow === 'iterative' && (
+                {iterativeAttempt && (
                   <span
                     className="rounded-full border border-[color:var(--oc-border-soft)] px-3 py-1 text-xs text-slate-300"
                     title={CODING_WORKFLOW_HELP}
@@ -797,7 +800,11 @@ function TaskDetail() {
                     Execution finished and the changes are ready for review. They are not published until accepted.
                   </p>
                   <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs text-amber-100/80">
-                    <li>Accept publishes these changes into the project files.</li>
+                    <li>
+                      {reviewActions?.canAccept
+                        ? 'Accept publishes these changes into the project files.'
+                        : 'These changes cannot be accepted as they are.'}
+                    </li>
                     <li>Request Changes records your note. You can queue a new run with it. {REQUEST_CHANGES_EFFECT}</li>
                     <li>Reject withdraws and archives these changes. The project files are not changed.</li>
                   </ul>
@@ -808,11 +815,13 @@ function TaskDetail() {
                       {taskBehaviorVerification?.limitation && (
                         <p className="mt-1 text-red-100/80">{taskBehaviorVerification.limitation}</p>
                       )}
-                      <p className="mt-1 text-red-100/80">The candidate remains available for operator review and approval.</p>
+                      {reviewActions?.canAccept && (
+                        <p className="mt-1 text-red-100/80">The candidate remains available for operator review and approval.</p>
+                      )}
                     </div>
                   )}
                   {evidenceList}
-                  {(executedChecks.length > 0 || stepResults.length > 0) && (
+                  {(executedChecks.length > 0 || (stepResults.length > 0 && !iterativeAttempt)) && (
                     <div className="mt-3 text-xs text-amber-100/80">
                       <p className="font-medium text-amber-200">Checks run</p>
                       {executedChecks.length > 0 && (
@@ -822,7 +831,7 @@ function TaskDetail() {
                           ))}
                         </ul>
                       )}
-                      {stepResults.length > 0 && task.coding_workflow !== 'iterative' && (
+                      {stepResults.length > 0 && !iterativeAttempt && (
                         <p className="mt-1">
                           {stepResults
                             .map((result) => `Step ${result.step_number}: ${result.status}`)

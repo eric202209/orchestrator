@@ -149,12 +149,6 @@ def _safe_read_text(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="ignore")
 
 
-def _render_annotation(annotation: ast.expr | None) -> str:
-    if annotation is None:
-        return ""
-    return ast.unparse(annotation)
-
-
 def _source_import_missing_targets(
     project_dir: Path,
     source_path: Path,

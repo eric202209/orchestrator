@@ -90,7 +90,6 @@ from app.runtime_naming import (
     BOUNDED_DEBUG_REPAIR_DIAGNOSTIC_LABEL,
     canonical_diagnostic_label,
 )
-from app.services.orchestration.state.persistence import append_orchestration_event
 from app.services.observability import (
     build_text_trace_payload,
     start_langfuse_observation,
@@ -2772,42 +2771,6 @@ class OpenClawSessionService:
             )
         except Exception:
             return None
-
-    def _append_runtime_event(
-        self, event_type: str, details: Optional[Dict[str, Any]] = None
-    ) -> None:
-        """Best-effort typed runtime event append for local OpenClaw flows."""
-
-        if not self.task_model:
-            return
-
-        project_dir = self._resolve_execution_cwd()
-        if not project_dir:
-            return
-        if (
-            self.task_model
-            and not should_execute_in_canonical_project_root(
-                self.task_model,
-                getattr(self.task_model, "execution_profile", None),
-                getattr(self.task_model, "title", None),
-                getattr(self.task_model, "description", None),
-            )
-            and getattr(self.task_model, "task_subfolder", None)
-        ):
-            project_dir = str(
-                (Path(project_dir) / str(self.task_model.task_subfolder)).resolve()
-            )
-
-        try:
-            append_orchestration_event(
-                project_dir=project_dir,
-                session_id=self.session_id,
-                task_id=self.task_model.id,
-                event_type=event_type,
-                details=details or {},
-            )
-        except Exception:
-            pass
 
     @staticmethod
     def _should_emit_stderr_line(line_text: str) -> bool:

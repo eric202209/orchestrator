@@ -1240,22 +1240,6 @@ class PlanningRepairResponseEvidence:
         )
         self._persist()
 
-    def record_stage_outcome(self, stage: str, values: Mapping[str, Any]) -> None:
-        """Attach a bounded downstream parser/contract decision to this call."""
-        bounded = {
-            str(key)[:80]: (
-                str(value)[:1000]
-                if value is not None and not isinstance(value, (bool, int, float))
-                else value
-            )
-            for key, value in values.items()
-        }
-        outcomes = self.document.setdefault("stage_outcomes", {})
-        outcomes.setdefault(str(stage)[:100], {}).update(
-            _redact_evidence_value(bounded)[0]
-        )
-        self._persist()
-
     def complete(self) -> None:
         self.document["timing"]["request_finished_utc"] = _utc_now()
         if not self._persistence_errors:

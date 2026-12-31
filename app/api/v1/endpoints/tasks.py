@@ -507,21 +507,6 @@ def require_task_runtime_eligibility(db: Session, task_id: int, current_user) ->
     return task
 
 
-def _build_request_changes_repair_prompt(
-    *,
-    task: Task,
-    base_prompt: str,
-    change_set: Optional[dict],
-) -> str:
-    if not (getattr(task, "promotion_note", None) or "").strip():
-        return base_prompt
-    return TaskService.build_request_changes_repair_prompt(
-        task=task,
-        base_prompt=base_prompt,
-        change_set=change_set,
-    )
-
-
 def _change_set_has_changes(change_set: Optional[dict]) -> bool:
     payload = (change_set or {}).get("change_set") or change_set or {}
     return int(payload.get("changed_count") or 0) > 0

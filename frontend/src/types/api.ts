@@ -86,6 +86,14 @@ export interface ChangeSetReviewDecision {
       may_be_affected?: string[];
     };
     new_failures?: string[];
+    tests_no_longer_run?: string[];
+    tests_without_module?: { tests: string[]; missing: string[] };
+    earlier_failures?: {
+      attempts: { task_execution_id: number; candidate_identity: string; tests: string[] }[];
+      pass_now: string[];
+      still_fail: string[];
+      not_known: string[];
+    };
     original_test_versions?: {
       status: 'pass' | 'conflict' | 'not_established';
       files: string[];
@@ -177,6 +185,7 @@ export interface AttemptFacts {
   status: string;
   backend: string | null;
   model: string | null;
+  coding_workflow?: CodingWorkflow | null;
   duration_seconds: number | null;
   model_requests: number | null;
   tokens_in: number | null;

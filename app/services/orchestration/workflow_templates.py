@@ -55,44 +55,6 @@ class WorkflowTemplate:
     auto_promote_eligible: bool
     risk_flags: List[str] = field(default_factory=list)
 
-    def evaluate_review_policy(self, warning_flags: Set[str]) -> Dict[str, Any]:
-        """Return a policy signal dict for use in decide_change_set_review.
-
-        Returns:
-          {
-            "forced_hold": bool,        # hold_if condition triggered
-            "auto_promote_ok": bool,    # all auto_promote_if conditions met
-            "triggered_hold_conditions": list[str],
-            "failed_auto_promote_conditions": list[str],
-          }
-        """
-        # auto_promote_eligible: false forces hold regardless of conditions.
-        if not self.auto_promote_eligible:
-            return {
-                "forced_hold": True,
-                "auto_promote_ok": False,
-                "triggered_hold_conditions": ["auto_promote_eligible_false"],
-                "failed_auto_promote_conditions": [],
-            }
-        # Unknown condition in hold_if → fail-closed (treat as triggered).
-        # Unknown condition in auto_promote_if → fail-closed (treat as failed).
-        triggered_hold = [
-            cond
-            for cond in self.review_policy.get("hold_if", [])
-            if _HOLD_CONDITIONS.get(cond, lambda _: True)(warning_flags)
-        ]
-        failed_promote = [
-            cond
-            for cond in self.review_policy.get("auto_promote_if", [])
-            if not _AUTO_PROMOTE_CONDITIONS.get(cond, lambda _: False)(warning_flags)
-        ]
-        return {
-            "forced_hold": bool(triggered_hold),
-            "auto_promote_ok": not failed_promote,
-            "triggered_hold_conditions": triggered_hold,
-            "failed_auto_promote_conditions": failed_promote,
-        }
-
 
 class WorkflowTemplateLoader:
     """Loads and exposes workflow templates from the YAML directory."""

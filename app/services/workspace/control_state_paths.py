@@ -97,10 +97,6 @@ class ControlStateLocation(os.PathLike):
             return self
         return replace(self, project_id=project_id)
 
-    def with_legacy_root(self, legacy_root: Any) -> "ControlStateLocation":
-        """Same identity and control root, a different historical read root."""
-        return replace(self, legacy_root=_coerce_concrete_legacy_root(legacy_root))
-
     def with_control_root(self, control_root: Optional[Path]) -> "ControlStateLocation":
         if control_root is None:
             return self

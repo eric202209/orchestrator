@@ -1375,6 +1375,52 @@ def _original_versions_limitation(observed: Any) -> str:
     )
 
 
+def _older_failures_together(
+    known: Optional[Dict[str, Any]], later: Dict[str, Any], resolved: set[str]
+) -> Dict[str, Any]:
+    """Two comparisons of one attempt; a narrower one does not hide the wider."""
+
+    if not known:
+        return later
+    tests = [test for test in known["tests"] if test not in resolved]
+    tests = list(dict.fromkeys([*tests, *later["tests"]]))
+    together: Dict[str, Any] = {
+        # Only the first tests of a record are named; its count is complete.
+        "count": max(known["count"] - len(resolved), later["count"], len(tests)),
+        "tests": tests[:20],
+    }
+    for name in ("missing", "may_be_affected"):
+        found = [*(known.get(name) or ()), *(later.get(name) or ())]
+        found = [item for item in dict.fromkeys(found) if item not in resolved]
+        if found:
+            together[name] = found
+    return together
+
+
+def _earlier_failures_limitation(observed: Any) -> str | None:
+    """Failures of the change this one continues that a pass did not settle."""
+
+    if not isinstance(observed, dict):
+        return None
+    attempts = {
+        test: item["task_execution_id"]
+        for item in reversed(observed["attempts"])
+        for test in item["tests"]
+    }
+    return (
+        "; ".join(
+            f"{len(tests)} test(s) that failed in an earlier attempt {what}: "
+            + ", ".join(f"{test} (attempt {attempts[test]})" for test in tests[:5])
+            for name, what in (
+                ("still_fail", "still fail"),
+                ("not_known", "gave no result on this change"),
+            )
+            if (tests := observed[name])
+        )
+        or None
+    )
+
+
 def _task_behavior_verification_continuity(
     *,
     requirement_present: bool,
@@ -1439,8 +1485,13 @@ def _task_behavior_verification_continuity(
     for finding in getattr(candidate_checks, "findings", ()) or ():
         if finding.evidence.get("changed_test_support"):
             base["changed_test_support"] = finding.evidence["changed_test_support"]
-    # What a Step's check left open stays open when a later check passes; for
-    # older failures the last comparison is the one that applies.
+    earlier_failures = dict(getattr(candidate_checks, "earlier_failures", None) or {})
+    earlier_comparison = earlier_failures.pop("baseline_comparison", None)
+    earlier_summary = earlier_failures.pop("summary", None)
+    earlier_failures.pop("left_to_review", None)
+    if earlier_failures:
+        base["earlier_failures"] = earlier_failures
+    # What a Step's check left open stays open when a later check passes.
     from app.services.orchestration.execution.baseline_comparison import (
         comparison_evidence,
     )
@@ -1453,11 +1504,13 @@ def _task_behavior_verification_continuity(
         finding.evidence.get("baseline_comparison")
         for finding in getattr(candidate_checks, "findings", ()) or ()
     ]
+    comparisons.append(earlier_comparison)
     unsteady: dict[str, None] = {}
     own_failures: list[str] = []
     own_report = ""
     repair_not_applied = ""
     new_failures: dict[str, None] = {}
+    no_longer_run: dict[str, None] = {}
     for comparison in filter(None, comparisons):
         repair_not_applied = comparison.get("repair_not_applied") or repair_not_applied
         evidence = comparison_evidence(comparison)
@@ -1465,13 +1518,25 @@ def _task_behavior_verification_continuity(
         own_failures = evidence.get("own_failing_tests") or own_failures
         own_report = evidence.get("own_failure_report") or own_report
         new_failures.update(dict.fromkeys(evidence.get("new_failures") or ()))
+        no_longer_run.update(dict.fromkeys(evidence.get("tests_no_longer_run") or ()))
+        if "tests_without_module" in evidence:
+            base["tests_without_module"] = evidence["tests_without_module"]
         unsteady.update(
             (f"{path}::{name}", None) for path, name, _error in comparison["unsteady"]
         )
         if "failures_before_task" in evidence:
-            base["failures_before_task"] = evidence["failures_before_task"]
+            base["failures_before_task"] = _older_failures_together(
+                base.get("failures_before_task"),
+                evidence["failures_before_task"],
+                {
+                    f"{path}::{name}" if name else path
+                    for path, name, _error in comparison.get("resolved") or ()
+                },
+            )
     if new_failures:
         base["new_failures"] = list(new_failures)
+    if no_longer_run:
+        base["tests_no_longer_run"] = list(no_longer_run)
     if unsteady:
         base["unsteady_tests"] = list(unsteady)
     if own_failures:
@@ -1518,6 +1583,18 @@ def _task_behavior_verification_continuity(
             "evidence_source": "step_execution",
             "limitation": "the declared verification command failed"
             + (f". {reason}" if reason else ""),
+        }
+    if (
+        earlier_comparison
+        and comparison_evidence(earlier_comparison).get("new_failures")
+        and not any(finding.severity == "error" for finding in candidate_findings)
+    ):
+        return {
+            **base,
+            "status": "verification_failed",
+            "evidence_source": "earlier_failures",
+            "limitation": f"tests that failed in an earlier attempt were run again. "
+            f"{earlier_summary}",
         }
     infrastructure_failure = any(
         finding.severity == "error" and finding.category == "infrastructure"
@@ -4382,6 +4459,7 @@ class ValidatorService:
                 ),
                 results_cache=completion_evidence.get("candidate_results_cache"),
                 always_reviewed=task_scoped,
+                earlier_failures=completion_evidence.get("earlier_failures") or (),
             )
         if task_scoped:
             # No Plan declares a check. What ran on this candidate and passed is
@@ -4943,6 +5021,8 @@ class ValidatorService:
                 "checks_not_executed",
                 "failures_before_task",
                 "new_failures",
+                "tests_no_longer_run",
+                "tests_without_module",
                 "unsteady_tests",
                 "own_failing_tests",
                 "changed_test_support",
@@ -4991,8 +5071,15 @@ class ValidatorService:
                 )
                 if text
             )
+        earlier_limitation = _earlier_failures_limitation(
+            task_behavior_verification.get("earlier_failures")
+        )
+        symbol_limitation = "; ".join(
+            filter(None, (earlier_limitation, symbol_limitation))
+        )
         if symbol_limitation and (
             retired_tests
+            or earlier_limitation
             or rewritten_tests
             or not task_behavior_verification["task_specific"]
         ):

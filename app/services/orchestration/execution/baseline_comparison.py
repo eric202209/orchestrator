@@ -127,6 +127,10 @@ class BaselineComparison:
     # Original tests that are gone under their name because the attempt edited
     # them. What they checked is asked of their original version, not of this run.
     rewritten: tuple[str, ...] = ()
+    # Those of ``new`` that only report a module neither the Sandbox nor the
+    # project has: whether the changed code works with it is not known here.
+    lacking: tuple[str, ...] = ()
+    lacking_modules: tuple[str, ...] = ()
 
     @property
     def no_regression(self) -> bool:
@@ -163,7 +167,8 @@ class BaselineComparison:
             "failures": rows([*self.relevant, *self.established]),
             "failure_count": len(self.relevant) + len(self.established),
             "relevant": rows(self.relevant),
-            "new": rows(self.new),
+            # Listed first: what is known to fail, before what cannot run here.
+            "new": rows(sorted(self.new, key=lambda test: test in self.lacking)),
             "not_run": rows(self.not_run),
             "resolved": rows(self.resolved),
             "added_passed": rows(self.added_passed),
@@ -174,12 +179,32 @@ class BaselineComparison:
             "repair_not_applied": self.repair_not_applied,
             "missing": list(self.missing[:_LISTED_TESTS]),
             "rewritten": rows(self.rewritten),
+            "lacking": rows(self.lacking),
+            "lacking_modules": list(self.lacking_modules[:_LISTED_TESTS]),
             "only_older_failures": self.only_older_failures,
         }
 
 
+def _absent_module(places: Iterable[Path]) -> Callable[[str], bool]:
+    """Whether an import finds a module in none of these project folders."""
+
+    roots = [root / folder for root in places for folder in ("", "src")]
+
+    def absent(module: str) -> bool:
+        name = module.partition(".")[0]
+        return not any(
+            (root / name).exists() or (root / f"{name}.py").exists() for root in roots
+        )
+
+    return absent
+
+
 def compare_reports(
-    before: PytestReport, after: PytestReport, *, relevant_tests: Iterable[str] = ()
+    before: PytestReport,
+    after: PytestReport,
+    *,
+    relevant_tests: Iterable[str] = (),
+    absent: Callable[[str], bool] = lambda _module: False,
 ) -> BaselineComparison:
     unchanged = {
         test
@@ -198,6 +223,11 @@ def compare_reports(
     }
     not_run = known - ran - imported
     resolved = set(before.failures) & after.passed | imported
+    lacking = {
+        test
+        for test in new
+        if (modules := after.missing_modules.get(test)) and all(map(absent, modules))
+    }
     return BaselineComparison(
         relation="changed_failures" if new or not_run or resolved else "same_failures",
         established=tuple(sorted(unchanged - relevant)),
@@ -206,6 +236,10 @@ def compare_reports(
         not_run=tuple(sorted(not_run)),
         resolved=tuple(sorted(resolved)),
         added_passed=tuple(sorted(after.passed - known)),
+        lacking=tuple(sorted(lacking)),
+        lacking_modules=tuple(
+            sorted({name for test in lacking for name in after.missing_modules[test]})
+        ),
         missing=tuple(
             sorted(
                 {
@@ -403,13 +437,10 @@ def _need_an_absent_module(
     """
 
     words = set(re.findall(r"\w+", task_text))
-    roots = [root / folder for root in places for folder in ("", "src")]
+    not_in_project = _absent_module(places)
 
     def absent(module: str) -> bool:
-        name = module.partition(".")[0]
-        return name not in words and not any(
-            (root / name).exists() or (root / f"{name}.py").exists() for root in roots
-        )
+        return module.partition(".")[0] not in words and not_in_project(module)
 
     def fixtures(report: PytestReport, test: str) -> set[str]:
         """The fixtures pytest did not find, when that is all the test reports."""
@@ -828,7 +859,10 @@ def compare_with_original_project(
         if exit_code != 1 or after is None:
             return result
         compared = _without_rewritten(
-            compare_reports(before, after), after, original=original, project_dir=root
+            compare_reports(before, after, absent=_absent_module((original, root))),
+            after,
+            original=original,
+            project_dir=root,
         )
         return replace(left_to_review(compared) or compared, relation=relation)
     if exit_code != 1:
@@ -865,6 +899,7 @@ def compare_with_original_project(
     comparison = compare_reports(
         before,
         after,
+        absent=_absent_module((original, root)),
         relevant_tests={
             *(
                 tests_reaching_changes(
@@ -1276,12 +1311,23 @@ def describe_comparison(comparison: Optional[BaselineComparison]) -> str:
             "change caused them is not known"
         )
     parts = []
-    if comparison.new:
+    lacking = [test for test in comparison.new if test in comparison.lacking]
+    failing = [test for test in comparison.new if test not in lacking]
+    if failing:
         parts.append(
             _named(
-                len(comparison.new),
+                len(failing),
                 "new failure(s) that the original project does not have",
-                comparison.new,
+                failing,
+            )
+        )
+    if lacking:
+        parts.append(
+            _named(
+                len(lacking),
+                "test(s) cannot run with this change, because the Sandbox does not "
+                f"have {', '.join(comparison.lacking_modules[:5])}",
+                lacking,
             )
         )
     if comparison.not_run:
@@ -1336,9 +1382,17 @@ def comparison_evidence(record: Mapping[str, Any]) -> dict[str, Any]:
             **({"missing": record["missing"]} if record.get("missing") else {}),
             **({"may_be_affected": tests("relevant")} if tests("relevant") else {}),
         }
-    new = [*tests("new"), *tests("not_run")]
-    if new:
-        found["new_failures"] = new
+    lacking = [test for test in tests("lacking") if test in tests("new")]
+    failing = [test for test in tests("new") if test not in lacking]
+    if failing:
+        found["new_failures"] = failing
+    if lacking:
+        found["tests_without_module"] = {
+            "tests": lacking,
+            "missing": list(record.get("lacking_modules") or ()),
+        }
+    if tests("not_run"):
+        found["tests_no_longer_run"] = tests("not_run")
     if tests("own_failures"):
         found["own_failing_tests"] = tests("own_failures")
         found["own_failure_report"] = record.get("own_failure_report") or ""

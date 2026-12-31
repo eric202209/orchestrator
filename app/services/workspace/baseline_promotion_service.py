@@ -33,8 +33,8 @@ from app.services.orchestration.lifecycle.transitions import (
     autonomous_continuation_owns_generation,
 )
 from app.services.orchestration.review_policy.change_sets import (
-    own_failing_tests,
-    own_failing_tests_of_verdict,
+    known_failing_tests,
+    known_failing_tests_of_verdict,
 )
 from app.services.orchestration.state.persistence import (
     load_accepted_path_authority,
@@ -707,7 +707,7 @@ class BaselinePromotionService:
                     sort_keys=True,
                 ),
             )
-        self._require_no_failing_own_tests(own_failing_tests_of_verdict(verdict))
+        self._require_no_known_failure(known_failing_tests_of_verdict(verdict))
 
     def _latest_completion_verdict(
         self, execution: TaskExecution, candidate_identity: str
@@ -871,19 +871,24 @@ class BaselinePromotionService:
         return authority_metadata
 
     @staticmethod
-    def _require_no_failing_own_tests(failing: list[str]) -> None:
-        """Refuse a candidate kept although tests it added still fail.
+    def _require_no_known_failure(failing: list[str]) -> None:
+        """Refuse a candidate kept although it is known to fail tests.
 
         P51-CORE-55: it was kept to be inspected and corrected. The test or the
-        change is wrong, and publishing would put both into the project.
+        change is wrong, and publishing would put both into the project. When the
+        Task asks for what an original test forbids, the change has to include
+        that test: then the reviewer decides on both together.
         """
 
         if failing:
+            # One name per function: a parameter can be a whole document.
+            named = list(dict.fromkeys(test.partition("[")[0] for test in failing))
             raise PathAuthorityError(
                 "publication_verification_unresolved",
-                f"{len(failing)} test(s) this change added still fail: "
-                f"{', '.join(failing[:5])}. Use Request Changes to have the test or "
-                "the change corrected",
+                f"{len(failing)} test(s) fail that this change added or that pass "
+                f"without it: {', '.join(named[:5])}. Use Request Changes to have "
+                "the change corrected, or the test if the Task asks for the new "
+                "behavior",
             )
 
     @staticmethod
@@ -1075,7 +1080,7 @@ class BaselinePromotionService:
             source_dir=source_dir,
         )
         self._require_operator_approval(publication_authority, approval)
-        self._require_no_failing_own_tests(own_failing_tests(change_set))
+        self._require_no_known_failure(known_failing_tests(change_set))
         baseline_dir = self.get_project_baseline_dir(project)
 
         # Preflight every destination before the first copy/delete so one

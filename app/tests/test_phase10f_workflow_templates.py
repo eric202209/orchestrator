@@ -3,7 +3,6 @@
 Covers:
 - Template loading from the YAML directory
 - get() / list() / known_ids()
-- WorkflowTemplate.evaluate_review_policy()
 - decide_change_set_review() with template_review_policy
 - dependency-config-change always holds for review
 - verification-only has read_file-only allowed_ops
@@ -202,15 +201,35 @@ def test_docs_update_workflow_profile():
 
 
 # ---------------------------------------------------------------------------
-# evaluate_review_policy()
+# The template conditions, as the review decision applies them
 # ---------------------------------------------------------------------------
+
+
+def _signal(tmpl, warning_flags):
+    decision = decide_change_set_review(
+        {"changed_count": 1, "warning_flags": sorted(warning_flags)},
+        workspace_review_policy="auto_publish_all",
+        template_review_policy={
+            **tmpl.review_policy,
+            "auto_promote_eligible": tmpl.auto_promote_eligible,
+            "allowed_ops": tmpl.allowed_ops,
+        },
+    )
+    signal = decision["template_signal"]
+    held = bool(signal["triggered_hold_conditions"])
+    assert decision["held_for_review"] or not held
+    return {
+        **signal,
+        "forced_hold": held,
+        "auto_promote_ok": not signal["failed_auto_promote_conditions"],
+    }
 
 
 def test_evaluate_dependency_config_always_holds():
     loader = WorkflowTemplateLoader(TEMPLATE_DIR)
     tmpl = loader.get("dependency-config-change")
     assert tmpl is not None
-    result = tmpl.evaluate_review_policy(set())
+    result = _signal(tmpl, set())
     assert result["forced_hold"] is True
     # auto_promote_eligible=false short-circuits before hold_if conditions
     assert "auto_promote_eligible_false" in result["triggered_hold_conditions"]
@@ -220,7 +239,7 @@ def test_evaluate_python_bug_fix_auto_promote_no_flags():
     loader = WorkflowTemplateLoader(TEMPLATE_DIR)
     tmpl = loader.get("python-bug-fix")
     assert tmpl is not None
-    result = tmpl.evaluate_review_policy(set())
+    result = _signal(tmpl, set())
     assert result["forced_hold"] is False
     assert result["auto_promote_ok"] is True
 
@@ -229,7 +248,7 @@ def test_evaluate_python_bug_fix_hold_on_deletes():
     loader = WorkflowTemplateLoader(TEMPLATE_DIR)
     tmpl = loader.get("python-bug-fix")
     assert tmpl is not None
-    result = tmpl.evaluate_review_policy({"deleted_files"})
+    result = _signal(tmpl, {"deleted_files"})
     assert result["forced_hold"] is True
     assert "has_deletes" in result["triggered_hold_conditions"]
 
@@ -238,7 +257,7 @@ def test_evaluate_python_bug_fix_fails_auto_promote_with_deps():
     loader = WorkflowTemplateLoader(TEMPLATE_DIR)
     tmpl = loader.get("python-bug-fix")
     assert tmpl is not None
-    result = tmpl.evaluate_review_policy({"dependency_files_changed"})
+    result = _signal(tmpl, {"dependency_files_changed"})
     assert result["forced_hold"] is False
     assert result["auto_promote_ok"] is False
     assert "no_dependency_changes" in result["failed_auto_promote_conditions"]
@@ -434,7 +453,7 @@ def test_evaluate_auto_promote_eligible_false_always_holds():
     tmpl = loader.get("dependency-config-change")
     assert tmpl is not None
     assert tmpl.auto_promote_eligible is False
-    result = tmpl.evaluate_review_policy(set())
+    result = _signal(tmpl, set())
     assert result["forced_hold"] is True
     assert "auto_promote_eligible_false" in result["triggered_hold_conditions"]
 
@@ -445,7 +464,7 @@ def test_evaluate_auto_promote_eligible_false_ignores_conditions():
     tmpl = loader.get("dependency-config-change")
     assert tmpl is not None
     # Even with no warning flags, must hold
-    result = tmpl.evaluate_review_policy(set())
+    result = _signal(tmpl, set())
     assert result["forced_hold"] is True
 
 
@@ -498,7 +517,7 @@ def test_unknown_hold_condition_fails_closed():
         verification="mutation",
         auto_promote_eligible=True,
     )
-    result = tmpl.evaluate_review_policy(set())
+    result = _signal(tmpl, set())
     # Unknown hold_if condition must trigger hold (fail-closed)
     assert result["forced_hold"] is True
 
@@ -513,7 +532,7 @@ def test_unknown_auto_promote_condition_fails_closed():
         verification="mutation",
         auto_promote_eligible=True,
     )
-    result = tmpl.evaluate_review_policy(set())
+    result = _signal(tmpl, set())
     # Unknown auto_promote_if condition must block auto-promote (fail-closed)
     assert result["auto_promote_ok"] is False
 

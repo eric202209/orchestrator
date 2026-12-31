@@ -19,7 +19,7 @@ import tempfile
 import time
 import tomllib
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from app.services.orchestration.execution.python_resolution import (
     ProjectPythonResolutionError,
@@ -86,6 +86,8 @@ class CandidateCheckRun:
     untested_changes: dict[str, Any] | None = None
     # What the original version of edited or removed tests says of the change.
     original_test_versions: dict[str, Any] | None = None
+    # Tests that failed on the changes this candidate continues, and now.
+    earlier_failures: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -923,6 +925,74 @@ def _compared_failures(
         or (always_reviewed and comparison.only_older_failures),
         "baseline_comparison": comparison.to_dict(),
     }
+
+
+def earlier_failures_record(
+    earlier: Sequence[Mapping[str, Any]],
+    *,
+    passed: Collection[str] = (),
+    failing: Collection[str] = (),
+) -> dict[str, Any]:
+    """Failures of the changes this one continues, by what is known of them now."""
+
+    tests = list(dict.fromkeys(test for item in earlier for test in item["tests"]))
+    return {
+        "attempts": [dict(item) for item in earlier],
+        "pass_now": [test for test in tests if test in passed],
+        "still_fail": [test for test in tests if test in failing],
+        "not_known": [
+            test for test in tests if test not in passed and test not in failing
+        ],
+    }
+
+
+def _observe_earlier_failures(
+    project_dir: Path,
+    earlier: Sequence[Mapping[str, Any]],
+    run: Callable[[str, Path], tuple[int | None, str]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run them on this candidate: their record, and a comparison of what fails.
+
+    A pass counts only when this run reports it. A test that is gone, or a run
+    without a result, leaves the earlier failure open.
+    """
+
+    from app.services.orchestration.execution.baseline_comparison import (
+        comparison_evidence,
+        parse_report,
+    )
+
+    tests = {test for item in earlier for test in item["tests"]}
+    files = sorted({test.partition("::")[0] for test in tests})
+    files = [path for path in files if (project_dir / path).is_file()]
+    if not files:
+        return earlier_failures_record(earlier), {}
+    command = _pytest_selection(project_dir, files, source="earlier_failures").command
+    returncode, output = run(command, project_dir)
+    report = parse_report(output) if returncode in {0, 1} else None
+    passed = set(report.passed) if report else set()
+    failing = set(report.failures) if report else set()
+    # A file that could not be imported before is named without a test.
+    passed |= {
+        path
+        for path in files
+        if path not in failing and any(t.startswith(f"{path}::") for t in passed)
+    }
+    compared: dict[str, Any] = {}
+    if returncode not in {0, 5}:
+        compared = _compared_failures(
+            project_dir, command, output, always_reviewed=True
+        )
+        evidence = comparison_evidence(compared.get("baseline_comparison") or {})
+        failing |= {
+            *evidence.get("new_failures", ()),
+            *evidence.get("own_failing_tests", ()),
+            *(evidence.get("failures_before_task") or {}).get("tests", ()),
+        }
+    return (
+        earlier_failures_record(earlier, passed=passed - failing, failing=failing),
+        compared,
+    )
 
 
 def _baseline_observation_context():
@@ -1976,6 +2046,7 @@ def validate_candidate_delta(
     task_acceptance_enabled: bool = False,
     results_cache: dict[tuple[str, str], Any] | None = None,
     always_reviewed: bool = False,
+    earlier_failures: Sequence[Mapping[str, Any]] = (),
 ) -> CandidateCheckRun:
     """Run candidate-owned checks and return typed, attributed findings.
 
@@ -2280,6 +2351,17 @@ def validate_candidate_delta(
             ),
         )
 
+    earlier_observed = None
+    if earlier_failures:
+        earlier_observed = earlier_failures_record(earlier_failures)
+        if sandbox_c2_mode_enabled() and not any(
+            finding.severity == "error" for finding in findings
+        ):
+            earlier_observed, compared_now = _observe_earlier_failures(
+                project_dir, earlier_failures, run_on_baseline
+            )
+            earlier_observed.update(compared_now)
+
     generated_test_baseline = None
     if (focused_returncode == 0 or left_to_review) and sandbox_c2_mode_enabled():
         generated_test_baseline = _observe_generated_tests_on_baseline(
@@ -2581,4 +2663,5 @@ def validate_candidate_delta(
         generated_test_baseline=generated_test_baseline,
         untested_changes=untested,
         original_test_versions=original_test_versions,
+        earlier_failures=earlier_observed,
     )

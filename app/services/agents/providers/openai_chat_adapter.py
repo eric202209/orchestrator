@@ -1440,9 +1440,6 @@ class OpenAIChatCompletionsRuntime:
             )
         return profile
 
-    def get_interface_descriptor(self) -> AgentInterfaceDescriptor:
-        return self.describe_interface()
-
     def reports_context_overflow(self, result: Optional[dict[str, Any]]) -> bool:
         if not result:
             return False

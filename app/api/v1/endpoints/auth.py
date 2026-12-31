@@ -9,7 +9,6 @@ from fastapi import (
     HTTPException,
     status,
     BackgroundTasks,
-    Header,
     Request,
     Response,
 )
@@ -76,39 +75,6 @@ def get_user_by_api_key(api_key: str, db: Session) -> Optional[User]:
         raise
 
     return db.query(User).filter(User.id == api_key_record.user_id).first()
-
-
-# Header parameter for API key
-def get_x_api_key(x_api_key: str | None = Header(None, alias="X-API-Key")):
-    """Header parameter decorator for API key."""
-    return x_api_key
-
-
-def get_api_key_dependency():
-    """Create a dependency that checks for API key authentication."""
-
-    async def api_key_auth(
-        x_api_key: str = Depends(get_x_api_key),
-        db: Session = Depends(get_db),
-    ):
-        if not x_api_key:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="API key required",
-                headers={"WWW-Authenticate": "ApiKey"},
-            )
-
-        user = get_user_by_api_key(x_api_key, db)
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid API key",
-                headers={"WWW-Authenticate": "ApiKey"},
-            )
-
-        return user
-
-    return api_key_auth
 
 
 @router.post(

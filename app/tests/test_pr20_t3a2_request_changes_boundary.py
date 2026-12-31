@@ -13,7 +13,6 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
-from app.api.v1.endpoints.tasks import _build_request_changes_repair_prompt
 from app.models import (
     Project,
     RequestChangesIssuanceWitness,
@@ -107,7 +106,7 @@ def _request_changes(authenticated_client, db_session, task, note: str) -> tuple
     )
     assert response.status_code == 200, response.text
     db_session.refresh(task)
-    prompt = _build_request_changes_repair_prompt(
+    prompt = TaskService.build_request_changes_repair_prompt(
         task=task,
         base_prompt=task.description,
         change_set=None,
@@ -1287,18 +1286,18 @@ def test_empty_request_changes_feedback_keeps_existing_api_refusal(
     db_session.refresh(task)
     assert task.workspace_status == "ready"
     assert task.promotion_note is None
-    prompt = _build_request_changes_repair_prompt(
-        task=Task(
-            project_id=task.project_id,
-            title=task.title,
-            description=task.description,
-            promotion_note="  ",
-        ),
-        base_prompt=task.description,
-        change_set=None,
-    )
-    assert prompt == OPERATOR_DESCRIPTION
-    extraction = task_acceptance_pytest_commands(prompt)
+    with pytest.raises(ValueError, match="promotion note is missing"):
+        TaskService.build_request_changes_repair_prompt(
+            task=Task(
+                project_id=task.project_id,
+                title=task.title,
+                description=task.description,
+                promotion_note="  ",
+            ),
+            base_prompt=task.description,
+            change_set=None,
+        )
+    extraction = task_acceptance_pytest_commands(task.description)
     assert tuple(command.text for command in extraction.admitted) == (OPERATOR_COMMAND,)
 
 

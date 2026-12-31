@@ -945,10 +945,6 @@ def _all_records(brief: PlanningBrief) -> tuple[tuple[str, Record], ...]:
     return tuple(values)
 
 
-def _record_statement(record: Record) -> str:
-    return getattr(record, "statement", getattr(record, "description", ""))
-
-
 def _record_source_refs(record: Record) -> tuple[str, ...]:
     return tuple(getattr(record, "source_refs", ()))
 

@@ -78,6 +78,7 @@ from app.services.orchestration.context.assembly import (
     render_active_human_guidance_section,
 )
 from app.services.orchestration.phases.reviewed_change import (
+    earlier_failures,
     reviewer_request,
     sent_back_change,
 )
@@ -89,6 +90,7 @@ from app.services.orchestration.state.persistence import (
 )
 from app.services.orchestration.validation.candidate_checks import (
     candidate_delta_identity,
+    earlier_failures_record,
     existing_regression_tests,
 )
 from app.services.orchestration.validation.integrity import is_python_test_path
@@ -273,6 +275,9 @@ class _Workspace:
     # The last outcome of each test selection since the last edit; None when the
     # run was stopped before its end.
     checks: dict[str, tuple[bool | None, str]] = field(default_factory=dict)
+    # Selections that did not pass before an edit. Only a run on the final change
+    # settles them.
+    unsettled: set[str] = field(default_factory=set)
 
     def require_attempt(self) -> None:
         """This Worker still owns a running attempt, or everything ends here."""
@@ -422,6 +427,9 @@ class _Workspace:
             raise TaskCompletionRejected(f"iterative_{result['authority_lost']}")
         if not result.get("success"):
             raise _Refused(str(result.get("output")))
+        self.unsettled |= {
+            selection for selection, (passed, _) in self.checks.items() if not passed
+        }
         self.checks.clear()
 
     def run_tests(self, paths: list[str]) -> str:
@@ -439,6 +447,7 @@ class _Workspace:
         )
         if code != 5:
             self.checks[selection] = (None if code is None else code == 0, output)
+            self.unsettled.discard(selection)
         if code == 0 and len(output) > MAX_PASSED_CHARS:
             return f"{result}\n[...]\n{output[-MAX_PASSED_CHARS:]}"
         return f"{result}\n{_clip(output, keep_end=True)}"
@@ -548,10 +557,13 @@ class _Workspace:
     def final_checks(self, changed: list[str]) -> tuple[str, BaselineComparison | None]:
         """One bounded run on the change as it is, without the model."""
 
-        if not self.checks:
+        if self.checks:
+            self.settle()
+        else:
             tests = [path for path in changed if is_python_test_path(path, self.root)]
             tests = [path for path in tests if (self.root / path).is_file()]
             tests += existing_regression_tests(self.root, changed)
+            tests += self._unsettled_places()
             if not tests:
                 return "No test is known to cover the change, so none was run.", None
             try:
@@ -561,6 +573,38 @@ class _Workspace:
         if not self.checks:
             return "Its test files hold no test that pytest runs.", None
         return self.judged_checks()
+
+    def _unsettled_places(self) -> list[str]:
+        """Files and folders whose earlier failure no present run covers."""
+
+        covered = [path for selection in self.checks for path in selection.split()]
+        places = {
+            path.partition("::")[0]
+            for selection in self.unsettled
+            for path in selection.split()
+        }
+        return sorted(
+            place
+            for place in places
+            if (self.root / place).exists()
+            and not any(
+                place == path or Path(path) in Path(place).parents for path in covered
+            )
+        )
+
+    def settle(self) -> None:
+        """Run on the final change what failed on an earlier version of it.
+
+        Otherwise a failure the model saw and did not look at again is lost.
+        """
+
+        places = self._unsettled_places()
+        if not places:
+            return
+        try:
+            self.run_tests(places)
+        except (_Refused, IterativeStop) as exc:
+            self.checks[" ".join(places)] = (None, f"It was not run again: {exc}")
 
     def judged_checks(self) -> tuple[str, BaselineComparison | None]:
         """What the runs on the final change show, and the comparison behind it."""
@@ -1120,6 +1164,8 @@ def _kept_change(workspace: _Workspace, reason: str) -> dict[str, Any] | None:
         return None
     workspace.require_attempt()
     checks, comparison = workspace.final_checks(changed)
+    shown = comparison_evidence(comparison.to_dict()) if comparison else {}
+    earlier = earlier_failures(workspace.ctx)
     # A stop during that run ends the attempt as a stop.
     workspace.require_attempt()
     return {
@@ -1134,7 +1180,21 @@ def _kept_change(workspace: _Workspace, reason: str) -> dict[str, Any] | None:
             "status": "attempt_incomplete",
             "task_specific": False,
             "limitation": f"The attempt ended early ({reason}). {checks}",
-            **(comparison_evidence(comparison.to_dict()) if comparison else {}),
+            **shown,
+            **(
+                {
+                    "earlier_failures": earlier_failures_record(
+                        earlier,
+                        failing=[
+                            *shown.get("new_failures", ()),
+                            *shown.get("own_failing_tests", ()),
+                            *shown.get("failures_before_task", {}).get("tests", ()),
+                        ],
+                    )
+                }
+                if earlier
+                else {}
+            ),
             **reviewer_request(workspace.ctx),
         },
     }
@@ -1188,6 +1248,7 @@ def execute_iterative_attempt(*, ctx: Any, project_root: Path) -> dict[str, Any]
             "failure_category": category,
             "kept_change_review": kept,
         }
+    workspace.settle()
     said, comparison = workspace.judged_checks() if workspace.checks else ("", None)
     # The comparison takes time in which the operator can stop the attempt.
     workspace.require_attempt()

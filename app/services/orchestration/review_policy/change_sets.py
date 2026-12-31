@@ -53,24 +53,32 @@ def _string_list(value: Any) -> list[str]:
     return [str(value)]
 
 
-def own_failing_tests(change_set: Optional[Mapping[str, Any]]) -> list[str]:
-    """Tests a held candidate added that still fail; it cannot be published."""
+def known_failing_tests(change_set: Optional[Mapping[str, Any]]) -> list[str]:
+    """Tests a held candidate is known to fail; it cannot be published.
 
-    return _own_failing_tests((change_set or {}).get("review_decision"))
+    Those it added, and those that pass on the original project. Not among them:
+    older failures, results that could not be established, and an original test
+    the candidate itself changed. The reviewer decides about these.
+    """
+
+    return _known_failing_tests((change_set or {}).get("review_decision"))
 
 
-def own_failing_tests_of_verdict(verdict: Optional[Mapping[str, Any]]) -> list[str]:
+def known_failing_tests_of_verdict(verdict: Optional[Mapping[str, Any]]) -> list[str]:
     """The same from the Completion verdict that names the candidate itself."""
 
     details = _contract_mapping((verdict or {}).get("details"))
-    return _own_failing_tests(details.get("validation_evidence"))
+    return _known_failing_tests(details.get("validation_evidence"))
 
 
-def _own_failing_tests(evidence: Any) -> list[str]:
+def _known_failing_tests(evidence: Any) -> list[str]:
     behavior = _contract_mapping(
         _contract_mapping(evidence).get("task_behavior_verification")
     )
-    return _string_list(behavior.get("own_failing_tests"))
+    return [
+        *_string_list(behavior.get("new_failures")),
+        *_string_list(behavior.get("own_failing_tests")),
+    ]
 
 
 def _normalize_workspace_review_policy(value: str) -> str:

@@ -237,6 +237,56 @@ def sent_back_change(ctx: OrchestrationRunContext) -> tuple[Any, dict] | None:
     )
 
 
+def earlier_failures(ctx: OrchestrationRunContext) -> list[dict[str, Any]]:
+    """Tests that failed on the changes this one continues, the latest first.
+
+    Each with the attempt and the content it failed on. They say nothing about
+    the present content until they are run on it. An attempt started anew
+    continues no change and has none.
+    """
+
+    from app.models import RequestChangesIssuanceWitness, TaskExecutionChangeSet
+    from app.services.orchestration.validation.candidate_checks import (
+        candidate_delta_identity,
+    )
+
+    if getattr(ctx, "acceptance_authority_status", None) != "verified_request_changes":
+        return []
+    found: list[dict[str, Any]] = []
+    witness = ctx.db.get(RequestChangesIssuanceWitness, ctx.task_execution_id)
+    while witness is not None:
+        change = ctx.task_service.changesets.record_payload(
+            ctx.db.get(TaskExecutionChangeSet, witness.change_set_id)
+        )
+        review = change.get("review_decision") or {}
+        behavior = review.get("task_behavior_verification") or {}
+        older = behavior.get("failures_before_task") or {}
+        tests = dict.fromkeys(
+            (
+                *(behavior.get("new_failures") or ()),
+                *(behavior.get("own_failing_tests") or ()),
+                *(older.get("tests") or ()),
+            )
+        )
+        if tests:
+            validated = review.get("candidate_validation") or {}
+            found.append(
+                {
+                    "task_execution_id": witness.source_task_execution_id,
+                    "candidate_identity": validated.get("candidate_identity")
+                    or candidate_delta_identity(
+                        change, project_dir=Path(str(change.get("artifact_path") or ""))
+                    ),
+                    "tests": list(tests),
+                }
+            )
+        # That attempt may itself have continued an earlier change.
+        witness = ctx.db.get(
+            RequestChangesIssuanceWitness, witness.source_task_execution_id
+        )
+    return found
+
+
 def reviewed_change(ctx: OrchestrationRunContext) -> ReviewedChange | None:
     """The change this attempt was asked to correct, when it can be continued."""
 
