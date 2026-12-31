@@ -127,7 +127,7 @@ def _steps(
         if before is None or after is None or not unchanged(path):
             return None
         steps.append({"ops": edit_operations(path, before, after), "path": path})
-    tests = [step["path"] for step in steps if is_python_test_path(step["path"])]
+    tests = [step["path"] for step in steps if is_python_test_path(step["path"], files)]
     tests = [path for path in tests if (files / path).is_file()]
     if not steps:
         return None

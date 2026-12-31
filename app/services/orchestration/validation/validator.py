@@ -1369,6 +1369,7 @@ def _task_behavior_verification_continuity(
     task_acceptance: Optional[Dict[str, Any]] = None,
     step_verification_results: Any = None,
     environment_blocked: Any = None,
+    project_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Classify task-specific evidence without making a semantic oracle.
 
@@ -1394,7 +1395,9 @@ def _task_behavior_verification_continuity(
         "verification_command_quality": applicable_command_quality,
         "executed_commands": [],
         "changed_test_paths": [
-            path for path in observed_scope if is_python_test_path(path)
+            path
+            for path in observed_scope
+            if is_python_test_path(path, *([project_dir] if project_dir else []))
         ],
         "existing_test_paths": list(pre_existing_tests[:20]),
         "limitation": None,
@@ -4432,7 +4435,7 @@ class ValidatorService:
             {
                 path
                 for path in candidate_paths
-                if is_product_source_path(path)
+                if is_product_source_path(path, project_dir)
                 and not is_orchestration_internal_path(path)
             }
         )
@@ -4833,6 +4836,7 @@ class ValidatorService:
             environment_blocked=completion_evidence.get(
                 "verification_environment_blocked"
             ),
+            project_dir=project_dir,
         )
         details["validation_evidence"][
             "task_behavior_verification"

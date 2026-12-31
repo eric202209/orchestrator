@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from app.tests.contained_outcomes import run_with_outcomes
+
 from app.services.orchestration.diagnostics.debug_feedback import (
     observed_pytest_case_count,
     observed_pytest_failures,
@@ -317,22 +319,10 @@ def test_generated_test_is_observed_on_the_unfixed_baseline(
     )
     roots = []
 
-    def contained(*, project_dir, command, timeout_seconds):
+    def contained(*, project_dir, command, timeout_seconds, report_outcomes=False):
         roots.append(Path(project_dir))
         assert (Path(project_dir) / "app.py").is_file()
-        completed = subprocess.run(
-            [*shlex.split(command), "-p", "no:cacheprovider"],
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            env={
-                **os.environ,
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "PYTHONPATH": str(project_dir),
-            },
-            check=False,
-        )
-        return completed.returncode, completed.stdout + completed.stderr
+        return run_with_outcomes(project_dir, command.split(" -m pytest")[1].split())
 
     monkeypatch.setattr(sandbox_gateway, "sandbox_c2_mode_enabled", lambda: True)
     monkeypatch.setattr(
@@ -432,15 +422,7 @@ def test_only_generated_tests_that_ran_count_as_passed_on_the_baseline(
     (project / "tests/test_app.py").write_text(HEADER + known + "\n\n" + generated)
 
     def run(command, root):
-        completed = subprocess.run(
-            shlex.split(command),
-            cwd=root,
-            capture_output=True,
-            text=True,
-            env={**os.environ, "PYTHONPATH": str(root)},
-            check=False,
-        )
-        return completed.returncode, completed.stdout
+        return run_with_outcomes(root, command.split(" -m pytest")[1].split())
 
     observed = candidate_checks._observe_generated_tests_on_baseline(
         project_dir=project,

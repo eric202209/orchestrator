@@ -106,15 +106,9 @@ def test_src_layout_adds_one_constant_option(extra, args):
         ({**SRC, "acme/__init__.py": ""}, ["tests"]),
         ({**SRC, "acme.py": ""}, ["tests"]),
         ({**SRC, "src/json/__init__.py": ""}, ["tests"]),
-        # The project configures its own import path.
-        (
-            {
-                **SRC,
-                "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = ['lib']\n",
-            },
-            [],
-        ),
         ({**SRC, "pytest.ini": "[pytest]\npythonpath = src\n"}, ["tests"]),
+        ({**SRC, "pytest.ini": "[pytest]\npythonpath = ./src lib\n"}, ["tests"]),
+        ({**SRC, "pyproject.toml": "not toml"}, ["tests"]),
         # ``src`` would be relative to the nested configuration.
         ({**SRC, "tests/pytest.ini": "[pytest]\n"}, ["tests/test_acme.py"]),
         ({**SRC, "tests/pytest.ini": "[pytest]\n"}, ["tests"]),
@@ -123,6 +117,18 @@ def test_src_layout_adds_one_constant_option(extra, args):
 )
 def test_src_layout_option_is_left_out(files, args):
     assert src_layout_pytest_arguments(_entries(files), args) == []
+
+
+def test_the_projects_own_import_path_is_kept_before_src():
+    """Its tests find the package because an installation provides ``src``."""
+
+    files = {
+        **SRC,
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = ['lib', 'a b']\n",
+    }
+    assert src_layout_pytest_arguments(_entries(files), ["tests"]) == [
+        "--override-ini=pythonpath=lib 'a b' src"
+    ]
 
 
 @pytest.mark.parametrize("name", ["packaging", "pluggy", "pytest", "pygments"])

@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import ast
 import base64
+import json
 import re
 import shutil
 import tempfile
+import zlib
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -30,14 +32,9 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 from app.services.workspace.control_state_paths import CONTROL_STATE_DIR_NAME
 from app.services.workspace.workspace_paths import RUNTIME_METADATA_FILENAME
 
-# Every outcome by full test ID and each exception type, without tracebacks:
-# the usual report of many failures exceeds the Sandbox output limit.
-_REPORT_FLAGS = ("-vv", "--tb=no")
-_RESULT_LINE = re.compile(
-    r"^(\S+::.+?|\S+) (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b.*\[\s*\d+%\]$"
-)
-_SUMMARY_LINE = re.compile(r"^(FAILED|ERROR) (.+)$")
-_MISSING_MODULE = re.compile(r"^ - ModuleNotFoundError: No module named '([\w.]+)'$")
+# The line ``sandbox_outcome_report`` adds to a run that was asked for outcomes.
+_OUTCOMES_LINE = re.compile(r"(?m)^test-outcomes:(\S+)$")
+_MAX_OUTCOMES_BYTES = 32 * 1024 * 1024
 _LISTED_TESTS = 20
 _OWN_REPORT_CHARS = 2000
 
@@ -54,57 +51,44 @@ class PytestReport:
 
 
 def parse_report(output: str) -> Optional[PytestReport]:
-    """The outcomes of one ``-vv --tb=no`` run; None unless it is complete."""
+    """The outcomes one run reported; None unless they are complete.
 
-    from app.services.orchestration.diagnostics.debug_feedback import pytest_totals
+    A run that was stopped, cut off or whose pytest crashed has no such report.
+    """
 
-    results: dict[str, set[str]] = {}
-    counted = {"passed": 0, "failed": 0, "error": 0}
-    summary: list[tuple[str, str]] = []
-    for line in str(output or "").splitlines():
-        result = _RESULT_LINE.match(line)
-        if result:
-            test, outcome = result.groups()
-            results.setdefault(test, set()).add(outcome)
-            if outcome.lower() in counted:
-                counted[outcome.lower()] += 1
-            continue
-        listed = _SUMMARY_LINE.match(line)
-        if listed:
-            summary.append((listed.group(1), listed.group(2)))
-    totals = pytest_totals(output)
-    if totals is None or counted != {name: totals.get(name, 0) for name in counted}:
+    from app.services.orchestration.diagnostics.debug_feedback import pytest_stopped
+
+    lines = _OUTCOMES_LINE.findall(str(output or ""))
+    if len(lines) != 1 or pytest_stopped(output):
         return None
-    failures: dict[str, set[tuple[str, str]]] = {}
-    missing: dict[str, set[str]] = {}
-    for outcome, text in summary:
-        test = max(
-            (
-                known
-                for known, outcomes in results.items()
-                if outcome in outcomes
-                and (text == known or text.startswith(f"{known} - "))
-            ),
-            key=len,
-            default=None,
+    try:
+        unpacker = zlib.decompressobj()
+        raw = unpacker.decompress(
+            base64.b64decode(lines[0], validate=True), _MAX_OUTCOMES_BYTES
         )
-        if test is None:
+        if not unpacker.eof:
             return None
-        error = re.match(r"[A-Za-z_][\w.]*", text[len(test) :].removeprefix(" - "))
-        kind = error.group(0) if error else ""
-        # pytest shows the same failed assertion either way.
-        kind = "AssertionError" if kind == "assert" else kind
-        failures.setdefault(test, set()).add((outcome, kind))
-        module = _MISSING_MODULE.search(text[len(test) :])
-        missing.setdefault(test, set()).add(module.group(1) if module else "")
-    failing = {test for test, found in results.items() if found & {"FAILED", "ERROR"}}
-    if failing != set(failures):
+        reported = json.loads(raw)
+        passed = {test for (test,) in reported["passed"]}
+        other = {
+            test
+            for name in ("skipped", "xfailed", "xpassed")
+            for (test,) in reported[name]
+        }
+        failures: dict[str, set[tuple[str, str]]] = {}
+        missing: dict[str, set[str]] = {}
+        for name in ("failed", "error"):
+            for test, kind, module in reported[name]:
+                # pytest shows the same failed assertion either way.
+                kind = "AssertionError" if kind == "assert" else kind
+                failures.setdefault(test, set()).add((name.upper(), kind))
+                missing.setdefault(test, set()).add(module)
+    except (ValueError, zlib.error, LookupError, TypeError, AttributeError):
         return None
     return PytestReport(
-        frozenset(t for t, found in results.items() if found == {"PASSED"}),
+        frozenset(passed - other - set(failures)),
         {test: frozenset(found) for test, found in failures.items()},
-        frozenset(t for t, found in results.items() if found - {"PASSED"})
-        - set(failures),
+        frozenset(other - set(failures)),
         {test: frozenset(names) for test, names in missing.items() if all(names)},
     )
 
@@ -645,7 +629,9 @@ def compare_with_original_project(
     except (SandboxSnapshotRejected, OSError):
         return None
 
-    def contained(place: Path, args: list[str]) -> Optional[tuple[int | None, str]]:
+    def contained(
+        place: Path, args: list[str], *, report_outcomes: bool = False
+    ) -> Optional[tuple[int | None, str]]:
         try:
             return run_contained_tool(
                 replace(context, verification_stage="baseline_comparison"),
@@ -653,6 +639,7 @@ def compare_with_original_project(
                 args,
                 place,
                 C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+                report_outcomes=report_outcomes,
             )
         except OSError:
             return None
@@ -663,7 +650,7 @@ def compare_with_original_project(
 
     def run_and_name(place: Path, selected: list[str]) -> Optional[tuple]:
         def produce() -> Optional[tuple]:
-            ran = contained(place, [*_REPORT_FLAGS, *selected])
+            ran = contained(place, selected, report_outcomes=True)
             if ran is None:
                 return None
             stopped = ran[0] is None
@@ -879,8 +866,7 @@ def added_tests_failing_alike(
     changed = [
         path
         for path in python_test_files(project_dir)
-        if is_python_test_path(path)
-        and not (
+        if not (
             (original / path).is_file()
             and (original / path).read_bytes() == (project_dir / path).read_bytes()
         )
@@ -950,7 +936,7 @@ def changed_test_support(
                 found[path] = folder
         elif name == "conftest.py":
             found[path] = folder
-        elif is_python_test_path(path):
+        elif is_python_test_path(path, original, project_dir):
             if before is None:
                 # Its own tests, but a plugin it names is loaded for all.
                 if b"pytest_plugins" in (after or b""):
@@ -995,7 +981,9 @@ def original_tests_with_original_support(
     record: dict[str, Any] = {"paths": sorted(support), "tests": []}
     places = sorted(set(support.values()))
     targets = () if "" in places else tuple(places)
-    tests = [path for path in changed if is_python_test_path(path)]
+    tests = [
+        path for path in changed if is_python_test_path(path, original, project_dir)
+    ]
     own = generated_tests(project_dir, original, tests)
     # Removed ones; removing a check is judged by ``check_test_preservation``.
     own |= {

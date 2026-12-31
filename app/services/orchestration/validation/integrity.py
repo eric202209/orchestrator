@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 import dis
+import fnmatch
 import re
 import shlex
 from collections import Counter
@@ -68,9 +69,66 @@ class IntegrityFinding:
         return f"{self.message} ({self.path}:{self.line}{source})"
 
 
-def is_python_test_path(path: str | Path) -> bool:
+def is_python_test_path(path: str | Path, *roots: str | Path) -> bool:
+    """Whether ``path`` is a test file, by pytest's usual names.
+
+    A project may name its test files differently. With ``roots``, states of the
+    project that may hold the file, one also counts when it defines tests and is
+    in a test folder or matches the project's own ``python_files``.
+    """
+
     normalized = str(path).replace("\\", "/").lstrip("./")
-    return bool(TEST_FILE_PATTERN.search(normalized))
+    return bool(TEST_FILE_PATTERN.search(normalized)) or any(
+        _holds_project_tests(Path(root), normalized) for root in roots
+    )
+
+
+_TEST_FOLDERS = frozenset({"test", "tests"})
+
+
+def _holds_project_tests(root: Path, path: str) -> bool:
+    from app.services.orchestration.execution.sandbox_dependencies import (
+        pytest_file_patterns,
+    )
+
+    *folders, name = path.split("/")
+    if not name.endswith(".py") or name == "conftest.py":
+        return False
+    return (
+        bool(_TEST_FOLDERS.intersection(folders))
+        or any(
+            fnmatch.fnmatch(path if "/" in pattern else name, pattern)
+            for pattern in pytest_file_patterns(root)
+        )
+    ) and _defines_tests(_snapshot_text(root, path) or "")
+
+
+def _defines_tests(text: str) -> bool:
+    """Whether pytest finds a test in this file when the file is named."""
+
+    if "test" not in text:
+        return False
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+
+    def is_test(node: ast.stmt) -> bool:
+        return (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("test")
+            and not any("fixture" in ast.dump(item) for item in node.decorator_list)
+        )
+
+    return any(
+        is_test(node)
+        or (
+            isinstance(node, ast.ClassDef)
+            and (node.bases or node.name.startswith("Test"))
+            and any(map(is_test, node.body))
+        )
+        for node in tree.body
+    )
 
 
 def is_main_guard(node: ast.AST) -> bool:
@@ -82,7 +140,11 @@ def is_main_guard(node: ast.AST) -> bool:
 
 
 def python_test_files(project_dir: str | Path) -> list[str]:
-    return [path for path in python_files(project_dir) if is_python_test_path(path)]
+    return [
+        path
+        for path in python_files(project_dir)
+        if is_python_test_path(path, project_dir)
+    ]
 
 
 def python_files(project_dir: str | Path) -> list[str]:
@@ -123,11 +185,11 @@ def pre_existing_python_test_files(
 _PRE_EXISTING_SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx"}
 
 
-def is_product_source_path(path: str | Path) -> bool:
+def is_product_source_path(path: str | Path, *roots: str | Path) -> bool:
     """Non-test source path, by the same rule as ``pre_existing_source_files``."""
 
     normalized = str(path).replace("\\", "/").lstrip("./")
-    if is_python_test_path(normalized):
+    if is_python_test_path(normalized, *roots):
         return False
     return Path(normalized).suffix.lower() in _PRE_EXISTING_SOURCE_SUFFIXES
 
@@ -173,7 +235,7 @@ def pre_existing_source_files(
         if set(rel.parts) & ignored_parts:
             continue
         rel_text = str(rel).replace("\\", "/")
-        if is_python_test_path(rel_text):
+        if is_python_test_path(rel_text, root):
             continue
         if rel_text not in added:
             results.append(rel_text)
@@ -278,7 +340,7 @@ def scan_test_file_changes(
     seen: set[str] = set()
     for raw_path in changed_files:
         rel_path = str(raw_path).replace("\\", "/").lstrip("./")
-        if rel_path in seen or not is_python_test_path(rel_path):
+        if rel_path in seen or not is_python_test_path(rel_path, root):
             continue
         seen.add(rel_path)
         path = (root / rel_path).resolve()
@@ -525,9 +587,10 @@ def check_test_preservation(
     modified = [str(path) for path in payload.get("modified_files") or []]
     deleted = [str(path) for path in payload.get("deleted_files") or []]
 
+    snapshot = str(payload.get("snapshot_path") or "").strip()
     findings: list[IntegrityFinding] = []
     for path in deleted:
-        if is_python_test_path(path):
+        if is_python_test_path(path, *([snapshot] if snapshot else [])):
             findings.append(
                 IntegrityFinding(
                     code="test_weakened_or_removed",
@@ -710,7 +773,7 @@ def _scan_assertion_drops(
     findings: list[IntegrityFinding] = []
     for raw_path in change_set.get("modified_files") or []:
         rel_path = str(raw_path).replace("\\", "/").lstrip("./")
-        if not is_python_test_path(rel_path):
+        if not is_python_test_path(rel_path, snapshot_root):
             continue
         before_path = (snapshot_root / rel_path).resolve()
         after_path = (target_root / rel_path).resolve()

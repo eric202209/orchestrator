@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -14,6 +12,7 @@ from app.services.orchestration.validation.candidate_checks import (
     _changed_test_support_finding,
 )
 from app.tests import test_p46c01_c2_candidate_diff_check as c2cand
+from app.tests.contained_outcomes import run_with_outcomes
 from app.tests import test_p46c01_c4_attempt_owned_test_repair as c4
 
 attempt, host = c4.attempt, c4.host
@@ -97,13 +96,7 @@ PATCH = (
 
 def _run(command: str, root: Path) -> tuple[int, str]:
     arguments = command.split(" -m pytest", 1)[1].split()
-    done = subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *arguments],
-        cwd=root,
-        capture_output=True,
-        text=True,
-    )
-    return done.returncode, done.stdout + done.stderr
+    return run_with_outcomes(root, arguments)
 
 
 @pytest.fixture

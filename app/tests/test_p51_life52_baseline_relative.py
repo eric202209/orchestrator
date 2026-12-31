@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
 from app.models import TaskStatus
 from app.services.orchestration.execution import baseline_comparison as bc
+from app.tests.contained_outcomes import run_with_outcomes
 from app.tests import test_p46c01_c2_candidate_diff_check as c2cand
 from app.tests import test_p46c01_c4_attempt_owned_test_repair as c4
 
@@ -152,15 +151,7 @@ def test_a_wrong_change_behind_an_old_failure_is_still_repaired(
 def _report(root: Path, content: str) -> tuple[int, str]:
     root.mkdir(parents=True, exist_ok=True)
     (root / "test_it.py").write_text(content)
-    done = subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider"]
-        + ["--rootdir", str(root), *bc._REPORT_FLAGS, "test_it.py"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return done.returncode, done.stdout
+    return run_with_outcomes(root, ["--rootdir", str(root), "test_it.py"])
 
 
 HEAD = "import pytest\n\n\ndef test_ok():\n    pass\n\n\n"
@@ -190,8 +181,14 @@ def test_report_covers_every_outcome_and_awkward_names(tmp_path):
 def test_a_cut_report_is_no_report(tmp_path):
     _code, output = _report(tmp_path, HEAD + "def test_f():\n    assert 0\n")
     assert bc.parse_report(output) is not None
-    assert bc.parse_report(output[: output.index("= short test summary")]) is None
-    assert bc.parse_report(output.replace("test_f - ", "test_g - ")) is None
+    start = output.index("test-outcomes:")
+    assert bc.parse_report(output[:start]) is None
+    for end in range(start, len(output.rstrip())):
+        assert bc.parse_report(output[:end]) is None
+    # Two reports, or one after which pytest itself failed, establish nothing.
+    assert bc.parse_report(output + output) is None
+    assert bc.parse_report(f"{output}INTERNALERROR> KeyError: 'x'\n") is None
+    assert bc.parse_report("test-outcomes:too-large\n") is None
     assert bc.parse_report("") is None
 
 

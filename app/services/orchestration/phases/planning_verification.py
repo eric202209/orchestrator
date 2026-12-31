@@ -333,12 +333,16 @@ def classify_baseline_pytest_result(
     evidence, and anything the accepted Plan itself changes is deferred.
     """
 
+    from app.services.orchestration.diagnostics.debug_feedback import pytest_stopped
+
     text = str(output or "")
     if return_code is None:
         return BASELINE_INFRASTRUCTURE, "timeout"
     if return_code == 0:
         return BASELINE_PASSED, "exit_0"
     if return_code == 1:
+        if pytest_stopped(text):
+            return BASELINE_INDETERMINATE, PYTEST_STOPPED
         return BASELINE_TESTS_FAILED, "exit_1"
     if return_code == 2:
         failing = _COLLECTION_ERROR.findall(text)
@@ -556,9 +560,10 @@ def _tests_need_unsent_files(
         return_code, output = run_contained_tool(
             _baseline_context(ctx),
             "pytest",
-            ["-vv", "--tb=no", *named],
+            named,
             project_dir,
             C2_SANDBOX_UNLOCKED_TIMEOUT_CAP_SECONDS,
+            report_outcomes=True,
         )
     except (SandboxLateResult, OSError):
         return None

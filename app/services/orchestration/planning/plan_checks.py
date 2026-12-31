@@ -118,7 +118,7 @@ def _tests_left_out(
             elif path:
                 deleted.discard(path)
                 changed[path] = None
-    tests = [path for path in changed if is_python_test_path(path)]
+    tests = [path for path in changed if is_python_test_path(path, project_dir)]
     if not any(_runs_tests(command, project_dir) for command in commands):
         tests += existing_regression_tests(project_dir, list(changed))
     tests += required

@@ -101,7 +101,7 @@ def _run(root: Path, worktree: Path, tmp_path: Path):
     """pytest on the staged files with the production options."""
 
     snapshot, _ = build_workspace_snapshot(worktree)
-    entries, options = deps.project_environment(
+    entries, options, _unread = deps.project_environment(
         snapshot, root, dependency_rules(), image_modules={"pytest"}
     )
     staged = tmp_path / "staged"

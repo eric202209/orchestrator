@@ -654,6 +654,72 @@ def repair_progress(output: str) -> Optional[RepairProgress]:
     return RepairProgress(True, names, unreached, stopped_at)
 
 
+# The Sandbox starts pytest from a ``-c`` script; the traceback of an exception
+# that left pytest begins there, unlike one that a test or its process printed.
+_LEFT_PYTEST_RE = re.compile(
+    r'^Traceback \(most recent call last\):\n  File "<string>", line \d+, in <module>\n'
+    r'  File "[^"\n]*/_pytest/config/__init__\.py"',
+    re.MULTILINE,
+)
+_TRACE_FRAME_RE = re.compile(r'^\s*File "([^"\n]+)", line \d+, in (\w+)', re.MULTILINE)
+_AFTER_TESTS = {"pytest_sessionfinish", "pytest_terminal_summary", "pytest_unconfigure"}
+_BEFORE_TESTS = {
+    *("_prepareconfig", "pytest_cmdline_parse", "pytest_load_initial_conftests"),
+    *("_do_configure", "pytest_configure", "pytest_sessionstart"),
+}
+
+
+@dataclass(frozen=True)
+class PytestStop:
+    """pytest itself ended by an error, not by the result of a test."""
+
+    # ``at its start``, ``while running`` or ``after the tests``.
+    phase: str
+    error: str
+    # The installed package that raised it; empty for the project's own code.
+    package: str = ""
+
+
+def pytest_stopped(output: str) -> Optional[PytestStop]:
+    """How pytest itself ended, when it did; its exit code is often still 1."""
+
+    text = str(output or "")
+    prefix = "INTERNALERROR>"
+    trace = "\n".join(
+        line.removeprefix(prefix).removeprefix(" ")
+        for line in text.splitlines()
+        if line.startswith(prefix)
+    )
+    if not trace:
+        starts = [match.start() for match in _LEFT_PYTEST_RE.finditer(text)]
+        if not starts:
+            return None
+        trace = text[starts[-1] :]
+    error = next(
+        (
+            line.strip()
+            for line in trace.splitlines()
+            if re.match(r"[A-Za-z_][\w.]*(?::|$)", line)
+        ),
+        "",
+    )
+    frames = _TRACE_FRAME_RE.findall(trace)
+    functions = {function for _path, function in frames}
+    phase = "while running"
+    if functions & _AFTER_TESTS:
+        phase = "after the tests"
+    elif functions & _BEFORE_TESTS:
+        phase = "at its start"
+    raised_in = frames[-1][0] if frames else ""
+    project = [
+        path for path, _function in frames if not path.startswith(("/", ".", "<"))
+    ]
+    package = ""
+    if raised_in.startswith(f"{DEPENDENCY_DIR}/") and not project:
+        package = raised_in.split("/")[1].removesuffix(".py")
+    return PytestStop(phase, error[:300], package)
+
+
 _UNKNOWN_PYTEST_OPTIONS_RE = re.compile(
     r"(?m)^\S.*: error: unrecognized arguments: (.+)$"
 )
@@ -677,7 +743,8 @@ def unavailable_baseline_modules(output: str, baseline_root: Path) -> list[str]:
     reported exception must be a ``ModuleNotFoundError`` raised from a file
     that already imports the module in ``baseline_root``, for a module with no
     file or directory of its name there, or an ``ImportError`` inside an
-    installed package. Anything else returns ``[]``: an
+    installed package. A plugin that ended pytest this way counts too when no
+    test failed. Anything else returns ``[]``: an
     import the candidate added, or any other error, stays a candidate finding.
     """
 
@@ -726,6 +793,13 @@ def unavailable_baseline_modules(output: str, baseline_root: Path) -> list[str]:
             return []
         if module not in modules:
             modules.append(module)
+    stop = pytest_stopped(output)
+    if stop and stop.package and not _pytest_failures(output):
+        # A plugin, not a test, needed what the Sandbox does not have.
+        if not modules and stop.error.startswith(
+            ("ModuleNotFoundError:", "ImportError:")
+        ):
+            modules.append(stop.package)
     return modules
 
 

@@ -17,6 +17,7 @@ import configparser
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shlex
@@ -27,7 +28,9 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Collection, Iterable, Mapping
+
+logger = logging.getLogger(__name__)
 
 # Hidden, so pytest never collects tests from it.
 DEPENDENCY_DIR = ".sandbox-deps"
@@ -141,6 +144,27 @@ def _imported_names(source: bytes) -> set[str]:
     return names
 
 
+def _imported_modules(source: bytes) -> set[str]:
+    """Every module this file may import absolutely, by its dotted name."""
+
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return set()
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            named = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            named = [f"{node.module}.{alias.name}" for alias in node.names]
+        else:
+            continue
+        for name in named:
+            parts = name.split(".")
+            found.update(".".join(parts[:end]) for end in range(1, len(parts) + 1))
+    return found
+
+
 def _read_file(path: Path, limit: int) -> bytes | None:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -157,15 +181,24 @@ def _read_file(path: Path, limit: int) -> bytes | None:
 
 
 def _package_files(
-    site: Path, name: str, rules: SnapshotRules
+    site: Path, name: str, rules: SnapshotRules, imported: Collection[str] = ()
 ) -> tuple[dict[str, bytes], list[str]]:
-    """Every sendable file of one top-level module, and extensions too large."""
+    """Every sendable file of one top-level module, and extensions too large.
+
+    A package's own tests stay out, but a folder with such a name that the
+    project imports (``imported``) is part of the package.
+    """
 
     package = site / name
     if package.is_dir() and not package.is_symlink():
         paths = []
         for directory, children, files in os.walk(package):
-            children[:] = sorted(set(children) - _SKIPPED_DIRS)
+            module = ".".join(Path(directory).relative_to(site).parts)
+            children[:] = sorted(
+                child
+                for child in children
+                if child not in _SKIPPED_DIRS or f"{module}.{child}" in imported
+            )
             paths.extend(Path(directory) / item for item in sorted(files))
     elif (site / f"{name}.py").is_file():
         paths = [site / f"{name}.py"]
@@ -248,6 +281,123 @@ def required_plugins(
     }
 
 
+def _selected_files(contents: Mapping[str, bytes], targets: Iterable[str]) -> set[str]:
+    """Python files the selected tests reach by import, with their conftests.
+
+    Everything, when the selection does not name existing files or folders.
+    """
+
+    python = {path for path in contents if path.endswith(".py")}
+    pending: set[str] = set()
+    named = [target.partition("::")[0].rstrip("/") for target in targets]
+    for name in named:
+        found = {path for path in python if path == name or path.startswith(f"{name}/")}
+        if not found:
+            return python
+        pending |= found
+    if not pending:
+        return python
+    reached: set[str] = set()
+    while pending:
+        path = pending.pop()
+        reached.add(path)
+        folders = path.split("/")[:-1]
+        parents = ["/".join(folders[:end]) for end in range(len(folders), -1, -1)]
+        found = {f"{folder}/conftest.py".lstrip("/") for folder in parents}
+        # A module may be found from the root, ``src`` or a folder above the file.
+        roots = {"", "src", *parents}
+        for module in _project_modules(contents[path], folders):
+            place = module.replace(".", "/")
+            for root in roots:
+                full = f"{root}/{place}".lstrip("/")
+                found |= {f"{full}.py", f"{full}/__init__.py"}
+        pending |= (found & python) - reached
+    return reached
+
+
+def _project_modules(source: bytes, folders: list[str]) -> set[str]:
+    """Imported modules, relative ones included, and modules named as text."""
+
+    found = _imported_modules(source)
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return found
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level:
+            base = folders[: len(folders) - node.level + 1]
+            module = [*base, *(node.module or "").split(".")]
+            for name in ("", *(alias.name for alias in node.names)):
+                found.add(".".join(filter(None, [*module, name])))
+        elif (
+            # ``pytest_plugins`` and ``import_module`` name modules as text.
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and re.fullmatch(r"\w+(?:\.\w+)*", node.value)
+        ):
+            found.add(node.value)
+    return found
+
+
+_WORD = re.compile(rb"\w+")
+_AUTOUSE = re.compile(rb"\bautouse\s*=\s*True")
+_PLUGIN_SETTING = re.compile(rb"addini\(\s*[\"'](\w+)")
+
+
+def _tests_may_need(
+    plugin: Distribution, site: Path, contents: Mapping[str, bytes], used: set[str]
+) -> bool:
+    """Whether anything speaks for these tests needing this pytest plugin.
+
+    They name it, one of its modules or fixtures, or carry a marker it knows;
+    the project configures it; or it acts on every test by itself.
+    """
+
+    from app.services.orchestration.execution.structured_op_repair import fixture_names
+
+    sources = [
+        data
+        for name in {_target_module(v) for v in plugin.group("pytest11").values()}
+        for path in (
+            sorted((site / name).rglob("*.py"))
+            if (site / name).is_dir()
+            else [site / f"{name}.py"]
+        )
+        if (data := _read_file(path, 1024 * 1024)) is not None
+    ]
+    if not sources or any(map(_AUTOUSE.search, sources)):
+        return True
+    words: set[bytes] = set()
+    markers: set[bytes] = set()
+    for path in used:
+        words.update(_WORD.findall(contents[path]))
+        markers.update(_USED_MARKER.findall(contents[path]))
+    names = {*plugin.modules, *plugin.group("pytest11"), plugin.name.replace("-", "_")}
+    names |= fixture_names(sources) - fixture_names(())
+    if words & {name.encode() for name in names}:
+        return True
+    known = {word for data in sources for word in _WORD.findall(data)}
+    if (markers - _PYTEST_MARKERS) & known:
+        return True
+    settings = "\n".join(
+        pytest_configuration(path, data) or ""
+        for path, data in contents.items()
+        if "/" not in path and path.endswith((".toml", ".ini", ".cfg"))
+    ).encode()
+    return bool(
+        set(_WORD.findall(settings))
+        & {
+            *(name.encode() for name in names),
+            *(item for data in sources for item in _PLUGIN_SETTING.findall(data)),
+        }
+    )
+
+
+_PYTEST_MARKERS = frozenset(
+    {b"parametrize", b"skip", b"skipif", b"xfail", b"usefixtures", b"filterwarnings"}
+)
+
+
 def _target_module(target: str) -> str:
     return target.partition(":")[0].partition(".")[0].strip()
 
@@ -274,6 +424,8 @@ class _Packages:
     plain: Mapping[str, bytes]
     archived: Mapping[str, bytes]
     distributions: tuple[Distribution, ...]
+    # Needed, but without room beside the rest.
+    left_out: frozenset[str] = frozenset()
 
 
 def _select_packages(
@@ -281,8 +433,13 @@ def _select_packages(
     site: Path,
     rules: SnapshotRules,
     image_modules: Iterable[str],
+    targets: Iterable[str] = (),
 ) -> _Packages:
-    """The installed packages the project needs, as far as they fit."""
+    """The installed packages the project needs, as far as they fit.
+
+    Required plugins come first, then what the selected tests (``targets``)
+    reach, then the rest of the project; each with everything it imports.
+    """
 
     contents = {
         str(entry["path"]): base64.b64decode(str(entry["content"]))
@@ -321,29 +478,39 @@ def _select_packages(
     size = sum(int(entry["size"]) + _BYTES_RESERVED_PER_FILE for entry in snapshot)
     size += 16_384 + sum(_archived_size(*item) for item in archived.items())
     unpacked = 0
+    used = _selected_files(contents, targets)
+    imported = {
+        module
+        for path, data in contents.items()
+        if path.endswith(".py")
+        for module in _imported_modules(data)
+    }
+    names: dict[bool, set[str]] = {True: set(), False: set()}
+    for path, data in contents.items():
+        if path.endswith(".py"):
+            names[path in used] |= _imported_names(data)
     # Without a required plugin pytest may not start at all.
-    queue = [
-        _target_module(target)
-        for item in installed
-        if item.name in plugins
-        for target in item.group("pytest11").values()
+    queues = [
+        [
+            _target_module(target)
+            for item in installed
+            if item.name in plugins
+            for target in item.group("pytest11").values()
+        ],
+        sorted(names[True]),
+        sorted(names[False]),
     ]
-    queue += sorted(
-        {
-            name
-            for path, data in contents.items()
-            if path.endswith(".py")
-            for name in _imported_names(data)
-        }
-    )
     imports: dict[str, set[str]] = {}
     left_out: set[str] = set()
-    while queue:
+    incomplete: set[str] = set()
+    while queue := next(filter(None, queues), None):
         name = queue.pop(0)
         if name in known:
             continue
         known.add(name)
-        files, _too_large = _package_files(site, name, rules)
+        files, too_large = _package_files(site, name, rules, imported)
+        if too_large:
+            incomplete.add(name)
         if not files:
             continue
         imports[name] = set().union(
@@ -385,14 +552,20 @@ def _select_packages(
         while pending := needed - reached:
             reached |= pending
             needed |= set().union(*(imports.get(name, set()) for name in pending))
-        if item.name in plugins and reached & left_out:
+        if item.name in plugins and (
+            reached & left_out
+            or (
+                reached & incomplete and not _tests_may_need(item, site, contents, used)
+            )
+        ):
+            logger.info("[C2_SANDBOX] pytest plugin %s cannot load", item.name)
             archived.pop(f"{item.directory.name}/entry_points.txt", None)
-    used = tuple(
+    sent = tuple(
         item
         for item in installed
         if f"{item.directory.name}/METADATA" in archived and item not in own
     )
-    return _Packages(plain, archived, used)
+    return _Packages(plain, archived, sent, frozenset(left_out))
 
 
 def unavailable_dependency(
@@ -466,6 +639,26 @@ def _pytest_setting(contents: Mapping[str, bytes], name: str) -> list[str] | Non
         except (UnicodeError, ValueError, AttributeError, configparser.Error):
             return None
     return []
+
+
+def configured_test_path(snapshot: list[dict[str, object]]) -> list[str] | None:
+    """The project's own ``pythonpath`` for pytest; None when unreadable."""
+
+    return _pytest_setting(_root_files(snapshot), "pythonpath")
+
+
+def pytest_file_patterns(root: Path) -> list[str]:
+    """The names the project gives its test files; empty for pytest's own."""
+
+    contents = {
+        name: data
+        for name in (
+            *("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini"),
+            *("pyproject.toml", "tox.ini", "setup.cfg"),
+        )
+        if (data := _read_file(root / name, 1024 * 1024)) is not None
+    }
+    return _pytest_setting(contents, "python_files") or []
 
 
 def pytest_configuration(path: str, data: bytes | None) -> str | None:
@@ -599,11 +792,11 @@ def dependency_pytest_arguments(
 ) -> list[str] | None:
     """Put the dependencies last on the test path, after the project's own."""
 
-    configured = _pytest_setting(_root_files(snapshot), "pythonpath")
+    configured = configured_test_path(snapshot)
     if configured is None:
         return None
     if src_layout:
-        configured = ["src"]
+        configured = [*configured, "src"]
     path = shlex.join([*configured, DEPENDENCY_DIR])
     return [f"--override-ini=pythonpath={path}"]
 
@@ -684,6 +877,38 @@ def _declared_commands(root_files: Mapping[str, bytes]) -> dict[str, str]:
     return found
 
 
+_DOCUMENTATION = ("docs", "doc")
+_LOCK_FILES = frozenset({"uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock"})
+
+
+def _files_no_test_reads(
+    contents: Mapping[str, bytes], targets: Iterable[str]
+) -> set[str]:
+    """Documentation and lock files that no code or pytest setting mentions."""
+
+    texts = [data for path, data in contents.items() if path.endswith(".py")]
+    texts += [
+        (pytest_configuration(path, data) or "").encode()
+        for path, data in contents.items()
+        if "/" not in path and path.endswith((".toml", ".ini", ".cfg"))
+    ]
+    texts.append(" ".join(targets).encode())
+    mentioned = {word for data in texts for word in _PATH_PART.findall(data)}
+    return {
+        path
+        for path in contents
+        if not path.endswith((".py", ".pyi"))
+        and (
+            path in _LOCK_FILES
+            or ("/" in path and path.partition("/")[0] in _DOCUMENTATION)
+        )
+        and path.partition("/")[0].encode() not in mentioned
+    }
+
+
+_PATH_PART = re.compile(rb"(?<![\w.-])[\w-]+(?:\.\w+)?(?![\w-])")
+
+
 def _generated_modules(
     snapshot: list[dict[str, object]], project_root: Path | None, rules: SnapshotRules
 ) -> dict[str, bytes]:
@@ -717,11 +942,16 @@ def project_environment(
     *,
     image_modules: Iterable[str] = (),
     src_layout: bool = False,
-) -> tuple[list[dict[str, object]], list[str]]:
+    targets: Iterable[str] = (),
+) -> tuple[list[dict[str, object]], list[str], set[str]]:
     """Snapshot entries and pytest options that stand for an installed project.
 
     Empty when the project needs neither an installed package nor a command.
+    Last, the project's files that make room for packages: they are not sent.
     """
+
+    targets = [item for item in targets if not item.startswith("-")]
+    unread: set[str] = set()
 
     paths = {str(entry["path"]) for entry in snapshot}
     path_option = dependency_pytest_arguments(snapshot, src_layout=src_layout)
@@ -729,10 +959,21 @@ def project_environment(
     if f"{ENVIRONMENT_PLUGIN}.py" in paths or any(
         path.startswith(f"{DEPENDENCY_DIR}/") for path in paths
     ):
-        return [], []
+        return [], [], unread
     packages = _Packages({}, {}, ())
     if site is not None and path_option is not None:
-        packages = _select_packages(snapshot, site, rules, image_modules)
+        packages = _select_packages(snapshot, site, rules, image_modules, targets)
+        if packages.left_out:
+            unread = _files_no_test_reads(
+                {
+                    str(entry["path"]): base64.b64decode(str(entry["content"]))
+                    for entry in snapshot
+                },
+                targets,
+            )
+        if unread:
+            snapshot = [entry for entry in snapshot if entry["path"] not in unread]
+            packages = _select_packages(snapshot, site, rules, image_modules, targets)
 
     starts_processes = any(
         b"subprocess" in base64.b64decode(str(entry["content"]))
@@ -754,16 +995,15 @@ def project_environment(
     generated = _generated_modules(snapshot, project_root, rules)
     needs_plugin = bool(packages.plain or packages.archived or commands)
     if not (needs_plugin or generated):
-        return [], []
+        return [], [], set()
 
     archive = _archive(packages.archived) if packages.archived else b""
     pieces = {
         f"{_ARCHIVE}.{number}": archive[start : start + rules.max_file_bytes]
         for number, start in enumerate(range(0, len(archive), rules.max_file_bytes))
     }
-    own = (
-        ["src"] if src_layout else _pytest_setting(_root_files(snapshot), "pythonpath")
-    )
+    own = [*(configured_test_path(snapshot) or [])]
+    own += ["src"] if src_layout else []
     environment = {
         "archives": list(pieces),
         "commands": dict(sorted(commands.items())),
@@ -788,7 +1028,11 @@ def project_environment(
         for path, data in files.items()
     ]
     needs_path = bool(packages.plain or packages.archived)
-    return entries, [
-        *((path_option or []) if needs_path else []),
-        *(["-p", ENVIRONMENT_PLUGIN] if needs_plugin else []),
-    ]
+    return (
+        entries,
+        [
+            *((path_option or []) if needs_path else []),
+            *(["-p", ENVIRONMENT_PLUGIN] if needs_plugin else []),
+        ],
+        unread,
+    )

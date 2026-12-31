@@ -802,6 +802,7 @@ def _unsupported_environment_refusal(
     """
 
     from app.services.orchestration.diagnostics.debug_feedback import (
+        pytest_stopped,
         unavailable_baseline_modules,
     )
 
@@ -811,7 +812,10 @@ def _unsupported_environment_refusal(
         baseline is None
         or not isinstance(evidence, dict)
         or evidence.get("execution_kind") != "host_sandbox"
-        or evidence.get("process_exit_code") not in {2, 4}
+        or (
+            evidence.get("process_exit_code") not in {2, 4}
+            and pytest_stopped(output) is None
+        )
     ):
         return None
     modules = unavailable_baseline_modules(output, Path(baseline["snapshot_path"]))

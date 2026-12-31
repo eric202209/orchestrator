@@ -43,7 +43,7 @@ import threading
 import re
 import time
 import uuid
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 
 from app.services.sandbox_bridge.authorization import (
     AUTHORIZATION_VERSION,
@@ -70,6 +70,7 @@ from app.services.sandbox_bridge.transport import RequestNotSubmitted, SandboxCl
 from app.services.orchestration.execution.sandbox_dependencies import (
     DEPENDENCY_DIR,
     SnapshotRules,
+    configured_test_path,
     project_environment,
     runner_option_override,
     unavailable_dependency,
@@ -387,7 +388,11 @@ def _retain_candidate_run(
 
 
 def execute_candidate_command_in_sandbox(
-    *, project_dir: Path, command: str, timeout_seconds: int
+    *,
+    project_dir: Path,
+    command: str,
+    timeout_seconds: int,
+    report_outcomes: bool = False,
 ) -> tuple[int | None, str]:
     """C2 candidate validation: admitted pytest only, through the Gateway.
 
@@ -404,7 +409,12 @@ def execute_candidate_command_in_sandbox(
     if context is None:
         raise OSError("sandbox_gateway_refused:trusted_execution_context_missing")
     return run_contained_tool(
-        context, *operation, Path(project_dir), timeout_seconds, command=command
+        context,
+        *operation,
+        Path(project_dir),
+        timeout_seconds,
+        command=command,
+        report_outcomes=report_outcomes,
     )
 
 
@@ -472,6 +482,8 @@ def contained_output(result: ExecutionResult) -> str:
     )
     if result.execution_status == "TIMEOUT" and (hanging := _hanging_test(output)):
         output = hanging
+    elif result.truncated:
+        output += "\n[output cut at the Sandbox limit; the rest is missing]"
     output = _UNPACKED_PACKAGE_PATH.sub(f"{DEPENDENCY_DIR}/", output)
     return _CONTAINED_SOURCE_PATH.sub("", output)
 
@@ -484,8 +496,13 @@ def run_contained_tool(
     timeout_seconds: int,
     *,
     command: str | None = None,
+    report_outcomes: bool = False,
 ) -> tuple[int | None, str]:
-    """One recorded Sandbox run of admitted arguments; raises as above."""
+    """One recorded Sandbox run of admitted arguments; raises as above.
+
+    With ``report_outcomes`` pytest runs every selected test and its output ends
+    with the line that ``baseline_comparison.parse_report`` reads.
+    """
 
     try:
         gateway = SandboxExecutionGateway.from_environment()
@@ -493,7 +510,12 @@ def run_contained_tool(
         raise OSError(f"sandbox_gateway_refused:{exc.reason}") from None
     started_at = datetime.now(UTC).isoformat()
     outcome = gateway.execute_pytest(
-        context, args, Path(project_dir), max(1, int(timeout_seconds)), tool=tool
+        context,
+        args,
+        Path(project_dir),
+        max(1, int(timeout_seconds)),
+        tool=tool,
+        **({"report_outcomes": True} if report_outcomes else {}),
     )
     ended_at = datetime.now(UTC).isoformat()
     if str(outcome.reason or "").startswith("late_result:"):
@@ -920,11 +942,12 @@ def src_layout_pytest_arguments(
     """P47-PORTABILITY-02: the fixed pytest option for a ``src/`` layout, or none.
 
     Decided only from the snapshot about to run, so the baseline, every step
-    and the candidate follow one rule. The option is a constant: no part of it
-    comes from the project or the model. It is left out when the project sets
-    its own ``pythonpath``, when a nested pytest configuration would change
-    what ``src`` is relative to, and when a ``src/`` name is also a root or
-    standard-library name.
+    and the candidate follow one rule. A project with its own ``pythonpath``
+    keeps it, with ``src`` last: its tests find the package because the project
+    is installed. Nothing in the option comes from the model. It is left out
+    when that setting cannot be read or already has ``src``, when a nested
+    pytest configuration would change what ``src`` is relative to, and when a
+    ``src/`` name is also a root or standard-library name.
 
     Raises ``SandboxSnapshotRejected`` when a ``src/`` package has the name of
     an image package: the tests would import the image's copy, and their result
@@ -952,9 +975,9 @@ def src_layout_pytest_arguments(
         raise SandboxSnapshotRejected("snapshot_shadowed_by_sandbox_image")
     if source_names & (root_names | sys.stdlib_module_names):
         return []
-    for name in PYTEST_CONFIG_FILES & set(paths):
-        if b"pythonpath" in base64.b64decode(str(paths[name]["content"])):
-            return []
+    configured = configured_test_path(snapshot)
+    if configured is None or "src" in map(os.path.normpath, configured):
+        return []
     for argument in pytest_args:
         if argument.startswith("-"):
             continue
@@ -965,6 +988,9 @@ def src_layout_pytest_arguments(
                 return []
     if len(pytest_args) >= MAX_PYTEST_ARGS:
         return []
+    if configured:
+        path = shlex.join([*configured, "src"])
+        return [f"--override-ini=pythonpath={path}"]
     return [_SRC_LAYOUT_OPTION]
 
 
@@ -1000,24 +1026,62 @@ def _with_project_dependencies(
     digest: str,
     *,
     src_layout: bool,
+    pytest_args: Sequence[str] = (),
 ) -> tuple[list[dict[str, object]], str, list[str]]:
     """Add the project's installed environment, when it has and needs one."""
 
-    entries, options = project_environment(
+    entries, options, unread = project_environment(
         snapshot,
         _project_root(context),
         dependency_rules(),
         image_modules=_SANDBOX_IMAGE_MODULES,
         src_layout=src_layout,
+        targets=pytest_args,
     )
     if not entries:
         return snapshot, digest, []
-    combined = sorted([*snapshot, *entries], key=lambda entry: str(entry["path"]))
+    if unread:
+        logger.info(
+            "[C2_SANDBOX] %d documentation or lock files make room for packages",
+            len(unread),
+        )
+    kept = [entry for entry in snapshot if entry["path"] not in unread]
+    combined = sorted([*kept, *entries], key=lambda entry: str(entry["path"]))
     try:
         _files, combined_digest = decode_workspace_snapshot(combined)
     except RequestRejected:
         return snapshot, digest, []
     return combined, combined_digest, options
+
+
+_OUTCOME_PLUGIN = "sandbox_outcome_report"
+# The complete run without what is only for a person to read.
+_OUTCOME_OPTIONS = ("-q", "--tb=no", "--disable-warnings", "--maxfail=0")
+
+
+def _with_outcome_report(
+    snapshot: list[dict[str, object]], digest: str
+) -> tuple[list[dict[str, object]], str, list[str]]:
+    """Add the plugin that reports each outcome.
+
+    Without it, for example beside a project at the snapshot limit, the run has
+    no report and nothing is concluded from it.
+    """
+
+    options = list(_OUTCOME_OPTIONS)
+    data = Path(__file__).with_name(f"{_OUTCOME_PLUGIN}.py").read_bytes()
+    entry = {
+        "path": f"{_OUTCOME_PLUGIN}.py",
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "content": base64.b64encode(data).decode("ascii"),
+    }
+    combined = sorted([*snapshot, entry], key=lambda item: str(item["path"]))
+    try:
+        _files, combined_digest = decode_workspace_snapshot(combined)
+    except RequestRejected:
+        return snapshot, digest, options
+    return combined, combined_digest, [*options, "-p", _OUTCOME_PLUGIN]
 
 
 def _project_root(context: SandboxExecutionContext) -> Path | None:
@@ -1203,6 +1267,7 @@ class SandboxExecutionGateway:
         timeout_seconds: int,
         *,
         tool: str = "pytest",
+        report_outcomes: bool = False,
     ) -> SandboxGatewayOutcome:
         """Run admitted pytest arguments over the current Task workspace.
 
@@ -1230,11 +1295,21 @@ class SandboxExecutionGateway:
             if tool == "pytest":
                 source_option = src_layout_pytest_arguments(snapshot, arguments)
                 snapshot, digest, dependency_option = _with_project_dependencies(
-                    context, snapshot, digest, src_layout=bool(source_option)
+                    context,
+                    snapshot,
+                    digest,
+                    src_layout=bool(source_option),
+                    pytest_args=arguments,
                 )
                 added = len(source_option) + len(dependency_option)
                 if len(arguments) + added <= MAX_PYTEST_ARGS:
                     arguments = dependency_option + arguments
+                if report_outcomes:
+                    snapshot, digest, options = _with_outcome_report(snapshot, digest)
+                    if len(arguments) + len(options) + len(source_option) <= (
+                        MAX_PYTEST_ARGS
+                    ):
+                        arguments = options + arguments
                 arguments = source_option + arguments
                 if len(arguments) < MAX_PYTEST_ARGS:
                     arguments = arguments + runner_option_override(snapshot)

@@ -238,5 +238,7 @@ def test_a_hanging_test_is_reported_like_any_failing_test(tmp_path):
     ["", 'Timeout (0:00:05)!\nThread 0x1 (most recent call first):\n  File "/x.py"'],
 )
 def test_a_stopped_run_without_a_known_test_keeps_its_output(stderr):
-    result = SimpleNamespace(stdout="..", stderr=stderr, execution_status="TIMEOUT")
+    result = SimpleNamespace(
+        stdout="..", stderr=stderr, execution_status="TIMEOUT", truncated=False
+    )
     assert contained_output(result) == "\n".join(filter(None, ["..", stderr]))

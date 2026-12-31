@@ -92,7 +92,7 @@ def contained(tmp_path, monkeypatch):
     state = SimpleNamespace(repeat=(0, REPEATED), runs=[], candidate=candidate)
 
     def run(_context, _tool, args, place, _timeout, **_kwargs):
-        state.runs.append((place.name, args[0]))
+        state.runs.append((place.name, _kwargs.get("report_outcomes", False)))
         return (0, "1 passed in 0.1s") if place == original else state.repeat
 
     monkeypatch.setattr(sandbox_gateway, "run_contained_tool", run)
@@ -122,7 +122,7 @@ def test_a_failure_that_passes_when_repeated_is_an_inconsistent_result(contained
     assert not result.no_regression  # it did fail, and not before the Task
     assert "changed code may be the cause" in bc.describe_established(result)
     # The same command, not another selection of tests.
-    assert contained.runs == [("original", "-vv"), ("candidate", "-q")]
+    assert contained.runs == [("original", True), ("candidate", False)]
 
 
 @pytest.mark.parametrize(
@@ -204,12 +204,12 @@ def test_a_result_only_a_step_saw_changing_reaches_the_review(
 def test_a_failure_in_a_changed_test_file_is_not_repeated(contained):
     (contained.candidate / "tests/test_speed.py").write_text("SPEED = 2\n")
     assert not contained.compare().may_continue
-    assert contained.runs == [("original", "-vv")]
+    assert contained.runs == [("original", True)]
 
 
 def test_an_incomplete_list_of_failures_is_not_repeated(contained):
     assert not contained.compare(FAILURE.replace("1 failed", "2 failed")).may_continue
-    assert contained.runs == [("original", "-vv")]
+    assert contained.runs == [("original", True)]
 
 
 def test_report_files_are_not_written_into_the_read_only_project():

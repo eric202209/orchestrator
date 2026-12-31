@@ -33,6 +33,7 @@ from app.services.sandbox_bridge.contract import (
 )
 from app.tests import test_p43_product22_c2_c2b_sandbox_slice as c2b
 from app.tests import test_p43_product22_c2_c3b_live_execution as c3b
+from app.tests.contained_outcomes import outcomes_line
 
 host, lifecycle = c2b.host, c2b.lifecycle
 c2_env, no_network = c3b.c2_env, c3b.no_network
@@ -103,9 +104,8 @@ def _git_backed_candidate(tmp_path: Path) -> tuple[Path, Path]:
     return root.resolve(), snapshot.resolve()
 
 
-PASSED_OUTPUT = (
-    "tests/test_tally.py::test_skips_eliminated PASSED [100%]\n"
-    "===== 1 passed in 0.01s =====\n"
+PASSED_OUTPUT = "1 passed in 0.01s\n" + outcomes_line(
+    ["tests/test_tally.py::test_skips_eliminated"]
 )
 
 
@@ -225,7 +225,7 @@ def test_te412_clean_git_candidate_is_not_rejected_by_unsupported_command(
     # P51-VERIFY-56: and once on a copy, to see which changed lines it runs.
     assert own == [
         own[0],
-        [*own[0], "-vv", "--tb=no"],
+        [*sandbox_gateway._OUTCOME_OPTIONS, "-p", "sandbox_outcome_report", *own[0]],
         ["-p", "sandbox_line_recorder", *own[0]],
     ]
 
@@ -272,8 +272,10 @@ def test_new_tests_that_wait_forever_on_the_original_are_observed_once(
     (root / "tests" / "test_tally.py").write_text(BASE_TEST + ADDED_TEST)
     execute, waited = candidate_checks._execute_command, []
 
-    def never_ends_there(*, project_dir, command, timeout_seconds):
-        if command.endswith("-vv --tb=no"):
+    def never_ends_there(
+        *, project_dir, command, timeout_seconds, report_outcomes=False
+    ):
+        if report_outcomes:
             waited.append(timeout_seconds)
             return None, ""
         return execute(

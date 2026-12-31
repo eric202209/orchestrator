@@ -14,6 +14,7 @@ from app.services.orchestration.lifecycle.terminal_handoff import (
 from app.services.orchestration.phases import planning_grounding_integration as prepare
 from app.services.orchestration.phases import planning_verification as verification
 from app.services.orchestration.recovery.failure_classifier import FailureClassifier
+from app.tests.contained_outcomes import outcomes_line
 
 MISSING = (
     "tests/test_money.py:1: in <module>\n    import hypothesis\n"
@@ -193,14 +194,6 @@ def test_a_task_without_test_work_stops_only_after_it_ended_this_way(attempt):
     assert _prepare(attempt)[1].discovery == 0
 
 
-REPORT = (
-    "tests/test_money.py::test_a {} [100%]\n"
-    "=========================== short test summary info ===========\n"
-    "FAILED tests/test_money.py::test_a - FileNotFoundError: rates.csv\n"
-    "============================== {} in 0.20s ====================\n"
-)
-
-
 @pytest.mark.parametrize(
     "left_out, passing, requests",
     [(["rates.csv"], False, 0), (["rates.csv"], True, 1), ([], False, 1)],
@@ -209,11 +202,10 @@ def test_tests_that_need_files_left_out_stop_the_attempt(
     attempt, monkeypatch, left_out, passing, requests
 ):
     monkeypatch.setattr(sandbox_gateway, "unsent_project_files", lambda _p: left_out)
-    failed = REPORT.format("FAILED", "1 failed")
-    if passing:
-        failed = "tests/test_money.py::test_b PASSED [ 50%]\n" + REPORT.format(
-            "FAILED", "1 failed, 1 passed"
-        )
+    failed = outcomes_line(
+        ["tests/test_money.py::test_b"] if passing else [],
+        [("tests/test_money.py::test_a", "FileNotFoundError")],
+    )
 
     def run(_context, _tool, args, *_rest, **_kwargs):
         return (0, "2 tests") if "--collect-only" in args else (1, failed)

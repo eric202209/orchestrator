@@ -604,7 +604,7 @@ def existing_regression_tests(
     found: list[str] = []
     for changed_path in changed_paths:
         path = Path(changed_path)
-        if path.suffix != ".py" or is_python_test_path(changed_path):
+        if path.suffix != ".py" or is_python_test_path(changed_path, project_dir):
             continue
         test_name = f"test_{path.stem}.py"
         for candidate in (
@@ -643,7 +643,7 @@ def select_candidate_verification(
     changed_python_tests = tuple(
         path
         for path in observed_paths
-        if is_python_test_path(path) and (project_dir / path).is_file()
+        if is_python_test_path(path, project_dir) and (project_dir / path).is_file()
     )
     if changed_python_tests:
         return _pytest_selection(
@@ -661,11 +661,13 @@ def select_candidate_verification(
             tokens = []
         for token in tokens:
             raw_path = token.split("::", 1)[0]
-            if not is_python_test_path(raw_path):
+            if not raw_path.endswith(".py"):
                 continue
             try:
                 path = normalize_path_reference(raw_path, project_dir)
             except TaskWorkspaceViolationError:
+                continue
+            if not is_python_test_path(path, project_dir):
                 continue
             if (project_dir / path).is_file() and path not in declared_tests:
                 declared_tests.append(path)
@@ -703,6 +705,7 @@ def select_candidate_verification(
 
 
 _COMMAND_OUTPUT_LIMIT = 12000
+_MIDDLE_LEFT_OUT = "\n[middle left out]\n"
 
 
 def _run_command(
@@ -713,7 +716,11 @@ def _run_command(
     )
     if returncode is None:
         return returncode, _with_timeout_marker(output, timeout_seconds)
-    return returncode, output[:_COMMAND_OUTPUT_LIMIT]
+    if len(output) > _COMMAND_OUTPUT_LIMIT:
+        # pytest names the failures and its result last.
+        half = _COMMAND_OUTPUT_LIMIT // 2
+        output = f"{output[:half]}{_MIDDLE_LEFT_OUT}{output[-half:]}"
+    return returncode, output
 
 
 def _contained_snapshot_digest(project_dir: Path) -> str | None:
@@ -747,12 +754,17 @@ def _combined_output(stdout: str | bytes | None, stderr: str | bytes | None) -> 
 
 
 def _execute_command(
-    *, project_dir: Path, command: str, timeout_seconds: int
+    *,
+    project_dir: Path,
+    command: str,
+    timeout_seconds: int,
+    report_outcomes: bool = False,
 ) -> tuple[int | None, str]:
     """Run ``command`` and return its complete combined output (uncapped).
 
     A None returncode means the command timed out; the output is then only what
     was captured before the deadline, without the runner's timeout marker.
+    ``report_outcomes`` asks a contained pytest run for each test's outcome.
     """
     from app.services.orchestration.execution.sandbox_gateway import (
         LOCAL_EXECUTION_CONTAINMENT_UNAVAILABLE,
@@ -764,7 +776,10 @@ def _execute_command(
     if sandbox_c2_mode_enabled():
         # P43-PRODUCT-23A: contained, never local; see the Gateway contract.
         return execute_candidate_command_in_sandbox(
-            project_dir=project_dir, command=command, timeout_seconds=timeout_seconds
+            project_dir=project_dir,
+            command=command,
+            timeout_seconds=timeout_seconds,
+            report_outcomes=report_outcomes,
         )
     if not local_workspace_execution_admitted():
         # P46B-01: no containment boundary; same contract as a Gateway refusal
@@ -817,6 +832,40 @@ def _known_endless_run(project_dir: Path, command: str) -> tuple[None, str] | No
         return None
     record = known_endless_run(context, project_dir=project_dir, pytest_args=arguments)
     return (None, record) if record else None
+
+
+def _ended_by_environment(
+    returncode: int | None, output: str, original: Path
+) -> tuple[str, str] | None:
+    """Why the Sandbox, not a test or the project, ended this run: kind and text.
+
+    Nothing is concluded from output with a part left out: it may hold a failure.
+    """
+
+    from app.services.orchestration.diagnostics.debug_feedback import (
+        observed_pytest_failures,
+        pytest_stopped,
+        unavailable_baseline_modules,
+    )
+
+    if returncode in {0, None} or _MIDDLE_LEFT_OUT in output:
+        return None
+    stopped = pytest_stopped(output)
+    if returncode in {2, 4} or stopped:
+        modules = unavailable_baseline_modules(output, original)
+        if modules:
+            return "module_unavailable", (
+                "pytest could not run these tests: the Sandbox does not have "
+                f"{', '.join(modules)}, which the project already used"
+            )
+    if not stopped or not stopped.package:
+        return None
+    if observed_pytest_failures(output)["failures"]:
+        return None
+    return "pytest_stopped", (
+        f"pytest itself ended {stopped.phase} in the installed package "
+        f"{stopped.package}: {stopped.error}"
+    )
 
 
 def _failures_left_to_review(
@@ -918,7 +967,7 @@ def _observe_generated_tests_on_baseline(
         or not isinstance(snapshot_path, str)
         or not Path(snapshot_path).is_dir()
         or not any(
-            is_product_source_path(path)
+            is_product_source_path(path, project_dir)
             for path in candidate_observed_paths(change_set)
         )
     ):
@@ -933,7 +982,7 @@ def _observe_generated_tests_on_baseline(
     }
     try:
         with original_with_tests(snapshot, project_dir, selection.paths) as root:
-            returncode, output = run(f"{selection.command} -vv --tb=no", root)
+            returncode, output = run(selection.command, root)
     except OSError as exc:
         return {**record, "cause": f"not_executed: {str(exc)[:200]}"}
     record["exit_code"] = returncode
@@ -1012,7 +1061,7 @@ def _observe_untested_changes(
         sources=[
             path
             for path in candidate_observed_paths(change_set)
-            if is_product_source_path(path)
+            if is_product_source_path(path, project_dir)
         ],
         tests=selection.paths,
         pytest_args=arguments,
@@ -1048,7 +1097,7 @@ def _changed_test_support_finding(
 
     def run_tests(paths: tuple[str, ...], root: Path) -> tuple[int | None, str]:
         command = _pytest_selection(project_dir, paths, source="original_tests").command
-        return run(f"{command} -vv --tb=no", root)
+        return run(command, root)
 
     observed = original_tests_with_original_support(
         Path(snapshot_path).resolve(),
@@ -1959,15 +2008,18 @@ def validate_candidate_delta(
     def run_on_baseline(
         command: str, root: Path, seconds: int = timeout_seconds
     ) -> tuple[int | None, str]:
-        # Keyed by the baseline copy's own content, never the candidate's; the
-        # complete output is kept because pytest's totals come last.
+        # Keyed by the baseline copy's own content, never the candidate's. The
+        # output is not cut: the outcomes it was asked for come last.
         digest = _contained_snapshot_digest(root) if results_cache is not None else None
-        key = (digest or "", command)
+        key = (digest or "", f"outcomes:{command}")
         if digest and results_cache is not None and key in results_cache:
             return results_cache[key]
         with _baseline_observation_context():
             returncode, output = _execute_command(
-                project_dir=root, command=command, timeout_seconds=seconds
+                project_dir=root,
+                command=command,
+                timeout_seconds=seconds,
+                report_outcomes=True,
             )
         if digest and results_cache is not None:
             # Only an observation: one that never ended is not waited for again.
@@ -2099,6 +2151,26 @@ def validate_candidate_delta(
                         "command": selection.command,
                         "returncode": returncode,
                         **compared,
+                    },
+                )
+            )
+        elif ended := _ended_by_environment(
+            returncode, output, Path(str(change_set.get("snapshot_path") or ""))
+        ):
+            findings.append(
+                CandidateFinding(
+                    rule_id="focused_pytest_infrastructure_failure",
+                    source="pytest",
+                    category="infrastructure",
+                    severity="error",
+                    attribution="unknown",
+                    repairable=False,
+                    message=f"No test result is established: {ended[1]}",
+                    evidence={
+                        "command": selection.command,
+                        "returncode": returncode,
+                        "infrastructure_failure": ended[0],
+                        "output": output,
                     },
                 )
             )
