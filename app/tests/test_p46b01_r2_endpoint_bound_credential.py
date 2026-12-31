@@ -46,7 +46,6 @@ OFFICIAL_ENDPOINT = "https://api.openai.com/v1"
 REPAIR_ROLES = [
     BackendRole.REPAIR,
     BackendRole.DEBUG_REPAIR,
-    BackendRole.COMPLETION_REPAIR,
 ]
 
 
@@ -193,10 +192,6 @@ def test_repair_role_keys_keep_existing_precedence(db_session, monkeypatch):
     monkeypatch.setattr(settings, "PLANNING_REPAIR_API_KEY", REPAIR_SENTINEL)
 
     assert _runtime(db_session, BackendRole.REPAIR)._api_key() == REPAIR_SENTINEL
-    assert (
-        _runtime(db_session, BackendRole.COMPLETION_REPAIR)._api_key()
-        == REPAIR_SENTINEL
-    )
     # Debug Repair falls back to the planning-repair key when its own is empty.
     assert _runtime(db_session, BackendRole.DEBUG_REPAIR)._api_key() == (
         REPAIR_SENTINEL
@@ -289,10 +284,7 @@ def test_d2_activation_configuration_resolves_structured_local_unauthenticated(
     monkeypatch.setattr(settings, "PLANNING_BACKEND", "openai_chat_completions")
     monkeypatch.setattr(settings, "DEBUG_REPAIR_BACKEND", "openai_chat_completions")
     monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "qwen-local")
-    # Production default: Completion Repair resolves through REPAIR_BACKEND
-    # before it could inherit EXECUTION_BACKEND.
     monkeypatch.setattr(settings, "REPAIR_BACKEND", "openai_chat_completions")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_BACKEND", None)
 
     assert (
         resolve_execution_topology_for_role(db_session, BackendRole.EXECUTION)

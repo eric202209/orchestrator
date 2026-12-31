@@ -3,9 +3,7 @@
 import pytest
 
 from app.services.orchestration.execution.step_support import (
-    _infer_debug_payload_from_text,
     is_runnable_shell_command_fix,
-    normalize_runnable_shell_command_fix,
 )
 from app.services.orchestration.execution.execution_flow import (
     execute_verification_command,
@@ -19,7 +17,6 @@ from app.services.orchestration.diagnostics.debug_feedback import (
 from app.services.orchestration.diagnostics.public_api_guard import (
     detect_debug_repair_public_api_removal,
 )
-from app.services.orchestration.prompt_templates import PromptTemplates
 
 # --- typed command-fix validation ---
 
@@ -401,73 +398,6 @@ def test_normalize_detailed_records_semantic_string_edit_rejection():
 
 
 # --- _infer_debug_payload_from_text: prose command handling ---
-
-
-def test_infer_prose_fix_classifies_as_code_fix():
-    text = (
-        "Analysis: The verification command is too weak.\n"
-        "Fix: Replace the echo check with a proper pytest invocation.\n"
-        "Confidence: MEDIUM"
-    )
-    result = _infer_debug_payload_from_text(text, error_message="", step=None)
-    assert result is not None
-    assert result["fix_type"] == "code_fix"
-
-
-def test_infer_prose_fix_with_missing_expected_files_does_not_promote_command_fix():
-    text = (
-        "Analysis: README is not required.\n"
-        "Fix: Remove the broken expected file assertion.\n"
-        "Confidence: MEDIUM"
-    )
-    result = _infer_debug_payload_from_text(
-        text,
-        error_message="Expected files are missing: README.md",
-        step={"expected_files": ["README.md"]},
-    )
-
-    assert result is not None
-    assert result["fix_type"] == "code_fix"
-    assert result["expected_files"] == []
-
-
-def test_infer_real_command_fix_stays():
-    text = (
-        "Analysis: Wrong command.\n"
-        "Fix: run `python -m pytest tests/ -q`\n"
-        "Confidence: HIGH"
-    )
-    result = _infer_debug_payload_from_text(text, error_message="", step=None)
-    # fix_type depends on markers, but if command_fix it must not be prose
-    if result and result.get("fix_type") == "command_fix":
-        assert is_runnable_shell_command_fix(result.get("fix", ""))
-
-
-def test_command_fix_strips_short_run_label_before_validation():
-    command = "Run: cd /tmp/example && node -e \"console.log('patched')\""
-
-    assert normalize_runnable_shell_command_fix(command) == (
-        "cd /tmp/example && node -e \"console.log('patched')\""
-    )
-    assert is_runnable_shell_command_fix(command) is True
-
-
-def test_debugging_prompt_names_typed_structured_op_repair():
-    prompt = PromptTemplates.build_debugging_prompt(
-        step_description="Update package.json",
-        error_message="replace_in_file old text not found in package.json",
-        command_output="",
-        verification_output="",
-        attempt_number=1,
-        max_attempts=3,
-        project_name="demo",
-        workspace_root="/workspace",
-        project_dir="/workspace/demo",
-    )
-
-    assert '"replace_op"' in prompt
-    assert '"replacement_ops"' in prompt
-    assert "stale `replace_in_file old text not found`" in prompt
 
 
 def test_stub_expected_files_allows_empty_gitkeep_sentinel(tmp_path):

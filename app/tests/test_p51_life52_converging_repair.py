@@ -78,7 +78,7 @@ def test_the_second_repair_still_protects_the_original_tests(attempt):
 def test_a_repair_without_progress_is_the_last_one(attempt):
     unchanged_failure = c4._replace(c4.WRONG, c4.WRONG.replace('"C"', '"D"'))
     facts = attempt(c4._repair(unchanged_failure), c4._repair(c4.FIX), added=TWO_WRONG)
-    assert facts.status is TaskStatus.FAILED
+    c4.assert_left_to_review(facts)
     assert len(facts.prompts) == 1
 
 
@@ -138,13 +138,6 @@ def test_a_correction_may_add_an_import_and_a_fixture_argument(attempt):
         )
     )
     assert facts.status is TaskStatus.DONE, (facts.rejections, facts.error)
-
-
-def test_exhaustion_says_when_only_added_tests_fail(attempt):
-    unchanged_failure = c4._replace(c4.WRONG, c4.WRONG.replace('"C"', '"D"'))
-    facts = attempt(c4._repair(unchanged_failure))
-    assert facts.status is TaskStatus.FAILED
-    assert "Only tests this attempt added still fail" in facts.error
 
 
 BASE = b"import os\n\n\ndef test_base(tmp_path):\n    assert os.sep\n"

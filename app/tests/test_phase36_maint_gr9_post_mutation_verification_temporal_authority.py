@@ -118,7 +118,7 @@ def test_r1_regression_test_before_mutation_does_not_establish_sufficiency(
     assert evidence["verification_invalidated_by_later_mutation"] is True
     assert evidence["has_independent_regression_test"] is False
     assert evidence["verification_insufficient"] is True
-    assert verdict.accepted is False
+    assert verdict.status == "warning"
     assert any("before a later mutation" in reason for reason in verdict.reasons)
     by_step = evidence["command_quality_by_step"]
     assert by_step[0]["applies_to_candidate"] is False
@@ -174,7 +174,7 @@ def test_r5_intermediate_test_does_not_cover_a_later_mutation(tmp_path):
     assert evidence["command_quality_by_step"][1]["invalidated_by_step"] == 3
     assert evidence["has_independent_regression_test"] is False
     assert evidence["verification_insufficient"] is True
-    assert verdict.accepted is False
+    assert verdict.status == "warning"
 
 
 def test_r6_final_post_mutation_test_establishes_sufficiency(tmp_path):
@@ -393,17 +393,17 @@ def test_r13_gr7_non_pass_keeps_evaluator_reason(
     assert "evaluator_verdict" not in payload["review_decision"]
 
 
-def test_r14_invalidated_verification_rejection_blocks_before_evaluator(
+def test_r14_invalidated_verification_is_held_before_the_evaluator(
     db_session, tmp_path, monkeypatch
 ):
     verdict = _verdict(tmp_path, [_step(1, PYTEST), _step(2, "", MUTATION)])
-    assert verdict.accepted is False
+    assert _evidence(verdict)["verification_insufficient"] is True
     runtime = _Runtime({"output": SUBSTANTIVE_PASS})
     result, _ctx, project_root = _seed_auto_publish(
         db_session, tmp_path, monkeypatch, runtime, verdict
     )
 
-    assert result["status"] == "failed"
+    assert result["status"] == "completed"
     assert runtime.evaluator_calls == 0
     assert not (project_root / "README.md").exists()
 

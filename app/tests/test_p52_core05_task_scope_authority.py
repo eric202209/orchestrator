@@ -390,7 +390,8 @@ def test_older_failures_are_named_and_new_ones_still_fail(
     def left(**options):
         return candidate_checks._failures_left_to_review(tmp_path, "", "", **options)
 
-    assert left() is None  # with a Plan: an added test must pass
+    # With a Plan: only what the change cannot have caused.
+    assert (left() is None) is (bool(new) or relation == "relevant")
     kept = left(always_reviewed=True)
     assert (kept is None) if new else (known in kept["summary"])
 

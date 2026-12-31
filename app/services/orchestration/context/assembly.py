@@ -15,10 +15,6 @@ from typing_extensions import Protocol, runtime_checkable
 from app.services.model_adaptation import render_prompt_for_profile
 from app.services.model_adaptation.schemas import PromptEnvelope
 from app.models import LogEntry
-from app.services.project.source_imports import (
-    python_test_source_context_from_tests,
-    render_source_stub_block,
-)
 from app.services.orchestration.context.hitl_sentinel import (
     render as render_hitl_sentinel,
 )
@@ -67,21 +63,6 @@ OrchestrationContext.__protocol_attrs__ = frozenset(
         "planning_adaptation_profile",
     }
 )
-
-
-@dataclass
-class DebugPromptInputs:
-    """All step-level inputs needed to assemble a debugging prompt."""
-
-    step_description: str
-    error_message: str
-    command_output: str
-    verification_output: str
-    attempt_number: int
-    max_attempts: int
-    compact: bool = False
-    failure_envelope: Any = None
-    knowledge_context: Any = None
 
 
 def _trim_text(text: Any, max_chars: int) -> str:
@@ -969,79 +950,6 @@ def assemble_execution_prompt(
             if structured_orchestrator_topology
             else "Structured step result describing status, output, "
             "verification_output, files_changed, and any error details."
-        ),
-    )
-
-
-def assemble_debugging_prompt(
-    ctx: OrchestrationContext,
-    inputs: DebugPromptInputs,
-) -> str:
-    prompt_project_dir = render_workspace_path_for_prompt(
-        ctx.orchestration_state.project_dir, db=ctx.db
-    )
-    operator_guidance = _recent_operator_guidance(
-        ctx.db,
-        session_id=_state_session_id(ctx.orchestration_state),
-        task_id=getattr(ctx.orchestration_state, "task_id", None),
-        max_entries=4,
-        max_chars=700 if not inputs.compact else 350,
-    )
-    raw_prompt = PromptTemplates.build_debugging_prompt(
-        step_description=inputs.step_description,
-        error_message=inputs.error_message,
-        command_output=inputs.command_output,
-        verification_output=inputs.verification_output,
-        attempt_number=inputs.attempt_number,
-        max_attempts=inputs.max_attempts,
-        prior_debug_attempts=ctx.orchestration_state.debug_attempts,
-        project_name=ctx.orchestration_state.project_name,
-        workspace_root=str(ctx.orchestration_state.workspace_root),
-        project_dir=prompt_project_dir,
-        compact=inputs.compact,
-    )
-    python_source_context = python_test_source_context_from_tests(
-        Path(ctx.orchestration_state.project_dir),
-        max_chars=600,
-    )
-    if python_source_context:
-        raw_prompt = raw_prompt + "\n\n" + python_source_context
-    source_stub_context = render_source_stub_block(
-        Path(ctx.orchestration_state.project_dir)
-    )
-    if source_stub_context:
-        raw_prompt = raw_prompt + "\n\n" + source_stub_context
-    knowledge_block = render_knowledge_references_block(inputs.knowledge_context)
-    if knowledge_block:
-        raw_prompt = knowledge_block + "\n" + raw_prompt
-    if inputs.failure_envelope is not None and hasattr(
-        inputs.failure_envelope, "to_prompt_block"
-    ):
-        raw_prompt += (
-            "\n\nNormalized execution error:\n"
-            + inputs.failure_envelope.to_prompt_block(max_chars=1800)
-        )
-    if operator_guidance:
-        raw_prompt += (
-            "\n\nOperator guidance received during this session:\n" + operator_guidance
-        )
-    return render_adapted_runtime_prompt(
-        ctx.db,
-        objective="Diagnose the failed orchestration step and return the next repair action.",
-        execution_mode="debugging",
-        prompt_body=raw_prompt,
-        instructions=[
-            "Base the diagnosis on the actual failure output and workspace state.",
-            "Return machine-parseable structured debugging guidance.",
-        ],
-        context={
-            "Project Directory": prompt_project_dir,
-            "Attempt Number": inputs.attempt_number,
-            "Max Attempts": inputs.max_attempts,
-            "Compact Retry": inputs.compact,
-        },
-        expected_output=(
-            "JSON object with analysis, fix, confidence, and fix_type fields."
         ),
     )
 

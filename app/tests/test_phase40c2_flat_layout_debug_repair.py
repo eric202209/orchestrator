@@ -141,10 +141,11 @@ def test_lstrip_traversal_no_longer_reads_as_src_source():
     assert debug_repair_source_path("./configlib/loader.py") == "configlib/loader.py"
 
 
-def test_not_every_python_file_is_source():
+def test_generated_files_tests_and_pytest_settings_are_not_repairable():
     assert debug_repair_source_path("build/generated.py") == ""
     assert debug_repair_source_path("tests/helpers.py") == ""
-    assert debug_repair_source_path("README.md") == ""
+    assert debug_repair_source_path("pytest.ini") == ""
+    assert debug_repair_source_path("README.md") == "README.md"
 
 
 def test_symlink_escape_is_unauthorized(flat_repo, tmp_path_factory):

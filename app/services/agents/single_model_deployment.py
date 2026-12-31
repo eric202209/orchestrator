@@ -5,7 +5,7 @@ from __future__ import annotations
 from app.config import settings
 
 
-_REPAIR_ROLES = frozenset({"repair", "debug_repair", "completion_repair"})
+_REPAIR_ROLES = frozenset({"repair", "debug_repair"})
 
 
 def configured_repair_endpoint(role: str | None) -> tuple[str, str]:

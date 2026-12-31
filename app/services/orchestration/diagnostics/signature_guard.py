@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -148,6 +149,63 @@ def _original_definitions(
         )
     except (OSError, SyntaxError, ValueError):
         return None
+
+
+def _function_bodies(text: str) -> dict[str, list[str]]:
+    """Every function outside other functions, without position and comments."""
+
+    found: dict[str, list[str]] = {}
+
+    def collect(body: list[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                collect(node.body, f"{prefix}{node.name}.")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                found.setdefault(prefix + node.name, []).append(ast.dump(node))
+
+    collect(ast.parse(text).body, "")
+    return found
+
+
+def existing_functions_first_changed_by(
+    ops: Any,
+    *,
+    project_dir: Path,
+    change_set: Mapping[str, Any] | None,
+    task_text: str = "",
+) -> list[str]:
+    """Functions of the original project that only this repair would change.
+
+    Neither the attempt's change nor the Task names them. A test the attempt
+    wrote itself is then the only reason to change them. Without the original
+    project, or for a file that is not Python, nothing is established.
+    """
+
+    snapshot = Path(str((change_set or {}).get("snapshot_path") or ""))
+    if not change_set or not snapshot.is_dir():
+        return []
+    named = set(re.findall(r"\w+", task_text))
+    found = []
+    for path, repaired in _candidate_python_contents(project_dir, ops).items():
+        try:
+            original, current, after = (
+                _function_bodies(text)
+                for text in (
+                    (snapshot / path).read_text(encoding="utf-8"),
+                    (Path(project_dir) / path).read_text(encoding="utf-8"),
+                    repaired,
+                )
+            )
+        except (OSError, SyntaxError, ValueError):
+            continue
+        found += [
+            f"{path}::{name}"
+            for name, body in original.items()
+            if current.get(name) == body
+            and after.get(name) != body
+            and name.rpartition(".")[2] not in named
+        ]
+    return found
 
 
 def signature_violation_event_details(

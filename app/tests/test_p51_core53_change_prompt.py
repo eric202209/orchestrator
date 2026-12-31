@@ -247,8 +247,8 @@ OWN = "tests/test_stats.py"
         ("notes.py", "tests.py", "append_file", "tests.py"),
         # The project's own tests of the changed source belong to it.
         ("stats.py", "tests/test_new.py", "write_file", f"tests/test_new.py {OWN}"),
-        # They do not stand in for a check: validation then says what is missing.
-        ("stats.py", "tests/conftest.py", "write_file", None),
+        # Also when the Plan writes no test itself.
+        ("stats.py", "tests/conftest.py", "write_file", OWN),
         ("stats.py", OWN, "delete_file", None),
     ],
 )

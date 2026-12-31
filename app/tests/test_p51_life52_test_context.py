@@ -148,6 +148,6 @@ def test_the_same_mistake_again_is_refused_and_changes_nothing(attempt):
     again = c4._repair(SECOND_DEFINITION)
     facts = attempt(again, again, c4._repair(c4.FIX))
 
-    assert facts.status is TaskStatus.FAILED
+    c4.assert_left_to_review(facts)
     assert len(facts.prompts) == 2
-    assert "signature" in str(facts.error) + str(facts.rejections)
+    assert {run.files[c4.SOURCE] for run in facts.pytest_runs} == {c4.FIXED_TALLY}

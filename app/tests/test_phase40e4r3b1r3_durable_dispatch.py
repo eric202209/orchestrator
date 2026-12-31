@@ -1342,9 +1342,7 @@ def test_unmanaged_worker_delivery_returns_before_runtime_construction(
     runtime_calls = []
     config = SimpleNamespace(backend_name="fixture")
     monkeypatch.setattr(worker_module, "get_db_session", lambda: db)
-    monkeypatch.setattr(
-        worker_module, "_route_one_shot_if_requested", lambda *a, **k: None
-    )
+    monkeypatch.setattr(worker_module, "_refuse_retired_one_shot", lambda *a, **k: None)
     monkeypatch.setattr(
         worker_module, "resolve_runtime_configuration", lambda *a, **k: config
     )
@@ -2220,9 +2218,7 @@ def _patch_worker_boundaries(monkeypatch, db, *, capacity_blocked):
     runtime_calls = []
     config = SimpleNamespace(backend_name="fixture")
     monkeypatch.setattr(worker_module, "get_db_session", lambda: db)
-    monkeypatch.setattr(
-        worker_module, "_route_one_shot_if_requested", lambda *a, **k: None
-    )
+    monkeypatch.setattr(worker_module, "_refuse_retired_one_shot", lambda *a, **k: None)
     monkeypatch.setattr(
         worker_module, "resolve_runtime_configuration", lambda *a, **k: config
     )

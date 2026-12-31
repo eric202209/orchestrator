@@ -387,7 +387,7 @@ def test_c2_inspection_refusal_keeps_typed_routing(db_session, tmp_path, monkeyp
 
 
 def test_structured_op_failure_stays_failed(db_session, tmp_path, monkeypatch):
-    ctx, _, runtime, _, project_dir = _context(
+    ctx, _, runtime, debug_runtime, project_dir = _context(
         db_session,
         tmp_path,
         monkeypatch,
@@ -409,14 +409,11 @@ def test_structured_op_failure_stays_failed(db_session, tmp_path, monkeypatch):
     result = _run_loop(ctx)
 
     assert result == {
-        "reason": "non_actionable_code_fix_for_structured_ops",
+        "reason": "debug_parse_error",
         "status": "failed",
     }
     assert ctx.orchestration_state.execution_results == []
-    # The legacy Debug Repair route prompts through the Execution runtime; the
-    # step itself was never dispatched to it.
-    assert len(runtime.prompts) == 1
-    assert runtime.prompts[0].startswith("Objective:\nDiagnose the failed")
+    assert runtime.prompts == [] and len(debug_runtime.prompts) == 1
 
 
 # --- Group D: runtime-dispatched model prose keeps its recovery --------------------------

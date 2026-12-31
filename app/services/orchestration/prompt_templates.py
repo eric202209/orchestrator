@@ -415,64 +415,6 @@ class PromptTemplates:
 **Output:** status, output, verification_output, error_message
 """
 
-    # ── 3. DEBUGGING (Concise) ────────────────────────────────────────────────
-
-    DEBUGGING_TASK = """Debug this failed step.
-
-**Failed:** {step_description}
-
-**Error:** {error_message}
-
-**Output:** {command_output}... (truncated)
-
-**Verify Output:** {verification_output}
-
-**Attempt:** {attempt_number}/{max_attempts}
-
-**History:** {prior_debug_attempts}
-
-**Context:** {project_name} @ {workspace_root}
-**Working Directory:** {project_dir}
-
-**Path Rules:**
-1. Keep every proposed fix inside `{project_dir}`
-2. Use relative paths for shell commands and verification commands
-3. Keep planned file references relative, but use absolute canonical paths rooted under `{project_dir}` when invoking file-read or file-write tools
-4. Never shorten the absolute workspace path; use the full real path beginning with `{project_dir}`
-5. Do NOT suggest creating or modifying files outside `{project_dir}`
-6. Do NOT propose documentation files unless the task explicitly requires them
-7. Avoid README files, notes files, summaries, or explanation documents unless required by the task
-
-**Debugging Rules:**
-1. Prefer the smallest fix that can unblock the current step
-2. Prefer fixing bad paths, missing files, or invalid assumptions before suggesting a full rewrite
-3. Avoid suggesting large heredoc-based rewrites unless the task cannot be completed safely any other way
-4. Keep fixes retry-friendly and compatible with partial progress already made inside `{project_dir}`
-5. If failure was caused by a background process, `cd ... && ...`, or complex interpreter wrapper, replace it with a direct tool-safe command
-6. If the failure mentions `raw_params` or shows a file path resolved under the wrong workspace root, fix that first by using the full absolute file-tool path inside `{project_dir}`
-7. If the failure is `read failed: ENOENT` for a guessed source path, do not guess another path blindly; first enumerate the actual workspace files with `rg --files .` or `find . -maxdepth 4 -type f`, then read only confirmed files
-8. Never assume a step description corresponds to a markdown file on disk; strings like `step-03-test-config-and-scripts.md` are guessed paths unless the workspace listing proves they exist
-9. If a structured `ops` item failed, prefer `replace_op` with `replacement_ops` using supported file operations instead of a prose `code_fix`
-10. For stale `replace_in_file old text not found`, prefer a `write_file` replacement op for the complete small file or a corrected `replace_in_file` op; do not retry the same stale op
-
-**CRITICAL — Do NOT write any files to disk during this debugging phase.**
-Do NOT create `debug_report.json`, `analysis.json`, `notes.md`, or any other file.
-Return your analysis ONLY as JSON text in your response. The orchestrator reads your response text, not files.
-
-**Output (JSON in response text only):**
-{{
-  "fix_type": "code_fix" | "command_fix" | "replace_op",
-  "analysis": "...",
-  "fix": "...",
-  "replacement_ops": [
-    {{"op": "write_file", "path": "relative/path", "content": "complete file content"}}
-  ],
-  "confidence": "HIGH" | "MEDIUM" | "LOW",
-  "expected_files": ["optional", "replacement", "list"],
-  "verification": "optional replacement verification command"
-}}
-"""
-
     # ── 5. TASK SUMMARY (Concise) ─────────────────────────────────────────────
 
     TASK_SUMMARY = """Summarize this completed task. Follow the output format exactly.
@@ -795,7 +737,6 @@ Examples:
         templates = {
             "step_execution": cls.STEP_EXECUTION,
             "step_execution_structured": cls.STEP_EXECUTION_STRUCTURED,
-            "debugging": cls.DEBUGGING_TASK,
             "task_summary": cls.TASK_SUMMARY,
             "code_implementation": cls.CODE_IMPLEMENTATION,
             "code_review": cls.CODE_REVIEW,
@@ -897,89 +838,6 @@ Examples:
             context.pop("rollback_command", None)
             return cls.render("step_execution_structured", **context)
         return cls.render("step_execution", **context)
-
-    @classmethod
-    def build_debugging_prompt(
-        cls,
-        step_description: str,
-        error_message: str,
-        command_output: str,
-        verification_output: str,
-        attempt_number: int,
-        max_attempts: int = 3,
-        prior_debug_attempts: Optional[List[Dict]] = None,
-        project_name: str = "",
-        workspace_root: Optional[str] = None,
-        project_dir: Optional[str] = None,
-        compact: bool = False,
-    ) -> str:
-        """
-        Build a prompt for debugging phase.
-
-        Args:
-            step_description: Description of the failed step.
-            error_message: The error that occurred.
-            command_output: Output from the failed commands.
-            verification_output: Output from verification command.
-            attempt_number: Current attempt number.
-            max_attempts: Maximum allowed attempts.
-            prior_debug_attempts: History of previous debug attempts.
-            project_name: Name of the project.
-            workspace_root: Workspace root path.
-
-        Returns:
-            Debugging prompt string ready for LLM call.
-        """
-        ws_root = workspace_root or str(get_effective_workspace_root())
-
-        # compact=True uses tighter field limits for context-overflow retries
-        if compact:
-            _attempts_window = 1
-            _attempt_error_chars = 80
-            _output_chars = 200
-            _verification_chars = 60
-            _error_chars = 120
-            _description_chars = 100
-        else:
-            _attempts_window = 2
-            _attempt_error_chars = 180
-            _output_chars = 700
-            _verification_chars = 120
-            _error_chars = 260
-            _description_chars = 240
-
-        prior_attempts_text = (
-            "\n".join(
-                f"Attempt {a['attempt']}: {str(a['error'])[:_attempt_error_chars]}"
-                for a in (prior_debug_attempts or [])[-_attempts_window:]
-            )
-            or "No prior attempts."
-        )
-
-        # Pre-process values that need slicing or conditional logic
-        truncated_output = (
-            command_output[:_output_chars] if command_output else "No output"
-        )
-        truncated_verification = (
-            verification_output[:_verification_chars] if verification_output else "None"
-        )
-        truncated_error = (error_message or "")[:_error_chars]
-        truncated_description = (step_description or "")[:_description_chars]
-
-        context = {
-            "step_description": truncated_description,
-            "error_message": truncated_error,
-            "command_output": truncated_output,
-            "verification_output": truncated_verification,
-            "attempt_number": attempt_number,
-            "max_attempts": max_attempts,
-            "prior_debug_attempts": prior_attempts_text,
-            "project_name": project_name,
-            "workspace_root": ws_root,
-            "project_dir": project_dir or "Current task workspace",
-        }
-
-        return cls.render("debugging", **context)
 
     @classmethod
     def build_task_summary(

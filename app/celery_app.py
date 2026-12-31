@@ -91,7 +91,6 @@ def _validate_provider_free_task(
             "EXECUTION_BACKEND",
             "DEBUG_REPAIR_BACKEND",
             "REPAIR_BACKEND",
-            "COMPLETION_REPAIR_BACKEND",
         )
         if (
             settings.ENABLE_TEST_RUNTIME_BACKENDS
@@ -185,7 +184,6 @@ def _validate_disposable_runtime_contract() -> None:
                 "EXECUTION_BACKEND",
                 "DEBUG_REPAIR_BACKEND",
                 "REPAIR_BACKEND",
-                "COMPLETION_REPAIR_BACKEND",
             )
         },
     )

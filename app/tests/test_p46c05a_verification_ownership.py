@@ -171,11 +171,11 @@ def test_legacy_command_is_never_execution_authority(attempt, command):
 def test_weaker_legacy_command_cannot_hide_a_failed_repair(attempt):
     facts = attempt(_answer(OTHER_WRONG, verification_command=WEAKER))
 
-    assert facts.status is TaskStatus.FAILED
-    assert [run.exit for run in facts.pytest_runs] == [1, 1]
+    assert [run.exit for run in facts.pytest_runs[:2]] == [1, 1]
     assert facts.pytest_runs[1].args == facts.pytest_runs[0].args
     assert len(facts.prompts) == 1 and facts.executions == 1
-    assert facts.review.get("outcome") != "hold_for_review"
+    behavior = facts.review["task_behavior_verification"]
+    assert behavior["status"] == "generated_tests_failing"
 
 
 def test_correction_request_keeps_the_accepted_check(attempt):
@@ -210,8 +210,10 @@ def test_stored_plan_changed_during_the_call_does_not_change_the_check(
 
     facts = attempt(_answer(OTHER_WRONG), on_invoke=weaken)
 
-    assert facts.status is TaskStatus.FAILED
-    assert all(run.args == facts.pytest_runs[0].args for run in facts.pytest_runs)
+    behavior = facts.review["task_behavior_verification"]
+    assert behavior["status"] == "generated_tests_failing"
+    assert facts.pytest_runs[1].args == facts.pytest_runs[0].args
+    assert all(WEAKER.split()[-1] not in run.args for run in facts.pytest_runs)
 
 
 def test_verification_is_part_of_the_accepted_plan_identity():

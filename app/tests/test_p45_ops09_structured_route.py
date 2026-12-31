@@ -60,13 +60,11 @@ class _ProviderClient:
         return self.response
 
 
-def test_unset_completion_repair_uses_structured_repair_lane(db_session, monkeypatch):
+def test_repair_uses_the_structured_repair_lane(db_session, monkeypatch):
     monkeypatch.setattr(settings, "LOW_RESOURCE_SINGLE_MODEL", False)
     monkeypatch.setattr(settings, "AGENT_BACKEND", "local_openclaw")
     monkeypatch.setattr(settings, "EXECUTION_BACKEND", "local_openclaw")
     monkeypatch.setattr(settings, "REPAIR_BACKEND", "openai_chat_completions")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_BACKEND", None)
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_MODEL", "")
     monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "qwen-local")
     monkeypatch.setattr(
         settings, "PLANNING_REPAIR_BASE_URL", "http://ai-gateway:8000/v1"
@@ -74,22 +72,18 @@ def test_unset_completion_repair_uses_structured_repair_lane(db_session, monkeyp
     monkeypatch.setattr(settings, "PLANNING_REPAIR_API_KEY", "")
     monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 16_000)
 
-    configuration = resolve_runtime_configuration(
-        db_session, BackendRole.COMPLETION_REPAIR
-    )
+    configuration = resolve_runtime_configuration(db_session, BackendRole.REPAIR)
 
     assert configuration.backend_name == "openai_chat_completions"
     assert configuration.model_family == "qwen-local"
     readiness = validate_runtime_provider_contract(
         db_session,
-        BackendRole.COMPLETION_REPAIR,
+        BackendRole.REPAIR,
         runtime_configuration=configuration,
     )
     assert readiness["provider_ready"] is True
 
-    runtime = create_agent_runtime(
-        db_session, session_id=None, role=BackendRole.COMPLETION_REPAIR
-    )
+    runtime = create_agent_runtime(db_session, session_id=None, role=BackendRole.REPAIR)
     assert runtime.backend_descriptor.name == "openai_chat_completions"
 
 

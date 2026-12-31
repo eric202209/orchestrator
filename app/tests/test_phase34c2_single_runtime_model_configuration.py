@@ -27,7 +27,6 @@ GENERATION_ROLES = (
     BackendRole.PLANNING,
     BackendRole.REPAIR,
     BackendRole.DEBUG_REPAIR,
-    BackendRole.COMPLETION_REPAIR,
     BackendRole.EXECUTION,
 )
 
@@ -45,17 +44,10 @@ def _set_low_resource_settings(monkeypatch, *, backend: str) -> None:
     monkeypatch.setattr(settings, "EXECUTION_ADAPTATION_PROFILE", "ollama_default")
     monkeypatch.setattr(settings, "REPAIR_ADAPTATION_PROFILE", "openai_default")
     monkeypatch.setattr(settings, "DEBUG_REPAIR_ADAPTATION_PROFILE", "openai_default")
-    monkeypatch.setattr(
-        settings, "COMPLETION_REPAIR_ADAPTATION_PROFILE", "openai_default"
-    )
     monkeypatch.setattr(settings, "REPAIR_BACKEND", "openai_chat_completions")
     monkeypatch.setattr(settings, "DEBUG_REPAIR_BACKEND", "openai_chat_completions")
-    monkeypatch.setattr(
-        settings, "COMPLETION_REPAIR_BACKEND", "openai_chat_completions"
-    )
     monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "legacy-repair-model")
     monkeypatch.setattr(settings, "DEBUG_REPAIR_MODEL", "legacy-debug-model")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_MODEL", "legacy-completion-model")
     monkeypatch.setattr(
         settings, "PLANNING_DIRECT_BASE_URL", "http://single-runtime:8001/v1"
     )
@@ -224,12 +216,10 @@ def test_gx10_hybrid_role_routing_remains_unchanged(db_session, monkeypatch):
     monkeypatch.setattr(settings, "EXECUTION_BACKEND", "local_openclaw")
     monkeypatch.setattr(settings, "REPAIR_BACKEND", "openai_chat_completions")
     monkeypatch.setattr(settings, "DEBUG_REPAIR_BACKEND", "openai_chat_completions")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_BACKEND", "direct_ollama")
     monkeypatch.setattr(settings, "PLANNER_MODEL", "planning-model")
     monkeypatch.setattr(settings, "EXECUTION_MODEL", "execution-model")
     monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "repair-model")
     monkeypatch.setattr(settings, "DEBUG_REPAIR_MODEL", "debug-model")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_MODEL", "completion-model")
 
     assert (
         resolve_runtime_configuration(db_session, BackendRole.PLANNING).backend_name
@@ -238,10 +228,4 @@ def test_gx10_hybrid_role_routing_remains_unchanged(db_session, monkeypatch):
     assert (
         resolve_runtime_configuration(db_session, BackendRole.EXECUTION).backend_name
         == "local_openclaw"
-    )
-    assert (
-        resolve_runtime_configuration(
-            db_session, BackendRole.COMPLETION_REPAIR
-        ).backend_name
-        == "direct_ollama"
     )

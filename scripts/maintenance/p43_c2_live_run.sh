@@ -2467,7 +2467,6 @@ values = {
     "PLANNING_DIRECT_MODEL": "qwen-local",
     "PLANNING_REPAIR_MODEL": "qwen-local",
     "DEBUG_REPAIR_MODEL": "qwen-local",
-    "COMPLETION_REPAIR_MODEL": "qwen-local",
     "OPENAI_CHAT_COMPLETIONS_MODEL": "qwen-local",
     "PLANNING_DIRECT_BASE_URL": "http://ai-gateway:8000/v1",
     "PLANNING_REPAIR_BASE_URL": "http://ai-gateway:8000/v1",
@@ -2930,7 +2929,6 @@ for key in (
     "EXECUTION_BACKEND",
     "DEBUG_REPAIR_BACKEND",
     "REPAIR_BACKEND",
-    "COMPLETION_REPAIR_BACKEND",
 ):
     if values.get(key) != "openai_chat_completions":
         raise SystemExit(f"{key} must be openai_chat_completions for protected G1 delivery")
@@ -2943,7 +2941,6 @@ for key in (
     "PLANNING_REPAIR_MODEL",
     "DEBUG_REPAIR_BASE_URL",
     "DEBUG_REPAIR_MODEL",
-    "COMPLETION_REPAIR_MODEL",
     "EXECUTION_MODEL",
     "OPENAI_CHAT_COMPLETIONS_BASE_URL",
     "OPENAI_CHAT_COMPLETIONS_MODEL",

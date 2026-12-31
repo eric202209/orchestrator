@@ -335,8 +335,8 @@ def test_an_ordinary_mention_requires_nothing(project):
         assert _added(project, text) == [f"python -m pytest {c4.TEST}"]
 
 
-def test_a_plan_without_a_test_is_checked_by_the_required_one(project):
+def test_a_plan_without_a_test_is_checked_by_the_existing_and_required_ones(project):
     assert _added(project, REQUIRED, plan=PLAN[:1]) == [
-        f"python -m pytest {ACCEPTANCE}"
+        f"python -m pytest {c4.TEST} {ACCEPTANCE}"
     ]
-    assert _added(project, TASK, plan=PLAN[:1]) == []
+    assert _added(project, TASK, plan=PLAN[:1]) == [f"python -m pytest {c4.TEST}"]

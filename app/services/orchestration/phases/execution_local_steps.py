@@ -37,15 +37,6 @@ from app.services.orchestration.validation.workspace_guard import (
 from app.services.workspace.permissions import ensure_shared_permissions
 
 
-def _verification_can_replace_stale_commands(step: dict[str, Any]) -> bool:
-    commands = step.get("commands")
-    if not isinstance(commands, list) or not commands:
-        return False
-    if isinstance(step.get("ops"), list) and step.get("ops"):
-        return False
-    return True
-
-
 _FIND_EXECUTING_OR_WRITING_ACTIONS = frozenset(
     {
         "-exec",

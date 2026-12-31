@@ -120,8 +120,6 @@ def test_other_endpoints_keep_the_existing_request(db_session, monkeypatch, base
 
 
 def test_official_endpoint_without_invocation_options(db_session, monkeypatch):
-    body = _sent_body(
-        db_session, monkeypatch, BackendRole.COMPLETION_REPAIR, OFFICIAL, None
-    )
+    body = _sent_body(db_session, monkeypatch, BackendRole.REPAIR, OFFICIAL, None)
 
     assert set(body) == {"model", "messages", "stream", "store"}

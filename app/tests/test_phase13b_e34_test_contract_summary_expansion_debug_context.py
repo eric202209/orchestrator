@@ -10,10 +10,6 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.services.orchestration.context.assembly import (
-    DebugPromptInputs,
-    assemble_debugging_prompt,
-)
 from app.services.project.source_imports import (
     _observed_assertion_lines,
     extract_python_test_contract,
@@ -151,90 +147,3 @@ def test_observed_assertion_lines_bounded_when_fewer_than_5_assertions(tmp_path:
 
 
 # --- E33-I2 tests ---
-
-
-def test_assemble_debugging_prompt_includes_test_contract_when_tests_exist(
-    tmp_path: Path,
-):
-    project = _make_medium_cli_fixture(tmp_path)
-    ctx = _make_debug_ctx(project)
-    prompt = assemble_debugging_prompt(
-        ctx,
-        DebugPromptInputs(
-            step_description="Run pytest",
-            error_message="test_store_summary_counts_total_and_completed FAILED",
-            command_output="NotImplementedError",
-            verification_output="",
-            attempt_number=1,
-            max_attempts=2,
-        ),
-    )
-    assert "## TEST CONTRACT SUMMARY" in prompt
-    assert "store.summary() == (3, 2)" in prompt
-
-
-def test_assemble_debugging_prompt_omits_test_contract_when_no_tests(tmp_path: Path):
-    project = tmp_path / "ts_project"
-    project.mkdir()
-    (project / "src").mkdir()
-    (project / "src" / "main.ts").write_text(
-        "export const ok = true;\n", encoding="utf-8"
-    )
-    ctx = _make_debug_ctx(project)
-    prompt = assemble_debugging_prompt(
-        ctx,
-        DebugPromptInputs(
-            step_description="Run tests",
-            error_message="failed",
-            command_output="",
-            verification_output="",
-            attempt_number=1,
-            max_attempts=2,
-        ),
-    )
-    assert "## TEST CONTRACT SUMMARY" not in prompt
-
-
-def test_debugging_prompt_knowledge_guidance_unchanged(tmp_path: Path):
-    from app.schemas.knowledge import (
-        KnowledgeContext,
-        KnowledgeItemRef,
-        RecommendedAction,
-    )
-
-    project = _make_medium_cli_fixture(tmp_path)
-    ctx = _make_debug_ctx(project)
-    knowledge = KnowledgeContext(
-        retrieved_items=[
-            KnowledgeItemRef(
-                id="e14-heuristic",
-                title="Repair heuristic",
-                knowledge_type="debug_case",
-                content="Inspect the failing assertion before patching.",
-                priority=10,
-                confidence=0.92,
-            )
-        ],
-        query="assertion failed",
-        trigger_phase="failure",
-        retrieval_reason="semantic_retrieval",
-        confidence=0.92,
-        matched_failure_memory=False,
-        recommended_action=RecommendedAction.review_failure,
-    )
-    prompt = assemble_debugging_prompt(
-        ctx,
-        DebugPromptInputs(
-            step_description="Run pytest",
-            error_message="FAILED",
-            command_output="",
-            verification_output="",
-            attempt_number=1,
-            max_attempts=2,
-            knowledge_context=knowledge,
-        ),
-    )
-    assert "## KNOWLEDGE REFERENCES" in prompt
-    assert "Repair heuristic" in prompt
-    assert "Inspect the failing assertion before patching." in prompt
-    assert "## TEST CONTRACT SUMMARY" in prompt

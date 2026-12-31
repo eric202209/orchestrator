@@ -20,21 +20,16 @@ MAX_STEP_ATTEMPTS = 3
 DEBUG_TIMEOUT_SECONDS = 180
 SUMMARY_TIMEOUT_SECONDS = 45
 COMPLETION_VERIFICATION_TIMEOUT_SECONDS = 180
-# Bounded default used only when the deployment declares no Candidate Repair
-# budget. See resolve_completion_repair_timeout_seconds below.
+# Bounded default used only when the deployment declares no limit. See resolve_completion_repair_timeout_seconds below.
 COMPLETION_REPAIR_TIMEOUT_DEFAULT_SECONDS = 120
 
 
 def resolve_completion_repair_timeout_seconds(config: Any = None) -> int:
-    """Resolve the deployment-owned Candidate Repair generation budget.
+    """The deployment's time limit for the evaluation of a finished change.
 
-    Ownership is deployment configuration (``Settings`` plus its
-    ``RUNTIME_PROFILE`` clamps), not provider-independent application policy:
-    generation latency depends on the bound model, quantization, serving
-    runtime, contention and hardware, and the same authority already owns
-    ``COMPLETION_REPAIR_BACKEND``/``COMPLETION_REPAIR_MODEL``. A deployment
-    that declares nothing gets the bounded default rather than an unbounded
-    budget, so Candidate Repair semantics never depend on the value.
+    It depends on the model and hardware, so ``Settings`` and its
+    ``RUNTIME_PROFILE`` clamps own it. The name is from the retired completion
+    repair, whose limit it was too.
     """
 
     source = settings if config is None else config

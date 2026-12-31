@@ -27,10 +27,8 @@ from app.services.orchestration.worker_identity import (
 from app.services.orchestration import worker_identity
 from app.services.session import recovery_coordinator
 from app.tasks import worker as worker_tasks
-from app.tests.test_phase37_preb_ops1b4b_dp3_i1_worker_identity_controller import (  # noqa: F401
+from app.tests.test_phase37_preb_worker_identity import (  # noqa: F401
     _boot,
-    _controller,
-    _observation,
     candidate,
 )
 
@@ -289,27 +287,3 @@ def test_unsupported_task_routes_type_still_fails_closed(boot_kwargs):
             operational_values={**captured["operational_values"], **D37_VALUES},
             task_registry=captured["task_registry"],
         )
-
-
-def test_controller_never_verifies_a_worker_without_boot_manifest(
-    candidate,  # noqa: F811 - pytest fixture imported above
-):
-    """Lifecycle gate: a Worker whose boot identity failed stays unverified."""
-
-    root, manifest = candidate
-    boot, worker, beat, api = _boot(root, manifest)
-    controller, _state, adapter = _controller(
-        manifest,
-        boot,
-        _observation(
-            worker,
-            beat,
-            api,
-            children=(),
-        ),
-    )
-    controller.boot_manifest = None
-    result = controller.verify_started()
-    assert result.status == IDENTITY_UNAVAILABLE
-    assert result.reasons == ("boot_or_process_identity_unavailable",)
-    assert not adapter.start_calls and not adapter.stop_calls

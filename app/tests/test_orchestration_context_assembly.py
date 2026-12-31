@@ -4,8 +4,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.services.orchestration.context.assembly import (
-    DebugPromptInputs,
-    assemble_debugging_prompt,
     assemble_execution_prompt,
     build_workspace_inventory_summary,
     collect_workspace_inventory_paths,
@@ -202,43 +200,7 @@ def test_operator_guidance_reaches_next_runtime_boundaries(tmp_path, db_session)
         "expected_files": ["tests/main.test.ts"],
     }
     execution_prompt = assemble_execution_prompt(ctx, step)
-    debugging_prompt = assemble_debugging_prompt(
-        ctx,
-        DebugPromptInputs(
-            step_description="Run tests",
-            error_message="failed",
-            command_output="",
-            verification_output="",
-            attempt_number=1,
-            max_attempts=2,
-        ),
-    )
     assert "Prefer the smaller fix." in execution_prompt
-    assert "Prefer the smaller fix." in debugging_prompt
-
-
-def test_debugging_prompt_includes_injected_knowledge_context(tmp_path):
-    ctx = _make_ctx(tmp_path)
-
-    debugging_prompt = assemble_debugging_prompt(
-        ctx,
-        DebugPromptInputs(
-            step_description="Run tests",
-            error_message="failed",
-            command_output="FAILED tests/test_main.py::test_value",
-            verification_output="",
-            attempt_number=1,
-            max_attempts=2,
-            knowledge_context=_knowledge_ctx_for_debug_prompt(),
-        ),
-    )
-
-    assert "## KNOWLEDGE REFERENCES" in debugging_prompt
-    assert "Pytest assertion repair" in debugging_prompt
-    assert (
-        "Inspect the failing assertion before changing implementation."
-        in debugging_prompt
-    )
 
 
 def test_low_confidence_generic_failure_memory_is_not_debug_injected():
@@ -277,17 +239,12 @@ def test_debug_knowledge_usage_logged_only_for_filtered_injected_context(monkeyp
     )
 
     ctx = SimpleNamespace(db=object(), session_id=11, task_id=22)
-    debug_inputs = DebugPromptInputs(
-        step_description="Run tests",
-        error_message="AssertionError: expected true",
-        command_output="FAILED tests/test_main.py::test_value",
-        verification_output="",
-        attempt_number=1,
-        max_attempts=2,
-    )
 
     filtered = execution_loop._retrieve_debug_repair_knowledge(
-        ctx, debug_inputs, logger=SimpleNamespace(debug=lambda *_args, **_kwargs: None)
+        ctx,
+        "AssertionError: expected true",
+        1,
+        logger=SimpleNamespace(debug=lambda *_args, **_kwargs: None),
     )
     execution_loop._log_debug_repair_knowledge_usage(
         ctx, filtered, logger=SimpleNamespace(debug=lambda *_args, **_kwargs: None)
@@ -307,21 +264,14 @@ def test_debug_repair_knowledge_can_be_intentionally_disabled(monkeypatch):
         raising=False,
     )
     ctx = SimpleNamespace(db=object())
-    debug_inputs = DebugPromptInputs(
-        step_description="Run tests",
-        error_message="AssertionError",
-        command_output="FAILED tests/test_main.py::test_value",
-        verification_output="",
-        attempt_number=1,
-        max_attempts=2,
-    )
 
     with patch(
         "app.services.knowledge.knowledge_service.KnowledgeService"
     ) as service_cls:
         result = execution_loop._retrieve_debug_repair_knowledge(
             ctx,
-            debug_inputs,
+            "AssertionError",
+            1,
             logger=SimpleNamespace(debug=lambda *_args, **_kwargs: None),
         )
 

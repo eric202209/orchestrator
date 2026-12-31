@@ -155,16 +155,6 @@ class Settings(BaseSettings):
     # Absolute path derived from config.py location — CWD-independent.
     DATABASE_URL: str = DEFAULT_DATABASE_URL
 
-    # Phase 39 one-shot authorization remains explicitly disabled until a
-    # separately reviewed implementation connects a complete binding and a
-    # supervisor-backed execution path.
-    ONE_SHOT_EXECUTION_ENABLED: bool = False
-    # F2 trusted Supervisor endpoint. Both unset: no Supervisor (dispatch is
-    # refused). Partial or invalid values are refused, never guessed. Kept as
-    # strings so a malformed value cannot break settings loading.
-    ONE_SHOT_SUPERVISOR_SOCKET: Optional[str] = None
-    ONE_SHOT_SUPERVISOR_UID: Optional[str] = None
-
     # Phase 40E-4R3B-1 workflow budget lifecycle binding. Disabled by default:
     # no workflow is created and every attempt stays LEGACY_UNENFORCED. When
     # enabled, the policy fields must form a valid R3A policy or every
@@ -278,7 +268,6 @@ class Settings(BaseSettings):
     # explicit environment value still owns the backend choice; this default
     # only makes the existing repair connection representable by the registry.
     REPAIR_BACKEND: Optional[str] = "openai_chat_completions"
-    COMPLETION_REPAIR_BACKEND: Optional[str] = None
     LOCAL_OPENCLAW_MAX_PARALLEL_SESSIONS: int = 1
     # Generation requests of any kind, not only Planning, that one model server
     # may get at the same time.
@@ -302,14 +291,8 @@ class Settings(BaseSettings):
     # provider-neutral because OpenAI-compatible and native providers may
     # expose different native limits for the same model.
     PLANNING_REPAIR_CONTEXT_TOKENS: Optional[int] = None
-    COMPLETION_REPAIR_MODEL: str = ""
-    COMPLETION_REPAIR_ADAPTATION_PROFILE: Optional[str] = None
-    # Candidate Repair generation budget. Deployment-owned, like the backend,
-    # model and adaptation profile above: generation latency depends on the
-    # bound model, quantization, serving runtime, contention and hardware, so
-    # the deployment that binds the role also binds its budget. 120s is the
-    # bounded default and reproduces the historical application-policy value
-    # when a deployment sets nothing.
+    # Time limit of the model's evaluation of a finished change. Nothing is
+    # repaired there any more; the name is kept for existing configurations.
     COMPLETION_REPAIR_TIMEOUT_SECONDS: int = 120
     PLANNING_REPAIR_API_KEY: str = ""
     PLANNING_REPAIR_DISABLE_THINKING: bool = True
@@ -663,7 +646,7 @@ def validate_runtime_secrets() -> None:
             )
 
     # AGENT_BACKEND is only the fallback of roles without their own backend.
-    # Debug and completion repair fall back to REPAIR_BACKEND first, so these
+    # Debug repair falls back to REPAIR_BACKEND first, so these
     # three settings decide whether anything still needs it.
     every_role_configured = all(
         (settings.PLANNING_BACKEND, settings.EXECUTION_BACKEND, settings.REPAIR_BACKEND)
@@ -688,7 +671,6 @@ def validate_runtime_secrets() -> None:
                 "PLANNING_REPAIR_MODEL",
                 "DEBUG_REPAIR_BASE_URL",
                 "DEBUG_REPAIR_MODEL",
-                "COMPLETION_REPAIR_MODEL",
             )
             if getattr(settings, name)
         ]

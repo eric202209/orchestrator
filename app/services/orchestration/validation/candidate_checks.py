@@ -826,8 +826,8 @@ def _failures_left_to_review(
 
     Nothing is repaired after Completion, so a failing test the candidate added
     is left to the review here. The absence of new failures is not evidence for
-    the change, so beside other failures at least one test the candidate added
-    must pass. Otherwise None: the run failed.
+    the change: Completion holds every such candidate for review, as it does one
+    that no test covers. Otherwise None: the run failed.
 
     ``always_reviewed``: nothing publishes this candidate without a reviewer. Then
     failures that are all as old as the project are named to the reviewer, also
@@ -860,9 +860,7 @@ def _failures_left_to_review(
     if always_reviewed and (comparison.established or comparison.relevant):
         if comparison.new or comparison.not_run:
             return None
-    elif not comparison.may_continue or not (
-        comparison.added_passed or comparison.unsteady
-    ):
+    elif not comparison.may_continue:
         return None
     summary = describe_established(comparison)
     if comparison.relevant:

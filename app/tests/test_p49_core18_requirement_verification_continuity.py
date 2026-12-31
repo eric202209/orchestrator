@@ -318,7 +318,7 @@ def test_environment_blocked_behavioral_verification_is_not_success(
 
     behavioral = verdict.details["validation_evidence"]["task_behavior_verification"]
     assert behavioral["status"] == "environment_blocked"
-    assert not verdict.accepted
+    assert verdict.status == "warning"
     assert verdict.details["validation_evidence"]["verification_insufficient"] is True
 
 

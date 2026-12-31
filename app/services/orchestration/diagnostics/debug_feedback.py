@@ -31,7 +31,11 @@ from app.services.orchestration.operations.file_ops_contract import (
     strip_current_directory_prefix,
 )
 from app.services.orchestration.state.persistence import append_orchestration_event
+from app.services.orchestration.execution.sandbox_gateway import (
+    PYTEST_CONFIG_FILES,
+)
 from app.services.orchestration.planning.orientation_import_facts import (
+    GENERATED_SEGMENTS,
     is_import_fact_source,
     is_test_path,
 )
@@ -48,18 +52,8 @@ from app.services.orchestration.validation.parsing import (
     parse_planning_json_document,
 )
 
-ELIGIBLE_DEBUG_FAILURE_CLASSES = frozenset(
-    {
-        "pytest_failure",
-        "import_error",
-        "module_not_found",
-        "runtime_assertion_failure",
-        "completion_validation_failed",
-        "missing_dependency",
-        "syntax_error",
-        "source_step_validation",
-    }
-)
+# Nothing ran, so no edit of the change can answer it.
+_VERIFICATION_REFUSED = "verification_refused_"
 
 
 _BOUNDED_DEBUG_REPAIR_DIAGNOSIS_MAX_CHARS = 1200
@@ -109,7 +103,7 @@ class DebugFeedbackEnvelope:
 
     @property
     def eligible_for_debug_repair(self) -> bool:
-        return self.failure_class in ELIGIBLE_DEBUG_FAILURE_CLASSES
+        return not self.failure_class.startswith(_VERIFICATION_REFUSED)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -363,7 +357,7 @@ def classify_debug_failure(
     validator_reasons: Optional[Iterable[str]] = None,
     return_code: Optional[int] = None,
 ) -> str:
-    """Map runtime evidence to the Phase 7F eligible failure taxonomy."""
+    """Name the kind of failure; it chooses the evidence Repair is shown."""
 
     reasons = "\n".join(str(reason or "") for reason in (validator_reasons or []))
     combined = "\n".join(
@@ -768,9 +762,9 @@ def build_debug_feedback_envelope(
     """Build the envelope; a typed verification refusal decides the class.
 
     P44-CORE-01: a verification that never started is not a source defect,
-    whatever its message says, so its class is never one of
-    ``ELIGIBLE_DEBUG_FAILURE_CLASSES``. ``baseline_comparison`` is the one
-    recorded with the failed run; it never changes the class or eligibility.
+    whatever its message says, and it is never eligible for repair.
+    ``baseline_comparison`` is the one recorded with the failed run; it never
+    changes the class or eligibility.
     """
 
     reasons = [str(reason) for reason in (validator_reasons or []) if str(reason)]
@@ -779,7 +773,7 @@ def build_debug_feedback_envelope(
     combined_output = "\n".join(part for part in [stdout, stderr, *reasons] if part)
     failure_excerpt = pytest_failure_excerpt(stdout, stderr)
     failure_class = (
-        f"verification_refused_{verification_refusal.get('refusal_class')}"
+        f"{_VERIFICATION_REFUSED}{verification_refusal.get('refusal_class')}"
         if verification_refusal
         else classify_debug_failure(
             failed_command=failed_command,
@@ -1100,7 +1094,7 @@ def operator_deleted_source_paths(authority: Any) -> tuple[str, ...]:
 
 
 def debug_repair_source_path(raw_path: Any, project_dir: Optional[Path] = None) -> str:
-    """Canonical workspace-relative path of a product source file, else ``""``.
+    """Canonical workspace-relative path of a file Repair may correct, else ``""``.
 
     Phase 40C-2: debug repair recognizes source by the repository-wide rules,
     not a ``src/`` prefix, so flat-layout packages (``pkg/mod.py``) count like
@@ -1122,8 +1116,12 @@ def debug_repair_source_path(raw_path: Any, project_dir: Optional[Path] = None) 
     relative = canonical.value
     if is_test_path(relative):
         return ""
-    if not (relative.startswith("src/") or is_import_fact_source(relative)):
-        return ""
+    if not relative.startswith("src/") and not is_import_fact_source(relative):
+        # Data, templates and other text a Plan may write as well. What decides
+        # how the tests run is not corrected because they fail.
+        *folders, name = relative.split("/")
+        if name in PYTEST_CONFIG_FILES or GENERATED_SEGMENTS.intersection(folders):
+            return ""
     if project_dir is not None:
         try:
             if observe(

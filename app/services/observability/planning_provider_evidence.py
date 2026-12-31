@@ -751,11 +751,7 @@ class PlanningRepairResponseEvidence:
                 else (
                     "debug_repair_provider_response_evidence.v1"
                     if capture_scope == "debug_repair"
-                    else (
-                        "completion_repair_provider_response_evidence.v1"
-                        if capture_scope == "completion_repair"
-                        else "planning_repair_provider_response_evidence.v1"
-                    )
+                    else "planning_repair_provider_response_evidence.v1"
                 )
             ),
             "capture_enabled": True,

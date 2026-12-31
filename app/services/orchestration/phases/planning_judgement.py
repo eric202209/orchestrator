@@ -59,6 +59,9 @@ from app.services.orchestration.planning.normalization import (
     normalize_stale_replace_ops_to_small_file_writes,
 )
 from app.services.orchestration.planning.plan_checks import settle_plan_checks
+from app.services.orchestration.planning.plan_correction import (
+    replace_mismatch_reasons,
+)
 from app.services.orchestration.planning.planner import PlannerService
 from app.services.orchestration.planning.semantic_target_inventory import (
     provider_selector_problems,
@@ -367,6 +370,21 @@ def check_plan(
             output_text=read.output_text,
             codes=_semantic_codes_for_immediate_repair_issues(issues),
             details=dict(issues),
+        )
+    # Execution refuses to guess which place is meant, so ask while Planning can
+    # still answer.
+    ambiguous = replace_mismatch_reasons(
+        ctx.orchestration_state.plan,
+        Path(ctx.orchestration_state.project_dir),
+        ambiguous_only=True,
+    )
+    if ambiguous:
+        raise PlanRejected(
+            code="replace_target_ambiguous",
+            reasons=ambiguous,
+            failure_type=INVALID_COMMANDS,
+            output_text=read.output_text,
+            codes=["replace_target_ambiguous"],
         )
     violations = plan_guidance_violations(ctx)
     if not violations:

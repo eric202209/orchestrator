@@ -125,12 +125,12 @@ should use `resolved_workspace_path`.
 
 ### Backends
 
-| Backend | Planning | Execution | Planning repair | Debug repair | Completion repair |
-|---|---|---|---|---|---|
-| `openai_chat_completions` | Yes | Yes | Yes | Yes | Yes |
-| `direct_ollama` | Yes | Yes | Yes | No | Yes |
-| `openai_responses_api` | Yes | No | No | No | Yes |
-| `local_openclaw` | Yes | Refused | Refused | Refused | Refused |
+| Backend | Planning | Execution | Planning repair | Debug repair |
+|---|---|---|---|---|
+| `openai_chat_completions` | Yes | Yes | Yes | Yes |
+| `direct_ollama` | Yes | Yes | Yes | No |
+| `openai_responses_api` | Yes | No | No | No |
+| `local_openclaw` | Yes | Refused | Refused | Refused |
 
 The Chat Completions and Responses APIs are different. A server that offers
 `/chat/completions` may not offer `/responses`, which `openai_responses_api`
@@ -144,7 +144,6 @@ needs.
 | Execution | `EXECUTION_BACKEND`, `AGENT_BACKEND` | `EXECUTION_MODEL` (required) |
 | Planning repair | `REPAIR_BACKEND`, `AGENT_BACKEND` | `PLANNING_REPAIR_MODEL` |
 | Debug repair | `DEBUG_REPAIR_BACKEND`, `REPAIR_BACKEND`, `AGENT_BACKEND` | `DEBUG_REPAIR_MODEL`, `PLANNING_REPAIR_MODEL` |
-| Completion repair | `COMPLETION_REPAIR_BACKEND`, `REPAIR_BACKEND`, `EXECUTION_BACKEND`, `AGENT_BACKEND` | `COMPLETION_REPAIR_MODEL`; `PLANNING_REPAIR_MODEL` only if `COMPLETION_REPAIR_BACKEND` is blank |
 
 Values can come from three places:
 
@@ -238,7 +237,7 @@ that is set:
 |---|---|
 | Planning | `PLANNING_DIRECT_API_KEY` |
 | Execution | `OPENAI_CHAT_COMPLETIONS_API_KEY` |
-| Planning and completion repair | `PLANNING_REPAIR_API_KEY`, `OPENAI_CHAT_COMPLETIONS_API_KEY` |
+| Planning repair | `PLANNING_REPAIR_API_KEY`, `OPENAI_CHAT_COMPLETIONS_API_KEY` |
 | Debug repair | `DEBUG_REPAIR_API_KEY`, `PLANNING_REPAIR_API_KEY`, `OPENAI_CHAT_COMPLETIONS_API_KEY` |
 
 For execution and repair, `OPENAI_API_KEY` is the last choice, and only when the
@@ -761,10 +760,10 @@ together.
 |---|---|---|
 | `AGENT_BACKEND` | `local_openclaw` | Last fallback for every role. |
 | `AGENT_MODEL` | `local` | Default model name. |
-| `PLANNING_BACKEND`, `EXECUTION_BACKEND`, `DEBUG_REPAIR_BACKEND`, `COMPLETION_REPAIR_BACKEND` | — | Backend for one role. |
-| `REPAIR_BACKEND` | `openai_chat_completions` | Planning repair, and a fallback for the other repair roles. |
-| `PLANNER_MODEL`, `EXECUTION_MODEL`, `DEBUG_REPAIR_MODEL`, `COMPLETION_REPAIR_MODEL` | — | Model for one role. |
-| `PLANNING_REPAIR_MODEL` | — | Model for planning repair, and a fallback for the other repair roles. Required for repair. |
+| `PLANNING_BACKEND`, `EXECUTION_BACKEND`, `DEBUG_REPAIR_BACKEND` | — | Backend for one role. |
+| `REPAIR_BACKEND` | `openai_chat_completions` | Planning repair, and a fallback for debug repair. |
+| `PLANNER_MODEL`, `EXECUTION_MODEL`, `DEBUG_REPAIR_MODEL` | — | Model for one role. |
+| `PLANNING_REPAIR_MODEL` | — | Model for planning repair, and a fallback for debug repair. Required for repair. |
 | `EXECUTION_CONTEXT_TOKENS`, `PLANNING_REPAIR_CONTEXT_TOKENS`, `DEBUG_REPAIR_CONTEXT_TOKENS` | — | Real context size. Debug repair falls back to the planning-repair value. With one server for every role, the first is enough. |
 | `PLANNING_MAX_PARALLEL_REQUESTS` | `1` | How many requests of any kind, not only Planning, one model server gets at once. Raise it only if every configured server can work on that many at the same time. Use the same host name for one server in every setting. Counts the requests of one account on one machine: if several installations use the server, divide its capacity among them. Does not apply to `local_openclaw`. |
 | `LOW_RESOURCE_SINGLE_MODEL` | `false`; `true` in `.env.example` | One backend and model for every role. Not for `local_openclaw`. |
@@ -796,6 +795,3 @@ together.
 | `EMBEDDING_DIM` | `0` | `0` selects the size automatically. |
 | `QDRANT_URL` | `http://localhost:6333` | WSL Compose sets it. |
 | `KNOWLEDGE_AUTOMATIC_RETRIEVAL_ENABLED` | `true` | Automatic coding-workflow Knowledge retrieval; explicit Knowledge operations remain available when `false`. |
-
-Keep `ONE_SHOT_EXECUTION_ENABLED=false`. It belongs to a separate executor that
-is not ready for use.

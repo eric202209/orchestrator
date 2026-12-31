@@ -198,16 +198,11 @@ def _debug_repair_materially_changes_source_or_tests(
             isinstance(op, dict) and _is_source_or_test_path(op.get("path"))
             for op in (debug_data.get("ops") or [])
         )
-    if fix_type == "code_fix":
-        return any(
-            _is_source_or_test_path(path)
-            for path in (debug_data.get("expected_files") or [])
-        )
     if fix_type == "command_fix":
         return _command_fix_materially_targets_source_or_tests(
             str(debug_data.get("fix") or "")
         )
-    return fix_type == "revise_plan"
+    return False
 
 
 def _bounded_debug_repair_source_edit_context(
@@ -235,14 +230,22 @@ def _bounded_debug_repair_prior_source_paths(
     orchestration_state: Any,
     failed_step_index: int,
 ) -> list[str]:
-    """Return ordered source paths written before the failed execution step."""
+    """Files written before the failed step, in order, that it can fail because of.
+
+    Documentation is not one of them; the step that writes it can still have
+    its own edit corrected.
+    """
 
     paths: list[str] = []
     seen: set[str] = set()
 
     def add_path(path: Any) -> None:
         normalized = debug_repair_source_path(path)
-        if normalized and normalized.endswith(".py") and normalized not in seen:
+        if (
+            normalized
+            and Path(normalized).suffix.lower() not in {"", ".md", ".rst", ".txt"}
+            and normalized not in seen
+        ):
             seen.add(normalized)
             paths.append(normalized)
 
@@ -733,23 +736,6 @@ def attempt_owned_tests(
         )
         for path, test in owned.items()
     }
-
-
-def only_added_tests_fail(
-    project_dir: Path, baseline: Optional[Mapping[str, Any]], failing: Iterable[str]
-) -> bool:
-    """Whether every failing test is one this attempt added or edited."""
-
-    snapshot = Path(str((baseline or {}).get("snapshot_path") or ""))
-    failed = {
-        (path, name.partition("[")[0].replace("::", "."))
-        for path, _, name in (test_id.partition("::") for test_id in failing)
-    }
-    if not failed or not baseline or not snapshot.is_dir():
-        return False
-    return failed <= generated_tests(
-        project_dir, snapshot, {path for path, _name in failed}
-    )
 
 
 def files_before_repair(

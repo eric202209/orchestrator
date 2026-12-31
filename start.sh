@@ -244,7 +244,6 @@ apply_startup_profile() {
             EXECUTION_BACKEND=stub_success
             DEBUG_REPAIR_BACKEND=stub_success
             REPAIR_BACKEND=stub_success
-            COMPLETION_REPAIR_BACKEND=stub_success
             PLANNING_PROVIDER=disabled
             PLANNING_REPAIR_ENABLED=false
             RUNTIME_WORKSPACE_ENABLED=false
@@ -269,7 +268,7 @@ apply_startup_profile() {
             export BACKEND_PORT FRONTEND_PORT EXECUTION_ENABLED
             export ENABLE_TEST_RUNTIME_BACKENDS AGENT_BACKEND PLANNING_BACKEND
             export EXECUTION_BACKEND DEBUG_REPAIR_BACKEND REPAIR_BACKEND
-            export COMPLETION_REPAIR_BACKEND PLANNING_PROVIDER PLANNING_REPAIR_ENABLED
+            export PLANNING_PROVIDER PLANNING_REPAIR_ENABLED
             export RUNTIME_WORKSPACE_ENABLED MODEL_WORKSPACE_ROOT
             export ORCHESTRATOR_PROVIDER_FREE_MODE OPENCLAW_CLI_PATH OPENCLAW_CLI_ARGS
             export OPENCLAW_API_KEY OPENAI_API_KEY OPENAI_CHAT_COMPLETIONS_API_KEY
@@ -302,7 +301,7 @@ validate_isolated_runtime_config() {
         || { echo -e "${RED}❌ Isolated normal-product startup requires execution-enabled admission.${NC}" >&2; return 78; }
     [ "${ORCHESTRATOR_PROVIDER_FREE_MODE}" = 1 ] \
         || { echo -e "${RED}❌ Isolated provider-free mode is not enabled.${NC}" >&2; return 78; }
-    for backend in AGENT_BACKEND PLANNING_BACKEND EXECUTION_BACKEND DEBUG_REPAIR_BACKEND REPAIR_BACKEND COMPLETION_REPAIR_BACKEND; do
+    for backend in AGENT_BACKEND PLANNING_BACKEND EXECUTION_BACKEND DEBUG_REPAIR_BACKEND REPAIR_BACKEND; do
         [ "${!backend}" = stub_success ] \
             || { echo -e "${RED}❌ Isolated ${backend} must use stub_success.${NC}" >&2; return 78; }
     done

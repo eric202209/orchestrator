@@ -9,7 +9,6 @@ import pytest
 
 from app.models import TaskStatus
 from app.services.orchestration.diagnostics.debug_feedback import (
-    ELIGIBLE_DEBUG_FAILURE_CLASSES,
     build_debug_feedback_envelope,
     pytest_totals,
 )
@@ -64,7 +63,7 @@ def test_a_failure_after_a_long_run_of_passes_is_a_test_failure():
     )
     assert "failed" not in envelope.stdout_excerpt.lower()
     assert envelope.failure_class == "pytest_failure"
-    assert envelope.failure_class in ELIGIBLE_DEBUG_FAILURE_CLASSES
+    assert envelope.eligible_for_debug_repair
 
 
 @pytest.mark.parametrize(

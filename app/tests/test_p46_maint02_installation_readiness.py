@@ -78,12 +78,11 @@ ROLE_BACKEND_SETTINGS = {
     BackendRole.EXECUTION: "EXECUTION_BACKEND",
     BackendRole.REPAIR: "REPAIR_BACKEND",
     BackendRole.DEBUG_REPAIR: "DEBUG_REPAIR_BACKEND",
-    BackendRole.COMPLETION_REPAIR: "COMPLETION_REPAIR_BACKEND",
 }
 SUPPORTED_ROLES = {
     "openai_chat_completions": set(BackendRole),
     "direct_ollama": set(BackendRole) - {BackendRole.DEBUG_REPAIR},
-    "openai_responses_api": {BackendRole.PLANNING, BackendRole.COMPLETION_REPAIR},
+    "openai_responses_api": {BackendRole.PLANNING},
     "local_openclaw": {BackendRole.PLANNING},
 }
 
@@ -99,7 +98,6 @@ def configured_roles(monkeypatch):
         "EXECUTION_MODEL": "m",
         "PLANNING_REPAIR_MODEL": "m",
         "DEBUG_REPAIR_MODEL": "m",
-        "COMPLETION_REPAIR_MODEL": "m",
         "OLLAMA_AGENT_MODEL": "m",
         "OLLAMA_BASE_URL": "http://model.invalid",
         "OPENAI_BASE_URL": base_url,
@@ -240,7 +238,7 @@ def test_unspecified_context_is_still_refused(
     matrix = agent_runtime.runtime_provider_role_matrix(db_session)
 
     assert matrix["planning"]["provider_ready"] is True
-    for role in ("execution", "repair", "debug_repair", "completion_repair"):
+    for role in ("execution", "repair", "debug_repair"):
         assert matrix[role]["error_code"] == "provider_context_insufficient"
 
 

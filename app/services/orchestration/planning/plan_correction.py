@@ -454,10 +454,13 @@ def _miscopied_lines(source: str, old: str) -> str:
     )
 
 
-def replace_mismatch_reasons(plan: Any, project_dir: Path) -> list[str]:
+def replace_mismatch_reasons(
+    plan: Any, project_dir: Path, *, ambiguous_only: bool = False
+) -> list[str]:
     """For each ``old`` that is not in the file once: which one, and what is there.
 
     Earlier operations on the same file are applied first, as execution does.
+    ``ambiguous_only`` leaves out what is not in the file at all.
     """
 
     root = Path(project_dir).resolve()
@@ -503,6 +506,10 @@ def replace_mismatch_reasons(plan: Any, project_dir: Path) -> list[str]:
                     f"{where}`old` occurs {count} times in {path}; include more of "
                     "the surrounding lines so that it occurs once."
                 )
+                continue
+            if ambiguous_only:
+                # Its result is not known, so later counts would not be either.
+                contents[path] = None
                 continue
             exact = _same_but_for_whitespace(source, old)
             if exact:

@@ -6,7 +6,6 @@ from the concrete module they need.
 """
 
 from .context.assembly import (
-    DebugPromptInputs,
     OrchestrationContext,
     assemble_execution_prompt,
     build_workspace_inventory_summary,
@@ -180,7 +179,6 @@ __all__ = [
     "maybe_emit_divergence_detected",
     "read_orchestration_events",
     "read_orchestration_state_snapshots",
-    "DebugPromptInputs",
     "OrchestrationContext",
     "assemble_execution_prompt",
     "build_workspace_inventory_summary",

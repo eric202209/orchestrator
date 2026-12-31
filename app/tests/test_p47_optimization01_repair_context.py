@@ -13,7 +13,6 @@ from app.services.orchestration.planning.source_materialization import (
 )
 from app.services.project.source_imports import (
     _SourceSegments,
-    render_source_stub_block,
 )
 
 pytestmark = pytest.mark.usefixtures("small_source_budget")
@@ -97,17 +96,6 @@ def test_a_materialization_omission_reason_is_stated_once(tmp_path):
     text = render_planner_source_materialization(unreported)
     assert text.count("pkg/other.py") == 1
     assert "Files whose source is not shown: pkg/other.py" in text
-
-
-def test_placeholder_functions_are_not_presented_as_required_work(tmp_path):
-    (tmp_path / "src/pkg").mkdir(parents=True)
-    (tmp_path / "src/pkg/base.py").write_text(
-        "class Base:\n    def run(self):\n        raise NotImplementedError\n"
-    )
-    block = render_source_stub_block(tmp_path)
-    assert "src/pkg/base.py :: Base.run(self)" in block
-    assert "must be implemented" not in block
-    assert "Implement only those the Task requires" in block
 
 
 @pytest.mark.parametrize(

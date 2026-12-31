@@ -862,7 +862,6 @@ def test_g1_protected_worker_template_keeps_all_execution_repair_roles_structure
         "EXECUTION_BACKEND",
         "DEBUG_REPAIR_BACKEND",
         "REPAIR_BACKEND",
-        "COMPLETION_REPAIR_BACKEND",
     ):
         assert env[name] == "openai_chat_completions"
     assert env["CELERY_BROKER_PASSWORD"] == "<configured-private-redis-secret>"

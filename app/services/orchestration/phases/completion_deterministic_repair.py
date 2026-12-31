@@ -1,14 +1,13 @@
-"""Deterministic candidate repair attempted before LLM completion repair.
+"""Deterministic candidate repair, the only one after execution.
 
 Phase 34 DCR1: one proven repair class only.  ``candidate_black_failed`` is a
 deterministic, semantics-preserving finding — the formatter that produced the
 failure is the same one that resolves it — so escalating it to a model is both
 unnecessary and, as Task 230 proved, unreliable.
 
-This is a pre-escalation stage, not a replacement.  Findings that are not on the
-allowlist, and findings that survive the formatter, continue through the
-existing completion-repair path unchanged.  Nothing here decides completion:
-the caller must re-run the normal candidate validation afterwards.
+Findings that are not on the allowlist, and findings that survive the formatter,
+stay as they are.  Nothing here decides completion: the caller must re-run the
+normal candidate validation afterwards.
 """
 
 from __future__ import annotations

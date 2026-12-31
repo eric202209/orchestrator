@@ -112,7 +112,6 @@ def _make_contract_fixture(tmp_path: Path) -> dict[str, str]:
         "EXECUTION_BACKEND": "direct_ollama",
         "DEBUG_REPAIR_BACKEND": "direct_ollama",
         "REPAIR_BACKEND": "direct_ollama",
-        "COMPLETION_REPAIR_BACKEND": "direct_ollama",
         "WORKER_ENTRYPOINT_CHECK_ONLY": "1",
     }
 

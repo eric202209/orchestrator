@@ -14,7 +14,6 @@ class BackendRole(str, enum.Enum):
     EXECUTION = "execution"
     DEBUG_REPAIR = "debug_repair"
     REPAIR = "repair"
-    COMPLETION_REPAIR = "completion_repair"
 
 
 class InferenceRoutingPolicy(str, enum.Enum):

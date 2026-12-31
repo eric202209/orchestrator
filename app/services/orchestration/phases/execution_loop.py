@@ -18,8 +18,6 @@ from sqlalchemy import update
 
 from app.models import Session as SessionModel, Task, TaskExecution, TaskStatus
 from app.services.orchestration.context.assembly import (
-    DebugPromptInputs,
-    assemble_debugging_prompt,
     assemble_execution_prompt,
     render_knowledge_references_block,
 )
@@ -57,6 +55,7 @@ from app.services.orchestration.diagnostics.public_api_guard import (
 from app.services.orchestration.diagnostics.signature_guard import (
     BOUNDED_DEBUG_REPAIR_SIGNATURE_VIOLATION_REASON,
     check_bounded_debug_repair_signature_contract,
+    existing_functions_first_changed_by,
     merge_repeated_definitions,
     signature_violation_event_details,
 )
@@ -93,10 +92,8 @@ from app.services.orchestration.execution.step_dispatch import (
     dispatch_execution_runtime_step,
 )
 from app.services.orchestration.execution.step_support import (
-    coerce_debug_step_result,
     coerce_execution_step_result,
     execution_step_invariant_violation,
-    is_runnable_shell_command_fix,
 )
 from app.services.execution.workflow_lifecycle import is_workflow_dispatch_refusal
 from app.services.orchestration.prompt_optimization import optimize_prompt
@@ -114,7 +111,6 @@ from app.runtime_naming import (
     bounded_debug_repair_timeout_alias_details,
     diagnostic_label_alias_details,
     debug_prompt_mode_alias_details,
-    is_bounded_debug_repair_mode,
 )
 from app.services.orchestration.run_state import (
     mark_task_attempt_cancelled,
@@ -175,7 +171,6 @@ from app.services.orchestration.phases.execution_local_steps import (
     local_step_commands_are_executable,
     _patch_python_verification_cmd,
     _same_simple_verification_command,
-    _verification_can_replace_stale_commands,
 )
 from app.services.orchestration.phases.execution_debug_repair import (
     _bounded_debug_repair_output_observability,
@@ -210,7 +205,6 @@ from app.services.orchestration.phases.execution_debug_repair import (
     derive_bounded_debug_repair_generated_test_paths,
     candidate_left_to_review,
     files_before_repair,
-    only_added_tests_fail,
     put_files_back,
 )
 from app.services.orchestration.prompt_templates import OrchestrationStatus, StepResult
@@ -689,7 +683,8 @@ def _filter_debug_knowledge_context_for_prompt(
 
 def _retrieve_debug_repair_knowledge(
     ctx: OrchestrationRunContext,
-    debug_inputs: DebugPromptInputs,
+    failure_text: str,
+    attempt_number: int,
     logger: logging.Logger,
 ) -> Optional[KnowledgeContext]:
     from app.services.orchestration.phases.planning_knowledge import (
@@ -706,22 +701,12 @@ def _retrieve_debug_repair_knowledge(
     try:
         from app.services.knowledge import failure_signature_service
 
-        failure_text = "\n".join(
-            str(item or "")
-            for item in (
-                debug_inputs.error_message,
-                debug_inputs.command_output,
-                debug_inputs.verification_output,
-            )
-            if str(item or "").strip()
-        )[:4000]
-        if not failure_text:
-            failure_text = debug_inputs.step_description
+        failure_text = failure_text[:4000]
         sig = failure_signature_service.extract(
             exc=RuntimeError(failure_text),
             phase="execution",
             tool_name=None,
-            retry_count=debug_inputs.attempt_number,
+            retry_count=attempt_number,
         )
         knowledge_ctx = retrieve_workflow_knowledge(
             db=db,
@@ -1002,7 +987,9 @@ def execute_step_loop(
     # present candidate is the only one that is asked about.
     replaced_by_repair: dict[int, dict[str, Optional[bytes]]] = {}
 
-    def _left_to_review(step_index: int, step_record: StepResult, why: str) -> bool:
+    def _left_to_review(
+        step_index: int, step_record: StepResult, why: str, note: str = ""
+    ) -> bool:
         """Go on with a candidate that only fails tests this attempt added.
 
         No check has passed by this: the record keeps the failing tests, and
@@ -1027,6 +1014,7 @@ def execute_step_loop(
         )
         if comparison is None:
             return False
+        comparison = replace(comparison, repair_not_applied=note)
         summary = describe_established(comparison)
         # The record of this candidate; the last repair's is of another.
         reported = comparison.own_report or step_record.verification_output
@@ -2199,9 +2187,10 @@ def execute_step_loop(
             step=step,
             step_result=step_result,
             step_status=step_status,
-        ) and not (
-            debug_feedback_envelope is not None
-            and debug_feedback_envelope.eligible_for_debug_repair
+        ) and (
+            # Without a known cause Repair could only replace the check.
+            debug_feedback_envelope is None
+            or debug_feedback_envelope.failure_class == "unknown"
         ):
             terminal_message = (
                 f"Verification command failed for standalone execution step "
@@ -2611,17 +2600,20 @@ def execute_step_loop(
             write_project_state_snapshot_fn(db, project, task, session_id)
             return {"status": "failed", "reason": TerminalReason.MAX_ATTEMPTS_REACHED}
 
-        debug_inputs = DebugPromptInputs(
-            step_description=step_description + extra_context,
-            error_message=step_record.error_message,
-            command_output=step_output,
-            verification_output=step_record.verification_output,
-            attempt_number=current_attempt,
-            max_attempts=max_attempts,
-            failure_envelope=failure_envelope,
-        )
         debug_knowledge_ctx = _retrieve_debug_repair_knowledge(
-            ctx, debug_inputs, logger
+            ctx,
+            "\n".join(
+                str(item)
+                for item in (
+                    step_record.error_message,
+                    step_output,
+                    step_record.verification_output,
+                )
+                if str(item or "").strip()
+            )
+            or step_description,
+            current_attempt,
+            logger,
         )
         task_execution_id = ctx.task_execution_id
         debug_repair_used_ids = set(
@@ -2706,28 +2698,12 @@ def execute_step_loop(
             "source_api_contract_compacted": False,
             "source_api_contract_omitted_reason": "not_bounded_debug_repair_prompt",
         }
-        if (
-            debug_feedback_envelope is not None
-            and debug_feedback_envelope.eligible_for_debug_repair
-            and debug_repair_exhausted
-        ):
+        if not bounded_debug_repair_allowed:
             if _left_to_review(step_index, step_record, "no further progress"):
                 continue
             terminal_message = (
                 "Phase 7F debug repair budget exhausted for this TaskExecution"
             )
-            only_added = only_added_tests_fail(
-                Path(orchestration_state.project_dir),
-                pre_run_baseline(
-                    orchestration_state.project_dir, task_id, task_execution_id
-                ),
-                progress.failing if progress else (),
-            )
-            if only_added:
-                terminal_message += (
-                    ". Only tests this attempt added still fail; the project's own "
-                    "tests in this run pass. The test or the change may be wrong"
-                )
             emit_live(
                 "ERROR",
                 f"[ORCHESTRATION] {terminal_message}",
@@ -2786,105 +2762,81 @@ def execute_step_loop(
                 "reason": TerminalReason.DEBUG_REPAIR_BUDGET_EXHAUSTED,
             }
 
-        if bounded_debug_repair_allowed:
-            # P51-CORE-02: one derivation of the accepted Plan's editable and
-            # operator-deleted source for both Debug Repair builders.
-            debug_editable_source_paths = debug_repair_editable_source_paths(
-                [
-                    *_bounded_debug_repair_prior_source_paths(
-                        orchestration_state, step_index
-                    ),
-                    *_step_source_candidate_paths(step),
-                ],
-                accepted_path_authority,
-                Path(orchestration_state.project_dir),
-            )
-            debug_deleted_source_paths = operator_deleted_source_paths(
-                accepted_path_authority
-            )
-            _evidence_capsule = collect_workspace_evidence(
-                debug_feedback_envelope.failure_class,
-                orchestration_state.project_dir,
-                failure_context=debug_feedback_envelope.stderr_excerpt,
-                deleted_paths=debug_deleted_source_paths,
-            )
-            persist_debug_feedback_envelope(
-                db=db,
+        # P51-CORE-02: one derivation of the accepted Plan's editable and
+        # operator-deleted source for both Debug Repair builders.
+        debug_editable_source_paths = debug_repair_editable_source_paths(
+            [
+                *_bounded_debug_repair_prior_source_paths(
+                    orchestration_state, step_index
+                ),
+                *_step_source_candidate_paths(step),
+            ],
+            accepted_path_authority,
+            Path(orchestration_state.project_dir),
+        )
+        debug_deleted_source_paths = operator_deleted_source_paths(
+            accepted_path_authority
+        )
+        _evidence_capsule = collect_workspace_evidence(
+            debug_feedback_envelope.failure_class,
+            orchestration_state.project_dir,
+            failure_context=debug_feedback_envelope.stderr_excerpt,
+            deleted_paths=debug_deleted_source_paths,
+        )
+        persist_debug_feedback_envelope(
+            db=db,
+            session_id=session_id,
+            task_id=task_id,
+            session_instance_id=session.instance_id if session else None,
+            project_dir=control_state_of(orchestration_state),
+            envelope=debug_feedback_envelope,
+            parent_event_id=(step_finished_event or step_started_event or {}).get(
+                "event_id"
+            ),
+            evidence_capsule=_evidence_capsule,
+        )
+        if _evidence_capsule and not _evidence_capsule.is_empty():
+            append_orchestration_event(
+                project_dir=control_state_of(orchestration_state),
                 session_id=session_id,
                 task_id=task_id,
-                session_instance_id=session.instance_id if session else None,
-                project_dir=control_state_of(orchestration_state),
-                envelope=debug_feedback_envelope,
+                event_type=EventType.WORKSPACE_EVIDENCE_COLLECTED,
                 parent_event_id=(step_finished_event or step_started_event or {}).get(
                     "event_id"
                 ),
-                evidence_capsule=_evidence_capsule,
+                details={
+                    "phase": "execution",
+                    "failure_class": debug_feedback_envelope.failure_class,
+                    "evidence_chars_total": _evidence_capsule.total_chars,
+                    "evidence_files_inspected": _evidence_capsule.files_inspected,
+                    "evidence_matched_lines": _evidence_capsule.matched_line_count,
+                    "commands_run": _evidence_capsule.commands_run,
+                },
             )
-            if _evidence_capsule and not _evidence_capsule.is_empty():
-                append_orchestration_event(
-                    project_dir=control_state_of(orchestration_state),
-                    session_id=session_id,
-                    task_id=task_id,
-                    event_type=EventType.WORKSPACE_EVIDENCE_COLLECTED,
-                    parent_event_id=(
-                        step_finished_event or step_started_event or {}
-                    ).get("event_id"),
-                    details={
-                        "phase": "execution",
-                        "failure_class": debug_feedback_envelope.failure_class,
-                        "evidence_chars_total": _evidence_capsule.total_chars,
-                        "evidence_files_inspected": _evidence_capsule.files_inspected,
-                        "evidence_matched_lines": _evidence_capsule.matched_line_count,
-                        "commands_run": _evidence_capsule.commands_run,
-                    },
-                )
-            repair_operations = _bounded_debug_repair_accepted_operations(
-                orchestration_state, step_index
-            )
-            debug_prompt_result = build_change_repair_prompt(
-                debug_feedback_envelope,
-                task_description=prompt,
-                accepted_operations=repair_operations,
-                editable_source_paths=debug_editable_source_paths,
-                authorized_generated_test_paths=repairable_test_paths,
-                appended_tests=appended_tests,
-                deleted_source_paths=debug_deleted_source_paths,
-                retirable_tests=retirable_tests,
-                step_owns_verification=accepted_verification is not None,
-                evidence=render_evidence_section(_evidence_capsule),
-            )
-            debug_prompt = debug_prompt_result.prompt
-            debug_source_api_contract_metadata = dict(
-                debug_prompt_result.metadata or {}
-            )
-            debug_prompt_mode = BOUNDED_DEBUG_REPAIR_PROMPT_MODE
-            debug_prompt = _prepend_debug_knowledge_block(
-                debug_prompt, debug_knowledge_ctx
-            )
-            _log_debug_repair_knowledge_usage(ctx, debug_knowledge_ctx, logger)
-            save_orchestration_checkpoint(
-                db, session_id, task_id, prompt, orchestration_state
-            )
-            db.commit()
-        else:
-            debug_inputs.knowledge_context = debug_knowledge_ctx
-            debug_prompt = assemble_debugging_prompt(ctx, debug_inputs)
-            _log_debug_repair_knowledge_usage(ctx, debug_knowledge_ctx, logger)
-            debug_prompt_mode = "legacy_debugging"
-            if debug_feedback_envelope is not None:
-                persist_debug_feedback_envelope(
-                    db=db,
-                    session_id=session_id,
-                    task_id=task_id,
-                    session_instance_id=session.instance_id if session else None,
-                    project_dir=control_state_of(orchestration_state),
-                    envelope=debug_feedback_envelope,
-                    parent_event_id=(
-                        step_finished_event or step_started_event or {}
-                    ).get("event_id"),
-                )
-                db.commit()
-
+        repair_operations = _bounded_debug_repair_accepted_operations(
+            orchestration_state, step_index
+        )
+        debug_prompt_result = build_change_repair_prompt(
+            debug_feedback_envelope,
+            task_description=prompt,
+            accepted_operations=repair_operations,
+            editable_source_paths=debug_editable_source_paths,
+            authorized_generated_test_paths=repairable_test_paths,
+            appended_tests=appended_tests,
+            deleted_source_paths=debug_deleted_source_paths,
+            retirable_tests=retirable_tests,
+            step_owns_verification=accepted_verification is not None,
+            evidence=render_evidence_section(_evidence_capsule),
+        )
+        debug_prompt = debug_prompt_result.prompt
+        debug_source_api_contract_metadata = dict(debug_prompt_result.metadata or {})
+        debug_prompt_mode = BOUNDED_DEBUG_REPAIR_PROMPT_MODE
+        debug_prompt = _prepend_debug_knowledge_block(debug_prompt, debug_knowledge_ctx)
+        _log_debug_repair_knowledge_usage(ctx, debug_knowledge_ctx, logger)
+        save_orchestration_checkpoint(
+            db, session_id, task_id, prompt, orchestration_state
+        )
+        db.commit()
         try:
             append_orchestration_event(
                 project_dir=control_state_of(orchestration_state),
@@ -2905,18 +2857,12 @@ def execute_step_loop(
                     "task_execution_id": ctx.task_execution_id,
                     "step_index": step_index + 1,
                     "attempt": current_attempt,
-                    "allowed": bounded_debug_repair_allowed,
+                    "allowed": True,
                     "allowed_reason": (
                         "eligible failure class and no prior or a converging debug repair for TaskExecution"
-                        if bounded_debug_repair_allowed
-                        else "Bounded debug repair not eligible or already used for TaskExecution"
                     ),
                     **debug_prompt_mode_alias_details(debug_prompt_mode),
-                    "envelope_mode": (
-                        "direct_capsule"
-                        if is_bounded_debug_repair_mode(debug_prompt_mode)
-                        else "legacy_envelope"
-                    ),
+                    "envelope_mode": "direct_capsule",
                     "compliance_retry_attempted": False,
                     "compliance_retry_succeeded": False,
                     "prompt_manifest": _bounded_debug_repair_prompt_manifest(
@@ -2974,57 +2920,53 @@ def execute_step_loop(
             debug_repair_runtime = candidate
             return debug_repair_runtime
 
-        if is_bounded_debug_repair_mode(debug_prompt_mode):
-            debug_runtime_kwargs = {
-                "diagnostic_label": BOUNDED_DEBUG_REPAIR_DIAGNOSTIC_LABEL,
-                "diagnostic_metadata": {
-                    "phase": "debugging",
-                    "stage": "debug_repair",
-                    **diagnostic_label_alias_details(
-                        BOUNDED_DEBUG_REPAIR_DIAGNOSTIC_LABEL
-                    ),
-                    **debug_prompt_mode_alias_details(debug_prompt_mode),
-                    "debug_failure_class": (
-                        debug_feedback_envelope.failure_class
-                        if debug_feedback_envelope is not None
-                        else None
-                    ),
-                    "step_index": step_index + 1,
-                    "task_execution_id": ctx.task_execution_id,
-                    "evidence_capsule_used": (
-                        _evidence_capsule is not None
-                        and not _evidence_capsule.is_empty()
-                    ),
-                    "evidence_chars_total": (
-                        _evidence_capsule.total_chars if _evidence_capsule else 0
-                    ),
-                    "prompt_manifest": _bounded_debug_repair_prompt_manifest(
-                        debug_source_api_contract_metadata
-                    ),
-                    **debug_source_api_contract_metadata,
-                },
-            }
+        debug_runtime_kwargs = {
+            "diagnostic_label": BOUNDED_DEBUG_REPAIR_DIAGNOSTIC_LABEL,
+            "diagnostic_metadata": {
+                "phase": "debugging",
+                "stage": "debug_repair",
+                **diagnostic_label_alias_details(BOUNDED_DEBUG_REPAIR_DIAGNOSTIC_LABEL),
+                **debug_prompt_mode_alias_details(debug_prompt_mode),
+                "debug_failure_class": (
+                    debug_feedback_envelope.failure_class
+                    if debug_feedback_envelope is not None
+                    else None
+                ),
+                "step_index": step_index + 1,
+                "task_execution_id": ctx.task_execution_id,
+                "evidence_capsule_used": (
+                    _evidence_capsule is not None and not _evidence_capsule.is_empty()
+                ),
+                "evidence_chars_total": (
+                    _evidence_capsule.total_chars if _evidence_capsule else 0
+                ),
+                "prompt_manifest": _bounded_debug_repair_prompt_manifest(
+                    debug_source_api_contract_metadata
+                ),
+                **debug_source_api_contract_metadata,
+            },
+        }
 
-            # The primary runtime may already be an invocation-options-aware
-            # adapter. Preserve its runtime role and add only Debug Repair's
-            # semantic contract; legacy runtimes retain their old call shape.
-            try:
-                primary_execute_parameters = inspect.signature(
-                    runtime_service.execute_task
-                ).parameters
-            except (TypeError, ValueError, AttributeError):
-                primary_execute_parameters = {}
-            if "invocation_options" in primary_execute_parameters:
-                debug_runtime_kwargs["invocation_options"] = (
-                    debug_repair_invocation_options(
-                        timeout_seconds=float(DEBUG_TIMEOUT_SECONDS),
-                        max_output_tokens=2048,
-                        temperature=0.0,
-                        stream=False,
-                    )
+        # The primary runtime may already be an invocation-options-aware
+        # adapter. Preserve its runtime role and add only Debug Repair's
+        # semantic contract; legacy runtimes retain their old call shape.
+        try:
+            primary_execute_parameters = inspect.signature(
+                runtime_service.execute_task
+            ).parameters
+        except (TypeError, ValueError, AttributeError):
+            primary_execute_parameters = {}
+        if "invocation_options" in primary_execute_parameters:
+            debug_runtime_kwargs["invocation_options"] = (
+                debug_repair_invocation_options(
+                    timeout_seconds=float(DEBUG_TIMEOUT_SECONDS),
+                    max_output_tokens=2048,
+                    temperature=0.0,
+                    stream=False,
                 )
+            )
 
-            _ensure_role_owned_debug_repair_runtime()
+        _ensure_role_owned_debug_repair_runtime()
 
         def _invoke_debug_repair(prompt_text: str) -> dict[str, Any]:
             result = None
@@ -3070,11 +3012,10 @@ def execute_step_loop(
         def _invoke_debug_repair_provider(prompt_text: str) -> dict[str, Any]:
             request_id = str(uuid.uuid4())
             debug_repair_request_ids.append(request_id)
-            if is_bounded_debug_repair_mode(debug_prompt_mode):
-                diagnostic_metadata = debug_runtime_kwargs.setdefault(
-                    "diagnostic_metadata", {}
-                )
-                diagnostic_metadata["debug_repair_request_id"] = request_id
+            diagnostic_metadata = debug_runtime_kwargs.setdefault(
+                "diagnostic_metadata", {}
+            )
+            diagnostic_metadata["debug_repair_request_id"] = request_id
 
             def _annotate(result: Any) -> dict[str, Any]:
                 annotated = dict(result or {})
@@ -3243,38 +3184,6 @@ def execute_step_loop(
             )
             raise
 
-        if debug_result.get("error") == "Context window exceeded":
-            logger.warning(
-                "[ORCHESTRATION] Debug prompt exceeded context window at step %s; "
-                "retrying with compact prompt",
-                step_index + 1,
-            )
-            emit_live(
-                "WARN",
-                f"[ORCHESTRATION] Debug prompt exceeded context window; retrying compact for step {step_index + 1}",
-                metadata={
-                    "phase": "debugging",
-                    "step_index": step_index + 1,
-                    "compact_retry": True,
-                },
-            )
-            compact_debug_prompt = assemble_debugging_prompt(
-                ctx,
-                DebugPromptInputs(
-                    step_description=step_description,
-                    error_message=step_record.error_message,
-                    command_output=step_output,
-                    verification_output=step_record.verification_output,
-                    attempt_number=current_attempt,
-                    max_attempts=max_attempts,
-                    compact=True,
-                    failure_envelope=failure_envelope,
-                    knowledge_context=debug_knowledge_ctx,
-                ),
-            )
-            debug_result = _invoke_debug_repair(compact_debug_prompt)
-            debug_provider_response = debug_result
-
         # Remove debug artifacts the agent may have written to disk.
         for _artifact in ("debug_report.json", "analysis.json", "debug_analysis.json"):
             _artifact_path = orchestration_state.project_dir / _artifact
@@ -3283,139 +3192,207 @@ def execute_step_loop(
                 logger.info("[ORCHESTRATION] Removed debug artifact: %s", _artifact)
 
         try:
-            if bounded_debug_repair_allowed:
-                repair_output = extract_structured_text(
-                    debug_result.get("output", "{}")
-                )
-                final_repair_output = repair_output
-                compliance_retry_attempted = False
-                compliance_retry_succeeded = False
-                debug_repair_refused_paths: list[str] | None = None
-                source_edit_context = is_bounded_debug_repair_mode(
-                    debug_prompt_mode
-                ) and _bounded_debug_repair_source_edit_context(
-                    step, debug_feedback_envelope
-                )
-                normalization_result = parse_bounded_debug_repair_output_strict(
-                    repair_output,
-                    envelope=debug_feedback_envelope,
-                    source_edit_context=source_edit_context,
-                    authorized_generated_test_paths=repairable_test_paths,
-                    accepted_verification=accepted_verification,
-                )
-                success = normalization_result.payload is not None
-                debug_data = normalization_result.payload
-                strategy_info = "strict_bounded_debug_repair_json"
-                try:
-                    parsed_repair = json.loads(repair_output)
-                except (TypeError, json.JSONDecodeError):
-                    parsed_repair = None
-                if success and (debug_data or {}).get("fix_type") == "ops_fix":
-                    debug_data = {
-                        **debug_data,
-                        "ops": merge_repeated_definitions(
-                            debug_data.get("ops"),
-                            project_dir=Path(orchestration_state.project_dir),
-                            change_set=pre_run_baseline(
-                                orchestration_state.project_dir,
-                                task_id,
-                                ctx.task_execution_id,
-                            ),
+            repair_output = extract_structured_text(debug_result.get("output", "{}"))
+            final_repair_output = repair_output
+            compliance_retry_attempted = False
+            compliance_retry_succeeded = False
+            debug_repair_refused_paths: list[str] | None = None
+            source_edit_context = _bounded_debug_repair_source_edit_context(
+                step, debug_feedback_envelope
+            )
+            normalization_result = parse_bounded_debug_repair_output_strict(
+                repair_output,
+                envelope=debug_feedback_envelope,
+                source_edit_context=source_edit_context,
+                authorized_generated_test_paths=repairable_test_paths,
+                accepted_verification=accepted_verification,
+            )
+            success = normalization_result.payload is not None
+            debug_data = normalization_result.payload
+            strategy_info = "strict_bounded_debug_repair_json"
+            try:
+                parsed_repair = json.loads(repair_output)
+            except (TypeError, json.JSONDecodeError):
+                parsed_repair = None
+            if success and (debug_data or {}).get("fix_type") == "ops_fix":
+                debug_data = {
+                    **debug_data,
+                    "ops": merge_repeated_definitions(
+                        debug_data.get("ops"),
+                        project_dir=Path(orchestration_state.project_dir),
+                        change_set=pre_run_baseline(
+                            orchestration_state.project_dir,
+                            task_id,
+                            ctx.task_execution_id,
                         ),
-                    }
-                    # Phase 40C-2: a recognized source op still needs the
-                    # accepted plan's grant and, for a whole-file rewrite, the
-                    # file's complete current content in this repair prompt.
-                    ops_authority_rejection = bounded_debug_repair_ops_authority_rejection(
-                        debug_data.get("ops"),
-                        authority=accepted_path_authority,
-                        project_dir=Path(orchestration_state.project_dir),
-                        complete_source_paths=debug_source_api_contract_metadata.get(
-                            "bounded_execution_debug_repair_changed_file_context_complete_paths"
-                        )
-                        or (),
-                        generated_test_paths=generated_test_paths,
-                        appended_test_paths=appended_tests,
-                    ) or bounded_debug_repair_effect_rejection(
-                        debug_data.get("ops"),
-                        project_dir=Path(orchestration_state.project_dir),
-                        appended_tests=owned_tests,
+                    ),
+                }
+                # Phase 40C-2: a recognized source op still needs the
+                # accepted plan's grant and, for a whole-file rewrite, the
+                # file's complete current content in this repair prompt.
+                ops_authority_rejection = bounded_debug_repair_ops_authority_rejection(
+                    debug_data.get("ops"),
+                    authority=accepted_path_authority,
+                    project_dir=Path(orchestration_state.project_dir),
+                    complete_source_paths=debug_source_api_contract_metadata.get(
+                        "bounded_execution_debug_repair_changed_file_context_complete_paths"
                     )
-                    if ops_authority_rejection == "unauthorized_source_path":
-                        debug_repair_refused_paths = [
-                            str(op.get("path") or "")
-                            for op in debug_data.get("ops") or []
-                            if isinstance(op, dict)
-                        ]
-                    if ops_authority_rejection:
-                        normalization_result = _debug_repair_normalization_rejected(
-                            parsed_repair, ops_authority_rejection
-                        )
-                        success = False
-                        debug_data = None
-                if success and debug_data is not None:
-                    route_rejection = bounded_debug_repair_route_rejection(
-                        debug_data, project_dir=Path(orchestration_state.project_dir)
+                    or (),
+                    generated_test_paths=generated_test_paths,
+                    appended_test_paths=appended_tests,
+                ) or bounded_debug_repair_effect_rejection(
+                    debug_data.get("ops"),
+                    project_dir=Path(orchestration_state.project_dir),
+                    appended_tests=owned_tests,
+                )
+                if ops_authority_rejection == "unauthorized_source_path":
+                    debug_repair_refused_paths = [
+                        str(op.get("path") or "")
+                        for op in debug_data.get("ops") or []
+                        if isinstance(op, dict)
+                    ]
+                if ops_authority_rejection:
+                    normalization_result = _debug_repair_normalization_rejected(
+                        parsed_repair, ops_authority_rejection
                     )
-                    if route_rejection:
-                        normalization_result = _debug_repair_normalization_rejected(
-                            parsed_repair, route_rejection
-                        )
-                        success = False
-                        debug_data = None
-                if debug_repair_request_ids:
-                    record_debug_repair_evidence(
-                        (
-                            debug_repair_invocations.get(debug_repair_request_ids[-1])
-                            or {}
-                        ).get("evidence_path"),
-                        "parse",
-                        {
-                            "status": "accepted" if success else "rejected",
-                            "strategy": strategy_info,
-                            "rejection_reason": normalization_result.rejection_reason,
-                            "parsed_shape": normalization_result.parsed_shape,
-                            "fix_type": (debug_data or {}).get("fix_type"),
-                            "repair_output_sha256": hashlib.sha256(
-                                str(final_repair_output or "").encode("utf-8")
-                            ).hexdigest(),
-                        },
+                    success = False
+                    debug_data = None
+            if success and debug_data is not None:
+                route_rejection = bounded_debug_repair_route_rejection(
+                    debug_data, project_dir=Path(orchestration_state.project_dir)
+                )
+                if route_rejection:
+                    normalization_result = _debug_repair_normalization_rejected(
+                        parsed_repair, route_rejection
                     )
-                if not success or debug_data is None:
-                    debug_repair_rejection_reason = (
-                        normalization_result.rejection_reason
+                    success = False
+                    debug_data = None
+            if debug_repair_request_ids:
+                record_debug_repair_evidence(
+                    (
+                        debug_repair_invocations.get(debug_repair_request_ids[-1]) or {}
+                    ).get("evidence_path"),
+                    "parse",
+                    {
+                        "status": "accepted" if success else "rejected",
+                        "strategy": strategy_info,
+                        "rejection_reason": normalization_result.rejection_reason,
+                        "parsed_shape": normalization_result.parsed_shape,
+                        "fix_type": (debug_data or {}).get("fix_type"),
+                        "repair_output_sha256": hashlib.sha256(
+                            str(final_repair_output or "").encode("utf-8")
+                        ).hexdigest(),
+                    },
+                )
+            if not success or debug_data is None:
+                debug_repair_rejection_reason = normalization_result.rejection_reason
+                debug_repair_parsed_shape = normalization_result.parsed_shape
+                if (
+                    task_execution_id is not None
+                    and not _is_weak_completion_verifier_failure(
+                        debug_feedback_envelope
                     )
-                    debug_repair_parsed_shape = normalization_result.parsed_shape
-                    if (
-                        bounded_debug_repair_allowed
-                        and task_execution_id is not None
-                        and not _is_weak_completion_verifier_failure(
-                            debug_feedback_envelope
-                        )
-                    ):
-                        orchestration_state.debug_repair_task_execution_ids = sorted(
-                            {*debug_repair_used_ids, int(task_execution_id)}
-                        )
-                    debug_repair_raw_output_excerpt = _debug_repair_output_excerpt(
-                        final_repair_output
+                ):
+                    orchestration_state.debug_repair_task_execution_ids = sorted(
+                        {*debug_repair_used_ids, int(task_execution_id)}
                     )
-                    debug_repair_observability = (
-                        build_bounded_debug_repair_observability(
-                            request_id=(
-                                debug_repair_request_ids[-1]
-                                if debug_repair_request_ids
-                                else None
-                            ),
-                            provider_response=debug_provider_response,
-                            normalized_response=final_repair_output,
-                            parsed_data=parsed_repair,
-                            parsed_shape=debug_repair_parsed_shape,
-                            parser_branch=str(strategy_info or "unknown"),
+                debug_repair_raw_output_excerpt = _debug_repair_output_excerpt(
+                    final_repair_output
+                )
+                debug_repair_observability = build_bounded_debug_repair_observability(
+                    request_id=(
+                        debug_repair_request_ids[-1]
+                        if debug_repair_request_ids
+                        else None
+                    ),
+                    provider_response=debug_provider_response,
+                    normalized_response=final_repair_output,
+                    parsed_data=parsed_repair,
+                    parsed_shape=debug_repair_parsed_shape,
+                    parser_branch=str(strategy_info or "unknown"),
+                    rejection_reason=debug_repair_rejection_reason,
+                    exception_type="ValueError",
+                    workspace_mutated=False,
+                )
+                append_orchestration_event(
+                    project_dir=control_state_of(orchestration_state),
+                    session_id=session_id,
+                    task_id=task_id,
+                    event_type=EventType.REPAIR_REJECTED,
+                    parent_event_id=(debugging_phase_event or {}).get("event_id"),
+                    details={
+                        "phase": "execution",
+                        "reason": BOUNDED_DEBUG_REPAIR_OUTPUT_INVALID_REASON,
+                        "reason_architecture": (
+                            BOUNDED_DEBUG_REPAIR_OUTPUT_INVALID_REASON
+                        ),
+                        "debug_repair_terminal_reason": (
+                            TerminalReason.DEBUG_REPAIR_AUTHORITY_REFUSED.value
+                            if debug_repair_refused_paths is not None
+                            else "invalid_debug_repair_output"
+                        ),
+                        "debug_repair_refused_paths": debug_repair_refused_paths,
+                        "debug_repair_attempted": True,
+                        "debug_repair_used": True,
+                        "debug_failure_class": (
+                            debug_feedback_envelope.failure_class
+                            if debug_feedback_envelope
+                            else None
+                        ),
+                        "task_execution_id": ctx.task_execution_id,
+                        "strategy": strategy_info,
+                        "compliance_retry_attempted": (compliance_retry_attempted),
+                        "compliance_retry_succeeded": (compliance_retry_succeeded),
+                        "debug_repair_rejection_reason": debug_repair_rejection_reason,
+                        "debug_repair_parsed_shape": debug_repair_parsed_shape,
+                        "debug_repair_raw_output_excerpt": debug_repair_raw_output_excerpt,
+                        "debug_repair_request_ids": list(debug_repair_request_ids),
+                        **debug_repair_observability,
+                        "repair_output_sha256": hashlib.sha256(
+                            str(final_repair_output or "").encode("utf-8")
+                        ).hexdigest(),
+                        **_bounded_debug_repair_rejection_alias_details(
                             rejection_reason=debug_repair_rejection_reason,
-                            exception_type="ValueError",
-                            workspace_mutated=False,
-                        )
+                            parsed_shape=debug_repair_parsed_shape,
+                            raw_output_excerpt=debug_repair_raw_output_excerpt,
+                        ),
+                    },
+                )
+                if debug_repair_refused_paths is not None:
+                    # Valid output, refused operation: the accepted
+                    # Plan's authority holds and the answer is not
+                    # malformed, so it is not reported as a parse error.
+                    raise DebugRepairAuthorityRefused(
+                        "Debug repair refused by Accepted Path Authority: "
+                        "unauthorized_source_path (proposed: "
+                        + ", ".join(debug_repair_refused_paths)[:300]
+                        + ")"
                     )
+                raise ValueError(
+                    "Invalid bounded debug repair output: "
+                    + str(
+                        debug_repair_rejection_reason
+                        or strategy_info
+                        or "bounded_repair_contract_rejected"
+                    )
+                )
+
+            fix_type = debug_data["fix_type"]
+            logger.info("[DEBUG-PARSE] Using strategy: %s", strategy_info)
+
+            command_authority_rejection = bounded_debug_repair_command_authority_rejection(
+                debug_data,
+                accepted_step_snapshot,
+                command_is_admitted=lambda command: _debug_repair_command_is_admitted(
+                    command, orchestration_state.project_dir
+                ),
+            )
+            if command_authority_rejection:
+                logger.warning(
+                    "[ORCHESTRATION] Rejecting DEBUG repair command not admitted by the accepted step or local executor: %s",
+                    command_authority_rejection,
+                )
+                try:
                     append_orchestration_event(
                         project_dir=control_state_of(orchestration_state),
                         session_id=session_id,
@@ -3424,136 +3401,38 @@ def execute_step_loop(
                         parent_event_id=(debugging_phase_event or {}).get("event_id"),
                         details={
                             "phase": "execution",
-                            "reason": BOUNDED_DEBUG_REPAIR_OUTPUT_INVALID_REASON,
+                            "reason": "debug_repair_command_not_authorized",
                             "reason_architecture": (
-                                BOUNDED_DEBUG_REPAIR_OUTPUT_INVALID_REASON
+                                "debug_repair_command_not_authorized"
                             ),
                             "debug_repair_terminal_reason": (
-                                TerminalReason.DEBUG_REPAIR_AUTHORITY_REFUSED.value
-                                if debug_repair_refused_paths is not None
-                                else "invalid_debug_repair_output"
+                                "unapproved_execution_command"
                             ),
-                            "debug_repair_refused_paths": debug_repair_refused_paths,
-                            "debug_repair_attempted": True,
-                            "debug_repair_used": True,
-                            "debug_failure_class": (
-                                debug_feedback_envelope.failure_class
-                                if debug_feedback_envelope
-                                else None
+                            "debug_repair_rejection_reason": (
+                                command_authority_rejection
                             ),
-                            "task_execution_id": ctx.task_execution_id,
-                            "strategy": strategy_info,
-                            "compliance_retry_attempted": (compliance_retry_attempted),
-                            "compliance_retry_succeeded": (compliance_retry_succeeded),
-                            "debug_repair_rejection_reason": debug_repair_rejection_reason,
-                            "debug_repair_parsed_shape": debug_repair_parsed_shape,
-                            "debug_repair_raw_output_excerpt": debug_repair_raw_output_excerpt,
                             "debug_repair_request_ids": list(debug_repair_request_ids),
-                            **debug_repair_observability,
-                            "repair_output_sha256": hashlib.sha256(
-                                str(final_repair_output or "").encode("utf-8")
-                            ).hexdigest(),
-                            **_bounded_debug_repair_rejection_alias_details(
-                                rejection_reason=debug_repair_rejection_reason,
-                                parsed_shape=debug_repair_parsed_shape,
-                                raw_output_excerpt=debug_repair_raw_output_excerpt,
+                            "debug_repair_raw_output_excerpt": (
+                                _debug_repair_output_excerpt(
+                                    debug_result.get("output", "")
+                                )
+                            ),
+                            "accepted_step_command_count": len(
+                                accepted_step_snapshot.get("commands", [])
+                                if isinstance(
+                                    accepted_step_snapshot.get("commands"),
+                                    list,
+                                )
+                                else []
                             ),
                         },
                     )
-                    if debug_repair_refused_paths is not None:
-                        # Valid output, refused operation: the accepted
-                        # Plan's authority holds and the answer is not
-                        # malformed, so it is not reported as a parse error.
-                        raise DebugRepairAuthorityRefused(
-                            "Debug repair refused by Accepted Path Authority: "
-                            "unauthorized_source_path (proposed: "
-                            + ", ".join(debug_repair_refused_paths)[:300]
-                            + ")"
-                        )
-                    raise ValueError(
-                        "Invalid bounded debug repair output: "
-                        + str(
-                            debug_repair_rejection_reason
-                            or strategy_info
-                            or "bounded_repair_contract_rejected"
-                        )
-                    )
-            else:
-                success, debug_data, strategy_info = coerce_debug_step_result(
-                    debug_result,
-                    error_message=step_record.error_message,
-                    step=step,
-                    extract_structured_text=extract_structured_text,
-                )
-                if not success:
-                    raise ValueError(f"Failed to parse debug result: {strategy_info}")
-                if debug_data.get("fix_type") == "ops_fix" and accepted_verification:
-                    debug_data["verification"] = accepted_verification
+                except Exception:
+                    pass
+                raise ValueError(command_authority_rejection)
 
-            fix_type = debug_data.get("fix_type", "code_fix")
-            logger.info("[DEBUG-PARSE] Using strategy: %s", strategy_info)
-
-            if fix_type in {"code_fix", "command_fix", "ops_fix"}:
-                command_authority_rejection = bounded_debug_repair_command_authority_rejection(
-                    debug_data,
-                    accepted_step_snapshot,
-                    command_is_admitted=lambda command: _debug_repair_command_is_admitted(
-                        command, orchestration_state.project_dir
-                    ),
-                )
-                if command_authority_rejection:
-                    logger.warning(
-                        "[ORCHESTRATION] Rejecting DEBUG repair command not admitted by the accepted step or local executor: %s",
-                        command_authority_rejection,
-                    )
-                    try:
-                        append_orchestration_event(
-                            project_dir=control_state_of(orchestration_state),
-                            session_id=session_id,
-                            task_id=task_id,
-                            event_type=EventType.REPAIR_REJECTED,
-                            parent_event_id=(debugging_phase_event or {}).get(
-                                "event_id"
-                            ),
-                            details={
-                                "phase": "execution",
-                                "reason": "debug_repair_command_not_authorized",
-                                "reason_architecture": (
-                                    "debug_repair_command_not_authorized"
-                                ),
-                                "debug_repair_terminal_reason": (
-                                    "unapproved_execution_command"
-                                ),
-                                "debug_repair_rejection_reason": (
-                                    command_authority_rejection
-                                ),
-                                "debug_repair_request_ids": list(
-                                    debug_repair_request_ids
-                                ),
-                                "debug_repair_raw_output_excerpt": (
-                                    _debug_repair_output_excerpt(
-                                        debug_result.get("output", "")
-                                    )
-                                ),
-                                "accepted_step_command_count": len(
-                                    accepted_step_snapshot.get("commands", [])
-                                    if isinstance(
-                                        accepted_step_snapshot.get("commands"),
-                                        list,
-                                    )
-                                    else []
-                                ),
-                            },
-                        )
-                    except Exception:
-                        pass
-                    raise ValueError(command_authority_rejection)
-
-            if (
-                bounded_debug_repair_allowed
-                and _is_low_value_weak_verifier_command_fix(
-                    debug_feedback_envelope, debug_data
-                )
+            if _is_low_value_weak_verifier_command_fix(
+                debug_feedback_envelope, debug_data
             ):
                 reason = "weak_verifier_command_fix_rejected"
                 logger.warning(
@@ -3645,7 +3524,7 @@ def execute_step_loop(
                     pass
                 continue
 
-            if bounded_debug_repair_allowed and fix_type == "ops_fix":
+            if fix_type == "ops_fix":
                 stale_replace_issues = _bounded_debug_repair_stale_replace_issues(
                     debug_data.get("ops"), Path(orchestration_state.project_dir)
                 )
@@ -3894,19 +3773,14 @@ def execute_step_loop(
                     if not correction_rejection_reason:
                         debug_data = corrected_debug_data
 
-            if (
-                bounded_debug_repair_allowed
-                and task_execution_id is not None
-                and (
-                    not _is_weak_completion_verifier_failure(debug_feedback_envelope)
-                    or _debug_repair_materially_changes_source_or_tests(debug_data)
-                )
-            ):
+            if not _is_weak_completion_verifier_failure(
+                debug_feedback_envelope
+            ) or _debug_repair_materially_changes_source_or_tests(debug_data):
                 orchestration_state.debug_repair_task_execution_ids = sorted(
                     {*debug_repair_used_ids, int(task_execution_id)}
                 )
 
-            if bounded_debug_repair_allowed and debug_data is not None:
+            if debug_data is not None:
                 try:
                     append_orchestration_event(
                         project_dir=control_state_of(orchestration_state),
@@ -3927,272 +3801,94 @@ def execute_step_loop(
                 except Exception:
                     pass
 
-            if fix_type == "revise_plan":
-                # P47-ARCH-23: in-Execution Plan revision is retired.  A
-                # revised Plan would need its own Accepted Path Authority,
-                # which only Planning admission may mint.  The answer is
-                # refused through the existing terminal path; it is never
-                # reinterpreted as a mutation.
-                orchestration_state.status = OrchestrationStatus.ABORTED
-                orchestration_state.abort_reason = (
-                    "Plan revision is not supported during Execution; "
-                    f"revise_plan refused after step {step_index + 1}"
+            structured_ops_present = isinstance(step.get("ops"), list) and bool(
+                step.get("ops")
+            )
+            refused_repair: tuple[str, str, dict[str, Any]] | None = None
+            if fix_type == "ops_fix":
+                attempt_baseline = pre_run_baseline(
+                    orchestration_state.project_dir, task_id, ctx.task_execution_id
                 )
-                logger.warning("[ORCHESTRATION] %s", orchestration_state.abort_reason)
+                if _debug_ops_have_placeholder_content(
+                    debug_data.get("ops"),
+                    project_dir=orchestration_state.project_dir,
+                    change_set=attempt_baseline,
+                ):
+                    refused_repair = (
+                        "placeholder_debug_ops_rejected",
+                        "Debug repair returned placeholder-only file content",
+                        {},
+                    )
+                elif public_api_removals := detect_debug_repair_public_api_removal(
+                    project_dir=Path(orchestration_state.project_dir),
+                    ops=debug_data.get("ops"),
+                ):
+                    refused_repair = (
+                        DEBUG_REPAIR_PUBLIC_API_REMOVED_REASON,
+                        "Debug repair removed public API symbols required by tests",
+                        public_api_removal_event_details(public_api_removals),
+                    )
+                elif sig_violations := check_bounded_debug_repair_signature_contract(
+                    project_dir=Path(orchestration_state.project_dir),
+                    ops=debug_data.get("ops"),
+                    change_set=attempt_baseline,
+                ):
+                    refused_repair = (
+                        BOUNDED_DEBUG_REPAIR_SIGNATURE_VIOLATION_REASON,
+                        "Debug repair changes existing function signatures",
+                        signature_violation_event_details(sig_violations),
+                    )
+                elif (
+                    untouched := existing_functions_first_changed_by(
+                        debug_data.get("ops"),
+                        project_dir=Path(orchestration_state.project_dir),
+                        change_set=attempt_baseline,
+                        task_text=f"{task.title or ''}\n{prompt}",
+                    )
+                ) and _left_to_review(
+                    step_index,
+                    step_record,
+                    "repair_of_unrelated_code_for_own_tests",
+                    "Repair wanted to change existing code that neither this change "
+                    f"nor the Task touches: {', '.join(untouched[:5])}. Only tests "
+                    "this attempt wrote ask for that, so it was not applied. Check "
+                    "whether those tests are right.",
+                ):
+                    # The attempt's own tests are no independent evidence. With
+                    # any other failure the repair goes on as usual.
+                    continue
+            if refused_repair and _left_to_review(
+                step_index, step_record, refused_repair[0]
+            ):
+                continue
+            if refused_repair:
+                # The repair is refused before it changes anything; the
+                # candidate stays as the last verified step left it.
+                reason, abort_reason, refusal_details = refused_repair
+                refusal_details = {
+                    "step_index": step_index + 1,
+                    "reason": reason,
+                    "fix_type": fix_type,
+                    **refusal_details,
+                }
+                logger.warning(
+                    "[ORCHESTRATION] %s; step %s is not retried",
+                    abort_reason,
+                    step_index + 1,
+                )
                 emit_live(
                     "ERROR",
-                    f"[ORCHESTRATION] {orchestration_state.abort_reason}",
-                    metadata={"phase": "debugging", "step_index": step_index + 1},
+                    f"[ORCHESTRATION] {abort_reason}; the repair was not applied",
+                    metadata={"phase": "debugging", **refusal_details},
                 )
+                orchestration_state.status = OrchestrationStatus.ABORTED
+                orchestration_state.abort_reason = abort_reason
                 mark_task_attempt_failed(
                     task=task,
                     session_task_link=session_task_link,
                     task_execution=_get_task_execution(db, task_execution_id),
-                    error_message=orchestration_state.abort_reason,
+                    error_message=abort_reason,
                     completed_at=datetime.now(timezone.utc),
-                )
-                db.commit()
-                restore_workspace_snapshot_if_needed("plan revision refused")
-                write_project_state_snapshot_fn(db, project, task, session_id)
-                return {
-                    "status": "failed",
-                    "reason": TerminalReason.PLAN_REVISION_CAP_REACHED,
-                }
-
-            if fix_type in {"code_fix", "command_fix", "ops_fix"}:
-                debug_files_changed = debug_result.get("files_changed")
-                debug_changed_files = (
-                    debug_files_changed if isinstance(debug_files_changed, list) else []
-                )
-                structured_ops_present = isinstance(step.get("ops"), list) and bool(
-                    step.get("ops")
-                )
-                refused_repair: tuple[str, str, dict[str, Any]] | None = None
-                if fix_type == "ops_fix":
-                    attempt_baseline = pre_run_baseline(
-                        orchestration_state.project_dir, task_id, ctx.task_execution_id
-                    )
-                    if _debug_ops_have_placeholder_content(
-                        debug_data.get("ops"),
-                        project_dir=orchestration_state.project_dir,
-                        change_set=attempt_baseline,
-                    ):
-                        refused_repair = (
-                            "placeholder_debug_ops_rejected",
-                            "Debug repair returned placeholder-only file content",
-                            {},
-                        )
-                    elif public_api_removals := detect_debug_repair_public_api_removal(
-                        project_dir=Path(orchestration_state.project_dir),
-                        ops=debug_data.get("ops"),
-                    ):
-                        refused_repair = (
-                            DEBUG_REPAIR_PUBLIC_API_REMOVED_REASON,
-                            "Debug repair removed public API symbols required by tests",
-                            public_api_removal_event_details(public_api_removals),
-                        )
-                    elif (
-                        sig_violations := check_bounded_debug_repair_signature_contract(
-                            project_dir=Path(orchestration_state.project_dir),
-                            ops=debug_data.get("ops"),
-                            change_set=attempt_baseline,
-                        )
-                    ):
-                        refused_repair = (
-                            BOUNDED_DEBUG_REPAIR_SIGNATURE_VIOLATION_REASON,
-                            "Debug repair changes existing function signatures",
-                            signature_violation_event_details(sig_violations),
-                        )
-                elif (
-                    fix_type == "code_fix"
-                    and structured_ops_present
-                    and not debug_changed_files
-                    and not any(
-                        key in debug_data for key in ("expected_files", "verification")
-                    )
-                ):
-                    refused_repair = (
-                        "non_actionable_code_fix_for_structured_ops",
-                        "Debug repair was not actionable for structured file operations",
-                        {"structured_ops_present": True},
-                    )
-                if refused_repair and _left_to_review(
-                    step_index, step_record, refused_repair[0]
-                ):
-                    continue
-                if refused_repair:
-                    # The repair is refused before it changes anything; the
-                    # candidate stays as the last verified step left it.
-                    reason, abort_reason, refusal_details = refused_repair
-                    refusal_details = {
-                        "step_index": step_index + 1,
-                        "reason": reason,
-                        "fix_type": fix_type,
-                        **refusal_details,
-                    }
-                    logger.warning(
-                        "[ORCHESTRATION] %s; step %s is not retried",
-                        abort_reason,
-                        step_index + 1,
-                    )
-                    emit_live(
-                        "ERROR",
-                        f"[ORCHESTRATION] {abort_reason}; the repair was not applied",
-                        metadata={"phase": "debugging", **refusal_details},
-                    )
-                    orchestration_state.status = OrchestrationStatus.ABORTED
-                    orchestration_state.abort_reason = abort_reason
-                    mark_task_attempt_failed(
-                        task=task,
-                        session_task_link=session_task_link,
-                        task_execution=_get_task_execution(db, task_execution_id),
-                        error_message=abort_reason,
-                        completed_at=datetime.now(timezone.utc),
-                    )
-                    db.commit()
-                    try:
-                        phase_finished_event = append_orchestration_event(
-                            project_dir=control_state_of(orchestration_state),
-                            session_id=session_id,
-                            task_id=task_id,
-                            event_type=EventType.REPAIR_REJECTED,
-                            parent_event_id=(debugging_phase_event or {}).get(
-                                "event_id"
-                            ),
-                            details={
-                                "phase": "execution",
-                                "status": "repair_rejected",
-                                "debug_repair_terminal_reason": reason,
-                                "debug_repair_attempted": True,
-                                "debug_repair_used": True,
-                                "debug_failure_class": (
-                                    debug_feedback_envelope.failure_class
-                                    if debug_feedback_envelope
-                                    else None
-                                ),
-                                "task_execution_id": task_execution_id,
-                                **refusal_details,
-                            },
-                        )
-                        write_orchestration_state_snapshot(
-                            project_dir=orchestration_state.project_dir,
-                            session_id=session_id,
-                            task_id=task_id,
-                            orchestration_state=orchestration_state,
-                            trigger="repair_rejected",
-                            related_event_id=phase_finished_event.get("event_id"),
-                        )
-                    except Exception:
-                        pass
-                    restore_workspace_snapshot_if_needed(reason)
-                    write_project_state_snapshot_fn(db, project, task, session_id)
-                    return {"status": "failed", "reason": reason}
-
-                logger.info(
-                    "[ORCHESTRATION] Applying %s before retrying step %s",
-                    fix_type,
-                    step_index + 1,
-                )
-                orchestration_state.debug_attempts.append(
-                    {
-                        "attempt": len(orchestration_state.debug_attempts) + 1,
-                        "fix_type": fix_type,
-                        "fix": debug_data.get("fix", ""),
-                        "analysis": debug_data.get("analysis", ""),
-                        "confidence": debug_data.get("confidence", "MEDIUM"),
-                        "error": step_record.error_message,
-                        "step_index": step_index,
-                    }
-                )
-                step_updated = False
-                if fix_type == "ops_fix" and isinstance(debug_data.get("ops"), list):
-                    step["ops"] = debug_data.get("ops", [])
-                    step["commands"] = []
-                    replaced_by_repair[step_index] = files_before_repair(
-                        Path(orchestration_state.project_dir),
-                        [
-                            operation.get("path")
-                            for operation in step["ops"]
-                            if isinstance(operation, dict)
-                        ],
-                    )
-                    step_updated = True
-                if fix_type == "command_fix" and debug_data.get("fix"):
-                    if not is_runnable_shell_command_fix(str(debug_data.get("fix"))):
-                        logger.warning(
-                            "[ORCHESTRATION] Ignoring non-runnable command_fix payload before retrying step %s",
-                            step_index + 1,
-                        )
-                        fix_type = "code_fix"
-                    else:
-                        step["commands"] = [
-                            debug_data.get(
-                                "fix", step_commands[0] if step_commands else ""
-                            )
-                        ]
-                        if structured_ops_present:
-                            step["ops"] = []
-                        step_updated = True
-                if isinstance(debug_data.get("expected_files"), list):
-                    step["expected_files"] = debug_data.get("expected_files", [])
-                    step_updated = True
-                if (
-                    bounded_debug_repair_allowed
-                    and fix_type == "ops_fix"
-                    and accepted_verification == ""
-                ):
-                    # The expected files are this step's only check: keep them,
-                    # next to the files the repair writes.
-                    step["expected_files"] = list(
-                        dict.fromkeys(
-                            [
-                                *(accepted_step.get("expected_files") or []),
-                                *(op.get("path") for op in debug_data.get("ops") or []),
-                            ]
-                        )
-                    )
-                    step_updated = True
-                if isinstance(debug_data.get("verification"), str):
-                    verification_fix = debug_data.get("verification", "")
-                    step["verification"] = verification_fix
-                    if (
-                        fix_type == "code_fix"
-                        and verification_fix.strip()
-                        and _verification_can_replace_stale_commands(step)
-                    ):
-                        step["commands"] = [verification_fix]
-                    step_updated = True
-                debug_repair_appended_tests_by_step[step_index] = (
-                    owned_tests if fix_type == "ops_fix" else {}
-                )
-                if fix_type == "ops_fix" and generated_test_paths:
-                    generated_paths_used = {
-                        _safe_relative_op_path(operation.get("path"))
-                        for operation in debug_data.get("ops") or []
-                        if isinstance(operation, dict)
-                    }
-                    if generated_paths_used.intersection(generated_test_paths):
-                        debug_repair_generated_test_paths_by_step[step_index] = (
-                            generated_test_paths
-                        )
-                    else:
-                        debug_repair_generated_test_paths_by_step.pop(step_index, None)
-                else:
-                    debug_repair_generated_test_paths_by_step.pop(step_index, None)
-                if step_updated:
-                    orchestration_state.plan[step_index] = step
-                    task.steps = json.dumps(orchestration_state.plan)
-                emit_live(
-                    "INFO",
-                    f"[ORCHESTRATION] Fix applied ({fix_type}), retrying step {step_index + 1}",
-                    metadata={
-                        "phase": "debugging",
-                        "step_index": step_index + 1,
-                        "fix_type": fix_type,
-                    },
-                )
-                save_orchestration_checkpoint(
-                    db, session_id, task_id, prompt, orchestration_state
                 )
                 db.commit()
                 try:
@@ -4200,13 +3896,21 @@ def execute_step_loop(
                         project_dir=control_state_of(orchestration_state),
                         session_id=session_id,
                         task_id=task_id,
-                        event_type=EventType.PHASE_FINISHED,
+                        event_type=EventType.REPAIR_REJECTED,
                         parent_event_id=(debugging_phase_event or {}).get("event_id"),
                         details={
-                            "phase": "debugging",
-                            "status": "retrying_step",
-                            "step_index": step_index + 1,
-                            "fix_type": fix_type,
+                            "phase": "execution",
+                            "status": "repair_rejected",
+                            "debug_repair_terminal_reason": reason,
+                            "debug_repair_attempted": True,
+                            "debug_repair_used": True,
+                            "debug_failure_class": (
+                                debug_feedback_envelope.failure_class
+                                if debug_feedback_envelope
+                                else None
+                            ),
+                            "task_execution_id": task_execution_id,
+                            **refusal_details,
                         },
                     )
                     write_orchestration_state_snapshot(
@@ -4214,12 +3918,126 @@ def execute_step_loop(
                         session_id=session_id,
                         task_id=task_id,
                         orchestration_state=orchestration_state,
-                        trigger="phase_finished",
+                        trigger="repair_rejected",
                         related_event_id=phase_finished_event.get("event_id"),
                     )
                 except Exception:
                     pass
-                continue
+                restore_workspace_snapshot_if_needed(reason)
+                write_project_state_snapshot_fn(db, project, task, session_id)
+                return {"status": "failed", "reason": reason}
+
+            logger.info(
+                "[ORCHESTRATION] Applying %s before retrying step %s",
+                fix_type,
+                step_index + 1,
+            )
+            orchestration_state.debug_attempts.append(
+                {
+                    "attempt": len(orchestration_state.debug_attempts) + 1,
+                    "fix_type": fix_type,
+                    "fix": debug_data.get("fix", ""),
+                    "analysis": debug_data.get("analysis", ""),
+                    "confidence": debug_data.get("confidence", "MEDIUM"),
+                    "error": step_record.error_message,
+                    "step_index": step_index,
+                }
+            )
+            step_updated = False
+            if fix_type == "ops_fix" and isinstance(debug_data.get("ops"), list):
+                step["ops"] = debug_data.get("ops", [])
+                step["commands"] = []
+                replaced_by_repair[step_index] = files_before_repair(
+                    Path(orchestration_state.project_dir),
+                    [
+                        operation.get("path")
+                        for operation in step["ops"]
+                        if isinstance(operation, dict)
+                    ],
+                )
+                step_updated = True
+            if fix_type == "command_fix" and debug_data.get("fix"):
+                step["commands"] = [debug_data["fix"]]
+                if structured_ops_present:
+                    step["ops"] = []
+                step_updated = True
+            if isinstance(debug_data.get("expected_files"), list):
+                step["expected_files"] = debug_data.get("expected_files", [])
+                step_updated = True
+            if fix_type == "ops_fix" and accepted_verification == "":
+                # The expected files are this step's only check: keep them,
+                # next to the files the repair writes.
+                step["expected_files"] = list(
+                    dict.fromkeys(
+                        [
+                            *(accepted_step.get("expected_files") or []),
+                            *(op.get("path") for op in debug_data.get("ops") or []),
+                        ]
+                    )
+                )
+                step_updated = True
+            if isinstance(debug_data.get("verification"), str):
+                verification_fix = debug_data.get("verification", "")
+                step["verification"] = verification_fix
+                step_updated = True
+            debug_repair_appended_tests_by_step[step_index] = (
+                owned_tests if fix_type == "ops_fix" else {}
+            )
+            if fix_type == "ops_fix" and generated_test_paths:
+                generated_paths_used = {
+                    _safe_relative_op_path(operation.get("path"))
+                    for operation in debug_data.get("ops") or []
+                    if isinstance(operation, dict)
+                }
+                if generated_paths_used.intersection(generated_test_paths):
+                    debug_repair_generated_test_paths_by_step[step_index] = (
+                        generated_test_paths
+                    )
+                else:
+                    debug_repair_generated_test_paths_by_step.pop(step_index, None)
+            else:
+                debug_repair_generated_test_paths_by_step.pop(step_index, None)
+            if step_updated:
+                orchestration_state.plan[step_index] = step
+                task.steps = json.dumps(orchestration_state.plan)
+            emit_live(
+                "INFO",
+                f"[ORCHESTRATION] Fix applied ({fix_type}), retrying step {step_index + 1}",
+                metadata={
+                    "phase": "debugging",
+                    "step_index": step_index + 1,
+                    "fix_type": fix_type,
+                },
+            )
+            save_orchestration_checkpoint(
+                db, session_id, task_id, prompt, orchestration_state
+            )
+            db.commit()
+            try:
+                phase_finished_event = append_orchestration_event(
+                    project_dir=control_state_of(orchestration_state),
+                    session_id=session_id,
+                    task_id=task_id,
+                    event_type=EventType.PHASE_FINISHED,
+                    parent_event_id=(debugging_phase_event or {}).get("event_id"),
+                    details={
+                        "phase": "debugging",
+                        "status": "retrying_step",
+                        "step_index": step_index + 1,
+                        "fix_type": fix_type,
+                    },
+                )
+                write_orchestration_state_snapshot(
+                    project_dir=orchestration_state.project_dir,
+                    session_id=session_id,
+                    task_id=task_id,
+                    orchestration_state=orchestration_state,
+                    trigger="phase_finished",
+                    related_event_id=phase_finished_event.get("event_id"),
+                )
+            except Exception:
+                pass
+            continue
 
         except TaskOperationContractViolation as exc:
             orchestration_state.status = OrchestrationStatus.ABORTED

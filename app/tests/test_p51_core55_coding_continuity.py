@@ -117,8 +117,16 @@ def test_a_broken_original_test_still_ends_the_attempt(attempt):
     assert facts.review.get("outcome") != "hold_for_review"
 
 
-def test_without_one_passing_added_test_nothing_speaks_for_the_change(attempt):
+def test_a_right_change_with_only_wrong_added_tests_is_not_lost(attempt):
     facts = attempt(UNREADABLE, added=WRONG_TEST)
+    c4.assert_left_to_review(facts)
+    assert facts.pytest_runs[-1].files[c4.SOURCE] == c4.FIXED_TALLY
+
+
+def test_a_change_that_breaks_an_original_test_is_not_left_to_review(attempt):
+    plan = c4._te412_shaped_plan()
+    plan[0]["ops"][0]["new"] = "    raise KeyError(loser)\n"
+    facts = attempt(UNREADABLE, plan=plan, added=WRONG_TEST)
     assert facts.status is TaskStatus.FAILED
     assert facts.review.get("outcome") != "hold_for_review"
 
@@ -331,12 +339,13 @@ def _correct(*steps):
 
 
 def test_a_failed_attempt_is_corrected_from_the_changes_it_kept(send_back):
-    """The code is right and the only added test is wrong: nothing was accepted."""
+    """The code is right and one line of the added test is refused."""
 
-    replaced = c4._replace(WRONG_TEST.strip(), c4.ADDED_TEST.strip())
+    line = "    assert transfer or True\n"
+    replaced = c4._replace(c4.ADDED_TEST.strip() + "\n" + line, c4.ADDED_TEST.strip())
     facts = send_back(
         _correct({"step_number": 2, "ops": [{"keep": 1}, replaced]}),
-        first={"added": WRONG_TEST},
+        first={"added": c4.ADDED_TEST + line},
     )
     assert facts.source.status is TaskStatus.FAILED
     assert facts.execution.status is TaskStatus.DONE, facts.task.error_message

@@ -129,9 +129,7 @@ class SandboxLateResult(RuntimeError):
     """The command was submitted, but its attempt lost authority meanwhile."""
 
 
-_PROVIDER_NATIVE_EXECUTION_ROLES = frozenset(
-    {"execution", "debug_repair", "repair", "completion_repair"}
-)
+_PROVIDER_NATIVE_EXECUTION_ROLES = frozenset({"execution", "debug_repair", "repair"})
 
 
 def require_protected_provider_execution(

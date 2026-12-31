@@ -1428,7 +1428,9 @@ def _task_behavior_verification_continuity(
     unsteady: dict[str, None] = {}
     own_failures: list[str] = []
     own_report = ""
+    repair_not_applied = ""
     for comparison in filter(None, comparisons):
+        repair_not_applied = comparison.get("repair_not_applied") or repair_not_applied
         # A record from before this field has none. The last run applies.
         own_failures = [
             f"{path}::{name}"
@@ -1449,7 +1451,9 @@ def _task_behavior_verification_continuity(
         base["unsteady_tests"] = list(unsteady)
     if own_failures:
         base["own_failing_tests"] = own_failures
-        base["own_failure_report"] = own_report
+        base["own_failure_report"] = "\n\n".join(
+            filter(None, (repair_not_applied, own_report))
+        )
     # P50-CORE-13: product-source mutation, not the wording-derived profile,
     # decides applicability. The verification profile has no source mutation.
     if not requirement_present or not candidate_source_mutation:
@@ -3494,10 +3498,24 @@ class ValidatorService:
                 )
 
             # A Plan that runs project tests is verified by them, whatever its
-            # other steps check; without any, each gap is a defect.
-            verification_enforced = not _plan_runs_project_tests(plan, project_dir)
+            # other steps check. On the contained route the Engine adds every test
+            # run it can derive, so a gap that is left is no defect of the edits:
+            # Completion holds such a change for review. Elsewhere only the Plan
+            # can name a check, and each gap is a defect.
+            from app.services.orchestration.execution.sandbox_gateway import (
+                sandbox_c2_mode_enabled,
+            )
+
+            contained = project_dir is not None and sandbox_c2_mode_enabled()
+            verification_enforced = not contained
             verification_findings = (
-                repairable if verification_enforced else observations
+                repairable
+                if verification_enforced
+                else (
+                    observations
+                    if _plan_runs_project_tests(plan, project_dir)
+                    else warnings
+                )
             )
             missing_verification_steps = cls._plan_missing_verification_steps(plan)
             if missing_verification_steps:
@@ -4497,10 +4515,10 @@ class ValidatorService:
             rejected.append("Artifact completion lacks substantive artifact evidence")
         if requires_independent_evidence:
             if applicable_command_quality in {"missing", "insufficient"}:
+                # Missing evidence says nothing against the change. It is held
+                # for review and never published without one.
                 verification_insufficient = True
-                # Without a Plan nothing failed to declare a check, and nothing
-                # is published without a reviewer.
-                (warnings if task_scoped else rejected).append(
+                warnings.append(
                     "Repair task verification is insufficient: verification ran only before a later mutation of the Candidate"
                     if verification_invalidated_by_later_mutation
                     else "Repair task verification is insufficient: no meaningful independent verification command ran"
@@ -4515,7 +4533,7 @@ class ValidatorService:
                 and not has_independent_regression_test
             ):
                 verification_insufficient = True
-                rejected.append(
+                warnings.append(
                     "Repair task verification is insufficient: regression tests appear to be newly generated without pre-existing test coverage"
                 )
             if integrity_blockers:

@@ -274,15 +274,12 @@ def test_v8_v9_feature_source_mutation_without_verification_is_held(
 @pytest.mark.parametrize(
     "verification", [INSUFFICIENT, MISSING], ids=["v10_insufficient", "v11_missing"]
 )
-def test_v10_v11_restore_without_verification_is_rejected_like_fix(
-    tmp_path, verification
-):
+def test_v10_v11_restore_without_verification_is_held_like_fix(tmp_path, verification):
     restore = _verdict(tmp_path, text=RESTORE, verification=verification)
     fix = _verdict(tmp_path, text=FIX, verification=verification, name="fix")
     for verdict in (restore, fix):
-        # GR8 rejection is preserved (stronger than a hold) and now covers
-        # restorative wording too.
-        assert verdict.status == "rejected" and not verdict.accepted
+        # The same outcome as without repair wording: never without a reviewer.
+        assert verdict.status == "warning"
         assert _ve(verdict)["verification_insufficient"] is True
         assert any(
             "Repair task verification is insufficient" in reason
@@ -460,12 +457,13 @@ def test_t5_evaluator_cannot_upgrade_smoke_only(db_session, tmp_path, monkeypatc
     assert _ve(verdict)["command_quality"] == "smoke_only"
 
 
-def test_t8_existing_fix_rejection_is_not_weakened(tmp_path):
+def test_t8_unverified_fix_is_never_released_without_review(tmp_path):
     for verification in (MISSING, INSUFFICIENT):
         verdict = _verdict(
             tmp_path, text=FIX, verification=verification, name=f"t8{verification!r}"
         )
-        assert verdict.status == "rejected"
+        assert verdict.status == "warning"
+        assert _ve(verdict)["verification_insufficient"] is True
 
 
 # --- REENTRY-14 counterfactual -----------------------------------------------

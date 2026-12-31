@@ -65,7 +65,7 @@ def _patch_worker_boundaries(monkeypatch, db, reason):
         adaptation_profile="stub",
     )
     monkeypatch.setattr(worker, "get_db_session", lambda: db)
-    monkeypatch.setattr(worker, "_route_one_shot_if_requested", lambda *a, **k: None)
+    monkeypatch.setattr(worker, "_refuse_retired_one_shot", lambda *a, **k: None)
     monkeypatch.setattr(worker, "resolve_runtime_configuration", lambda *a, **k: config)
     monkeypatch.setattr(
         worker, "validate_runtime_provider_contract", lambda *a, **k: None

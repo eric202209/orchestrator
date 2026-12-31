@@ -95,9 +95,8 @@ def _tests_left_out(
 
     A failure seen only after the last step is not repaired any more, so a Plan
     may add checks but not leave these out. When it names no test run at all,
-    the project's own tests of the changed source are run beside them. They
-    never replace a check: a Plan that writes no test must name one, and one
-    that does may avoid a test file that cannot run here.
+    the project's own tests of the changed source are run too. A Plan that does
+    name one may avoid a test file that cannot run here.
     """
 
     from app.services.orchestration.execution.sandbox_gateway import (
@@ -120,7 +119,7 @@ def _tests_left_out(
                 deleted.discard(path)
                 changed[path] = None
     tests = [path for path in changed if is_python_test_path(path)]
-    if tests and not any(_runs_tests(command, project_dir) for command in commands):
+    if not any(_runs_tests(command, project_dir) for command in commands):
         tests += existing_regression_tests(project_dir, list(changed))
     tests += required
     named: list[str] = []
@@ -150,8 +149,8 @@ def settle_plan_checks(
 
     Planning is not asked to run the tests that belong to its change; what its
     own checks leave out of them, or of the tests that ``task_text`` requires,
-    is added here. A Plan that changes nothing, or that nothing would check, is
-    returned unchanged so that validation states what is missing.
+    is added here. A Plan that nothing can check here keeps its edits: validation
+    names what is missing, and Completion holds the change for review.
     """
 
     from app.services.orchestration.execution.sandbox_gateway import (
@@ -230,8 +229,6 @@ def settle_plan_checks(
                 "expected_files": [],
             }
         )
-    elif not any(_runs_tests(command, root) for command in commands):
-        return plan, unchanged
     added = [step for step in kept if not any(step is own for own in settled)]
     if not dropped and not rewritten and len(kept) == len(plan):
         return plan, unchanged

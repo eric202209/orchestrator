@@ -1,11 +1,9 @@
-"""Tests for OrchestrationContext Protocol and DebugPromptInputs dataclass."""
+"""Tests for OrchestrationContext Protocol."""
 
 from __future__ import annotations
 
-import pytest
 
 from app.services.orchestration.context.assembly import (
-    DebugPromptInputs,
     OrchestrationContext,
 )
 from app.services.orchestration.types import OrchestrationRunContext
@@ -103,57 +101,3 @@ class TestOrchestrationContextProtocol:
         )
         ctx.workflow_profile = "greenfield"
         assert ctx.workflow_profile == "greenfield"
-
-
-class TestDebugPromptInputs:
-    def test_required_fields(self):
-        d = DebugPromptInputs(
-            step_description="run tests",
-            error_message="exit code 1",
-            command_output="FAILED",
-            verification_output="",
-            attempt_number=1,
-            max_attempts=3,
-        )
-        assert d.step_description == "run tests"
-        assert d.error_message == "exit code 1"
-        assert d.attempt_number == 1
-        assert d.max_attempts == 3
-
-    def test_defaults(self):
-        d = DebugPromptInputs(
-            step_description="x",
-            error_message="y",
-            command_output="z",
-            verification_output="",
-            attempt_number=1,
-            max_attempts=2,
-        )
-        assert d.compact is False
-        assert d.failure_envelope is None
-        assert d.knowledge_context is None
-
-    def test_compact_flag(self):
-        d = DebugPromptInputs(
-            step_description="x",
-            error_message="y",
-            command_output="z",
-            verification_output="",
-            attempt_number=2,
-            max_attempts=3,
-            compact=True,
-        )
-        assert d.compact is True
-
-    def test_failure_envelope(self):
-        sentinel = object()
-        d = DebugPromptInputs(
-            step_description="x",
-            error_message="y",
-            command_output="z",
-            verification_output="",
-            attempt_number=1,
-            max_attempts=2,
-            failure_envelope=sentinel,
-        )
-        assert d.failure_envelope is sentinel

@@ -136,18 +136,18 @@ def test_failed_verification_still_fails_the_single_step_attempt(
     assert not world.state()["review"].get("held_for_review")
 
 
-def test_coding_plan_without_required_verification_is_still_refused(
+def test_a_bare_edit_is_checked_by_the_engine_and_held(
     world, monkeypatch  # noqa: F811
 ):
-    """The Task asks for a passing test, so a bare edit is not enough."""
+    """A correct edit is not sent back because the answer names no check."""
 
     launcher = _launcher(monkeypatch)
     steps, repairs, _ = _run(world, [{**_calculator_plan()[0], "verification": None}])
 
-    assert repairs
-    assert steps is None
-    assert launcher.requests == []
-    assert world.state()["task"] == TaskStatus.FAILED
+    assert repairs == []
+    assert any("pytest" in str(step.get("verification")) for step in steps)
+    assert launcher.requests
+    _assert_held_for_review(world)
 
 
 def test_model_requested_inspection_is_left_out_and_never_run(

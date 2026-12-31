@@ -47,7 +47,6 @@ from app.services.model_adaptation import (
 from app.services.workspace.system_settings import get_effective_agent_backend
 from app.services.workspace.system_settings import (
     PLANNING_ADAPTATION_PROFILE_KEY,
-    COMPLETION_REPAIR_ADAPTATION_PROFILE_KEY,
     DEBUG_REPAIR_ADAPTATION_PROFILE_KEY,
     EXECUTION_ADAPTATION_PROFILE_KEY,
     REPAIR_ADAPTATION_PROFILE_KEY,
@@ -86,7 +85,6 @@ _LOW_RESOURCE_GENERATION_ROLES = frozenset(
         BackendRole.EXECUTION,
         BackendRole.REPAIR,
         BackendRole.DEBUG_REPAIR,
-        BackendRole.COMPLETION_REPAIR,
     }
 )
 
@@ -166,7 +164,7 @@ def _configured_context_tokens(role: BackendRole) -> Optional[int]:
         value = getattr(settings, "DEBUG_REPAIR_CONTEXT_TOKENS", None)
         if value is None:
             value = getattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", None)
-    elif role in {BackendRole.REPAIR, BackendRole.COMPLETION_REPAIR}:
+    elif role is BackendRole.REPAIR:
         value = getattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", None)
     else:
         return None
@@ -206,7 +204,6 @@ def _role_provider_configuration_errors(
     if role not in {
         BackendRole.REPAIR,
         BackendRole.DEBUG_REPAIR,
-        BackendRole.COMPLETION_REPAIR,
     }:
         return []
     if low_resource_single_model_enabled():
@@ -214,12 +211,7 @@ def _role_provider_configuration_errors(
             return ["canonical generation endpoint is not configured"]
         return []
     base_url, _ = configured_repair_endpoint(role.value)
-    if role is BackendRole.COMPLETION_REPAIR:
-        model = getattr(settings, "COMPLETION_REPAIR_MODEL", "")
-        if not str(getattr(settings, "COMPLETION_REPAIR_BACKEND", "") or "").strip():
-            model = model or getattr(settings, "PLANNING_REPAIR_MODEL", "")
-    else:
-        model = getattr(settings, "PLANNING_REPAIR_MODEL", "")
+    model = getattr(settings, "PLANNING_REPAIR_MODEL", "")
     if role is BackendRole.DEBUG_REPAIR:
         model = getattr(settings, "DEBUG_REPAIR_MODEL", "") or model
     errors: list[str] = []
@@ -227,12 +219,7 @@ def _role_provider_configuration_errors(
     if not base_url and backend_name != "direct_ollama":
         errors.append("repair endpoint is not configured")
     if not str(model or "").strip():
-        setting_name = (
-            "COMPLETION_REPAIR_MODEL"
-            if role is BackendRole.COMPLETION_REPAIR
-            else "repair model"
-        )
-        errors.append(f"{setting_name} is not configured")
+        errors.append("repair model is not configured")
     return errors
 
 
@@ -311,7 +298,6 @@ def validate_runtime_capabilities(
         BackendRole.EXECUTION,
         BackendRole.REPAIR,
         BackendRole.DEBUG_REPAIR,
-        BackendRole.COMPLETION_REPAIR,
     }
     if resolved_context is None and dispatch and role_requires_context:
         required = (
@@ -356,7 +342,6 @@ def validate_runtime_capabilities(
             BackendRole.PLANNING: descriptor.capabilities.supports_planning,
             BackendRole.REPAIR: descriptor.capabilities.supports_planning,
             BackendRole.DEBUG_REPAIR: descriptor.capabilities.supports_debug_repair,
-            BackendRole.COMPLETION_REPAIR: descriptor.capabilities.supports_planning,
         }[role]
     if dispatch and not role_supported:
         detail = ""
@@ -557,7 +542,6 @@ def validate_runtime_provider_contract(
             BackendRole.EXECUTION,
             BackendRole.REPAIR,
             BackendRole.DEBUG_REPAIR,
-            BackendRole.COMPLETION_REPAIR,
         }
         return {
             "backend": configuration.backend_name,
@@ -743,7 +727,6 @@ def runtime_provider_role_matrix(db: Session) -> dict[str, dict[str, Any]]:
         BackendRole.EXECUTION,
         BackendRole.REPAIR,
         BackendRole.DEBUG_REPAIR,
-        BackendRole.COMPLETION_REPAIR,
     ):
         try:
             configuration = resolve_runtime_configuration(db, role)
@@ -865,22 +848,12 @@ def resolve_backend_name_for_role(db: Session, role: BackendRole) -> str:
     role = _coerce_backend_role(role)
     if low_resource_single_model_enabled() and role in _LOW_RESOURCE_GENERATION_ROLES:
         return _low_resource_core_backend(db)
-    completion_repair_backend = (
-        getattr(settings, "COMPLETION_REPAIR_BACKEND", None)
-        or getattr(settings, "REPAIR_BACKEND", None)
-        or getattr(settings, "EXECUTION_BACKEND", None)
-    )
     role_setting = {
         BackendRole.PLANNING: getattr(settings, "PLANNING_BACKEND", None),
         BackendRole.EXECUTION: getattr(settings, "EXECUTION_BACKEND", None),
         BackendRole.DEBUG_REPAIR: getattr(settings, "DEBUG_REPAIR_BACKEND", None)
         or getattr(settings, "REPAIR_BACKEND", None),
         BackendRole.REPAIR: getattr(settings, "REPAIR_BACKEND", None),
-        # Completion repair historically inherits the active execution lane
-        # when no fast-route backend is configured.  The structured repair
-        # lane is preferred before the execution lane so an unset completion
-        # route cannot silently select native-tool execution.
-        BackendRole.COMPLETION_REPAIR: completion_repair_backend,
     }.get(role)
     if role_setting:
         return str(role_setting).strip()
@@ -915,23 +888,8 @@ def _role_model_family(db: Session, role: BackendRole, backend_name: str) -> str
         BackendRole.REPAIR: getattr(settings, "PLANNING_REPAIR_MODEL", ""),
         BackendRole.DEBUG_REPAIR: getattr(settings, "DEBUG_REPAIR_MODEL", "")
         or getattr(settings, "PLANNING_REPAIR_MODEL", ""),
-        BackendRole.COMPLETION_REPAIR: (
-            getattr(settings, "COMPLETION_REPAIR_MODEL", "")
-            or (
-                getattr(settings, "PLANNING_REPAIR_MODEL", "")
-                if not str(
-                    getattr(settings, "COMPLETION_REPAIR_BACKEND", "") or ""
-                ).strip()
-                else ""
-            )
-        ),
     }
     model_family = str(role_models[role] or "").strip()
-    if role is BackendRole.COMPLETION_REPAIR and not model_family:
-        raise RuntimeCapabilityError(
-            "COMPLETION_REPAIR_MODEL is not configured for the completion_repair role.",
-            code="provider_model_unavailable",
-        )
     return model_family or global_model_family
 
 
@@ -998,20 +956,15 @@ def _profile_for_role(db: Session, role: BackendRole) -> Optional[str]:
             DEBUG_REPAIR_ADAPTATION_PROFILE_KEY,
             "DEBUG_REPAIR_ADAPTATION_PROFILE",
         ),
-        BackendRole.COMPLETION_REPAIR: (
-            COMPLETION_REPAIR_ADAPTATION_PROFILE_KEY,
-            "COMPLETION_REPAIR_ADAPTATION_PROFILE",
-        ),
     }
     profile_key, setting_name = profile_settings[role]
     profile_name = _configured_profile_name(db, profile_key, setting_name)
     if profile_name:
         return profile_name
 
-    # Debug and completion repair inherit the repair profile before falling
-    # back to the compatible global profile. This mirrors their direct-path
-    # model fallback without routing those consumers in Stage A.
-    if role in {BackendRole.DEBUG_REPAIR, BackendRole.COMPLETION_REPAIR}:
+    # Debug repair inherits the repair profile, as it does the repair model,
+    # before falling back to the compatible global profile.
+    if role is BackendRole.DEBUG_REPAIR:
         return _configured_profile_name(
             db,
             REPAIR_ADAPTATION_PROFILE_KEY,

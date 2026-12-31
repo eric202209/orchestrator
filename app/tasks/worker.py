@@ -279,18 +279,6 @@ from app.services.orchestration.worker_identity import (
     preload_evaluator_module_for_worker as _preload_evaluator_module_for_worker,
     resolve_worker_identity_paths as _resolve_worker_identity_paths,
 )
-from app.services.execution.one_shot_dispatch import (
-    WorkerIdentityAttestation as _OneShotWorkerIdentityAttestation,
-)
-from app.services.execution.one_shot_routing import (
-    OneShotDelivery as _OneShotDelivery,
-    is_one_shot_delivery as _is_one_shot_delivery,
-    requested_authorization_uuid as _requested_one_shot_authorization_uuid,
-    route_one_shot_delivery as _route_one_shot_delivery,
-)
-from app.services.execution.one_shot_supervisor_client import (
-    configured_supervisor as _configured_one_shot_supervisor,
-)
 from app.services.orchestration.invocation_provenance import (
     INCONCLUSIVE as _INVOCATION_INCONCLUSIVE,
     InvocationProvenanceReference as _InvocationProvenanceReference,
@@ -731,104 +719,36 @@ def reconcile_backend_slots_on_boot(db) -> Optional[Dict[str, Any]]:
     return result
 
 
-def _one_shot_worker_identity_attestation(
-    expected_binding: Optional[Dict[str, Any]] = None,
-) -> Optional[Any]:
-    """This process's own boot identity record, or None when unavailable.
-
-    The recorded classification is used as-is; nothing here upgrades an
-    INCONCLUSIVE or pin-less record.
-    """
-
-    try:
-        if settings.CONTROLLED_WORKER_IDENTITY_REQUIRED:
-            if not isinstance(expected_binding, dict):
-                return None
-            evidence = verify_controlled_worker_identity(
-                source_root=settings.WORKER_SOURCE_ROOT,
-                runtime_root=settings.RUNTIME_ROOT,
-                pin_path=settings.WORKER_CANDIDATE_PIN_PATH,
-                pin_protected_root=(
-                    settings.WORKER_CANDIDATE_PIN_PROTECTED_ROOT
-                    or settings.RUNTIME_ROOT
-                ),
-                expected_node_identity=settings.CONTROLLED_WORKER_NODE_IDENTITY,
-                expected_pid=os.getpid(),
-                expected_binding=expected_binding,
-            )
-            if not evidence.identity_verified or evidence.manifest is None:
-                return None
-            return _OneShotWorkerIdentityAttestation.from_boot_manifest(
-                evidence.manifest
-            )
-        identity_paths = _resolve_worker_identity_paths(
-            source_root=settings.WORKER_SOURCE_ROOT,
-            runtime_root=settings.RUNTIME_ROOT,
-        )
-        manifest, _ = _matching_worker_boot_manifest(
-            identity_paths.identity_dir, _capture_process_identity()
-        )
-        if manifest is None:
-            return None
-        return _OneShotWorkerIdentityAttestation.from_boot_manifest(
-            _WorkerBootIdentityManifest.from_dict(manifest)
-        )
-    except Exception:
-        return None
+# A delivery of the retired one-shot route (P52-ARCH-12) carries this context key
+# or belongs to a Task with this profile. Its tables stay as evidence.
+_RETIRED_ONE_SHOT_CONTEXT_KEY = "one_shot_authorization_uuid"
+_RETIRED_ONE_SHOT_PROFILE = "executor-contained-planning/v1"
 
 
-def _one_shot_supervisor() -> Any:
-    # Unconfigured: UnavailableSupervisor. Partial or invalid: refuses.
-    return _configured_one_shot_supervisor(
-        settings.ONE_SHOT_SUPERVISOR_SOCKET, settings.ONE_SHOT_SUPERVISOR_UID
-    )
-
-
-def _route_one_shot_if_requested(
-    task_request: Any,
-    *,
-    session_id: int,
-    task_id: int,
-    task_execution_id: Optional[int],
-    expected_session_instance_id: Optional[str],
-    context: Optional[Dict[str, Any]],
-    continuation_present: bool,
+def _refuse_retired_one_shot(
+    task_id: int, context: Optional[Dict[str, Any]]
 ) -> Optional[Dict[str, Any]]:
-    """Return a terminal result for a one-shot delivery, else None.
+    """The refusal of a one-shot delivery; None for every other one.
 
-    Runs before the legacy lifecycle opens its session, lock, or cleanup, so
-    a one-shot delivery never reaches legacy execution, retry, or recovery.
+    Such a delivery was authorized for another executor and must not fall
+    through to normal execution. A database error propagates for that reason.
     """
 
-    db = get_db_session()
-    try:
-        if not _is_one_shot_delivery(db, task_id, context):
-            return None
-        delivery_info = getattr(task_request, "delivery_info", None) or {}
-        result = _route_one_shot_delivery(
-            db,
-            _OneShotDelivery(
-                session_id=session_id,
-                task_id=task_id,
-                task_execution_id=task_execution_id,
-                expected_session_instance_id=expected_session_instance_id,
-                authorization_uuid=_requested_one_shot_authorization_uuid(context),
-                continuation_present=continuation_present,
-                redelivered=bool(
-                    delivery_info.get("redelivered")
-                    or getattr(task_request, "retries", 0)
-                ),
-            ),
-            worker_identity=lambda: _one_shot_worker_identity_attestation(
-                (context or {}).get(CONTROLLED_WORKER_IDENTITY_CONTEXT_KEY)
-                if settings.CONTROLLED_WORKER_IDENTITY_REQUIRED
-                else None
-            ),
-            supervisor=_one_shot_supervisor(),
-        )
-        return result.as_task_result()
-    finally:
-        db.close()
+    requested = (context or {}).get(_RETIRED_ONE_SHOT_CONTEXT_KEY) is not None
+    if not requested:
+        db = get_db_session()
+        try:
+            profile = db.query(Task.execution_profile).filter(Task.id == task_id)
+            requested = profile.scalar() == _RETIRED_ONE_SHOT_PROFILE
+        finally:
+            db.close()
+    if not requested:
+        return None
+    logger.warning("[ONE_SHOT] refused: route retired, task_id=%s", task_id)
+    return {
+        "status": "one_shot_refused",
+        "one_shot": {"status": "REFUSED", "reason": "ROUTE_RETIRED"},
+    }
 
 
 class AcceptanceAuthorityRefusal(ValueError):
@@ -1051,22 +971,7 @@ def execute_orchestration_task(
         timeout_seconds: Maximum execution time
         context: Additional context
     """
-    one_shot_result = _route_one_shot_if_requested(
-        self.request,
-        session_id=session_id,
-        task_id=task_id,
-        task_execution_id=task_execution_id,
-        expected_session_instance_id=expected_session_instance_id,
-        context=context,
-        continuation_present=any(
-            value is not None
-            for value in (
-                continuation_task_id,
-                continuation_kind,
-                continuation_retry_count,
-            )
-        ),
-    )
+    one_shot_result = _refuse_retired_one_shot(task_id, context)
     if one_shot_result is not None:
         return one_shot_result
     invocation_started_at = datetime.now(timezone.utc)

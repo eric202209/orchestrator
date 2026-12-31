@@ -238,7 +238,7 @@ def test_repair_completion_rejects_deleted_existing_test(tmp_path: Path):
     assert "test_preservation_violation" in evidence["semantic_violation_codes"]
 
 
-def test_repair_completion_rejects_only_newly_generated_regression_tests(
+def test_repair_with_only_newly_generated_tests_is_held_for_review(
     tmp_path: Path,
 ):
     project_dir = tmp_path / "project"
@@ -279,7 +279,8 @@ def test_repair_completion_rejects_only_newly_generated_regression_tests(
         },
     )
 
-    assert verdict.accepted is False
+    # Held for review, never released without one.
+    assert verdict.status == "warning"
     evidence = verdict.details["validation_evidence"]
     assert evidence["verification_insufficient"] is True
     assert evidence["pre_existing_test_files"] == []
@@ -375,7 +376,8 @@ def test_untrusted_legacy_behavior_baseline_cannot_satisfy_repair_evidence(
         },
     )
 
-    assert verdict.accepted is False
+    # Held for review, never released without one.
+    assert verdict.status == "warning"
     evidence = verdict.details["validation_evidence"]
     assert "behavior_baseline_passed" not in evidence
     assert evidence["verification_insufficient"] is True
@@ -559,7 +561,7 @@ def test_fresh_repair_task_still_requires_independent_evidence(tmp_path: Path):
     # Phase 31C-R3: the strict explicit-repair-intent rule keys off whether any
     # pre-existing source exists to protect. Here `util.py` pre-existed (not in
     # added_files), so a "fix the regression" task validated only by its own
-    # newly generated tests must still be rejected.
+    # newly generated tests must still wait for a reviewer.
     project_dir = tmp_path / "project"
     test_file = project_dir / "tests" / "test_app.py"
     test_file.parent.mkdir(parents=True)
@@ -613,7 +615,8 @@ def test_fresh_repair_task_still_requires_independent_evidence(tmp_path: Path):
         },
     )
 
-    assert verdict.accepted is False
+    # Held for review, never released without one.
+    assert verdict.status == "warning"
     evidence = verdict.details["validation_evidence"]
     assert evidence["fresh_bootstrap_generated_test_evidence"] is False
     assert evidence["requires_independent_evidence"] is True

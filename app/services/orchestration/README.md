@@ -28,18 +28,16 @@ This package holds the internal orchestration pipeline used by the worker.
 - `phases/planning_flow.py`
   - planning retries, minimal-prompt fallback, plan repair, plan validation
 - `phases/execution_loop.py`
-  - the step-by-step execution/debug/revision state machine
+  - the step-by-step execution and bounded debug repair
 - `phases/completion_flow.py`
   - completion validation, baseline publish validation, final status/report handling
-- `phases/completion_repair_capsule.py`
-  - bounded completion-repair prompt capsule rendering
 - `phases/failure_flow.py`
   - top-level exception handling and error checkpoint behavior
 
 - `execution/execution_flow.py`
   - step assessment and timeout helpers
 - `execution/step_support.py`
-  - step self-repair and execution-result coercion
+  - execution-result coercion
 - `validation/workspace_guard.py`
   - workspace/path normalization and isolation enforcement
 - `validation/parsing.py`
@@ -47,7 +45,7 @@ This package holds the internal orchestration pipeline used by the worker.
 - `operations/file_ops_contract.py`
   - typed file operation shape and rendering helpers
 - `context/assembly.py`
-  - planning, execution, and completion-repair prompt context assembly
+  - planning, execution, and summary prompt context assembly
 - `diagnostics/debug_feedback.py`
   - runtime failure classification and bounded debug repair prompts
 - `diagnostics/evidence_capsule.py`

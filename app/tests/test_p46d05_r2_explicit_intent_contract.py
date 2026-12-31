@@ -355,12 +355,15 @@ def test_frozen_task_c_reaches_review(world, monkeypatch):  # noqa: F811
     assert _mutable_paths(world) == {"shiftplan/shifts.py"}
 
 
-def test_frozen_task_c_still_needs_its_verification(world, monkeypatch):  # noqa: F811
-    state, error, _, _ = _replay(
+def test_frozen_task_c_without_a_check_is_held_not_published(
+    world, monkeypatch  # noqa: F811
+):
+    state, error, changes, _ = _replay(
         world, monkeypatch, TASK_C, TASK_C["plan"][:1], profile="full_lifecycle"
     )
-    assert state["task"] == TaskStatus.FAILED
-    assert "verification" in error.lower()
+    _assert_held(state, error)
+    assert changes["modified"] == ["shiftplan/shifts.py"]
+    assert _captured_files(world) == TASK_C["candidate"]
 
 
 @pytest.mark.parametrize(
@@ -415,13 +418,9 @@ def test_frozen_task_b_report_reaches_review(world, monkeypatch, text):  # noqa:
             ),
             "mutates app source assets",
         ),
-        (
-            _report_plan(commands=['grep -n "attempt" mailrelay/worker.py']),
-            "planning_invalid_commands_after_repair",
-        ),
         (_report_plan(ops=[], expected_files=[]), "without runnable commands"),
     ],
-    ids=["extra-report", "implementation", "inspection-command", "empty-step"],
+    ids=["extra-report", "implementation", "empty-step"],
 )
 def test_wrong_review_plans_are_still_refused(
     world, monkeypatch, plan, refusal  # noqa: F811
@@ -435,3 +434,13 @@ def test_wrong_review_plans_are_still_refused(
     assert refusal in error + logged
     assert launcher.requests == []
     assert not any((changes or {}).values())
+
+
+def test_a_look_beside_the_report_is_left_out(world, monkeypatch):  # noqa: F811
+    plan = _report_plan(commands=['grep -n "attempt" mailrelay/worker.py'])
+    state, error, changes, launcher = _replay(
+        world, monkeypatch, TASK_B, plan, profile="review_only"
+    )
+    _assert_held(state, error)
+    assert launcher.requests == []
+    assert changes == {"added": ["docs/review.md"], "modified": [], "deleted": []}

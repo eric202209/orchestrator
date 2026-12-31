@@ -37,20 +37,17 @@ def _set_a0_compatible_settings(db_session, monkeypatch):
     monkeypatch.setattr(settings, "EXECUTION_BACKEND", None)
     monkeypatch.setattr(settings, "REPAIR_BACKEND", None)
     monkeypatch.setattr(settings, "DEBUG_REPAIR_BACKEND", None)
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_BACKEND", None)
     monkeypatch.setattr(settings, "PLANNER_MODEL", "")
     monkeypatch.setattr(settings, "EXECUTION_MODEL", "")
     monkeypatch.setattr(settings, "OLLAMA_AGENT_MODEL", "execution-model")
     monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "repair-model")
     monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 200000)
     monkeypatch.setattr(settings, "DEBUG_REPAIR_MODEL", "")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_MODEL", "completion-model")
     for setting_name in (
         "PLANNING_ADAPTATION_PROFILE",
         "EXECUTION_ADAPTATION_PROFILE",
         "REPAIR_ADAPTATION_PROFILE",
         "DEBUG_REPAIR_ADAPTATION_PROFILE",
-        "COMPLETION_REPAIR_ADAPTATION_PROFILE",
     ):
         monkeypatch.setattr(settings, setting_name, None)
     set_setting_value(db_session, AGENT_BACKEND_KEY, "local_openclaw")
@@ -147,56 +144,6 @@ def test_repair_and_debug_repair_keep_direct_path_model_backend_fallbacks(
     }
 
 
-def test_completion_repair_explicit_model_is_role_owned(db_session, monkeypatch):
-    _set_a0_compatible_settings(db_session, monkeypatch)
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_BACKEND", "direct_ollama")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_MODEL", "qwen3-coder:30b")
-    monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "qwen-local")
-
-    configuration = resolve_runtime_configuration(
-        db_session, BackendRole.COMPLETION_REPAIR
-    )
-
-    assert configuration.to_dict() == {
-        "role": "completion_repair",
-        "backend_name": "direct_ollama",
-        "model_family": "qwen3-coder:30b",
-        "adaptation_profile": "ollama_default",
-    }
-
-
-def test_role_inventory_reports_completion_repair_from_runtime_resolver(
-    db_session, monkeypatch
-):
-    _set_a0_compatible_settings(db_session, monkeypatch)
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_BACKEND", "direct_ollama")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_MODEL", "qwen3-coder:30b")
-
-    matrix = runtime_provider_role_matrix(db_session)
-    completion = matrix["completion_repair"]
-
-    assert completion["backend"] == "direct_ollama"
-    assert completion["role"] == "completion_repair"
-    assert completion["provider_ready"] is True
-    assert completion["model"] == "qwen3-coder:30b"
-    assert completion["adaptation_profile"] == "ollama_default"
-
-
-def test_completion_repair_blank_model_fails_closed_without_cross_lane_fallback(
-    db_session, monkeypatch
-):
-    _set_a0_compatible_settings(db_session, monkeypatch)
-    monkeypatch.setattr(settings, "EXECUTION_BACKEND", "direct_ollama")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_BACKEND", "direct_ollama")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_MODEL", "")
-    monkeypatch.setattr(settings, "PLANNING_REPAIR_MODEL", "qwen-local")
-    monkeypatch.setattr(settings, "EXECUTION_MODEL", "execution-model")
-    monkeypatch.setattr(settings, "OLLAMA_AGENT_MODEL", "ollama-model")
-
-    with pytest.raises(RuntimeCapabilityError, match="COMPLETION_REPAIR_MODEL"):
-        resolve_runtime_configuration(db_session, BackendRole.COMPLETION_REPAIR)
-
-
 @pytest.mark.parametrize(
     ("role", "backend", "profile_setting", "profile"),
     [
@@ -216,12 +163,6 @@ def test_completion_repair_blank_model_fails_closed_without_cross_lane_fallback(
             BackendRole.DEBUG_REPAIR,
             "direct_ollama",
             "DEBUG_REPAIR_ADAPTATION_PROFILE",
-            "ollama_default",
-        ),
-        (
-            BackendRole.COMPLETION_REPAIR,
-            "direct_ollama",
-            "COMPLETION_REPAIR_ADAPTATION_PROFILE",
             "ollama_default",
         ),
     ],
@@ -268,11 +209,9 @@ def test_factory_uniformly_attaches_configuration_and_metadata(db_session, monke
     monkeypatch.setattr(settings, "EXECUTION_BACKEND", "direct_ollama")
     monkeypatch.setattr(settings, "REPAIR_BACKEND", "local_openclaw")
     monkeypatch.setattr(settings, "DEBUG_REPAIR_BACKEND", "openai_chat_completions")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_BACKEND", "direct_ollama")
     monkeypatch.setattr(settings, "PLANNER_MODEL", "planner-model")
     monkeypatch.setattr(settings, "EXECUTION_MODEL", "execution-model")
     monkeypatch.setattr(settings, "DEBUG_REPAIR_MODEL", "debug-model")
-    monkeypatch.setattr(settings, "COMPLETION_REPAIR_MODEL", "completion-model")
 
     for role in ALL_ROLES:
         runtime = create_agent_runtime(db_session, session_id=None, role=role)

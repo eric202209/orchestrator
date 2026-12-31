@@ -198,23 +198,24 @@ def test_malformed_verification_after_repair_is_a_shape_failure(
 
 
 @pytest.mark.parametrize(
-    ("verification", "isolation"),
+    "verification",
     [
-        ("cd /etc && python -m pytest -q", True),
-        ('python -c "from calculator import value; assert value() == 2"', False),
+        "cd /etc && python -m pytest -q",
+        'python -c "from calculator import value; assert value() == 2"',
     ],
 )
-def test_string_commands_keep_isolation_and_admission(
-    world, monkeypatch, verification, isolation  # noqa: F811
+def test_a_check_outside_the_contained_route_never_runs(
+    world, monkeypatch, verification  # noqa: F811
 ):
     monkeypatch.setattr(settings, "PLANNING_REPAIR_CONTEXT_TOKENS", 200_000)
     launcher = _launcher(monkeypatch)
-    _repairs, error, messages = _run_world(world, [_step(verification)])
+    repairs, _error, _messages = _run_world(world, [_step(verification)])
 
-    assert launcher.requests == []
-    assert world.state()["task"] == TaskStatus.FAILED
-    assert "verification is a JSON" not in error
-    assert any("escaped the task workspace" in text for text in messages) is isolation
+    # The Engine runs the project's own test of the changed file instead.
+    assert repairs == []
+    requests = [json.loads(request.code) for request in launcher.requests]
+    assert requests and "/etc" not in str(requests)
+    assert {request["tool"] for request in requests} <= {"pytest", "compileall"}
 
 
 # --- C. Acquisition continuity ---------------------------------------------------

@@ -1539,7 +1539,7 @@ def test_ops_fix_write_file_new_field_reports_invalid_ops_not_missing_command(tm
     }
 
 
-def test_unrelated_unknown_failure_stays_legacy_ineligible(tmp_path):
+def test_unrelated_unknown_failure_is_repaired_like_any_other(tmp_path):
     envelope = build_debug_feedback_envelope(
         task_execution_id=123,
         task_id=45,
@@ -1552,208 +1552,7 @@ def test_unrelated_unknown_failure_stays_legacy_ineligible(tmp_path):
     )
 
     assert envelope.failure_class == "unknown"
-    assert not envelope.eligible_for_debug_repair
-
-
-def test_command_fix_replaces_failed_structured_ops_before_retry(db_session, tmp_path):
-    runtime = _FakeRuntime(
-        [
-            {
-                "output": json.dumps(
-                    {
-                        "fix_type": "command_fix",
-                        "analysis": "Run a direct JSON update instead of retrying the stale replace op.",
-                        "fix": "node -e \"console.log('patched')\"",
-                        "confidence": "HIGH",
-                    }
-                )
-            },
-            {
-                "status": "success",
-                "output": "patched",
-                "files_changed": ["package.json"],
-            },
-        ]
-    )
-    ctx, _execution = _make_run_context(
-        db_session,
-        tmp_path,
-        runtime=runtime,
-        step_overrides={
-            "description": "Update package.json",
-            "ops": [
-                {
-                    "op": "replace_in_file",
-                    "path": "package.json",
-                    "old": '"version": "1.0.0"',
-                    "new": '"version": "1.1.0"',
-                }
-            ],
-            "commands": [],
-            "expected_files": ["package.json"],
-        },
-    )
-    (ctx.orchestration_state.project_dir / "package.json").write_text(
-        '{"name":"demo","version":"1.1.0"}\n',
-        encoding="utf-8",
-    )
-
-    accepted_plan = deepcopy(ctx.orchestration_state.plan)
-    result = execute_step_loop_with_observed_baselines(
-        ctx=ctx,
-        extract_structured_text=_extract_structured_text,
-        normalize_step=_normalize_step,
-        normalize_plan_with_live_logging=lambda *args, **kwargs: [],
-        workspace_violation_error_cls=RuntimeError,
-        write_project_state_snapshot_fn=lambda *args, **kwargs: None,
-        record_live_log_fn=lambda *args, **kwargs: None,
-    )
-
-    assert result["status"] == "completed"
-    retried = _retry_time_steps(ctx, 0)
-    assert len(retried) == 1
-    repaired_step = retried[0]
-    assert repaired_step["commands"] == ["node -e \"console.log('patched')\""]
-    assert repaired_step.get("ops") == []
-    assert ctx.orchestration_state.plan == accepted_plan
-
-
-def test_code_fix_verification_replaces_stale_commands_before_retry(
-    db_session, tmp_path
-):
-    runtime = _FakeRuntime(
-        [
-            {
-                "status": "success",
-                "output": "index present",
-            },
-            {
-                "output": json.dumps(
-                    {
-                        "fix_type": "code_fix",
-                        "analysis": "Use the existing nested stylesheet path.",
-                        "fix": "Verify css/style.css instead of style.css.",
-                        "verification": "ls css",
-                        "expected_files": ["index.html", "css/style.css"],
-                        "confidence": "HIGH",
-                    }
-                )
-            },
-            {
-                "status": "success",
-                "output": "verified",
-            },
-        ]
-    )
-    ctx, _execution = _make_run_context(
-        db_session,
-        tmp_path,
-        runtime=runtime,
-        step_overrides={
-            "description": "Inspect existing page",
-            "commands": ["cat index.html", "cat style.css"],
-            "verification": "",
-            "expected_files": ["index.html", "style.css"],
-        },
-    )
-    (ctx.orchestration_state.project_dir / "index.html").write_text(
-        "<link rel='stylesheet' href='css/style.css'>",
-        encoding="utf-8",
-    )
-    (ctx.orchestration_state.project_dir / "css").mkdir()
-    (ctx.orchestration_state.project_dir / "css" / "style.css").write_text(
-        "body { color: green; }",
-        encoding="utf-8",
-    )
-
-    accepted_plan = deepcopy(ctx.orchestration_state.plan)
-    result = execute_step_loop_with_observed_baselines(
-        ctx=ctx,
-        extract_structured_text=_extract_structured_text,
-        normalize_step=_normalize_step,
-        normalize_plan_with_live_logging=lambda *args, **kwargs: [],
-        workspace_violation_error_cls=RuntimeError,
-        write_project_state_snapshot_fn=lambda *args, **kwargs: None,
-        record_live_log_fn=lambda *args, **kwargs: None,
-    )
-
-    assert result["status"] == "completed"
-    retried = _retry_time_steps(ctx, 0)
-    # The first retry reran the unchanged step; the last one ran the fix.
-    assert len(retried) == 2
-    assert retried[0]["commands"] == ["cat index.html", "cat style.css"]
-    repaired_step = retried[-1]
-    assert repaired_step["commands"] == ["ls css"]
-    assert repaired_step["verification"] == "ls css"
-    assert repaired_step["expected_files"] == ["index.html", "css/style.css"]
-    assert ctx.orchestration_state.plan == accepted_plan
-
-
-def test_non_actionable_code_fix_for_structured_ops_is_rejected(db_session, tmp_path):
-    runtime = _FakeRuntime(
-        [
-            {
-                "status": "failed",
-                "output": "FAILED tests/test_demo.py::test_value",
-                "error": "AssertionError: value missing",
-                "returncode": 1,
-            },
-            {
-                "output": json.dumps(
-                    {
-                        "fix_type": "code_fix",
-                        "analysis": "The JSON needs a scripts field.",
-                        "fix": "Edit package.json to add scripts.test.",
-                        "confidence": "MEDIUM",
-                    }
-                )
-            },
-            {
-                "status": "success",
-                "output": "this retry should not run",
-            },
-        ]
-    )
-    ctx, _execution = _make_run_context(
-        db_session,
-        tmp_path,
-        runtime=runtime,
-        step_overrides={
-            "description": "Update package.json",
-            "ops": [
-                {
-                    "op": "replace_in_file",
-                    "path": "package.json",
-                    "old": '"version": "1.0.0"',
-                    "new": '"version": "1.1.0"',
-                }
-            ],
-            "commands": [],
-            "expected_files": ["package.json"],
-        },
-    )
-    (ctx.orchestration_state.project_dir / "package.json").write_text(
-        '{"name":"demo","version":"1.1.0"}\n',
-        encoding="utf-8",
-    )
-
-    result = execute_step_loop_with_observed_baselines(
-        ctx=ctx,
-        extract_structured_text=_extract_structured_text,
-        normalize_step=_normalize_step,
-        normalize_plan_with_live_logging=lambda *args, **kwargs: [],
-        workspace_violation_error_cls=RuntimeError,
-        write_project_state_snapshot_fn=lambda *args, **kwargs: None,
-        record_live_log_fn=lambda *args, **kwargs: None,
-    )
-
-    assert result == {
-        "status": "failed",
-        "reason": "non_actionable_code_fix_for_structured_ops",
-    }
-    assert len(runtime.prompts) == 1
-    assert ctx.task.status == TaskStatus.FAILED
-    assert "not actionable" in ctx.task.error_message
+    assert envelope.eligible_for_debug_repair
 
 
 def test_max_step_attempts_pauses_session(db_session, tmp_path, monkeypatch):
@@ -1796,33 +1595,27 @@ def test_max_step_attempts_pauses_session(db_session, tmp_path, monkeypatch):
     assert ctx.session.last_alert_level == "error"
 
 
-def test_typed_ops_fix_replaces_failed_structured_ops_before_retry(
-    db_session, tmp_path
-):
+def test_a_stale_edit_is_repaired_by_the_bounded_repair(db_session, tmp_path):
+    edit = {
+        "op": "replace_in_file",
+        "path": "src/demo.py",
+        "old": "VERSION = 1\n",
+        "new": "VERSION = 2\n",
+    }
+    repaired = {**edit, "old": 'VERSION = "1"\n'}
     runtime = _FakeRuntime(
         [
             {
                 "output": json.dumps(
-                    {
-                        "fix_type": "replace_op",
-                        "analysis": "Rewrite package.json because exact replacement is stale.",
-                        "replacement_ops": [
-                            {
-                                "op": "write_file",
-                                "path": "package.json",
-                                "content": '{"name":"demo","version":"1.1.0","scripts":{"test":"echo test ok"}}\n',
-                            }
-                        ],
-                        "verification": "node -e \"const p=require('./package.json'); if(p.version !== '1.1.0') process.exit(1)\"",
-                        "expected_files": ["package.json"],
-                    }
+                    [
+                        {
+                            "diagnosis": "The old text has quotes.",
+                            "repair_type": "ops_fix",
+                            "ops": [repaired],
+                        }
+                    ]
                 )
-            },
-            {
-                "status": "success",
-                "output": "write_file package.json",
-                "files_changed": ["package.json"],
-            },
+            }
         ]
     )
     ctx, _execution = _make_run_context(
@@ -1830,23 +1623,15 @@ def test_typed_ops_fix_replaces_failed_structured_ops_before_retry(
         tmp_path,
         runtime=runtime,
         step_overrides={
-            "description": "Update package.json",
-            "ops": [
-                {
-                    "op": "replace_in_file",
-                    "path": "package.json",
-                    "old": '"version": "1.0.0"',
-                    "new": '"version": "1.1.0"',
-                }
-            ],
+            "description": "Update the version",
+            "ops": [edit],
             "commands": [],
-            "expected_files": ["package.json"],
+            "expected_files": ["src/demo.py"],
         },
     )
-    (ctx.orchestration_state.project_dir / "package.json").write_text(
-        '{"name":"demo","version":"1.1.0"}\n',
-        encoding="utf-8",
-    )
+    source = ctx.orchestration_state.project_dir / "src" / "demo.py"
+    source.parent.mkdir(exist_ok=True)
+    source.write_text('VERSION = "1"\n', encoding="utf-8")
 
     accepted_plan = deepcopy(ctx.orchestration_state.plan)
     result = execute_step_loop_with_observed_baselines(
@@ -1859,169 +1644,10 @@ def test_typed_ops_fix_replaces_failed_structured_ops_before_retry(
         record_live_log_fn=lambda *args, **kwargs: None,
     )
 
-    assert result["status"] == "completed"
-    retried = _retry_time_steps(ctx, 0)
-    assert len(retried) == 1
-    repaired_step = retried[0]
-    assert repaired_step["commands"] == []
-    assert repaired_step["ops"] == [
-        {
-            "op": "write_file",
-            "path": "package.json",
-            "content": '{"name":"demo","version":"1.1.0","scripts":{"test":"echo test ok"}}\n',
-        }
-    ]
-    assert (ctx.orchestration_state.project_dir / "package.json").read_text(
-        encoding="utf-8"
-    ) == '{"name":"demo","version":"1.1.0","scripts":{"test":"echo test ok"}}\n'
+    assert len(runtime.prompts) == 1
+    assert result["status"] == "completed", ctx.orchestration_state.abort_reason
+    assert source.read_text(encoding="utf-8") == "VERSION = 2\n"
     assert ctx.orchestration_state.plan == accepted_plan
-
-
-def test_wrapped_typed_ops_fix_applies_to_repeated_structured_op_failures(
-    db_session, tmp_path
-):
-    runtime = _FakeRuntime(
-        [
-            {
-                "output": json.dumps(
-                    {
-                        "fix_type": "replace_op",
-                        "analysis": "Rewrite package.json because exact replacement is stale.",
-                        "replacement_ops": [
-                            {
-                                "op": "write_file",
-                                "path": "package.json",
-                                "content": '{"name":"demo","version":"1.1.0","scripts":{"test":"echo test ok"}}\n',
-                            }
-                        ],
-                        "expected_files": ["package.json"],
-                    }
-                )
-            },
-            {
-                "output": json.dumps(
-                    {
-                        "projectContextChars": 15365,
-                        "nonProjectContextChars": 33281,
-                        "finalAssistantVisibleText": (
-                            "```json\n"
-                            "{\n"
-                            '  "fix_type": "replace_op",\n'
-                            '  "analysis": "Rewrite README.md because exact replacement is stale.",\n'
-                            '  "replacement_ops": [\n'
-                            '    {"op": "write_file", "path": "README.md", "content": "# Demo\\n\\nPackage metadata fixture.\\n\\n## Changelog\\n- 1.1.0\\n"}\n'
-                            "  ],\n"
-                            '  "confidence": "HIGH"\n'
-                            "}\n```"
-                        ),
-                    }
-                )
-            },
-        ]
-    )
-    ctx, _execution = _make_run_context(
-        db_session,
-        tmp_path,
-        runtime=runtime,
-        step_overrides={
-            "description": "Update package.json",
-            "ops": [
-                {
-                    "op": "replace_in_file",
-                    "path": "package.json",
-                    "old": '"version": "1.0.0"',
-                    "new": '"version": "1.1.0"',
-                }
-            ],
-            "commands": [],
-            "expected_files": ["package.json"],
-        },
-    )
-    ctx.orchestration_state.plan.append(
-        {
-            "step_number": 2,
-            "description": "Update README.md version",
-            "ops": [
-                {
-                    "op": "replace_in_file",
-                    "path": "README.md",
-                    "old": "Version: 1.0.0",
-                    "new": "Version: 1.1.0",
-                }
-            ],
-            "commands": [],
-            "verification": "",
-            "rollback": None,
-            "expected_files": ["README.md"],
-        }
-    )
-    ctx.orchestration_state.reasoning_artifact["planned_actions"] = [
-        "Update package.json",
-        "Update README.md version",
-    ]
-    checkpoint = (
-        db_session.query(TaskCheckpoint)
-        .filter(
-            TaskCheckpoint.task_id == ctx.task_id,
-            TaskCheckpoint.session_id == ctx.session_id,
-            TaskCheckpoint.checkpoint_type == "validation_plan",
-        )
-        .one()
-    )
-    authority = executor_test_authority(
-        ctx.orchestration_state.project_dir,
-        [],
-        plan=ctx.orchestration_state.plan,
-        existing_paths=["package.json", "README.md"],
-    )
-    checkpoint.state_snapshot = json.dumps(
-        {
-            "stage": "plan",
-            "status": "accepted",
-            "details": {"accepted_path_authority": authority.to_dict()},
-        }
-    )
-    db_session.flush()
-    (ctx.orchestration_state.project_dir / "package.json").write_text(
-        '{"name":"demo","version":"1.1.0"}\n',
-        encoding="utf-8",
-    )
-    (ctx.orchestration_state.project_dir / "README.md").write_text(
-        "# Demo\n\nPackage metadata fixture.\n",
-        encoding="utf-8",
-    )
-
-    accepted_plan = deepcopy(ctx.orchestration_state.plan)
-    result = execute_step_loop_with_observed_baselines(
-        ctx=ctx,
-        extract_structured_text=_extract_structured_text,
-        normalize_step=_normalize_step,
-        normalize_plan_with_live_logging=lambda *args, **kwargs: [],
-        workspace_violation_error_cls=RuntimeError,
-        write_project_state_snapshot_fn=lambda *args, **kwargs: None,
-        record_live_log_fn=lambda *args, **kwargs: None,
-    )
-
-    assert result["status"] == "completed", result
-    assert len(runtime.prompts) == 2
-    retried_first = _retry_time_steps(ctx, 0)
-    assert len(retried_first) == 1
-    assert retried_first[0]["ops"][0]["op"] == "write_file"
-    retried_second = _retry_time_steps(ctx, 1)
-    assert len(retried_second) == 1
-    assert retried_second[0]["ops"] == [
-        {
-            "op": "write_file",
-            "path": "README.md",
-            "content": (
-                "# Demo\n\nPackage metadata fixture.\n\n## Changelog\n- 1.1.0\n"
-            ),
-        }
-    ]
-    assert ctx.orchestration_state.plan == accepted_plan
-    assert "1.1.0" in (ctx.orchestration_state.project_dir / "README.md").read_text(
-        encoding="utf-8"
-    )
 
 
 def test_phase7f_ops_fix_stale_replace_correction_prevents_partial_mutation(

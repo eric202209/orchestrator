@@ -39,6 +39,9 @@ class _Query:
     def first(self):
         return self._result
 
+    def scalar(self):
+        return None
+
 
 class _DB:
     def __init__(self, session, task):

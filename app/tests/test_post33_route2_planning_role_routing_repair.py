@@ -251,7 +251,7 @@ def test_execution_role_structured_response_metadata_uses_generic_contract(
 
 @pytest.mark.parametrize(
     "role",
-    [BackendRole.REPAIR, BackendRole.DEBUG_REPAIR, BackendRole.COMPLETION_REPAIR],
+    [BackendRole.REPAIR, BackendRole.DEBUG_REPAIR],
 )
 def test_repair_roles_keep_existing_execute_task_contract(db_session, role):
     """Repair behavior on execute_task is preserved exactly.
@@ -347,15 +347,12 @@ def test_repair_roles_are_not_redirected_through_planning_settings(
 
     repair = _runtime(db_session, BackendRole.REPAIR)
     debug = _runtime(db_session, BackendRole.DEBUG_REPAIR)
-    completion = _runtime(db_session, BackendRole.COMPLETION_REPAIR)
 
     assert repair._base_url == "http://repair.test:8000/v1"
     assert repair._api_key() == "repair-dummy"
     assert debug._base_url == "http://debug.test:8000/v1"
     assert debug._api_key() == "debug-dummy"
-    assert completion._base_url == "http://repair.test:8000/v1"
-    assert completion._api_key() == "repair-dummy"
-    for runtime in (repair, debug, completion):
+    for runtime in (repair, debug):
         assert runtime._base_url != PLANNING_GATEWAY
 
 
@@ -471,6 +468,5 @@ def test_no_discovery_backend_role_or_setting_was_added():
         "execution",
         "debug_repair",
         "repair",
-        "completion_repair",
     ]
     assert not hasattr(settings, "DISCOVERY_BACKEND")

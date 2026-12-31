@@ -3,10 +3,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-from app.models import SystemSetting
 from app.services.orchestration.context.assembly import (
-    DebugPromptInputs,
-    assemble_debugging_prompt,
     assemble_execution_prompt,
     assemble_task_summary_prompt,
 )
@@ -74,38 +71,6 @@ def test_assemble_execution_prompt_uses_active_adaptation_profile(
     assert payload["context"]["Project Directory"] == str(tmp_path)
     assert payload["context"]["Expected Files"] == ["src/auth.py"]
     assert "Implement auth retry handling" in payload["prompt_body"]
-
-
-def test_assemble_debugging_prompt_uses_db_selected_adaptation_profile(
-    db_session, tmp_path
-):
-    db_session.add(
-        SystemSetting(
-            key="orchestrator_adaptation_profile",
-            value="openai_responses_default",
-        )
-    )
-    db_session.commit()
-
-    ctx = _build_ctx(tmp_path, db=db_session)
-    payload = json.loads(
-        assemble_debugging_prompt(
-            ctx,
-            DebugPromptInputs(
-                step_description="Implement auth retry handling",
-                error_message="pytest failed with import error",
-                command_output="Traceback: import error",
-                verification_output="FAILED tests/test_auth.py",
-                attempt_number=2,
-                max_attempts=3,
-            ),
-        )
-    )
-
-    assert payload["execution_mode"] == "debugging"
-    assert payload["context"]["Attempt Number"] == 2
-    assert payload["context"]["Max Attempts"] == 3
-    assert "pytest failed with import error" in payload["prompt_body"]
 
 
 def test_assemble_task_summary_prompt_uses_active_adaptation_profile(

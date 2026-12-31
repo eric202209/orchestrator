@@ -76,13 +76,12 @@ def test_a_new_failure_is_repaired_without_the_old_one(attempt, failing_project)
     assert facts.review["outcome"] == "hold_for_review"
 
 
-def test_a_new_failure_that_stays_is_not_delivered(attempt, failing_project):
+def test_an_own_test_that_stays_wrong_is_not_a_passed_check(attempt, failing_project):
     failing_project()
     other_wrong = c4._replace(c4.WRONG, c4.WRONG.replace('"C"', '"D"'))
     facts = attempt(c4._repair(other_wrong))
 
-    assert facts.status is TaskStatus.FAILED
-    assert facts.review.get("outcome") != "hold_for_review"
+    c4.assert_left_to_review(facts)
 
 
 def test_an_old_failure_of_the_changed_code_is_not_set_aside(attempt, failing_project):
@@ -143,7 +142,7 @@ def test_a_wrong_change_behind_an_old_failure_is_still_repaired(
     )
     facts = attempt({"output": "not json"})
 
-    assert facts.status is TaskStatus.FAILED
+    assert facts.review["verification_insufficient"] is True
     assert "OSError" not in facts.prompts[0].partition("FAILURES")[2][:600]
 
 

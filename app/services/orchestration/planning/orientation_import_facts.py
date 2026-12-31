@@ -36,7 +36,7 @@ SCRIPT_SUFFIXES = (".ts", ".tsx", ".js", ".jsx")
 MAX_IMPORT_SOURCE_BYTES = 1024 * 1024
 
 _TEST_SEGMENTS = frozenset({"test", "tests", "__tests__", "__mocks__"})
-_GENERATED_SEGMENTS = frozenset({"build", "dist", "generated", "__generated__"})
+GENERATED_SEGMENTS = frozenset({"build", "dist", "generated", "__generated__"})
 _SCRIPT_RESOLUTION_SUFFIXES = ("", *SCRIPT_SUFFIXES) + tuple(
     f"/index{suffix}" for suffix in SCRIPT_SUFFIXES
 )
@@ -67,7 +67,7 @@ def is_test_path(path: str) -> bool:
 def _import_fact_file(path: str) -> bool:
     if not path.endswith(PYTHON_SUFFIXES + SCRIPT_SUFFIXES):
         return False
-    return not any(part in _GENERATED_SEGMENTS for part in path.split("/")[:-1])
+    return not any(part in GENERATED_SEGMENTS for part in path.split("/")[:-1])
 
 
 def is_import_fact_source(path: str) -> bool:

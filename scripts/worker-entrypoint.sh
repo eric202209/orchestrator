@@ -290,7 +290,6 @@ assert_backend_is_structured_http PLANNING_BACKEND
 assert_backend_is_structured_http EXECUTION_BACKEND
 assert_backend_is_structured_http DEBUG_REPAIR_BACKEND
 assert_backend_is_structured_http REPAIR_BACKEND
-assert_backend_is_structured_http COMPLETION_REPAIR_BACKEND
 
 [ -d "$app_root" ] || fail "application release is unavailable: $app_root"
 [ ! -e "$app_root/.env" ] || fail "full .env is present in the Worker application release"

@@ -326,7 +326,6 @@ def test_contained_repair_stays_bound_to_the_second_attempt(
 
     plan = c4._te412_shaped_plan()
     plan[1]["ops"][0]["content"] = c4.WRONG_ADDED
-    still_wrong = '    assert piles["B"] == [["A"]]\n'
     stale: list[str] = []
     owned: list[tuple[int, str]] = []
 
@@ -337,7 +336,7 @@ def test_contained_repair_stays_bound_to_the_second_attempt(
         try:
             executions = db.query(TaskExecution).order_by(TaskExecution.id).all()
             if len(executions) < 2:
-                return
+                raise RuntimeError("provider unavailable")
             old, new = executions
             context = SandboxExecutionContext(
                 db=db,
@@ -380,7 +379,7 @@ def test_contained_repair_stays_bound_to_the_second_attempt(
         return result
 
     provider = c4._FakeDebugRepairRuntime(
-        [c4._repair(c4._replace(c4.WRONG, still_wrong)), c4._repair(c4.FIX)],
+        [c4._repair(c4.FIX)] * 2,
         on_invoke=stale_first_attempt,
     )
     monkeypatch.setattr(settings, "EXECUTION_CONTEXT_TOKENS", 65536)

@@ -8,8 +8,9 @@ dependency state.
 
 Only tests that fail the same way before and after are set aside, and only when
 they do not reach anything the attempt changed and the Task does not require
-them. An older failure can also break the tests that run after it; an added test
-it breaks is judged on its own.
+them. A module that the Sandbox does not have is no reason to change the code
+either, whatever such a test would reach. An older failure can also break the
+tests that run after it; an added test it breaks is judged on its own.
 Everything that cannot be established counts as a failure of the candidate.
 """
 
@@ -36,6 +37,7 @@ _RESULT_LINE = re.compile(
     r"^(\S+::.+?|\S+) (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b.*\[\s*\d+%\]$"
 )
 _SUMMARY_LINE = re.compile(r"^(FAILED|ERROR) (.+)$")
+_MISSING_MODULE = re.compile(r"^ - ModuleNotFoundError: No module named '([\w.]+)'$")
 _LISTED_TESTS = 20
 _OWN_REPORT_CHARS = 2000
 
@@ -47,6 +49,8 @@ class PytestReport:
     failures: Mapping[str, frozenset[tuple[str, str]]]
     # Skipped, or expected to fail.
     other: frozenset[str]
+    # Failing test -> the modules it did not find, when that is all it reports.
+    missing_modules: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
 
 def parse_report(output: str) -> Optional[PytestReport]:
@@ -72,6 +76,7 @@ def parse_report(output: str) -> Optional[PytestReport]:
     if totals is None or counted != {name: totals.get(name, 0) for name in counted}:
         return None
     failures: dict[str, set[tuple[str, str]]] = {}
+    missing: dict[str, set[str]] = {}
     for outcome, text in summary:
         test = max(
             (
@@ -90,6 +95,8 @@ def parse_report(output: str) -> Optional[PytestReport]:
         # pytest shows the same failed assertion either way.
         kind = "AssertionError" if kind == "assert" else kind
         failures.setdefault(test, set()).add((outcome, kind))
+        module = _MISSING_MODULE.search(text[len(test) :])
+        missing.setdefault(test, set()).add(module.group(1) if module else "")
     failing = {test for test, found in results.items() if found & {"FAILED", "ERROR"}}
     if failing != set(failures):
         return None
@@ -98,6 +105,7 @@ def parse_report(output: str) -> Optional[PytestReport]:
         {test: frozenset(found) for test, found in failures.items()},
         frozenset(t for t, found in results.items() if found - {"PASSED"})
         - set(failures),
+        {test: frozenset(names) for test, names in missing.items() if all(names)},
     )
 
 
@@ -127,6 +135,8 @@ class BaselineComparison:
     own_failures: tuple[str, ...] = ()
     # What those tests report on this very candidate.
     own_report: str = ""
+    # Why a repair for those tests was not applied, for the reviewer.
+    repair_not_applied: str = ""
 
     @property
     def no_regression(self) -> bool:
@@ -161,6 +171,7 @@ class BaselineComparison:
             "unsteady": rows(self.unsteady),
             "own_failures": rows(self.own_failures),
             "own_failure_report": self.own_report,
+            "repair_not_applied": self.repair_not_applied,
         }
 
 
@@ -347,6 +358,38 @@ def tests_reaching_changes(
     return {test for test in tests if reaches(test)}
 
 
+def _need_an_absent_module(
+    before: PytestReport,
+    after: PytestReport,
+    places: Iterable[Path],
+    *,
+    task_text: str,
+) -> set[str]:
+    """Tests that only miss a module which neither state of the project has.
+
+    The Sandbox does not install the project, so a plugin it registers by name
+    is missing there too. No edit of the change corrects that. A module or test
+    the Task names, or a module where an import finds it, is not such a case.
+    """
+
+    words = set(re.findall(r"\w+", task_text))
+    roots = [root / folder for root in places for folder in ("", "src")]
+
+    def absent(module: str) -> bool:
+        name = module.partition(".")[0]
+        return name not in words and not any(
+            (root / name).exists() or (root / f"{name}.py").exists() for root in roots
+        )
+
+    return {
+        test
+        for test, modules in after.missing_modules.items()
+        if before.missing_modules.get(test) == modules
+        and test.partition("[")[0].rpartition("::")[2] not in words
+        and all(map(absent, modules))
+    }
+
+
 _CACHE: "OrderedDict[tuple, Any]" = OrderedDict()
 
 
@@ -521,9 +564,9 @@ def _only_own_tests_fail(
     """Whether every new failure is a test this attempt added.
 
     An added test is evidence of the candidate, not an authority on the Task:
-    it or the change may be wrong. That is left to a review only when all else
-    is settled: each original test has its earlier result, and at least one
-    added test passes.
+    it or the change may be wrong. That is left to a review only when each
+    original test has its earlier result. Whether another added test passes says
+    nothing about this one, and publication waits for all of them.
     """
 
     from app.services.orchestration.validation.integrity import generated_tests
@@ -531,7 +574,6 @@ def _only_own_tests_fail(
     known = before.passed | before.other | set(before.failures)
     if (
         not comparison.new
-        or not comparison.added_passed
         or comparison.relevant
         or comparison.not_run
         or not before.other <= after.passed | after.other
@@ -595,7 +637,8 @@ def compare_with_original_project(
         )
     )
     known_targets = [target for target in targets if (original / target).exists()]
-    if targets and not known_targets:
+    only_new_files = bool(targets) and not known_targets
+    if only_new_files and not repair_is_over:
         return BaselineComparison("no_comparable_baseline")
     try:
         entries = {place: build_workspace_snapshot(place) for place in (original, root)}
@@ -670,16 +713,21 @@ def compare_with_original_project(
             own_report=pytest_failure_excerpt(*reports)[:_OWN_REPORT_CHARS],
         )
 
-    baseline = run(original, known_targets)
+    if only_new_files:
+        # The original project has none of these tests: nothing can regress.
+        baseline = (0, PytestReport(frozenset(), {}, frozenset()))
+    else:
+        baseline = run(original, known_targets)
     if baseline is None:
         return None
     exit_code, before = baseline
+    relation = "no_comparable_baseline" if only_new_files else "baseline_passed"
     if exit_code == 0:
         failed = _failed_in_unchanged_files(original, root, output)
         repeated = contained(root, pytest_args) if failed else None
         passed_now = repeated is not None and _failures_now_pass(output, *repeated)
         result = BaselineComparison(
-            "baseline_passed", unsteady=tuple(failed) if passed_now else ()
+            relation, unsteady=tuple(failed) if passed_now else ()
         )
         if passed_now or not repair_is_over or before is None:
             return result
@@ -687,7 +735,7 @@ def compare_with_original_project(
         if exit_code != 1 or after is None:
             return result
         reviewed = left_to_review(compare_reports(before, after))
-        return replace(reviewed, relation="baseline_passed") if reviewed else result
+        return replace(reviewed, relation=relation) if reviewed else result
     if exit_code != 1:
         # Not collected, not started or out of time: it says nothing.
         return BaselineComparison("no_comparable_baseline")
@@ -715,15 +763,18 @@ def compare_with_original_project(
     # A required test that still fails is what the Task asks for, not an older
     # failure to set aside, also when the change is in the wrong place.
     required = required_tests(str(task[1] or "") if task else "", original)
+    task_text = " ".join(str(part or "") for part in task or ())
     comparison = compare_reports(
         before,
         after,
         relevant_tests={
-            *tests_reaching_changes(
-                before_files,
-                after_files,
-                before.failures,
-                task_text=" ".join(str(part or "") for part in task or ()),
+            *(
+                tests_reaching_changes(
+                    before_files, after_files, before.failures, task_text=task_text
+                )
+                - _need_an_absent_module(
+                    before, after, (original, root), task_text=task_text
+                )
             ),
             *(
                 test
@@ -1014,10 +1065,14 @@ def describe_established(comparison: BaselineComparison) -> str:
     if comparison.own_failures:
         count = len(comparison.own_failures)
         more = f" and {count - 5} more" if count > 5 else ""
+        others = (
+            "and this run includes no test of the original project"
+            if comparison.relation == "no_comparable_baseline"
+            else "while the project's own tests in this run give their earlier results"
+        )
         line = (
-            f"{count} test(s) this attempt added still fail, while the project's "
-            "own tests in this run give their earlier results. The test or the "
-            f"change may be wrong: {', '.join(comparison.own_failures[:5])}{more}"
+            f"{count} test(s) this attempt added still fail, {others}. The test or "
+            f"the change may be wrong: {', '.join(comparison.own_failures[:5])}{more}"
         )
         if comparison.established:
             line += (

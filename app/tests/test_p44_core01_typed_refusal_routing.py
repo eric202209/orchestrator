@@ -27,7 +27,6 @@ import pytest
 from app.models import Session as SessionModel
 from app.services.agents.agent_backends import get_backend_descriptor
 from app.services.orchestration.diagnostics.debug_feedback import (
-    ELIGIBLE_DEBUG_FAILURE_CLASSES,
     build_debug_feedback_envelope,
 )
 from app.services.orchestration.execution import execution_flow, sandbox_gateway
@@ -667,4 +666,4 @@ def test_executed_verification_failure_has_no_refusal(tmp_path, monkeypatch):
         stderr=assessment.error_message,
         verification_refusal=assessment.verification_refusal,
     )
-    assert envelope.failure_class in ELIGIBLE_DEBUG_FAILURE_CLASSES
+    assert envelope.eligible_for_debug_repair

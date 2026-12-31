@@ -596,7 +596,6 @@ build_app_env() { # RELEASE
         "EXECUTION_BACKEND="
         "DEBUG_REPAIR_BACKEND="
         "REPAIR_BACKEND="
-        "COMPLETION_REPAIR_BACKEND="
     )
 }
 

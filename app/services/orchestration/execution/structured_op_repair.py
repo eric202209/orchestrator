@@ -12,22 +12,6 @@ from app.services.orchestration.operations.file_ops_contract import (
     validate_file_op_shape,
 )
 
-WRAPPED_ASSISTANT_TEXT_KEYS = (
-    "finalAssistantVisibleText",
-    "final_assistant_visible_text",
-    "assistant_visible_text",
-)
-
-
-def extract_wrapped_assistant_text(parsed_data: dict[str, Any]) -> str | None:
-    """Return assistant-visible repair text from runtime envelope objects."""
-
-    for key in WRAPPED_ASSISTANT_TEXT_KEYS:
-        value = parsed_data.get(key)
-        if isinstance(value, str) and value.strip():
-            return value
-    return None
-
 
 def normalize_replacement_ops(parsed_data: dict[str, Any]) -> list[dict[str, Any]]:
     """Normalize typed replacement operations from a debug repair payload."""

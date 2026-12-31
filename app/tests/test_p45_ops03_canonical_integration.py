@@ -100,7 +100,6 @@ def test_provider_free_canonical_celery_admission_requires_server_marker(monkeyp
         "EXECUTION_BACKEND",
         "DEBUG_REPAIR_BACKEND",
         "REPAIR_BACKEND",
-        "COMPLETION_REPAIR_BACKEND",
     ):
         monkeypatch.setattr(celery_module.settings, name, "stub_success")
     monkeypatch.setattr(celery_module.settings, "RUNTIME_WORKSPACE_ENABLED", False)
@@ -137,7 +136,6 @@ def test_provider_free_canonical_celery_send_task_reads_positional_task_kwargs(
         "EXECUTION_BACKEND",
         "DEBUG_REPAIR_BACKEND",
         "REPAIR_BACKEND",
-        "COMPLETION_REPAIR_BACKEND",
     ):
         monkeypatch.setattr(celery_module.settings, name, "stub_success")
     monkeypatch.setattr(celery_module.settings, "RUNTIME_WORKSPACE_ENABLED", False)

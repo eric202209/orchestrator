@@ -1,7 +1,6 @@
 """Prompt context assembly helpers for orchestration."""
 
 from .assembly import (
-    DebugPromptInputs,
     OrchestrationContext,
     assemble_execution_prompt,
     build_workspace_inventory_summary,
@@ -11,7 +10,6 @@ from .assembly import (
 )
 
 __all__ = [
-    "DebugPromptInputs",
     "OrchestrationContext",
     "assemble_execution_prompt",
     "build_workspace_inventory_summary",

@@ -43,17 +43,10 @@ from app.services.orchestration.state.persistence import (
     load_accepted_path_authority,
     read_orchestration_events,
 )
-from app.services.orchestration.validation.accepted_path_authority import (
-    accepted_plan_identity,
-)
 from app.services.orchestration.validation.workspace_guard import (
     normalize_plan_with_live_logging,
 )
 from app.services.workspace.control_state_paths import control_state_of
-from app.tests.test_p44_core01_r1_legacy_debug_repair_route import (
-    MISSING_FILE_STEP,
-    _legacy_responses,
-)
 from app.tests.test_p44_core01_typed_refusal_routing import (
     FAILED_PYTEST,
     PYTEST,
@@ -129,71 +122,6 @@ def _accepted_authority(db_session, ctx, plan, project_dir):
 # --- B: an unsupported revision after retirement ---------------------------------
 
 
-@pytest.mark.parametrize("profile", ["test_only", "full_lifecycle"])
-@pytest.mark.parametrize(
-    "answer",
-    [
-        json.dumps({"fix_type": "revise_plan", "analysis": "step too large"}),
-        "Analysis: the step is too large.\nFix: split the step into two.",
-    ],
-    ids=["structured_revise_plan", "prose_revision_request"],
-)
-def test_legacy_revise_plan_answer_is_refused_without_new_authority(
-    db_session, tmp_path, monkeypatch, c2_env, profile, answer  # noqa: F811
-):
-    gateway = _gateway(monkeypatch, [_result("SUCCESS", 0, "1 passed")] * 2)
-    # The second queued answer is what the retired revision request used to
-    # receive; it must never be requested.
-    _legacy_responses(
-        monkeypatch,
-        [{"output": answer}, {"output": json.dumps({"revised_plan": [REVISED_STEP]})}],
-    )
-    ctx, _, runtime, debug_runtime, restores, project_dir = _loop(
-        db_session,
-        tmp_path,
-        monkeypatch,
-        verification=PYTEST,
-        step_changes=MISSING_FILE_STEP,
-    )
-    ctx.execution_profile = profile
-    accepted_plan = json.loads(json.dumps(ctx.orchestration_state.plan))
-    authority = _accepted_authority(db_session, ctx, accepted_plan, project_dir)
-
-    result = _run_with_real_normalization(ctx)
-
-    assert result == {
-        "status": "failed",
-        "reason": TerminalReason.PLAN_REVISION_CAP_REACHED,
-    }
-    assert "revise_plan refused" in ctx.orchestration_state.abort_reason
-    # One legacy Debug request; no revision request, no bounded request.
-    assert len(runtime.prompts) == 1
-    assert "Execution Mode:\ndebugging" in runtime.prompts[0]
-    # The legacy contract no longer offers revision (the tmp path may contain
-    # the test name, so match the contract strings).
-    assert '"revise_plan"' not in runtime.prompts[0]
-    assert "return `revise_plan`" not in runtime.prompts[0]
-    assert debug_runtime.prompts == []
-    # The accepted Plan and its single APA are unchanged; nothing executed.
-    assert ctx.orchestration_state.plan == accepted_plan
-    checkpoints = _validation_checkpoints(db_session, ctx.task_id)
-    assert [row["status"] for row in checkpoints] == ["accepted"]
-    assert (
-        _accepted_authority(
-            db_session, ctx, ctx.orchestration_state.plan, project_dir
-        ).accepted_plan_identity
-        == authority.accepted_plan_identity
-        == accepted_plan_identity(accepted_plan)
-    )
-    assert "# revised" not in (project_dir / "src" / "demo.py").read_text()
-    assert gateway.calls == []
-    assert restores == ["plan revision refused"]
-    # The attempt is failed, not reset for retry.
-    execution = db_session.get(TaskExecution, ctx.task_execution_id)
-    assert execution.status == TaskStatus.FAILED
-    assert "revise_plan refused" in (ctx.task.error_message or "")
-
-
 def test_bounded_revise_plan_answer_cannot_change_the_plan(
     db_session, tmp_path, monkeypatch, c2_env  # noqa: F811
 ):
@@ -242,7 +170,6 @@ def test_bounded_revise_plan_answer_cannot_change_the_plan(
 def test_debug_contract_no_longer_offers_plan_revision():
     assert PromptTemplates.get_template("plan_revision") is None
     assert not hasattr(PromptTemplates, "build_plan_revision_prompt")
-    assert "revise_plan" not in PromptTemplates.DEBUGGING_TASK
     from app.services.orchestration.diagnostics.debug_feedback import (
         BOUNDED_DEBUG_REPAIR_SUPPORTED_SHAPES,
     )

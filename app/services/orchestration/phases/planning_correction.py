@@ -67,14 +67,12 @@ def correction_problems(ctx: OrchestrationRunContext, rejected: Any) -> list[str
     """
 
     plan = readable_plan(rejected.output_text)
-    return [
-        *rejected.reasons,
-        *(
-            replace_mismatch_reasons(plan, ctx.orchestration_state.project_dir)
-            if plan
-            else []
-        ),
-    ]
+    mismatches = (
+        replace_mismatch_reasons(plan, ctx.orchestration_state.project_dir)
+        if plan
+        else []
+    )
+    return list(dict.fromkeys([*rejected.reasons, *mismatches]))
 
 
 def _correction_prompt(
@@ -161,7 +159,8 @@ def request_plan_correction(
         objections = [
             reason
             for reason in listed
-            if not any(marker in reason.lower() for marker in _STALE_REPLACE_MARKERS)
+            if reason not in mismatches
+            and not any(marker in reason.lower() for marker in _STALE_REPLACE_MARKERS)
         ]
         listed = mismatches + objections
     if refused_correction:

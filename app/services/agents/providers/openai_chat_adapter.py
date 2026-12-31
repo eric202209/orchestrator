@@ -76,7 +76,6 @@ _STEP_SHAPED_ROLES = frozenset(
         BackendRole.EXECUTION.value,
         BackendRole.REPAIR.value,
         BackendRole.DEBUG_REPAIR.value,
-        BackendRole.COMPLETION_REPAIR.value,
     }
 )
 _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS = {
@@ -84,7 +83,6 @@ _ENFORCED_ROLE_OUTPUT_TOKEN_BOUNDS = {
     BackendRole.EXECUTION.value: 2048,
     BackendRole.REPAIR.value: 2048,
     BackendRole.DEBUG_REPAIR.value: 2048,
-    BackendRole.COMPLETION_REPAIR.value: 2048,
 }
 
 
@@ -774,7 +772,6 @@ class OpenAIChatCompletionsRuntime:
                 capture_scope={
                     _PLANNING_ROLE: "planning_generation",
                     _DEBUG_REPAIR_ROLE: "debug_repair",
-                    BackendRole.COMPLETION_REPAIR.value: "completion_repair",
                 }.get(
                     str(getattr(self.backend_role, "value", self.backend_role)),
                     "planning_repair",

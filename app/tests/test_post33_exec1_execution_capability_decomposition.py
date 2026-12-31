@@ -157,7 +157,6 @@ def test_openai_responses_api_has_no_execution_step_contract():
     [
         (BackendRole.PLANNING, "supports_planning"),
         (BackendRole.REPAIR, "supports_planning"),
-        (BackendRole.COMPLETION_REPAIR, "supports_planning"),
         (BackendRole.DEBUG_REPAIR, "supports_debug_repair"),
     ],
 )

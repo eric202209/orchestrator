@@ -234,14 +234,27 @@ def attempt(
 
 
 def _assert_refused(facts, reason: str) -> None:
-    """Refused before mutation: no rerun, no second attempt, no success."""
+    """Refused before mutation: no second attempt, and nothing it asked for."""
 
-    assert facts.status is TaskStatus.FAILED
     assert reason in facts.rejections, (facts.rejections, facts.error)
     assert len(facts.prompts) == 1
-    assert [run.exit for run in facts.pytest_runs] == [1]
     assert facts.executions == 1
-    assert facts.review.get("outcome") != "hold_for_review"
+    assert_left_to_review(facts)
+    assert {run.exit for run in facts.pytest_runs} == {1}
+    first = facts.pytest_runs[0].files
+    assert all(run.files == first for run in facts.pytest_runs)
+
+
+def assert_left_to_review(facts) -> None:
+    """Only the attempt's own tests fail: held as before a repair, not passed."""
+
+    assert facts.status is TaskStatus.DONE, facts.error
+    assert facts.review["outcome"] == "hold_for_review"
+    assert facts.review["verification_insufficient"] is True
+    behavior = facts.review["task_behavior_verification"]
+    assert behavior["status"] == "generated_tests_failing"
+    assert behavior["own_failing_tests"]
+    assert facts.pytest_runs[-1].files == facts.pytest_runs[0].files
 
 
 # --- The demonstrated repair, through completion ------------------------------
@@ -359,9 +372,11 @@ def test_candidate_changed_during_the_provider_call_is_refused(attempt, c2_env):
         ]
         path.write_text(path.read_text() + "# concurrent\n")
 
-    _assert_refused(
-        attempt(_repair(FIX), on_invoke=mutate), "appended_test_candidate_stale"
-    )
+    facts = attempt(_repair(FIX), on_invoke=mutate)
+
+    assert "appended_test_candidate_stale" in facts.rejections
+    assert all(RIGHT not in run.files[TEST] for run in facts.pytest_runs)
+    assert facts.review["verification_insufficient"] is True
 
 
 def test_stale_correction_is_bounded_like_the_first_answer(attempt):
@@ -377,9 +392,8 @@ def test_stale_correction_cannot_reach_baseline_tests(attempt):
 
     facts = attempt(stale, _repair(_replace(BASE_ASSERT, "    assert True\n")))
 
-    assert facts.status is TaskStatus.FAILED
     assert facts.rejections == ["protected_baseline_content"]
-    assert [run.exit for run in facts.pytest_runs] == [1]
+    assert_left_to_review(facts)
 
 
 def test_ownership_needs_this_attempts_exact_evidence(attempt, monkeypatch):
@@ -541,17 +555,15 @@ def test_ops_that_cancel_out_are_not_repair_progress(attempt):
     _assert_refused(facts, "no_content_change")
 
 
-def test_changed_but_wrong_repair_reruns_once_and_fails_truthfully(attempt):
+def test_changed_but_wrong_repair_reruns_once_and_is_put_back(attempt):
     other = '    assert piles["B"] == [["A"]]\n'
 
     facts = attempt(_repair(_replace(WRONG, other)), _repair(FIX))
 
-    assert facts.status is TaskStatus.FAILED
-    assert "budget exhausted" in facts.error
+    assert_left_to_review(facts)
     assert len(facts.prompts) == 1 and facts.executions == 1
-    assert [run.exit for run in facts.pytest_runs] == [1, 1]
+    assert [run.exit for run in facts.pytest_runs[:2]] == [1, 1]
     assert other in facts.pytest_runs[1].files[TEST]
-    assert facts.review.get("outcome") != "hold_for_review"
 
 
 def test_vacuous_assertion_is_still_blocked_at_completion(attempt):
