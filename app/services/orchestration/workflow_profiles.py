@@ -124,16 +124,6 @@ MUTATION_BUILD_INTENT_MARKERS = [
     "update the app",
 ]
 
-MULTI_STACK_PAIR_MARKERS = [
-    ("python", "javascript"),
-    ("python", "node"),
-    ("python", "typescript"),
-    ("backend", "frontend"),
-    ("server", "client"),
-    ("api", "frontend"),
-    ("api", "client"),
-]
-
 
 def get_workflow_phases(profile_name: str) -> List[str]:
     """Return configured workflow phases for a planning profile."""
@@ -156,7 +146,3 @@ def get_implementation_intent_markers() -> List[str]:
 
 def get_mutation_build_intent_markers() -> List[str]:
     return list(MUTATION_BUILD_INTENT_MARKERS)
-
-
-def get_multi_stack_pair_markers() -> List[tuple[str, str]]:
-    return list(MULTI_STACK_PAIR_MARKERS)

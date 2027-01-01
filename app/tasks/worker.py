@@ -2391,11 +2391,14 @@ def execute_orchestration_task(
             os.makedirs(task_workspace, exist_ok=True)
             logger.info("Created task workspace: %s", task_workspace)
 
+        # A resumed attempt keeps the files of a workspace it reuses. In a new
+        # Runtime Workspace there are none: it needs the project's files too.
+        preserves_workspace = is_resume_execution and _runtime_sandbox is None
         hydration_result = (
             task_service.hydrate_task_workspace(
                 project, task, orchestration_state.project_dir
             )
-            if project and task and not is_resume_execution
+            if project and task and not preserves_workspace
             else {"hydrated": False, "source_tasks": [], "files_copied": 0}
         )
         if hydration_result.get("hydrated"):
@@ -2415,7 +2418,7 @@ def execute_orchestration_task(
                     "sources": hydration_result.get("source_tasks", []),
                 },
             )
-        elif is_resume_execution:
+        elif preserves_workspace:
             emit_live(
                 "INFO",
                 "[ORCHESTRATION] Resume requested; skipped pre-run workspace hydration to preserve existing task files",

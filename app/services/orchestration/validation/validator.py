@@ -144,11 +144,8 @@ from .rules.contract_python import (
 )
 from .rules.contract_frontend import (
     _frontend_wrong_stack_materializations,
-    _infer_stack_from_plan,
-    _plan_contains_stack_conflict,
     _plan_static_site_off_root_mutations,
     _plan_writes_obvious_undefined_js_identifiers,
-    _task_allows_multiple_stacks,
 )
 from .rules.contract_commands import (
     _heredoc_target_is_unsafe,
@@ -366,57 +363,6 @@ def _declared_candidate_paths(paths: Any) -> set[str]:
                 f"Invalid candidate path declaration ({exc.code}): {raw_path}"
             ) from exc
     return _product_baseline_paths(declared)
-
-
-MIXED_LANGUAGE_WORKSPACE_ISSUE = (
-    "Workspace contains both Python and Node/JS implementation artifacts"
-)
-
-
-def _mixed_language_attribution(
-    *,
-    canonical_paths: set[str],
-    added_paths: set[str],
-    modified_paths: set[str],
-    projected_paths: set[str],
-) -> Dict[str, Any]:
-    """Attribute a mixed-stack workspace to the baseline or to the candidate.
-
-    Pre-existing mixed state that the candidate neither introduces nor worsens
-    is baseline debt, not a candidate defect.  Deleted paths only ever shrink
-    the projected set; they never contribute a candidate stack.
-    """
-
-    # Deferred: `phases` imports the execution flow, which imports this module.
-    from app.services.orchestration.phases.completion_workspace import (
-        _stack_set_for_paths,
-    )
-
-    baseline_stacks = _stack_set_for_paths(sorted(canonical_paths))
-    candidate_stacks = _stack_set_for_paths(sorted(added_paths | modified_paths))
-    projected_stacks = _stack_set_for_paths(sorted(projected_paths))
-    baseline_present = len(baseline_stacks) > 1
-    projected_present = len(projected_stacks) > 1
-    candidate_introduced = projected_present and not baseline_present
-    candidate_worsened = projected_present and len(candidate_stacks) > 1
-    if not projected_present:
-        severity = "resolved"
-    elif candidate_introduced or candidate_worsened:
-        severity = "repair_required"
-    else:
-        severity = "warning"
-    return {
-        "baseline_present": baseline_present,
-        "projected_present": projected_present,
-        "candidate_introduced": candidate_introduced,
-        "candidate_worsened": candidate_worsened,
-        "candidate_improved": baseline_present and not projected_present,
-        "authority": "baseline_publish_candidate_projection",
-        "severity": severity,
-        "baseline_stacks": sorted(baseline_stacks),
-        "candidate_stacks": sorted(candidate_stacks),
-        "projected_stacks": sorted(projected_stacks),
-    }
 
 
 def _expected_file_attribution(
@@ -1488,6 +1434,15 @@ def _task_behavior_verification_continuity(
     ]
     if checks_not_executed:
         base["checks_not_executed"] = checks_not_executed
+    # The contained checks run Python only. A passing test says nothing about a
+    # changed program file in another language.
+    files_without_check = [
+        path
+        for path in observed_scope
+        if Path(path).suffix.lower() in PROGRAM_SOURCE_SUFFIXES - {".py"}
+    ]
+    if files_without_check:
+        base["files_without_check"] = files_without_check[:20]
     for finding in getattr(candidate_checks, "findings", ()) or ():
         if finding.evidence.get("changed_test_support"):
             base["changed_test_support"] = finding.evidence["changed_test_support"]
@@ -1915,15 +1870,12 @@ class ValidatorService:
     _frontend_wrong_stack_materializations = staticmethod(
         _frontend_wrong_stack_materializations
     )
-    _infer_stack_from_plan = staticmethod(_infer_stack_from_plan)
-    _plan_contains_stack_conflict = staticmethod(_plan_contains_stack_conflict)
     _plan_static_site_off_root_mutations = staticmethod(
         _plan_static_site_off_root_mutations
     )
     _plan_writes_obvious_undefined_js_identifiers = staticmethod(
         _plan_writes_obvious_undefined_js_identifiers
     )
-    _task_allows_multiple_stacks = staticmethod(_task_allows_multiple_stacks)
     _plan_command_budget_diagnostics = staticmethod(_plan_command_budget_diagnostics)
     _shadow_rule_warnings = staticmethod(_shadow_rule_warnings)
     _plan_contains_background_processes = staticmethod(
@@ -2055,7 +2007,6 @@ class ValidatorService:
             "verification_profile_created_source_assets": (
                 "verification_creates_source_assets"
             ),
-            "stack_conflict": "stack_conflict",
             "missing_expected_files": "missing_expected_files",
             "tool_failures": "tool_failures",
             "reported_changed_files": "reported_changed_files_not_materialized",
@@ -2063,7 +2014,6 @@ class ValidatorService:
             "test_integrity_findings": "test_integrity_finding",
             "missing_task_expected_files": "baseline_missing_task_expected_files",
             "missing_prior_expected_files": "baseline_missing_prior_expected_files",
-            "consistency_issues": "baseline_consistency_issue",
             "missing_core_files": "missing_core_files",
             "nested_expected_file_matches": "nested_expected_file_match",
             "workspace_consistency": "workspace_consistency",
@@ -3785,12 +3735,6 @@ class ValidatorService:
                     created_source_assets[:20]
                 )
 
-        if cls._plan_contains_stack_conflict(plan, task_prompt):
-            observations.append(
-                "Plan mixes inconsistent implementation stacks for one task"
-            )
-            details["stack_conflict"] = True
-
         if observations:
             details["observations"] = observations
         semantic_violation_codes: List[str] = []
@@ -4814,25 +4758,7 @@ class ValidatorService:
                 )
 
         workspace_consistency = workspace_consistency or {}
-        plan_stack = cls._infer_stack_from_plan(plan)
-        allows_multiple_stacks = cls._task_allows_multiple_stacks(
-            task_prompt, title=title, description=description
-        )
         details["workspace_consistency"] = workspace_consistency
-
-        if profile == "implementation":
-            if workspace_consistency.get("mixed_stack") and not allows_multiple_stacks:
-                if plan_stack in {"node", "python"}:
-                    target = warnings if relaxed_mode else repairable
-                    target.append(
-                        "Workspace mixes Python and Node/JS artifacts even though the accepted plan targets a single "
-                        f"{plan_stack} stack"
-                    )
-                else:
-                    target = warnings if relaxed_mode else repairable
-                    target.append(
-                        "Workspace contains mixed Python and Node/JS implementation artifacts for one task"
-                    )
 
         # P50-CORE-11: evidence only. It never rejects; below it can only keep
         # a candidate from publishing without review.
@@ -5047,6 +4973,7 @@ class ValidatorService:
             task_behavior_verification.get(name)
             for name in (
                 "checks_not_executed",
+                "files_without_check",
                 "failures_before_task",
                 "incomplete_run",
                 "new_failures",
@@ -5161,8 +5088,6 @@ class ValidatorService:
         baseline_file_count: int,
         missing_task_expected_files: List[str],
         missing_prior_expected_files: List[Dict[str, Any]],
-        consistency_issues: Optional[List[str]] = None,
-        consistency_details: Optional[Dict[str, Any]] = None,
         relaxed_mode: bool = False,
         validation_severity: str = "standard",
         candidate_change_set: Optional[Dict[str, Any]] = None,
@@ -5320,29 +5245,6 @@ class ValidatorService:
             details.setdefault("baseline_condition_attribution", {})[
                 "missing_prior_expected_files"
             ] = prior_expected_attribution
-        if consistency_issues:
-            mixed_attribution = _mixed_language_attribution(
-                canonical_paths=canonical_paths,
-                added_paths=added_paths,
-                modified_paths=modified_paths,
-                projected_paths=projected_paths,
-            )
-            target = warnings if relaxed_mode else repairable
-            for issue in consistency_issues[:4]:
-                if issue != MIXED_LANGUAGE_WORKSPACE_ISSUE:
-                    target.append(issue)
-                elif mixed_attribution["severity"] == "repair_required":
-                    target.append(issue)
-                elif mixed_attribution["severity"] == "warning":
-                    warnings.append(issue)
-            details["consistency_issues"] = consistency_issues[:10]
-            if MIXED_LANGUAGE_WORKSPACE_ISSUE in consistency_issues:
-                details.setdefault("baseline_condition_attribution", {})[
-                    "mixed_language_workspace"
-                ] = mixed_attribution
-        if consistency_details:
-            details["consistency"] = consistency_details
-
         details = ValidatorService._with_validator_rule_ids(
             stage="baseline_publish",
             details=details,

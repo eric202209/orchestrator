@@ -576,6 +576,14 @@ export function describeVerificationEvidence(
       result: notExecuted.map((check) => check.replace(/_/g, ' ')).join(', '),
     });
   }
+  const unchecked = behavior?.files_without_check || [];
+  if (unchecked.length > 0) {
+    lines.push({
+      label: 'Changed without any check',
+      result: 'No check can run for these files. Test them yourself',
+      tests: unchecked,
+    });
+  }
   const retired = behavior?.retired_tests || [];
   if (retired.length > 0) {
     lines.push({

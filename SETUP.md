@@ -703,7 +703,7 @@ not a setup option.
 |---|---|
 | Plan and Task checks | `pytest` |
 | Orchestrator's own check | Python syntax check (`compileall`) of changed files |
-| Not supported | Running other languages, `black`, `flake8`, and other commands. Tasks can still change such files; review and test these changes yourself |
+| Not supported | Running other languages, `black`, `flake8`, and other commands. Tasks can still change such files. These changes always wait for your review; test them yourself |
 | Time | 60 seconds for each run; 10 seconds while a database lock is held |
 | Workspace | 1,024 files, 1 MiB per file, 4 MiB in total |
 | Refused files | Symlinks, and credential-like names such as `.env` or `*.key` |

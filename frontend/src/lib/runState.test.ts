@@ -220,12 +220,14 @@ describe('describeVerificationEvidence', () => {
     const lines = describeBehavior({
       ...generated,
       checks_not_executed: ['flake8'],
+      files_without_check: ['web/app.js'],
       generated_test_baseline: { status: 'fails_on_baseline', detecting_tests: ['tests/t.py::test_new'] },
     });
     expect(lines.map((line) => line.label)).toEqual([
       'Tests on the changed code',
       'New tests on the original code',
       'Project checks not run',
+      'Changed without any check',
       'Automatic promotion',
     ]);
     expect(lines[1].result).toContain('does not show that the Task is complete');

@@ -59,6 +59,7 @@ from app.services.workspace.project_mutation_lock import (
 from app.services.workspace.workspace_paths import (
     HYDRATION_EXCLUDED_NAMES,
     LEGACY_BASELINE_DIR_NAME,
+    ORIGINALS_DIR_NAME,
     PROJECT_GITIGNORE_GUARD_END,
     PROJECT_GITIGNORE_GUARD_LINES,
     PROJECT_GITIGNORE_GUARD_START,
@@ -1333,7 +1334,8 @@ class BaselinePromotionService:
         accepted Path Authority's baseline hash for that path, the evidence the
         publication preflight already enforces; the pre-run snapshot is tried
         first, then the published file. A published file that has drifted is
-        reported, never substituted. Nothing is written.
+        reported, never substituted. After Accept, the originals kept with the
+        Change Set are the before side. Nothing is written.
         """
 
         source_dir = self._change_set_source_dir(project, change_set)
@@ -1366,8 +1368,16 @@ class BaselinePromotionService:
 
         snapshot_path = change_set.get("snapshot_path")
         snapshot_dir = Path(str(snapshot_path)) if snapshot_path else None
+        originals_dir = (
+            self._change_set_artifact_files_root(
+                project, int(change_set["task_execution_id"])
+            ).parent
+            / ORIGINALS_DIR_NAME
+        )
         published_dir = self.get_project_baseline_dir(project)
         candidate_dir = source_dir if source_dir.exists() else None
+        # Its files are in the project now; they do not stand in its way.
+        accepted = change_set.get("disposition") == "promoted"
 
         entries = [
             (operation, str(path))
@@ -1408,6 +1418,7 @@ class BaselinePromotionService:
                 before = {"status": "unavailable", "sha256": None, "text": None}
                 for source, root in (
                     ("pre_run_snapshot", snapshot_dir),
+                    ("retained_original", originals_dir if accepted else None),
                     ("published_baseline", published_dir),
                 ):
                     observed = self._read_review_file(root, relative)
@@ -1425,6 +1436,10 @@ class BaselinePromotionService:
                         "The baseline this candidate was built from cannot be "
                         "identified, so its previous content is not shown."
                     )
+                elif before["status"] == "baseline_changed" and accepted:
+                    entry["limitation"] = (
+                        "The content before this accepted change was not kept."
+                    )
                 elif before["status"] == "baseline_changed":
                     entry["limitation"] = (
                         "The published file has changed since this candidate's run; "
@@ -1434,7 +1449,11 @@ class BaselinePromotionService:
                     entry["limitation"] = (
                         "The content this candidate was built from is no longer available."
                     )
-            elif self._read_review_file(published_dir, relative)["status"] != "absent":
+            elif (
+                not accepted
+                and self._read_review_file(published_dir, relative)["status"]
+                != "absent"
+            ):
                 entry["limitation"] = (
                     "A file now exists at this path in the published project; "
                     "acceptance would be refused."

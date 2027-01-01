@@ -26,6 +26,7 @@ from app.services.workspace.workspace_paths import (
     AUTO_SNAPSHOT_ROOT,
     HYDRATION_EXCLUDED_NAMES,
     LEGACY_BASELINE_DIR_NAME,
+    ORIGINALS_DIR_NAME,
     TASK_REPORT_RE,
     is_executor_runtime_scaffold,
     is_hydration_excluded_path,
@@ -380,6 +381,8 @@ class ChangesetService:
             shutil.copy2(source_path, destination)
             copied_files.append(relative_path)
 
+        self._keep_originals(change_set, files_root.parent / ORIGINALS_DIR_NAME)
+
         manifest = {
             "schema": "openclaw.task_execution_change_set_artifact.v1",
             "task_execution_id": task_execution_id,
@@ -403,6 +406,31 @@ class ChangesetService:
         change_set["artifact_manifest_path"] = str(manifest_path)
         change_set["artifact_file_count"] = len(copied_files)
         return change_set
+
+    def _keep_originals(self, change_set: dict[str, Any], target: Path) -> None:
+        """Keep what the changed files held before this attempt.
+
+        Accept deletes the pre-run snapshot and makes no Git commit. Without
+        these files nobody could see afterwards what the Task had changed, or
+        get the previous content back.
+        """
+
+        snapshot = Path(str(change_set.get("snapshot_path") or ""))
+        if not change_set.get("snapshot_path") or not snapshot.is_dir():
+            return
+        if target.exists():
+            shutil.rmtree(target)
+        for relative in sorted(
+            set(change_set.get("modified_files") or [])
+            | set(change_set.get("deleted_files") or [])
+        ):
+            if self._path_is_safe_relative(relative) and (
+                (snapshot / relative).is_file()
+                and not (snapshot / relative).is_symlink()
+            ):
+                destination = target / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(snapshot / relative, destination)
 
     def change_set_warning_flags(
         self,

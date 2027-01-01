@@ -201,7 +201,7 @@ class TaskService:
         *,
         ignored_top_level_dirs: Optional[set[str]] = None,
     ) -> dict[str, Any]:
-        """Inspect a workspace for mixed stacks."""
+        """Describe which of Python and Node/JS a workspace holds."""
         target_dir = target_dir.resolve()
         ignored_top_level_dirs = set(ignored_top_level_dirs or set())
 
@@ -214,7 +214,6 @@ class TaskService:
                 "node_source_count": 0,
                 "python_markers": [],
                 "node_markers": [],
-                "issues": [],
             }
 
         python_files: list[str] = []
@@ -269,12 +268,6 @@ class TaskService:
         else:
             dominant_stack = "none"
 
-        issues: list[str] = []
-        if mixed_stack:
-            issues.append(
-                "Workspace contains both Python and Node/JS implementation artifacts"
-            )
-
         return {
             "exists": True,
             "dominant_stack": dominant_stack,
@@ -285,7 +278,6 @@ class TaskService:
             "node_markers": node_markers[:10],
             "python_files": python_files[:20],
             "node_files": node_files[:20],
-            "issues": issues,
         }
 
     def _parse_task_steps(self, task: Task) -> list[dict]:
@@ -1579,10 +1571,6 @@ class TaskService:
             lines.append(
                 "- workspace currently looks scaffold-heavy; create missing implementation carefully"
             )
-        if consistency.get("mixed_stack"):
-            lines.append(
-                "- workspace currently mixes Python and Node/JS implementation files; unify around the dominant intended stack instead of leaving both"
-            )
 
         summary = "\n".join(lines)
         return {
@@ -1605,10 +1593,6 @@ class TaskService:
             return {"hydrated": False, "source_tasks": [], "files_copied": 0}
 
         project_root = self.get_project_root(project)
-        current_order = getattr(current_task, "plan_position", None)
-        if current_order is None:
-            return {"hydrated": False, "source_tasks": [], "files_copied": 0}
-
         target_dir.mkdir(parents=True, exist_ok=True)
         source_tasks = []
         files_copied = 0
@@ -1638,6 +1622,10 @@ class TaskService:
                 "source_tasks": source_tasks,
                 "files_copied": files_copied,
             }
+
+        current_order = getattr(current_task, "plan_position", None)
+        if current_order is None:
+            return {"hydrated": False, "source_tasks": [], "files_copied": 0}
 
         candidate_tasks = []
         for task in self.get_project_tasks(project.id):
@@ -1803,24 +1791,11 @@ class TaskService:
             if not (baseline_dir / relative_path).exists()
         ]
         overview = self.get_project_baseline_overview(project)
-        ignored_top_level_dirs = {
-            existing_task.task_subfolder
-            for existing_task in self.get_project_tasks(project.id)
-            if getattr(existing_task, "task_subfolder", None)
-        }
-        ignored_top_level_dirs.update(HYDRATION_EXCLUDED_NAMES)
-        ignored_top_level_dirs.add(LEGACY_BASELINE_DIR_NAME)
-        consistency = self.analyze_workspace_consistency(
-            baseline_dir,
-            ignored_top_level_dirs=ignored_top_level_dirs,
-        )
         return {
             "baseline_path": overview["path"],
             "baseline_file_count": overview["file_count"],
             "expected_files": expected_files,
             "missing_expected_files": missing_expected_files,
-            "consistency": consistency,
-            "consistency_issues": consistency.get("issues", []),
         }
 
     def rebuild_project_baseline(self, project: Project) -> dict:
@@ -1946,8 +1921,6 @@ class TaskService:
             issues.append(
                 f"Repeated scaffold artifacts across task workspaces: {artifacts}"
             )
-        if baseline_consistency.get("issues"):
-            issues.extend(baseline_consistency.get("issues", [])[:4])
 
         return {
             "project_root": str(project_root),

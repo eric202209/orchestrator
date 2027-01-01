@@ -41,9 +41,6 @@ from app.services.orchestration.phases.completion_summary import (
 from app.services.orchestration.phases.completion_deterministic_repair import (
     attempt_deterministic_candidate_repair,
 )
-from app.services.orchestration.phases.completion_workspace import (
-    _scope_workspace_consistency_to_task_changes,
-)
 from app.services.orchestration.phases.reviewed_change import (
     earlier_failures,
     reviewer_request,
@@ -466,12 +463,6 @@ class CompletionCoordinator:
         )
         workspace_consistency = task_service.analyze_workspace_consistency(
             orchestration_state.project_dir
-        )
-        workspace_consistency = _scope_workspace_consistency_to_task_changes(
-            workspace_consistency,
-            plan=orchestration_state.plan,
-            reported_changed_files=reported_changed_files,
-            change_set=_gating_change_set_cache[0],
         )
 
         # Phase 32P-2: the delta-scoped placeholder rule resolves its baseline
@@ -1296,12 +1287,6 @@ class CompletionCoordinator:
                             prior_expected_files=preflight_overview.get(
                                 "prior_expected_files", []
                             ),
-                            consistency_issues=preflight_materialization.get(
-                                "consistency_issues", []
-                            ),
-                            consistency_details=preflight_materialization.get(
-                                "consistency"
-                            ),
                             relaxed_mode=orchestration_state.relaxed_mode,
                             validation_severity=ctx.validation_severity,
                             candidate_change_set=(
@@ -1454,10 +1439,6 @@ class CompletionCoordinator:
                         prior_expected_files=baseline_overview.get(
                             "prior_expected_files", []
                         ),
-                        consistency_issues=baseline_materialization.get(
-                            "consistency_issues", []
-                        ),
-                        consistency_details=baseline_materialization.get("consistency"),
                         relaxed_mode=orchestration_state.relaxed_mode,
                         validation_severity=ctx.validation_severity,
                         accepted_path_authority=candidate_authority,

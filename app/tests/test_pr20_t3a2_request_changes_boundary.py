@@ -951,11 +951,6 @@ def _run_worker_completion_seam(
         lambda **kwargs: {"output": "offline summary", "pn_summary": "offline summary"},
     )
     monkeypatch.setattr(
-        completion,
-        "_scope_workspace_consistency_to_task_changes",
-        lambda value, **k: value,
-    )
-    monkeypatch.setattr(
         completion, "_build_gating_change_set", lambda **kwargs: {"changed_files": []}
     )
 

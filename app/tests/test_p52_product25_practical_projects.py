@@ -121,11 +121,13 @@ def test_both_sides_of_a_mixed_project_can_change_together(lab):  # noqa: F811
     assert state["review"]["held_for_review"] is True
 
 
-def test_a_second_stack_brought_by_the_task_is_still_refused(lab):  # noqa: F811
+def test_a_task_can_bring_another_language(lab):  # noqa: F811
     script = call("create_file", path="web/app.js", content="export const a = 1;\n")
     state = lab.work(edit(), script, TESTS, DONE)
-    assert state["task"] is TaskStatus.FAILED
-    assert "mixed Python and Node/JS" in _error(lab)
+    assert state["task"] is TaskStatus.DONE, _error(lab)
+    assert state["review"]["held_for_review"] is True
+    behavior = state["review"]["task_behavior_verification"]
+    assert behavior["files_without_check"] == ["web/app.js"]
 
 
 # ------------------------------------------------------------- what the model knows

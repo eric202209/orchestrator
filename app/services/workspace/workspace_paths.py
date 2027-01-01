@@ -59,6 +59,8 @@ LEGACY_BASELINE_DIR_NAME = ".project-baseline"
 AUTO_SNAPSHOT_ROOT = ".agent/auto-snapshots"
 AUTO_SNAPSHOT_DIR_NAME = "auto-snapshots"
 PROMOTED_WORKSPACE_ARCHIVE_ROOT = ".agent/promoted-workspace-archive"
+# Beside the candidate files of a Change Set: what they held before.
+ORIGINALS_DIR_NAME = "originals"
 REJECTED_CHANGE_ARCHIVE_ROOT = ".agent/rejected-change-archive"
 RETAINED_WORKSPACE_ARCHIVE_ROOT = ".agent/retained-workspace-archive"
 REQUESTED_CHANGES_ARCHIVE_ROOT = ".agent/requested-changes-archive"

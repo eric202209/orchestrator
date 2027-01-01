@@ -25,10 +25,6 @@ from app.services.orchestration.state.persistence import read_orchestration_even
 from app.services.orchestration.coordinators.completion_coordinator import (
     CompletionCoordinator,
 )
-from app.services.orchestration.phases.completion_workspace import (
-    _scope_workspace_consistency_to_task_changes,
-    _stack_set_for_paths,
-)
 from app.services.orchestration.execution.runtime import workspace_snapshot_key
 from app.services.orchestration.validation.accepted_path_authority import (
     accepted_plan_identity,
@@ -106,93 +102,6 @@ class _CountingTaskService(_FakeTaskService):
     def analyze_workspace_consistency(self, project_dir):
         self.analyze_calls += 1
         return {"calls": self.analyze_calls}
-
-
-def test_completion_mixed_stack_check_ignores_preexisting_unrelated_stack():
-    scoped = _scope_workspace_consistency_to_task_changes(
-        {
-            "mixed_stack": True,
-            "python_files": ["backend/module.py", "tests/test_module.py"],
-            "node_files": ["frontend/src/App.tsx"],
-        },
-        plan=[
-            {
-                "expected_files": ["backend/module.py", "tests/test_module.py"],
-                "ops": [{"op": "write_file", "path": "backend/module.py"}],
-            }
-        ],
-        reported_changed_files=["backend/module.py", "tests/test_module.py"],
-    )
-
-    assert scoped["mixed_stack"] is False
-    assert scoped["workspace_mixed_stack"] is True
-    assert scoped["task_scoped_stack"] == "python"
-
-
-def test_completion_mixed_stack_check_keeps_task_level_mixed_stack():
-    scoped = _scope_workspace_consistency_to_task_changes(
-        {"mixed_stack": True},
-        plan=[
-            {
-                "expected_files": ["backend/module.py", "frontend/src/App.tsx"],
-                "ops": [],
-            }
-        ],
-        reported_changed_files=["backend/module.py", "frontend/src/App.tsx"],
-    )
-
-    assert scoped["mixed_stack"] is True
-
-
-@pytest.mark.parametrize(
-    ("paths", "expected"),
-    [
-        (["app/main.py"], {"python"}),
-        (["frontend/index.js"], {"node"}),
-        (["frontend/src/App.tsx"], {"node"}),
-        (["frontend/package.json"], {"node"}),
-        (["package.json"], {"node"}),
-        (["frontend/package-lock.json"], set()),
-        (["frontend/pnpm-lock.yaml"], set()),
-        (["frontend/vite.config.ts"], {"node"}),
-        ([".github/workflows/ci.yml"], set()),
-        (["config/settings.json"], set()),
-        (["docs/example.js"], {"node"}),
-    ],
-)
-def test_stack_set_for_paths_classifies_sources_and_explicit_project_markers(
-    paths, expected
-):
-    assert _stack_set_for_paths(paths) == expected
-
-
-def test_completion_mixed_stack_manifest_candidate_compatibility():
-    preexisting = _scope_workspace_consistency_to_task_changes(
-        {"mixed_stack": True, "node_markers": ["frontend/package.json"]},
-        plan=[{"expected_files": ["app/helper.py"], "ops": []}],
-        reported_changed_files=["app/helper.py"],
-    )
-    spanning = _scope_workspace_consistency_to_task_changes(
-        {"mixed_stack": True},
-        plan=[
-            {
-                "expected_files": ["app/helper.py", "frontend/package.json"],
-                "ops": [],
-            }
-        ],
-        reported_changed_files=["app/helper.py", "frontend/package.json"],
-    )
-    node_only = _scope_workspace_consistency_to_task_changes(
-        {"mixed_stack": True},
-        plan=[{"expected_files": ["frontend/package.json"], "ops": []}],
-        reported_changed_files=["frontend/package.json"],
-    )
-
-    assert preexisting["mixed_stack"] is False
-    assert preexisting["task_scoped_stack"] == "python"
-    assert spanning["mixed_stack"] is True
-    assert node_only["mixed_stack"] is False
-    assert node_only["task_scoped_stack"] == "node"
 
 
 def test_review_report_artifact_materialization_is_accepted(tmp_path):
@@ -2518,18 +2427,11 @@ def test_baseline_publish_preflight_matches_canonical_file_count_semantics(
     assert projection["projected_file_count"] == post_promotion_count
 
 
-MIXED_STACK_ISSUE = (
-    "Workspace contains both Python and Node/JS implementation artifacts"
-)
-NESTED_DUPLICATE_ISSUE = "Workspace contains a nested duplicate task directory: api/api"
-
-
 def _baseline_publish_verdict(
     root,
     canonical_files,
     candidate_change_set,
     *,
-    consistency_issues=None,
     missing_prior_expected_files=None,
     prior_expected_files=None,
     current_expected_files=None,
@@ -2543,251 +2445,26 @@ def _baseline_publish_verdict(
         missing_prior_expected_files=missing_prior_expected_files or [],
         prior_expected_files=prior_expected_files,
         current_expected_files=current_expected_files,
-        consistency_issues=consistency_issues or [],
         candidate_change_set=candidate_change_set,
     )
 
 
-def _mixed_attribution(verdict):
-    return verdict.details["baseline_condition_attribution"]["mixed_language_workspace"]
-
-
-def test_baseline_publish_single_language_baseline_is_accepted(tmp_path):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py"],
-        {"added_files": ["app/helper.py"]},
-    )
-
-    assert verdict.status == "accepted"
-    assert verdict.reasons == []
-
-
-def test_baseline_publish_preexisting_mixed_stack_with_python_candidate_warns(tmp_path):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py", "web/index.js"],
-        {"added_files": ["app/time_utils.py"], "modified_files": ["app/main.py"]},
-        consistency_issues=[MIXED_STACK_ISSUE],
-    )
-
-    assert verdict.status == "warning"
-    assert verdict.accepted is True
-    assert MIXED_STACK_ISSUE in verdict.reasons
-    attribution = _mixed_attribution(verdict)
-    assert attribution["severity"] == "warning"
-    assert attribution["baseline_present"] is True
-    assert attribution["projected_present"] is True
-    assert attribution["candidate_introduced"] is False
-    assert attribution["candidate_worsened"] is False
-    assert attribution["candidate_improved"] is False
-    assert attribution["baseline_stacks"] == ["node", "python"]
-    assert attribution["candidate_stacks"] == ["python"]
-    assert attribution["projected_stacks"] == ["node", "python"]
-
-
-def test_baseline_publish_preexisting_package_manifest_stack_warns(tmp_path):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py", "frontend/package.json"],
-        {"added_files": ["app/helper.py"]},
-        consistency_issues=[MIXED_STACK_ISSUE],
-    )
-
-    assert verdict.status == "warning"
-    assert verdict.accepted is True
-    assert MIXED_STACK_ISSUE in verdict.reasons
-    attribution = _mixed_attribution(verdict)
-    assert attribution == {
-        "baseline_present": True,
-        "projected_present": True,
-        "candidate_introduced": False,
-        "candidate_worsened": False,
-        "candidate_improved": False,
-        "authority": "baseline_publish_candidate_projection",
-        "severity": "warning",
-        "baseline_stacks": ["node", "python"],
-        "candidate_stacks": ["python"],
-        "projected_stacks": ["node", "python"],
-    }
-
-
-def test_baseline_publish_candidate_introducing_second_stack_blocks(tmp_path):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py"],
-        {"added_files": ["web/index.js"]},
-        consistency_issues=[MIXED_STACK_ISSUE],
-    )
-
-    assert verdict.status == "repair_required"
-    assert MIXED_STACK_ISSUE in verdict.reasons
-    attribution = _mixed_attribution(verdict)
-    assert attribution["severity"] == "repair_required"
-    assert attribution["baseline_present"] is False
-    assert attribution["projected_present"] is True
-    assert attribution["candidate_introduced"] is True
-
-
-def test_baseline_publish_candidate_introducing_package_manifest_stack_blocks(
-    tmp_path,
+@pytest.mark.parametrize(
+    "project, change",
+    [
+        (["app/main.py"], {"added_files": ["app/helper.py"]}),
+        (["app/main.py"], {"added_files": ["web/index.js", "web/package.json"]}),
+        (
+            ["app/main.py", "web/index.js"],
+            {"modified_files": ["app/main.py", "web/index.js"]},
+        ),
+    ],
+)
+def test_baseline_publish_has_no_say_in_the_languages_of_a_project(
+    tmp_path, project, change
 ):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py"],
-        {"added_files": ["frontend/package.json"]},
-        consistency_issues=[MIXED_STACK_ISSUE],
-    )
-
-    assert verdict.status == "repair_required"
-    assert MIXED_STACK_ISSUE in verdict.reasons
-    attribution = _mixed_attribution(verdict)
-    assert attribution["baseline_stacks"] == ["python"]
-    assert attribution["candidate_stacks"] == ["node"]
-    assert attribution["projected_stacks"] == ["node", "python"]
-    assert attribution["candidate_introduced"] is True
-    assert attribution["candidate_worsened"] is False
-    assert attribution["candidate_improved"] is False
-
-
-def test_baseline_publish_candidate_removing_second_stack_clears_reason(tmp_path):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py", "web/index.js"],
-        {"deleted_files": ["web/index.js"]},
-        consistency_issues=[MIXED_STACK_ISSUE],
-    )
-
-    assert MIXED_STACK_ISSUE not in verdict.reasons
-    attribution = _mixed_attribution(verdict)
-    assert attribution["severity"] == "resolved"
-    assert attribution["projected_present"] is False
-    assert attribution["candidate_improved"] is True
-
-
-def test_baseline_publish_candidate_removing_package_manifest_stack_clears_reason(
-    tmp_path,
-):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py", "frontend/package.json"],
-        {"deleted_files": ["frontend/package.json"]},
-        consistency_issues=[MIXED_STACK_ISSUE],
-    )
-
-    assert MIXED_STACK_ISSUE not in verdict.reasons
-    attribution = _mixed_attribution(verdict)
-    assert attribution["baseline_stacks"] == ["node", "python"]
-    assert attribution["candidate_stacks"] == []
-    assert attribution["projected_stacks"] == ["python"]
-    assert attribution["baseline_present"] is True
-    assert attribution["projected_present"] is False
-    assert attribution["candidate_introduced"] is False
-    assert attribution["candidate_worsened"] is False
-    assert attribution["candidate_improved"] is True
-
-
-def test_baseline_publish_partial_second_stack_removal_stays_warning(tmp_path):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py", "web/index.js", "web/app.js"],
-        {"deleted_files": ["web/app.js"]},
-        consistency_issues=[MIXED_STACK_ISSUE],
-    )
-
-    assert verdict.status == "warning"
-    assert MIXED_STACK_ISSUE in verdict.reasons
-    attribution = _mixed_attribution(verdict)
-    assert attribution["candidate_improved"] is False
-    assert attribution["severity"] == "warning"
-
-
-def test_baseline_publish_candidate_spanning_both_stacks_blocks(tmp_path):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py", "web/index.js"],
-        {"added_files": ["app/extra.py", "web/extra.js"]},
-        consistency_issues=[MIXED_STACK_ISSUE],
-    )
-
-    assert verdict.status == "repair_required"
-    assert MIXED_STACK_ISSUE in verdict.reasons
-    attribution = _mixed_attribution(verdict)
-    assert attribution["candidate_introduced"] is False
-    assert attribution["candidate_worsened"] is True
-    assert attribution["candidate_stacks"] == ["node", "python"]
-
-
-def test_baseline_publish_candidate_spanning_python_and_package_manifest_blocks(
-    tmp_path,
-):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["README.md"],
-        {"added_files": ["app/helper.py", "frontend/package.json"]},
-        consistency_issues=[MIXED_STACK_ISSUE],
-    )
-
-    assert verdict.status == "repair_required"
-    assert MIXED_STACK_ISSUE in verdict.reasons
-    attribution = _mixed_attribution(verdict)
-    assert attribution["baseline_stacks"] == []
-    assert attribution["candidate_stacks"] == ["node", "python"]
-    assert attribution["projected_stacks"] == ["node", "python"]
-    assert attribution["candidate_introduced"] is True
-    assert attribution["candidate_worsened"] is True
-
-
-def test_baseline_publish_non_stack_consistency_issue_still_blocks(tmp_path):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py", "web/index.js"],
-        {"added_files": ["app/time_utils.py"]},
-        consistency_issues=[MIXED_STACK_ISSUE, NESTED_DUPLICATE_ISSUE],
-    )
-
-    assert verdict.status == "repair_required"
-    assert NESTED_DUPLICATE_ISSUE in verdict.reasons
-    assert MIXED_STACK_ISSUE in verdict.reasons
-    assert _mixed_attribution(verdict)["severity"] == "warning"
-
-
-def test_baseline_publish_post_promotion_mixed_state_is_not_attributed(tmp_path):
-    """Post-promotion validation passes no candidate; baseline == projected."""
-
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py", "web/index.js"],
-        None,
-        consistency_issues=[MIXED_STACK_ISSUE],
-    )
-
-    assert verdict.status == "warning"
-    attribution = _mixed_attribution(verdict)
-    assert attribution["candidate_stacks"] == []
-    assert attribution["severity"] == "warning"
-
-
-def test_baseline_publish_relaxed_mode_keeps_consistency_issues_as_warnings(tmp_path):
-    verdict = _baseline_publish_verdict(
-        tmp_path,
-        ["app/main.py"],
-        {"added_files": ["web/index.js"]},
-        consistency_issues=[MIXED_STACK_ISSUE, NESTED_DUPLICATE_ISSUE],
-    )
-    assert verdict.status == "repair_required"
-
-    relaxed = ValidatorService.validate_baseline_publish(
-        validation_profile="implementation",
-        baseline_path=str(tmp_path),
-        baseline_file_count=1,
-        missing_task_expected_files=[],
-        missing_prior_expected_files=[],
-        consistency_issues=[MIXED_STACK_ISSUE, NESTED_DUPLICATE_ISSUE],
-        relaxed_mode=True,
-        candidate_change_set={"added_files": ["web/index.js"]},
-    )
-    assert relaxed.status == "warning"
+    verdict = _baseline_publish_verdict(tmp_path, project, change)
+    assert (verdict.status, verdict.reasons) == ("accepted", [])
 
 
 def test_baseline_publish_missing_prior_expected_files_is_baseline_debt(tmp_path):

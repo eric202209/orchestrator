@@ -276,8 +276,11 @@ when it is promoted.
 - A policy saved in Settings overrides `.env`, and a workflow template can require
   a hold.
 - **Accepting promotes immediately.** It copies the files into the project but does
-  not create a Git commit. The pre-run snapshot is then deleted, so commit or back
-  up the project first.
+  not create a Git commit. Commit between Tasks if you want a separate history.
+- **To see later what a Task changed**, open it and choose **Show content changes**.
+  The previous content of its files is kept in
+  `RUNTIME_ROOT/control/projects/<project>/change-sets/<execution>/originals/`. To go
+  back, copy a file from there. First check that no later Task or edit changed it.
 
 Before copying anything, the Orchestrator compares the files that the Change Set
 adds, modifies or deletes with the state on which the Task was planned. Changes to

@@ -324,4 +324,3 @@ def test_planning_review_does_not_report_same_name_directories(tmp_path):
 
     assert review["has_existing_files"] is True
     assert "nested duplicate" not in review["summary"]
-    assert TaskService(None).analyze_workspace_consistency(tmp_path)["issues"] == []

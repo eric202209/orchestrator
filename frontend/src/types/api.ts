@@ -80,6 +80,7 @@ export interface ChangeSetReviewDecision {
     verification_command_quality?: string | null;
     executed_commands?: string[];
     checks_not_executed?: string[];
+    files_without_check?: string[];
     failures_before_task?: {
       count: number;
       tests: string[];

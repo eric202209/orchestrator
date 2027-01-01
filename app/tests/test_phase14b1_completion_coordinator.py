@@ -101,7 +101,6 @@ def _make_ctx(tmp_path):
         "baseline_path": str(tmp_path),
         "baseline_file_count": 0,
         "missing_expected_files": [],
-        "consistency_issues": [],
         "consistency": {},
     }
     task_service.validate_project_baseline.return_value = {
@@ -172,10 +171,6 @@ def _patch_coordinator_delegates(monkeypatch, *, validation_verdict):
         lambda ctx, summary_prompt: {"output": "Task done", "pn_summary": "Task done"},
     )
     monkeypatch.setattr(
-        "app.services.orchestration.coordinators.completion_coordinator._scope_workspace_consistency_to_task_changes",
-        lambda ws, plan, reported_changed_files, change_set: ws,
-    )
-    monkeypatch.setattr(
         "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
         lambda **kwargs: validation_verdict,
     )
@@ -210,10 +205,6 @@ def _patch_coordinator_delegates(monkeypatch, *, validation_verdict):
     monkeypatch.setattr(
         "app.services.orchestration.coordinators.completion_coordinator._generate_task_summary_with_fallback",
         lambda ctx, summary_prompt: {"output": "Task done", "pn_summary": "Task done"},
-    )
-    monkeypatch.setattr(
-        "app.services.orchestration.coordinators.completion_coordinator._scope_workspace_consistency_to_task_changes",
-        lambda ws, plan, reported_changed_files, change_set: ws,
     )
     # write_working_memory and post_write_check are deferred imports inside the method
     monkeypatch.setattr(
@@ -285,7 +276,6 @@ def test_completion_publishes_an_eligible_change_set_automatically(
         "baseline_file_count": 2,
         "expected_files": ["app/time_utils.py"],
         "missing_expected_files": [],
-        "consistency_issues": [],
     }
     ctx.task_service.validate_project_baseline.return_value = {
         "missing_expected_files": [],
@@ -384,7 +374,6 @@ def test_rejected_baseline_publish_never_materializes_captured_runtime_candidate
         "baseline_path": str(canonical),
         "baseline_file_count": 1,
         "missing_expected_files": [],
-        "consistency_issues": [],
         "consistency": {},
     }
     ctx.task_service.validate_project_baseline.return_value = {
@@ -451,7 +440,6 @@ def test_baseline_publish_preflight_exception_never_materializes_candidate(
         "baseline_path": str(canonical),
         "baseline_file_count": 1,
         "missing_expected_files": [],
-        "consistency_issues": [],
         "consistency": {},
     }
     ctx.task_service.validate_project_baseline.return_value = {
