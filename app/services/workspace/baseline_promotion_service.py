@@ -6,6 +6,7 @@ import ast
 import logging
 import difflib
 import hashlib
+import io
 import json
 import os
 import re
@@ -114,6 +115,12 @@ def _functions(lines: list[str]) -> dict[str, list[tuple[int, int]]]:
         raise ValueError("line numbers would differ")
     visit(ast.parse("".join(lines)), "")
     return found
+
+
+def _text_lines(text: str) -> list[str]:
+    """The lines as Git and editors count them; splitlines() also ends one at a form feed."""
+
+    return list(io.StringIO(text, newline="\n"))
 
 
 def _name_changed_functions(
@@ -1484,8 +1491,8 @@ class BaselinePromotionService:
                     )
                 complete = False
                 continue
-            before_lines = (before["text"] or "").splitlines(keepends=True)
-            candidate_lines = (candidate["text"] or "").splitlines(keepends=True)
+            before_lines = _text_lines(before["text"] or "")
+            candidate_lines = _text_lines(candidate["text"] or "")
             diff_lines = difflib.unified_diff(
                 before_lines,
                 candidate_lines,

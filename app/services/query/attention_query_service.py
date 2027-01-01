@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from sqlalchemy import and_, exists, or_
+from sqlalchemy import and_, exists, func, or_
 from sqlalchemy.orm import Session as DbSession, aliased
 
 from app.models import (
@@ -80,8 +80,16 @@ def session_needs_attention():
 
 
 class AttentionQueryService:
-    def __init__(self, db: DbSession) -> None:
+    def __init__(self, db: DbSession, *, project_scope=None) -> None:
+        """``project_scope`` replaces the user's visibility rule for a caller
+        that has no user, such as the shared mobile key."""
         self.db = db
+        self._project_scope = project_scope
+
+    def _visible_projects(self, current_user):
+        if self._project_scope is not None:
+            return self._project_scope
+        return project_access_filter(self.db, current_user)
 
     # ------------------------------------------------------------------
     # Pending interventions
@@ -101,7 +109,7 @@ class AttentionQueryService:
                 SessionModel.deleted_at.is_(None),
                 Project.deleted_at.is_(None),
                 Project.retired_at.is_(None),
-                project_access_filter(self.db, current_user),
+                self._visible_projects(current_user),
             )
             .order_by(InterventionRequest.created_at.asc())
             .all()
@@ -137,7 +145,7 @@ class AttentionQueryService:
                 Project.deleted_at.is_(None),
                 Project.retired_at.is_(None),
                 session_needs_attention(),
-                project_access_filter(self.db, current_user),
+                self._visible_projects(current_user),
             )
             .count()
         )
@@ -155,7 +163,7 @@ class AttentionQueryService:
                 Project.deleted_at.is_(None),
                 Project.retired_at.is_(None),
                 Task.workspace_status == "ready",
-                project_access_filter(self.db, current_user),
+                self._visible_projects(current_user),
             )
             .count()
         )
@@ -183,7 +191,7 @@ class AttentionQueryService:
                 Project.deleted_at.is_(None),
                 Project.retired_at.is_(None),
                 SessionModel.status.in_(("running", "awaiting_input")),
-                project_access_filter(self.db, current_user),
+                self._visible_projects(current_user),
             )
             .count()
         )
@@ -198,7 +206,7 @@ class AttentionQueryService:
                 Project.deleted_at.is_(None),
                 Project.retired_at.is_(None),
                 SessionModel.is_active.is_(True),
-                project_access_filter(self.db, current_user),
+                self._visible_projects(current_user),
             )
             .count()
         )
@@ -210,34 +218,67 @@ class AttentionQueryService:
             .filter(
                 Project.deleted_at.is_(None),
                 Project.retired_at.is_(None),
-                project_access_filter(self.db, current_user),
+                self._visible_projects(current_user),
             )
             .count()
         )
+
+    def get_task_status_counts(self, current_user) -> Dict[str, int]:
+        """Count of tasks in accessible projects by status value."""
+        rows = (
+            self.db.query(Task.status, func.count(Task.id))
+            .join(Project, Project.id == Task.project_id)
+            .filter(
+                Project.deleted_at.is_(None),
+                Project.retired_at.is_(None),
+                self._visible_projects(current_user),
+            )
+            .group_by(Task.status)
+            .all()
+        )
+        return {status.value: count for status, count in rows}
+
+    def get_task_status_counts_by_project(
+        self, current_user
+    ) -> Dict[int, Dict[str, int]]:
+        """Like ``get_task_status_counts``, for each project that has tasks."""
+        rows = (
+            self.db.query(Task.project_id, Task.status, func.count(Task.id))
+            .join(Project, Project.id == Task.project_id)
+            .filter(
+                Project.deleted_at.is_(None),
+                Project.retired_at.is_(None),
+                self._visible_projects(current_user),
+            )
+            .group_by(Task.project_id, Task.status)
+            .all()
+        )
+        counts: Dict[int, Dict[str, int]] = {}
+        for project_id, status, count in rows:
+            counts.setdefault(project_id, {})[status.value] = count
+        return counts
+
+    def get_active_sessions_by_project(self, current_user) -> Dict[int, int]:
+        """Count of active sessions for each project that has one."""
+        rows = (
+            self.db.query(SessionModel.project_id, func.count(SessionModel.id))
+            .join(Project, Project.id == SessionModel.project_id)
+            .filter(
+                SessionModel.deleted_at.is_(None),
+                Project.deleted_at.is_(None),
+                Project.retired_at.is_(None),
+                SessionModel.is_active.is_(True),
+                self._visible_projects(current_user),
+            )
+            .group_by(SessionModel.project_id)
+            .all()
+        )
+        return {project_id: count for project_id, count in rows}
 
     def get_total_tasks_count(self, current_user) -> int:
         """Count of all tasks in accessible projects."""
-        return (
-            self.db.query(Task)
-            .join(Project, Project.id == Task.project_id)
-            .filter(
-                Project.deleted_at.is_(None),
-                Project.retired_at.is_(None),
-                project_access_filter(self.db, current_user),
-            )
-            .count()
-        )
+        return sum(self.get_task_status_counts(current_user).values())
 
     def get_completed_tasks_count(self, current_user) -> int:
         """Count of tasks with status='done'."""
-        return (
-            self.db.query(Task)
-            .join(Project, Project.id == Task.project_id)
-            .filter(
-                Project.deleted_at.is_(None),
-                Project.retired_at.is_(None),
-                Task.status == "done",
-                project_access_filter(self.db, current_user),
-            )
-            .count()
-        )
+        return self.get_task_status_counts(current_user).get("done", 0)

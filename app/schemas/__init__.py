@@ -158,6 +158,13 @@ class TaskPromotionRequest(BaseModel):
     deletion_confirmation: Optional[DeletionConfirmation] = None
 
 
+class TaskWithdrawRequest(BaseModel):
+    """Why the operator no longer wants a Task that was never attempted."""
+
+    reason: Literal["no_longer_needed", "completed_elsewhere"]
+    note: Optional[str] = Field(default=None, max_length=1000)
+
+
 class TaskResponse(TaskBase):
     model_config = ConfigDict(from_attributes=True)
 

@@ -51,6 +51,7 @@ function TaskDetail() {
   const [allowCurrentStepEdit, setAllowCurrentStepEdit] = useState(false);
   const [runInNewSession, setRunInNewSession] = useState(false);
   const [rerunningTask, setRerunningTask] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
   const [requestChangesOpen, setRequestChangesOpen] = useState(false);
   const [requestChangesNote, setRequestChangesNote] = useState('');
   const [requestChangesRerun, setRequestChangesRerun] = useState(false);
@@ -182,6 +183,28 @@ function TaskDetail() {
     setEditing(false);
     setAllowCurrentStepEdit(false);
     fetchTask();
+  };
+
+  const handleWithdraw = async (reason: 'no_longer_needed' | 'completed_elsewhere') => {
+    if (!task) return;
+    const note = window.prompt(
+      (reason === 'completed_elsewhere'
+        ? 'Withdraw this Task because it was done outside Orchestrator.'
+        : 'Withdraw this Task because it is no longer needed.') +
+        ' Its record stays, and no session starts it. Optional note:',
+      ''
+    );
+    if (note === null) return;
+    setWithdrawing(true);
+    setSaveError(null);
+    try {
+      await tasksAPI.withdraw(task.id, reason, note.trim() || undefined);
+      await fetchTask();
+    } catch (error) {
+      setSaveError(apiErrorMessage(error, 'Failed to withdraw the Task'));
+    } finally {
+      setWithdrawing(false);
+    }
   };
 
   const handleAccept = async () => {
@@ -379,6 +402,8 @@ function TaskDetail() {
   const promotedWorkspace = task?.workspace_status === 'promoted';
   const note = reviewerNote(task?.promotion_note);
   const failureExplanation = task?.latest_attempt?.failure_explanation || null;
+  // Only withdrawing cancels a Task that has no attempt.
+  const withdrawn = task?.status === 'cancelled' && !task.latest_attempt;
   const latestChangeSet = changeSet?.change_set || null;
   const reviewDecision = changeSet?.review_decision || null;
   const taskBehaviorVerification = reviewDecision?.task_behavior_verification || null;
@@ -712,7 +737,13 @@ function TaskDetail() {
               </p>
             )}
 
-            {task.error_message && !task.latest_attempt?.stopped_by_user && (
+            {withdrawn && task.error_message && (
+              <p className="break-words rounded-lg border border-[color:var(--oc-border)] bg-[color:var(--oc-surface-raised)] p-4 text-sm text-slate-300">
+                {task.error_message}
+              </p>
+            )}
+
+            {task.error_message && !withdrawn && !task.latest_attempt?.stopped_by_user && (
               <div className="flex items-start gap-3 p-4 bg-red-500/10 border border-red-500/20 rounded-lg">
                 <AlertCircle className="h-5 w-5 text-red-400 mt-0.5" />
                 <div>
@@ -868,6 +899,25 @@ function TaskDetail() {
                     </label>
                   </div>
                 )}
+                {task.status === 'pending' && !task.latest_attempt && (
+                  <select
+                    value=""
+                    onChange={(event) =>
+                      void handleWithdraw(
+                        event.target.value as 'no_longer_needed' | 'completed_elsewhere'
+                      )
+                    }
+                    disabled={withdrawing}
+                    className="rounded-md border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-shell)] px-2 py-1.5 text-xs text-slate-300 focus:outline-none"
+                    aria-label="Withdraw Task"
+                  >
+                    <option value="" disabled>
+                      {withdrawing ? 'Withdrawing...' : 'Withdraw…'}
+                    </option>
+                    <option value="no_longer_needed">No longer needed</option>
+                    <option value="completed_elsewhere">Done outside Orchestrator</option>
+                  </select>
+                )}
                 {reviewActions?.canAccept && (
                   <Button size="sm" onClick={handleAccept}>
                     Accept Changes
@@ -889,7 +939,7 @@ function TaskDetail() {
               </div>
             </div>
 
-            {latestChangeSet && !(taskIsOpen && latestChangeSet.changed_count === 0) && (
+            {latestChangeSet && !((taskIsOpen || withdrawn) && latestChangeSet.changed_count === 0) && (
               <div className="rounded-lg border border-[color:var(--oc-border)] bg-[color:var(--oc-surface-raised)] p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>

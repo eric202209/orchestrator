@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -709,6 +710,16 @@ def queue_task_for_session(
                 session_id=session.id,
                 task_id=task.id,
             )
+            # The new attempt is flushed, so no withdrawal can follow it; one
+            # that came before it wins.
+            if (
+                prior_status != TaskStatus.CANCELLED
+                and db.query(Task.status).filter(Task.id == task.id).scalar()
+                == TaskStatus.CANCELLED
+            ):
+                raise HTTPException(
+                    status_code=409, detail="The Task was withdrawn meanwhile"
+                )
             dispatch_kind = (
                 "RECOVERY" if continuation_kind == "automatic_recovery" else "ROOT"
             )
@@ -1457,7 +1468,11 @@ def reopen_failed_ordered_task_if_needed(
         db.query(Task)
         .filter(
             Task.project_id == session.project_id,
-            Task.status.in_([TaskStatus.FAILED, TaskStatus.CANCELLED]),
+            # Cancelled without an attempt: the operator withdrew it.
+            or_(
+                Task.status == TaskStatus.FAILED,
+                and_(Task.status == TaskStatus.CANCELLED, Task.executions.any()),
+            ),
         )
         .order_by(
             Task.plan_position.asc().nullslast(),

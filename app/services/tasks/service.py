@@ -102,6 +102,50 @@ class TaskService:
         """Get project tasks without syncing or committing derived workspace state."""
         return self._query_project_tasks(project_id).all()
 
+    def never_attempted(self, task: Task) -> bool:
+        return (
+            self.db.query(TaskExecution.id)
+            .filter(TaskExecution.task_id == task.id)
+            .first()
+            is None
+        )
+
+    def is_withdrawn(self, task: Task) -> bool:
+        """Cancelled before any attempt: only ``withdraw_unstarted_task`` does that.
+
+        Stopping work also cancels a Task, but leaves the attempt it stopped.
+        """
+        return task.status == TaskStatus.CANCELLED and self.never_attempted(task)
+
+    def withdraw_unstarted_task(self, task: Task, *, message: str) -> bool:
+        """Cancel a pending Task that was never attempted; False if it is not one.
+
+        One conditional UPDATE, so a run that is being queued either has its
+        attempt already or finds the Task withdrawn.
+        """
+        now = datetime.now(timezone.utc)
+        updated = (
+            self.db.query(Task)
+            .filter(
+                Task.id == task.id,
+                Task.status == TaskStatus.PENDING,
+                ~self.db.query(TaskExecution.id)
+                .filter(TaskExecution.task_id == task.id)
+                .exists(),
+            )
+            .update(
+                {
+                    "status": TaskStatus.CANCELLED,
+                    "error_message": message,
+                    "completed_at": now,
+                    "updated_at": now,
+                },
+                synchronize_session=False,
+            )
+        )
+        self.db.expire(task)
+        return bool(updated)
+
     def _query_project_tasks(self, project_id: int):
         return (
             self.db.query(Task)

@@ -8,7 +8,7 @@ import { sessionsAPI, projectsAPI } from '@/api/client';
 
 vi.mock('@/api/client', () => ({
   sessionsAPI: { getAll: vi.fn() },
-  projectsAPI: { getAll: vi.fn() },
+  projectsAPI: { getById: vi.fn() },
 }));
 
 // ── fixtures ──────────────────────────────────────────────────────────────────
@@ -54,7 +54,9 @@ function makePage(sessions: ReturnType<typeof makeSession>[], overrides?: { tota
 
 function setupMocks(sessions: ReturnType<typeof makeSession>[] = []) {
   (sessionsAPI.getAll as Mock).mockResolvedValue({ data: makePage(sessions) });
-  (projectsAPI.getAll as Mock).mockResolvedValue({ data: [] });
+  (projectsAPI.getById as Mock).mockImplementation((id: number) =>
+    Promise.resolve({ data: { id, name: `Project ${id}` } }),
+  );
 }
 
 // ── test harness ──────────────────────────────────────────────────────────────
@@ -134,7 +136,7 @@ describe('SessionsList — paginated API', () => {
     (sessionsAPI.getAll as Mock).mockResolvedValue({
       data: makePage([makeSession()], { total: 42 }),
     });
-    (projectsAPI.getAll as Mock).mockResolvedValue({ data: [] });
+    (projectsAPI.getById as Mock).mockResolvedValue({ data: { id: 10, name: 'Project 10' } });
     await render();
     expect(container.textContent).toContain('42 runs');
   });
@@ -303,7 +305,7 @@ describe('SessionsList — pagination controls', () => {
         has_previous: false,
       },
     });
-    (projectsAPI.getAll as Mock).mockResolvedValue({ data: [] });
+    (projectsAPI.getById as Mock).mockResolvedValue({ data: { id: 10, name: 'Project 10' } });
     await render();
     expect(container.textContent).toContain('Page 1 of 2');
     expect(container.textContent).toContain('Next');
@@ -327,7 +329,7 @@ describe('SessionsList — pagination controls', () => {
         has_previous: false,
       },
     });
-    (projectsAPI.getAll as Mock).mockResolvedValue({ data: [] });
+    (projectsAPI.getById as Mock).mockResolvedValue({ data: { id: 10, name: 'Project 10' } });
     await render();
     const prevBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.includes('Previous'),
@@ -348,7 +350,7 @@ describe('SessionsList — pagination controls', () => {
         has_previous: true,
       },
     });
-    (projectsAPI.getAll as Mock).mockResolvedValue({ data: [] });
+    (projectsAPI.getById as Mock).mockResolvedValue({ data: { id: 10, name: 'Project 10' } });
     await render();
     const nextBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.includes('Next'),
@@ -369,7 +371,7 @@ describe('SessionsList — pagination controls', () => {
         has_previous: false,
       },
     });
-    (projectsAPI.getAll as Mock).mockResolvedValue({ data: [] });
+    (projectsAPI.getById as Mock).mockResolvedValue({ data: { id: 10, name: 'Project 10' } });
     await render();
     expect(container.textContent).toContain('Showing 1–25 of 50');
   });
@@ -398,5 +400,45 @@ describe('SessionsList — sessions display', () => {
     await render();
     expect(container.textContent).toContain('First Run');
     expect(container.textContent).toContain('Second Run');
+  });
+});
+
+// ── project names ─────────────────────────────────────────────────────────────
+
+describe('SessionsList — project names', () => {
+  it('shows the name of every listed project and of the project in the heading', async () => {
+    setupMocks([makeSession({ id: 1, project_id: 901 }), makeSession({ id: 2, project_id: 902 })]);
+    (projectsAPI.getById as Mock).mockImplementation((id: number) =>
+      Promise.resolve({ data: { id, name: `Name of ${id}` } }),
+    );
+    await render('/sessions?project_id=950');
+    expect(container.textContent).toContain('Name of 901');
+    expect(container.textContent).toContain('Name of 902');
+    expect(container.textContent).toContain('in Name of 950');
+  });
+
+  it('does not load a name again when the page refreshes', async () => {
+    setupMocks([makeSession({ project_id: 901 })]);
+    await render();
+    const refreshes = (sessionsAPI.getAll as Mock).mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    expect((sessionsAPI.getAll as Mock).mock.calls.length).toBeGreaterThan(refreshes);
+    expect(projectsAPI.getById).toHaveBeenCalledTimes(1);
+  });
+
+  it('loads only the name of a project that a refresh adds', async () => {
+    setupMocks([makeSession({ id: 1, project_id: 901 })]);
+    await render();
+    setupMocks([makeSession({ id: 2, project_id: 902 }), makeSession({ id: 1, project_id: 901 })]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(container.textContent).toContain('Project 902');
+    expect((projectsAPI.getById as Mock).mock.calls).toEqual([[901], [902]]);
+  });
+
+  it('still shows the runs when a name cannot be loaded', async () => {
+    setupMocks([makeSession({ name: 'Alpha Run', project_id: 901 })]);
+    (projectsAPI.getById as Mock).mockRejectedValue(new Error('not found'));
+    await render();
+    expect(container.textContent).toContain('Alpha Run');
   });
 });

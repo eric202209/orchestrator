@@ -2,7 +2,10 @@
 
 import difflib
 
-from app.services.workspace.baseline_promotion_service import _name_changed_functions
+from app.services.workspace.baseline_promotion_service import (
+    _name_changed_functions,
+    _text_lines,
+)
 
 BODY = "".join(f"    step_{n} = {n}\n" for n in range(12))
 SOURCE = (
@@ -63,3 +66,9 @@ def test_two_hunks_are_named_separately():
 def test_what_cannot_be_read_stays_a_plain_diff():
     assert _headings(SOURCE + "def broken(:\n") == [""]
     assert _headings(SOURCE.replace("return 1", "return 3") + "# \x0c\n") == [""]
+
+
+def test_lines_are_counted_as_git_counts_them():
+    text = "a\x0cb\nc\r\n\u2028d\re"
+    assert _text_lines(text) == ["a\x0cb\n", "c\r\n", "\u2028d\re"]
+    assert _text_lines("") == []

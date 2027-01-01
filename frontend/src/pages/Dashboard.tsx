@@ -139,7 +139,7 @@ function Dashboard() {
         </div>
 
         <div className="bg-[color:var(--oc-surface)] rounded-lg p-4 border border-[color:var(--oc-border-soft)]">
-          <p className="text-[10px] font-medium uppercase tracking-wider text-slate-400 mb-2">Running</p>
+          <p className="text-[10px] font-medium uppercase tracking-wider text-slate-400 mb-2">Running sessions</p>
           <div className="flex items-end justify-between">
             <p className="text-2xl font-semibold text-primary-300">{runningSessions}</p>
             <Activity className="h-5 w-5 text-primary-400" />

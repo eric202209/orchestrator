@@ -28,6 +28,7 @@ export type ProductRunState =
   | 'paused'
   | 'waiting_for_user'
   | 'stopped'
+  | 'cancelled'
   | 'completed'
   | 'failed'
   | 'needs_review'
@@ -59,8 +60,6 @@ const runningStatuses = new Set([
 const failedStatuses = new Set([
   'failed',
   'error',
-  'cancelled',
-  'canceled',
   'stop',
   'stopped',
 ]);
@@ -103,6 +102,10 @@ export function deriveRunState(input: RunStateInput): ProductRunState {
 
   if (input.rollbackAvailable) {
     return 'rollback_available';
+  }
+
+  if (taskStatus === 'cancelled') {
+    return 'cancelled';
   }
 
   if (failedStatuses.has(taskStatus)) {
@@ -318,6 +321,12 @@ export function getRunStateDisplay(state: ProductRunState): ProductRunStateDispl
       return {
         label: 'Stopped',
         description: 'The run was stopped before it finished.',
+        badgeClass: 'border-slate-500/30 bg-slate-500/10 text-slate-300',
+      };
+    case 'cancelled':
+      return {
+        label: 'Cancelled',
+        description: 'Stopped or withdrawn by a user. Not delivered, and not a failed run.',
         badgeClass: 'border-slate-500/30 bg-slate-500/10 text-slate-300',
       };
     case 'waiting':

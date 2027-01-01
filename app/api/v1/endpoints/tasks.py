@@ -24,6 +24,7 @@ from app.schemas import (
     TaskPromotionRequest,
     TaskResponse,
     TaskUpdate,
+    TaskWithdrawRequest,
 )
 from app.dependencies import get_current_active_user
 from app.services.observability.log_utils import deduplicate_logs
@@ -2795,6 +2796,69 @@ def accept_task_candidate(
         )
     )
     db.commit()
+    return task
+
+
+_WITHDRAWAL_MESSAGES = {
+    "no_longer_needed": "Withdrawn: no longer needed.",
+    "completed_elsewhere": (
+        "Withdrawn: done outside Orchestrator. Orchestrator did not run or check it."
+    ),
+}
+
+
+@router.post("/tasks/{task_id}/withdraw", response_model=TaskResponse)
+def withdraw_task(
+    task_id: int,
+    payload: TaskWithdrawRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_active_user),
+):
+    """Close a Task that was never attempted. Its record stays."""
+    task = require_task_runtime_eligibility(db, task_id, current_user)
+    if (
+        task.plan_id is not None
+        and task.plan_position is not None
+        and db.query(Task.id)
+        .filter(
+            Task.plan_id == task.plan_id,
+            Task.plan_position > task.plan_position,
+            Task.status.notin_([TaskStatus.DONE, TaskStatus.CANCELLED]),
+        )
+        .first()
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Later Tasks of its plan need this Task. Withdraw those first, "
+                "starting with the last one."
+            ),
+        )
+    note = (payload.note or "").strip()
+    message = f"{_WITHDRAWAL_MESSAGES[payload.reason]} {note}".strip()
+    if not TaskService(db).withdraw_unstarted_task(task, message=message):
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Only a waiting Task that was never run can be withdrawn.",
+        )
+    db.add(
+        LogEntry(
+            task_id=task_id,
+            level="INFO",
+            message=f"Task withdrawn: {message}",
+            log_metadata=json.dumps(
+                {
+                    "event_type": "task_withdrawn",
+                    "reason": payload.reason,
+                    "note": note or None,
+                    "user_id": current_user.id,
+                }
+            ),
+        )
+    )
+    db.commit()
+    db.refresh(task)
     return task
 
 

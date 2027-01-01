@@ -368,6 +368,19 @@ def _durable_session_task_target(db: Session, session: SessionModel) -> Task | N
     return task
 
 
+def _refuse_withdrawn_task(db: Session, task: Task | None) -> None:
+    """A Session never brings a withdrawn Task back; running the Task itself does."""
+
+    if task is not None and TaskService(db).is_withdrawn(task):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Task #{task.id} was withdrawn. To do it after all, "
+                "run it from the Task page."
+            ),
+        )
+
+
 def _recover_orphaned_running_session_if_needed(
     db: Session,
     *,
@@ -1246,6 +1259,17 @@ async def start_session_lifecycle(db: Session, session_id: int) -> Dict[str, Any
                 "Open the linked session to monitor it."
             ),
         )
+    named_task = durable_target
+    if named_task is None and session.execution_mode == "automatic":
+        named_task = (
+            db.query(Task)
+            .filter(
+                Task.id == _explicit_task_id_from_session(session),
+                Task.project_id == session.project_id,
+            )
+            .first()
+        )
+    _refuse_withdrawn_task(db, named_task)
 
     try:
         session_instance_id = str(uuid.uuid4())
@@ -2064,6 +2088,7 @@ async def resume_session_lifecycle(
             raise HTTPException(
                 status_code=409, detail="The Task is already done; nothing to resume"
             )
+        _refuse_withdrawn_task(db, task)
 
         resume_has_progress = _checkpoint_has_execution_progress(checkpoint_data)
         dispatch_mode = "checkpoint_resume" if resume_has_progress else "fresh_requeue"

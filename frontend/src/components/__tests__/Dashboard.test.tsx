@@ -335,7 +335,7 @@ describe('Dashboard — honest empty and failed states', () => {
     await render();
     setupMocks(makeAttention({ running_sessions: 7 }));
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
-    expect(container.textContent).toContain('Running7');
+    expect(container.textContent).toContain('Running sessions7');
     const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
     const asked = (dashboardAPI.getAttention as Mock).mock.calls.length;
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });

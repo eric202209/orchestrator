@@ -18,7 +18,8 @@ from starlette.requests import Request
 
 from app.api.v1.endpoints.mobile import get_mobile_connection_info
 from app.config import settings
-from app.models import LogEntry, Project, Task, TaskStatus
+from app.dependencies import get_current_active_user
+from app.models import LogEntry, Project, Task, TaskStatus, User
 from app.models import Session as SessionModel
 
 MOBILE_KEY = "test-mobile-key-22b"
@@ -310,3 +311,122 @@ def test_dashboard_excludes_soft_deleted_project_tasks(
     assert (
         summary["tasks"]["completion_rate"] == "0.0%"
     )  # 0 done / 1 total (pending task)
+
+
+def test_phone_and_administrator_dashboard_report_the_same_statistics(
+    api_app, api_client, db_session, monkeypatch
+):
+    """Owners differ, one project is retired, and a cancelled Task waits for nothing."""
+
+    _enable_mobile_key(monkeypatch)
+    monkeypatch.setattr(settings, "ADMIN_EMAILS", "admin@example.com")
+    now = datetime.now(timezone.utc)
+    admin = User(email="admin@example.com", hashed_password="x", is_active=True)
+    owner = User(email="owner@example.com", hashed_password="x", is_active=True)
+    db_session.add_all([admin, owner])
+    db_session.commit()
+    visible = [
+        _make_project(db_session, name="Owned", user_id=owner.id),
+        _make_project(db_session, name="Unowned"),
+    ]
+    hidden = [
+        _make_project(db_session, name="Retired", user_id=owner.id, retired_at=now),
+        _make_project(db_session, name="Deleted", user_id=owner.id, deleted_at=now),
+    ]
+    for project in visible + hidden:
+        for task_status in TaskStatus:
+            _make_task(db_session, project.id, status=task_status)
+        _make_session(db_session, project.id, status="running", is_active=True)
+
+    api_app.dependency_overrides[get_current_active_user] = lambda: admin
+    web = api_client.get("/api/v1/dashboard/attention").json()
+    phone = api_client.get("/api/v1/mobile/dashboard", headers=MOBILE_HEADERS).json()[
+        "summary"
+    ]
+    listed = api_client.get("/api/v1/mobile/projects", headers=MOBILE_HEADERS).json()
+
+    assert phone["projects"] == web["total_projects"] == listed["total"] == 2
+    assert {p["id"] for p in listed["projects"]} == {p.id for p in visible}
+    tasks = phone["tasks"]
+    assert tasks["total"] == web["total_tasks"] == 10
+    assert tasks["done"] == web["completed_tasks"] == 2
+    assert (tasks["pending"], tasks["running"], tasks["failed"]) == (2, 2, 2)
+    assert phone["sessions"] == {"total": 2, "active": 2, "running": 2}
+    assert (web["active_sessions"], web["running_sessions"]) == (2, 2)
+
+    status_body = api_client.get(
+        f"/api/v1/mobile/projects/{visible[0].id}/status", headers=MOBILE_HEADERS
+    ).json()
+    assert status_body["tasks"]["total"] == 5
+    assert status_body["tasks"]["pending"] == 1
+
+    # The list carries the same numbers, so the phone asks for no project alone.
+    for item in listed["projects"]:
+        assert item["active_sessions"] == 1
+        assert item["tasks"] == {
+            "total": 5,
+            "pending": 1,
+            "running": 1,
+            "done": 1,
+            "failed": 1,
+            "cancelled": 1,
+        }
+    sessions = api_client.get("/api/v1/mobile/sessions", headers=MOBILE_HEADERS).json()
+    assert {item["project_id"] for item in sessions["sessions"]} == {
+        p.id for p in visible
+    }
+
+    # The account's own rule still limits an ordinary user.
+    api_app.dependency_overrides[get_current_active_user] = lambda: owner
+    own = api_client.get("/api/v1/dashboard/attention").json()
+    assert (own["total_projects"], own["total_tasks"]) == (1, 5)
+
+
+def test_task_search_covers_all_visible_projects_page_by_page(
+    api_client, db_session, monkeypatch
+):
+    _enable_mobile_key(monkeypatch)
+    now = datetime.now(timezone.utc)
+    first = _make_project(db_session, name="First")
+    second = _make_project(db_session, name="Second")
+    retired = _make_project(db_session, name="Retired", retired_at=now)
+    deleted = _make_project(db_session, name="Deleted", deleted_at=now)
+    texts = [
+        (first, "Show 50% more", None),
+        (second, "Other", "raise the limit to 50% of it"),
+        (second, "Show 500 rows", None),
+        (retired, "Show 50% more", None),
+        (deleted, "Show 50% more", None),
+    ]
+    tasks = [
+        Task(project_id=p.id, title=title, description=description)
+        for p, title, description in texts
+    ]
+    db_session.add_all(tasks)
+    db_session.commit()
+
+    def find(**params):
+        response = api_client.get(
+            "/api/v1/mobile/tasks", params=params, headers=MOBILE_HEADERS
+        )
+        assert response.status_code == 200
+        return response.json()
+
+    found = find(search="50%")
+    assert [(t["id"], t["project_id"]) for t in found["tasks"]] == [
+        (tasks[1].id, second.id),
+        (tasks[0].id, first.id),
+    ]
+    assert found["total"] == 2
+    assert [t["id"] for t in find(search="SHOW 50", per_page=1, page=2)["tasks"]] == [
+        tasks[0].id
+    ]
+    assert find(search="SHOW 50", per_page=1, page=3) == {"tasks": [], "total": 2}
+
+    # The same Task reads the same in the list of its project.
+    own = api_client.get(
+        f"/api/v1/mobile/projects/{first.id}/tasks", headers=MOBILE_HEADERS
+    ).json()["tasks"]
+    assert own == [{**found["tasks"][1], "sequence_index": 1, "sequence_total": 1}]
+
+    assert api_client.get("/api/v1/mobile/tasks?search=x").status_code in (401, 403)

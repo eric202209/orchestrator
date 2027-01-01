@@ -1,3 +1,5 @@
+import { Button } from '@/components/ui';
+import { changeSetPatch } from '@/lib/changeSetPatch';
 import type { ChangeSetDiffResponse } from '@/types/api';
 
 const CHANGE_LABEL: Record<string, string> = {
@@ -14,8 +16,19 @@ const lineClass = (line: string) => {
   return 'text-slate-300';
 };
 
+function saveAsFile(name: string, text: string) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/x-patch' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.click();
+  // The browser reads it after the click.
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 /** Read-only content diff of one recorded candidate. Content renders as text. */
 export function ChangeSetDiffView({ diff }: { diff: ChangeSetDiffResponse }) {
+  const { patch, missing } = changeSetPatch(diff);
   return (
     <div className="space-y-3">
       <p className="text-xs text-slate-400">
@@ -32,6 +45,24 @@ export function ChangeSetDiffView({ diff }: { diff: ChangeSetDiffResponse }) {
           {diff.identity.refusal ? ` (${diff.identity.refusal.replace(/_/g, ' ')})` : ''}.
         </p>
       )}
+      <div className="flex flex-wrap items-center gap-2">
+        {patch !== null && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => saveAsFile(`task-${diff.task_id}-execution-${diff.task_execution_id}.patch`, patch)}
+          >
+            Download patch
+          </Button>
+        )}
+        <p className="text-xs text-slate-400">
+          {patch !== null
+            ? 'A copy for your own checkout (git apply). It accepts and publishes nothing.'
+            : missing.length > 0
+              ? `No patch: the change cannot be copied completely (${missing.join(', ')}).`
+              : 'No patch: the change cannot be copied completely.'}
+        </p>
+      </div>
       {diff.files.map((file) => (
         <div
           key={`${file.change}-${file.path}`}

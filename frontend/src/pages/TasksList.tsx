@@ -1,8 +1,8 @@
 import { apiDate } from '@/lib/apiDate';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { tasksAPI, projectsAPI } from '@/api/client';
-import type { Task, Project, Page } from '@/types/api';
+import { tasksAPI } from '@/api/client';
+import type { Task, Page } from '@/types/api';
 import { taskNeedsReview } from '@/lib/runState';
 import {
   Search,
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { StatusBadge, LoadingSpinner, EmptyState, LoadFailed } from '@/components/ui';
 import { PaginationControls } from '@/components/PaginationControls';
+import { useProjectNames } from '@/hooks/useProjectNames';
 
 type TaskStatusFilter = 'all' | 'review' | 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
 
@@ -41,7 +42,6 @@ const PER_PAGE = 25;
 
 function TasksList() {
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [projects, setProjects] = useState<Record<number, Project>>({});
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchParams, setSearchParams] = useSearchParams();
@@ -58,7 +58,9 @@ function TasksList() {
     has_previous: false,
   });
 
+  const requestRef = useRef(0);
   const fetchTasks = useCallback(async (currentPage: number, currentFilter: TaskStatusFilter, currentSearch: string) => {
+    const requestId = ++requestRef.current;
     try {
       const filterParams = filterToParams(currentFilter);
       const res = await tasksAPI.getAll({
@@ -69,6 +71,7 @@ function TasksList() {
         ...(currentSearch.trim() ? { search: currentSearch.trim() } : {}),
         ...filterParams,
       } as Record<string, unknown>);
+      if (requestId !== requestRef.current) return;
       const data = res.data as Page<Task>;
       setTasks(data.items ?? []);
       setLoadFailed(false);
@@ -81,21 +84,13 @@ function TasksList() {
         has_previous: data.has_previous,
       });
     } catch (error) {
+      if (requestId !== requestRef.current) return;
       console.error('Failed to fetch tasks:', error);
       setLoadFailed(true);
     }
   }, []);
 
-  // Projects fetch (small, used for project name display)
-  useEffect(() => {
-    projectsAPI.getAll({ page: 1, per_page: 200, order_by: 'name', order_dir: 'asc' }).then((res) => {
-      const data = res.data;
-      const list = Array.isArray(data) ? data : (data as Page<Project>).items ?? [];
-      const map: Record<number, Project> = {};
-      list.forEach((p) => { map[p.id] = p; });
-      setProjects(map);
-    }).catch(() => {});
-  }, []);
+  const projects = useProjectNames(tasks.map((t) => t.project_id));
 
   // Reset to page 1 when filter or search changes
   useEffect(() => {
@@ -106,8 +101,11 @@ function TasksList() {
   useEffect(() => {
     const load = async () => {
       setLoading(true);
+      const requestId = requestRef.current + 1;
       await fetchTasks(page, statusFilter, searchQuery);
-      setLoading(false);
+      // Only the latest request may clear loading; an earlier response
+      // arriving first must not hide the spinner for a newer search.
+      if (requestRef.current === requestId) setLoading(false);
     };
     load();
   }, [page, statusFilter, searchQuery, fetchTasks]);
@@ -115,14 +113,6 @@ function TasksList() {
   const handleFilterChange = (f: TaskStatusFilter) =>
     setSearchParams(f === 'all' ? {} : { filter: f });
   const handleSearchChange = (q: string) => setSearchQuery(q);
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center min-h-[400px]">
-        <LoadingSpinner size="lg" />
-      </div>
-    );
-  }
 
   return (
     <div className="space-y-6">
@@ -173,7 +163,11 @@ function TasksList() {
       </div>
 
       {/* Tasks list */}
-      {tasks.length === 0 && loadFailed ? (
+      {loading ? (
+        <div className="flex items-center justify-center min-h-[400px]">
+          <LoadingSpinner size="lg" />
+        </div>
+      ) : tasks.length === 0 && loadFailed ? (
         <LoadFailed what="Tasks" onRetry={() => void fetchTasks(page, statusFilter, searchQuery)} />
       ) : tasks.length === 0 ? (
         statusFilter === 'review' && !searchQuery ? (

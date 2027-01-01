@@ -1,5 +1,5 @@
 import { apiDate } from '@/lib/apiDate';
-import { useCallback, useState, useEffect } from 'react';
+import { useCallback, useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { projectsAPI, tasksAPI } from '../api/client';
 import { apiErrorMessage } from '../lib/apiError';
@@ -14,9 +14,13 @@ import {
 } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
 import { EmptyState, LoadFailed, Skeleton } from '../components/ui';
+import { PaginationControls } from '../components/PaginationControls';
 
 const pageItems = <T,>(data: Page<T> | T[] | null | undefined): T[] =>
   Array.isArray(data) ? data : data?.items ?? [];
+
+// Fills the rows of the widest layout.
+const PER_PAGE = 24;
 
 function ProjectsList() {
   const navigate = useNavigate();
@@ -33,6 +37,12 @@ function ProjectsList() {
   const [updatingProject, setUpdatingProject] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const search = searchQuery.trim();
+  const [page, setPage] = useState(1);
+  const [pageData, setPageData] = useState<Omit<Page<Project>, 'items'> | null>(null);
+  const [reload, setReload] = useState(0);
+  const shownQuery = useRef('');
+  const loads = useRef(0);
   const [reviewCounts, setReviewCounts] = useState<Record<number, number>>({});
 
   const handleCreateProject = async (e: React.FormEvent) => {
@@ -71,6 +81,10 @@ function ProjectsList() {
       setProjects((current) =>
         current.map((project) => (project.id === tempId ? response.data : project))
       );
+      // The newest project is first on the first page.
+      setSearchQuery('');
+      setPage(1);
+      setReload((n) => n + 1);
     } catch (error) {
       setProjects((current) => current.filter((project) => project.id !== tempId));
       setNewProjectName(trimmedName);
@@ -85,23 +99,41 @@ function ProjectsList() {
     }
   };
 
-  const fetchProjects = useCallback(async () => {
-    try {
-      const projectsResponse = await projectsAPI.getAll({
-        page: 1,
-        per_page: 100,
-        order_by: 'created_at',
-        order_dir: 'desc',
-      });
-      setProjects(pageItems<Project>(projectsResponse.data));
+  useEffect(() => {
+    let current = true;
+    loads.current += 1;
+    const query = `${page} ${search}`;
+    if (shownQuery.current !== query) {
+      shownQuery.current = query;
+      setProjects([]);
+      setLoading(true);
+    }
+    projectsAPI.getAll({
+      page,
+      per_page: PER_PAGE,
+      order_by: 'created_at',
+      order_dir: 'desc',
+      ...(search ? { search } : {}),
+    }).then((response) => {
+      if (!current) return;
+      const { items, ...rest } = response.data as Page<Project>;
+      setPageData(rest);
       setLoadFailed(false);
-    } catch (error) {
+      if (items.length === 0 && page > 1) {
+        // The last project of the last page was deleted.
+        setPage(Math.max(1, Math.min(page - 1, rest.total_pages)));
+        return;
+      }
+      setProjects(items);
+      setLoading(false);
+    }).catch((error) => {
+      if (!current) return;
       console.error('Failed to fetch projects:', error);
       setLoadFailed(true);
-    } finally {
       setLoading(false);
-    }
-  }, []);
+    });
+    return () => { current = false; };
+  }, [page, search, reload]);
 
   const fetchReviewCounts = useCallback(async () => {
     try {
@@ -124,11 +156,8 @@ function ProjectsList() {
   }, []);
 
   useEffect(() => {
-    fetchProjects();
     fetchReviewCounts();
-  }, [fetchProjects, fetchReviewCounts]);
-
-  
+  }, [fetchReviewCounts]);
 
   const handleDeleteProject = async (projectId: number): Promise<void> => {
     if (!window.confirm('Are you sure you want to delete this project? This cannot be undone.')) {
@@ -136,13 +165,16 @@ function ProjectsList() {
     }
 
     const previousProjects = projects;
+    const load = loads.current;
     setProjects((current) => current.filter((project) => project.id !== projectId));
 
     try {
       await projectsAPI.delete(projectId);
+      setReload((n) => n + 1);
       alert('Project deleted successfully!');
     } catch (error: unknown) {
-      setProjects(previousProjects);
+      // Rows that were loaded since then are right already.
+      if (loads.current === load) setProjects(previousProjects);
       const err = error as { response?: { data?: { detail?: unknown } }; message?: string };
       const message =
         typeof err.response?.data?.detail === 'string'
@@ -163,7 +195,7 @@ function ProjectsList() {
     if (!trimmedName) return;
 
     setUpdatingProject(true);
-    const previousProjects = projects;
+    const previousName = projects.find((project) => project.id === projectId)?.name ?? trimmedName;
     setProjects((current) =>
       current.map((project) =>
         project.id === projectId ? { ...project, name: trimmedName } : project
@@ -177,7 +209,11 @@ function ProjectsList() {
         current.map((project) => (project.id === projectId ? response.data : project))
       );
     } catch (error: unknown) {
-      setProjects(previousProjects);
+      setProjects((current) =>
+        current.map((project) =>
+          project.id === projectId ? { ...project, name: previousName } : project
+        )
+      );
       setEditingProjectId(projectId);
       const err = error as { response?: { data?: { detail?: unknown } } };
       console.error('Failed to update project:', error);
@@ -193,33 +229,11 @@ function ProjectsList() {
     }
   };
 
-  const filteredProjects = projects.filter((project) => {
-    const query = searchQuery.trim().toLowerCase();
-    if (!query) return true;
-
-    return (
-      project.name.toLowerCase().includes(query) ||
-      project.description?.toLowerCase().includes(query) ||
-      project.branch?.toLowerCase().includes(query) ||
-      project.github_url?.toLowerCase().includes(query)
-    );
-  });
-
-  if (loading) {
-    return (
-      <div className="space-y-5">
-        <div className="flex items-center justify-between">
-          <Skeleton className="h-6 w-24" />
-          <Skeleton className="h-9 w-28" />
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-          <Skeleton className="h-36 w-full" />
-          <Skeleton className="h-36 w-full" />
-          <Skeleton className="h-36 w-full" />
-        </div>
-      </div>
-    );
-  }
+  const total = pageData?.total ?? 0;
+  const handleSearchChange = (value: string) => {
+    setSearchQuery(value);
+    setPage(1);
+  };
 
   return (
     <div>
@@ -228,7 +242,7 @@ function ProjectsList() {
         <div>
           <h1 className="text-lg font-semibold text-white">Projects</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            {projects.length} project{projects.length !== 1 ? 's' : ''}
+            {pageData ? `${total} project${total !== 1 ? 's' : ''}` : 'Loading...'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -236,9 +250,9 @@ function ProjectsList() {
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-500" />
             <input
               type="text"
-              placeholder="Search..."
+              placeholder="Search projects..."
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => handleSearchChange(e.target.value)}
               className="w-44 rounded-md border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface)] py-1.5 pl-8 pr-3 text-xs text-white placeholder-slate-400 hover:border-[color:var(--oc-border)] focus:border-primary-500 focus:outline-none"
             />
           </div>
@@ -254,8 +268,14 @@ function ProjectsList() {
 
         {/* Projects Grid */}
         {projects.length === 0 && loadFailed ? (
-          <LoadFailed what="Projects" onRetry={() => void fetchProjects()} />
-        ) : projects.length === 0 ? (
+          <LoadFailed what="Projects" onRetry={() => setReload((n) => n + 1)} />
+        ) : projects.length === 0 && (loading || total > 0) ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            <Skeleton className="h-36 w-full" />
+            <Skeleton className="h-36 w-full" />
+            <Skeleton className="h-36 w-full" />
+          </div>
+        ) : projects.length === 0 && !search ? (
           <EmptyState
             icon={GitBranch}
             title="No projects yet"
@@ -265,7 +285,7 @@ function ProjectsList() {
               onClick: () => setShowCreateProject(true)
             }}
           />
-        ) : filteredProjects.length === 0 ? (
+        ) : projects.length === 0 ? (
           <EmptyState
             icon={GitBranch}
             title="No matching projects"
@@ -273,7 +293,7 @@ function ProjectsList() {
           />
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {filteredProjects.map((project) => (
+            {projects.map((project) => (
               <div
                 key={project.id}
                 onClick={() => navigate(`/projects/${project.id}`)}
@@ -387,6 +407,13 @@ function ProjectsList() {
               </div>
             ))}
           </div>
+        )}
+        {!loading && pageData && pageData.total_pages > 1 && (
+          <PaginationControls
+            {...pageData}
+            onPrev={() => setPage((p) => p - 1)}
+            onNext={() => setPage((p) => p + 1)}
+          />
         )}
       {/* Create Project Modal */}
       {showCreateProject && (

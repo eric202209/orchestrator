@@ -3,8 +3,9 @@ import { describeSessionRuntime } from '@/lib/attemptFacts';
 import { apiDate } from '@/lib/apiDate';
 import { useState, useEffect, useCallback } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { sessionsAPI, projectsAPI } from '../api/client';
-import type { Session, Project, Page } from '../types/api';
+import { sessionsAPI } from '../api/client';
+import type { Session, Page } from '../types/api';
+import { useProjectNames } from '@/hooks/useProjectNames';
 import { deriveRunStateFromSession, getRunStateDisplay, type ProductRunState } from '../lib/runState';
 import {
   Terminal,
@@ -59,7 +60,6 @@ const PER_PAGE = 25;
 
 function SessionsList() {
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [projects, setProjects] = useState<Record<number, Project>>({});
   const [loading, setLoading] = useState(true);
   const [searchParams, setSearchParams] = useSearchParams();
   const requested = searchParams.get('filter');
@@ -107,16 +107,7 @@ function SessionsList() {
     }
   }, [projectId]);
 
-  // Initial projects fetch (small — used for project name display only)
-  useEffect(() => {
-    projectsAPI.getAll({ page: 1, per_page: 200, order_by: 'name', order_dir: 'asc' }).then((res) => {
-      const data = res.data;
-      const list = Array.isArray(data) ? data : (data as Page<Project>).items ?? [];
-      const map: Record<number, Project> = {};
-      list.forEach((p) => { map[p.id] = p; });
-      setProjects(map);
-    }).catch(() => {});
-  }, []);
+  const projects = useProjectNames([...sessions.map((s) => s.project_id), projectId]);
 
   // Re-fetch sessions when filter or search changes → reset to page 1
   useEffect(() => {

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+from app.config import settings
 from app.models import Project, Task, TaskStatus
 from app.services.tasks.service import TaskService
 
@@ -103,3 +106,44 @@ def test_explicit_task_service_query_preserves_workspace_status_synchronization(
     persisted = db_session.query(Task).filter(Task.id == task.id).one()
     assert persisted.workspace_status == "not_created"
     assert persisted.updated_at is not None
+
+
+@pytest.mark.parametrize(
+    ("status", "label"),
+    [
+        (TaskStatus.FAILED, "blocked"),
+        (TaskStatus.PENDING, "isolated"),
+        (TaskStatus.DONE, "ready"),
+        (TaskStatus.FAILED, "changes_requested"),
+    ],
+)
+def test_reading_a_task_changes_nothing_and_both_clients_show_the_stored_label(
+    authenticated_client, db_session, tmp_path: Path, monkeypatch, status, label
+):
+    monkeypatch.setattr(settings, "MOBILE_GATEWAY_API_KEY", "phone-key")
+    headers = {"X-OpenClaw-API-Key": "phone-key"}
+    project, task = _seed_workspace_status_fixture(db_session, tmp_path)
+    task.status = status
+    task.workspace_status = label
+    db_session.commit()
+    before = _task_snapshot(db_session, task.id)
+
+    for _ in range(2):
+        for path, pick in (
+            (f"/mobile/projects/{project.id}/status", None),
+            (f"/mobile/projects/{project.id}/tasks", "list"),
+            (f"/mobile/projects/{project.id}/tasks?status={status.name}", "list"),
+            (f"/mobile/tasks/{task.id}", "item"),
+            (f"/projects/{project.id}/tasks", "list"),
+            (f"/tasks/{task.id}", "item"),
+        ):
+            response = authenticated_client.get(f"/api/v1{path}", headers=headers)
+            assert response.status_code == 200, path
+            if pick:
+                body = response.json()
+                if pick == "list":
+                    body = body["tasks"] if isinstance(body, dict) else body
+                    assert len(body) == 1, path
+                    body = body[0]
+                assert body["workspace_status"] == label, path
+            assert _task_snapshot(db_session, task.id) == before, path

@@ -214,7 +214,19 @@ def get_projects(
         project_access_filter(db, current_user),
     )
     if search:
-        query = query.filter(Project.name.ilike(f"%{search}%"))
+        query = query.filter(
+            or_(
+                *(
+                    column.icontains(search, autoescape=True)
+                    for column in (
+                        Project.name,
+                        Project.description,
+                        Project.branch,
+                        Project.github_url,
+                    )
+                )
+            )
+        )
 
     col = _PROJECT_ORDER_COLUMNS.get(order_by, Project.created_at)
     if order_dir.lower() == "asc":

@@ -18,7 +18,9 @@ beforeEach(() => {
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
-  vi.mocked(projectsAPI.getAll).mockResolvedValue({ data: [] } as never)
+  vi.mocked(projectsAPI.getAll).mockResolvedValue({
+    data: { items: [], page: 1, per_page: 24, total: 0, total_pages: 1, has_next: false, has_previous: false },
+  } as never)
 })
 
 afterEach(() => {

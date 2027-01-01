@@ -452,6 +452,27 @@ class TestSessionsPaginated:
         assert ids1.isdisjoint(ids2)
 
 
+def test_project_search_covers_what_the_projects_page_shows(client, db):
+    for name, fields in (
+        ("alpha", {}),
+        ("by description", {"description": "An ALPHA shop"}),
+        ("by branch", {"branch": "feature/alpha"}),
+        ("by address", {"github_url": "https://github.com/x/alpha"}),
+        ("other", {"description": None, "project_rules": "alpha"}),
+        ("100%_done", {}),
+    ):
+        db.add(Project(name=name, **fields))
+    db.commit()
+
+    def found(search):
+        answer = client.get("/api/v1/projects", params={"page": 1, "search": search})
+        return {project["name"] for project in answer.json()["items"]}
+
+    assert found("Alpha") == {"alpha", "by description", "by branch", "by address"}
+    # Not placeholders for other characters.
+    assert found("%") == found("_") == {"100%_done"}
+
+
 # ===========================================================================
 # Section 5 — GET /projects/{id}/sessions
 # ===========================================================================

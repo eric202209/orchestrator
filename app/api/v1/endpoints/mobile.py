@@ -23,6 +23,7 @@ from fastapi import (
     WebSocketException,
     status,
 )
+from sqlalchemy import or_, true
 from sqlalchemy.orm import Session
 from starlette.requests import HTTPConnection
 from pydantic import BaseModel
@@ -114,7 +115,9 @@ from app.services.workspace.mobile_connection import (
     mobile_key_matches,
 )
 from app.schemas import TaskPromotionRequest
+from app.schemas.pagination import paginate
 from app.services.project.lifecycle import assert_project_launch_eligible
+from app.services.query.attention_query_service import AttentionQueryService
 from app.services.tasks.service import TaskService
 from app.services.planning.task_position_integrity import (
     RetryableTaskPositionLockError,
@@ -209,7 +212,7 @@ def _build_task_counts(tasks: list[Task]) -> dict[str, int]:
             counts["done"] += 1
         elif status_value == TaskStatus.FAILED.value:
             counts["failed"] += 1
-        else:
+        elif status_value == TaskStatus.PENDING.value:
             counts["pending"] += 1
     return counts
 
@@ -442,10 +445,14 @@ def list_projects(request: Request, db: Session = Depends(get_db)):
     _log_mobile_request(request, "list_projects")
     projects = (
         db.query(Project)
-        .filter(Project.deleted_at.is_(None))
+        .filter(Project.deleted_at.is_(None), Project.retired_at.is_(None))
         .order_by(Project.created_at.desc())
         .all()
     )
+    # The list shows these for every project; asking per project does not scale.
+    statistics = AttentionQueryService(db, project_scope=true())
+    task_counts = statistics.get_task_status_counts_by_project(None)
+    active_sessions = statistics.get_active_sessions_by_project(None)
     return {
         "projects": [
             {
@@ -453,6 +460,14 @@ def list_projects(request: Request, db: Session = Depends(get_db)):
                 "name": p.name,
                 "description": p.description,
                 "created_at": p.created_at.isoformat() if p.created_at else None,
+                "active_sessions": active_sessions.get(p.id, 0),
+                "tasks": {
+                    "total": sum(task_counts.get(p.id, {}).values()),
+                    **{
+                        state.value: task_counts.get(p.id, {}).get(state.value, 0)
+                        for state in TaskStatus
+                    },
+                },
             }
             for p in projects
         ],
@@ -634,7 +649,15 @@ def list_sessions(
         limit=limit,
         offset=offset,
     )
-    query = db.query(SessionModel).filter(SessionModel.deleted_at.is_(None))
+    query = (
+        db.query(SessionModel)
+        .join(Project, Project.id == SessionModel.project_id)
+        .filter(
+            SessionModel.deleted_at.is_(None),
+            Project.deleted_at.is_(None),
+            Project.retired_at.is_(None),
+        )
+    )
 
     if project_id:
         query = query.filter(SessionModel.project_id == project_id)
@@ -983,7 +1006,6 @@ def get_mobile_task(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    TaskService(db).sync_workspace_status(task)
 
     from app.api.v1.endpoints.tasks import _get_active_task_session
     from app.services.tasks.attempt_facts import attempt_facts
@@ -1033,6 +1055,81 @@ def get_mobile_task(
     }
 
 
+def _task_list_item(db: Session, t: Task) -> dict[str, Any]:
+    latest_attempt = _get_latest_task_attempt(db, t.id)
+    latest_attempt_status = (
+        _status_value(latest_attempt.status) if latest_attempt else None
+    )
+    is_live_attempt = (
+        bool(latest_attempt.session_is_active)
+        if latest_attempt and latest_attempt_status == TaskStatus.RUNNING.value
+        else False
+    )
+    return {
+        "project_id": t.project_id,
+        "id": t.id,
+        "title": t.title,
+        "description": t.description,
+        "status": (t.status.value if hasattr(t.status, "value") else str(t.status)),
+        "priority": getattr(t, "priority", None),
+        "plan_position": getattr(t, "plan_position", None),
+        "error_message": getattr(t, "error_message", None),
+        "workspace_status": getattr(t, "workspace_status", None),
+        "promotion_note": getattr(t, "promotion_note", None),
+        "promoted_at": (
+            t.promoted_at.isoformat() if getattr(t, "promoted_at", None) else None
+        ),
+        "created_at": (
+            t.created_at.isoformat()
+            if hasattr(t, "created_at") and t.created_at
+            else None
+        ),
+        "updated_at": (
+            t.updated_at.isoformat()
+            if hasattr(t, "updated_at") and t.updated_at
+            else None
+        ),
+        "latest_session_id": (latest_attempt.session_id if latest_attempt else None),
+        "latest_session_name": (
+            latest_attempt.session_name if latest_attempt else None
+        ),
+        "latest_attempt_status": latest_attempt_status,
+        "latest_session_status": latest_attempt_status,
+        "has_active_session": is_live_attempt,
+        "is_live_attempt": is_live_attempt,
+    }
+
+
+@router.get("/mobile/tasks")
+def search_tasks(
+    request: Request,
+    search: str = Query(min_length=1, max_length=200),
+    page: int = Query(default=1, ge=1),
+    per_page: int = Query(default=100, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    """Find Tasks of all projects by title or description, newest first."""
+    _log_mobile_request(request, "search_tasks", page=page)
+    query = (
+        db.query(Task)
+        .join(Project, Project.id == Task.project_id)
+        .filter(
+            Project.deleted_at.is_(None),
+            Project.retired_at.is_(None),
+            or_(
+                Task.title.icontains(search, autoescape=True),
+                Task.description.icontains(search, autoescape=True),
+            ),
+        )
+        .order_by(Task.id.desc())
+    )
+    result = paginate(query, page, per_page)
+    return {
+        "tasks": [_task_list_item(db, t) for t in result["items"]],
+        "total": result["total"],
+    }
+
+
 @router.get("/mobile/projects/{project_id}/tasks")
 def list_project_tasks(
     project_id: int,
@@ -1065,68 +1162,16 @@ def list_project_tasks(
         Task.created_at.asc().nullslast(),
         Task.id.asc(),
     ).all()
-    task_service = TaskService(db)
-    changed = False
-    for task in tasks:
-        changed = task_service.sync_workspace_status(task, commit=False) or changed
-    if changed:
-        db.commit()
 
-    task_payload = []
     total_tasks = len(tasks)
-    for index, t in enumerate(tasks, start=1):
-        latest_attempt = _get_latest_task_attempt(db, t.id)
-        latest_attempt_status = (
-            _status_value(latest_attempt.status) if latest_attempt else None
-        )
-        is_live_attempt = (
-            bool(latest_attempt.session_is_active)
-            if latest_attempt and latest_attempt_status == TaskStatus.RUNNING.value
-            else False
-        )
-
-        task_payload.append(
-            {
-                "id": t.id,
-                "title": t.title,
-                "description": t.description,
-                "status": (
-                    t.status.value if hasattr(t.status, "value") else str(t.status)
-                ),
-                "priority": getattr(t, "priority", None),
-                "plan_position": getattr(t, "plan_position", None),
-                "error_message": getattr(t, "error_message", None),
-                "workspace_status": getattr(t, "workspace_status", None),
-                "promotion_note": getattr(t, "promotion_note", None),
-                "promoted_at": (
-                    t.promoted_at.isoformat()
-                    if getattr(t, "promoted_at", None)
-                    else None
-                ),
-                "created_at": (
-                    t.created_at.isoformat()
-                    if hasattr(t, "created_at") and t.created_at
-                    else None
-                ),
-                "updated_at": (
-                    t.updated_at.isoformat()
-                    if hasattr(t, "updated_at") and t.updated_at
-                    else None
-                ),
-                "sequence_index": index,
-                "sequence_total": total_tasks,
-                "latest_session_id": (
-                    latest_attempt.session_id if latest_attempt else None
-                ),
-                "latest_session_name": (
-                    latest_attempt.session_name if latest_attempt else None
-                ),
-                "latest_attempt_status": latest_attempt_status,
-                "latest_session_status": latest_attempt_status,
-                "has_active_session": is_live_attempt,
-                "is_live_attempt": is_live_attempt,
-            }
-        )
+    task_payload = [
+        {
+            **_task_list_item(db, t),
+            "sequence_index": index,
+            "sequence_total": total_tasks,
+        }
+        for index, t in enumerate(tasks, start=1)
+    ]
 
     return {
         "project_id": project_id,
@@ -1145,38 +1190,27 @@ def get_dashboard(request: Request, db: Session = Depends(get_db)):
     Called by OpenClaw when user asks for system overview.
     """
     _log_mobile_request(request, "dashboard")
-    # Count all entities
-    total_projects = db.query(Project).filter(Project.deleted_at.is_(None)).count()
+    # The shared key sees every owner's projects, like an administrator.
+    statistics = AttentionQueryService(db, project_scope=true())
+    total_projects = statistics.get_total_projects_count(None)
+    active_sessions = statistics.get_total_active_sessions_count(None)
+    running_sessions = statistics.get_running_sessions_count(None)
     total_sessions = (
-        db.query(SessionModel).filter(SessionModel.deleted_at.is_(None)).count()
-    )
-    active_sessions = (
         db.query(SessionModel)
-        .filter(SessionModel.is_active, SessionModel.deleted_at.is_(None))
-        .count()
-    )
-    running_sessions = (
-        db.query(SessionModel)
+        .join(Project, Project.id == SessionModel.project_id)
         .filter(
-            SessionModel.status == "running",
             SessionModel.deleted_at.is_(None),
+            Project.deleted_at.is_(None),
+            Project.retired_at.is_(None),
         )
         .count()
     )
-
-    active_project_ids = (
-        db.query(Project.id).filter(Project.deleted_at.is_(None)).subquery()
-    )
-
-    # Task stats across active projects only
-    task_query = db.query(Task).filter(Task.project_id.in_(active_project_ids))
-    total_tasks = task_query.count()
-    all_tasks = task_query.all()
-    task_counts = _build_task_counts(all_tasks)
-    pending_tasks = task_counts["pending"]
-    done_tasks = task_counts["done"]
-    failed_tasks = task_counts["failed"]
-    running_tasks = task_counts["running"]
+    task_counts = statistics.get_task_status_counts(None)
+    total_tasks = sum(task_counts.values())
+    pending_tasks = task_counts.get("pending", 0)
+    done_tasks = task_counts.get("done", 0)
+    failed_tasks = task_counts.get("failed", 0)
+    running_tasks = task_counts.get("running", 0)
 
     # Recent activity (last 5 log entries)
     recent_logs = db.query(LogEntry).order_by(LogEntry.created_at.desc()).limit(5).all()

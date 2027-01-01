@@ -467,6 +467,8 @@ export const tasksAPI = {
       note,
       ...(taskExecutionId ? { task_execution_id: taskExecutionId } : {}),
     }),
+  withdraw: (id: number, reason: 'no_longer_needed' | 'completed_elsewhere', note?: string) =>
+    apiClient.post<Task>(`/tasks/${id}/withdraw`, { reason, ...(note ? { note } : {}) }),
   getChangeSet: (id: number) =>
     apiClient.get<TaskExecutionChangeSetResponse>(`/tasks/${id}/change-set`),
   getChangeSetDiff: (id: number, taskExecutionId: number) =>

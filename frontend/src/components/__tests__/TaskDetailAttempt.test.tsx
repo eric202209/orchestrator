@@ -12,7 +12,7 @@ import product16 from './fixtures/p50_product16_held_candidate_api.json';
 vi.mock('@/api/client', () => ({
   tasksAPI: {
     getById: vi.fn(), getChangeSet: vi.fn(), getChangeSetDiff: vi.fn(), retry: vi.fn(),
-    acceptWorkspace: vi.fn(), requestWorkspaceChanges: vi.fn(), rejectChangeSet: vi.fn(),
+    withdraw: vi.fn(), acceptWorkspace: vi.fn(), requestWorkspaceChanges: vi.fn(), rejectChangeSet: vi.fn(),
   },
   projectsAPI: { getById: vi.fn() },
 }));
@@ -91,6 +91,60 @@ describe('TaskDetail follows the attempt', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
       expect(vi.mocked(tasksAPI.getById).mock.calls.length).toBe(asked);
     } finally { await view.unmount(); }
+  });
+});
+
+describe('TaskDetail withdrawal', () => {
+  const waiting = { ...running, status: 'pending', latest_attempt: null } as unknown as Task;
+  const choice = (container: HTMLElement) =>
+    container.querySelector<HTMLSelectElement>('select[aria-label="Withdraw Task"]');
+
+  beforeEach(() => {
+    vi.mocked(tasksAPI.getChangeSet).mockResolvedValue({ data: noChanges } as never);
+    vi.mocked(projectsAPI.getById).mockResolvedValue({ data: { id: 1, name: 'p' } } as never);
+  });
+
+  it('withdraws a Task that was never run, and does not show it as failed', async () => {
+    vi.mocked(tasksAPI.getById).mockResolvedValue({ data: waiting } as never);
+    vi.mocked(tasksAPI.withdraw).mockResolvedValue({ data: waiting } as never);
+    vi.spyOn(window, 'prompt').mockReturnValue('in another checkout');
+    const { container, unmount } = await mount(page);
+    try {
+      const message = 'Withdrawn: done outside Orchestrator. Orchestrator did not run or check it.';
+      vi.mocked(tasksAPI.getById).mockResolvedValue({
+        data: { ...waiting, status: 'cancelled', error_message: message },
+      } as never);
+      const select = choice(container)!;
+      await act(async () => {
+        select.value = 'completed_elsewhere';
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(tasksAPI.withdraw).toHaveBeenCalledWith(waiting.id, 'completed_elsewhere', 'in another checkout');
+      expect(container.textContent).toContain(message);
+      expect(container.textContent).toContain('Cancelled');
+      expect(container.textContent).not.toMatch(/Failed|No file changes were recorded/);
+      expect(choice(container)).toBeNull();
+    } finally { await unmount(); }
+  });
+
+  it('changes nothing when the question is cancelled', async () => {
+    vi.mocked(tasksAPI.getById).mockResolvedValue({ data: waiting } as never);
+    vi.spyOn(window, 'prompt').mockReturnValue(null);
+    const { container, unmount } = await mount(page);
+    try {
+      const select = choice(container)!;
+      await act(async () => {
+        select.value = 'no_longer_needed';
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(tasksAPI.withdraw).not.toHaveBeenCalled();
+    } finally { await unmount(); }
+  });
+
+  it('is not offered for a Task that has an attempt', async () => {
+    vi.mocked(tasksAPI.getById).mockResolvedValue({ data: { ...failed, status: 'pending' } } as never);
+    const { container, unmount } = await mount(page);
+    try { expect(choice(container)).toBeNull(); } finally { await unmount(); }
   });
 });
 

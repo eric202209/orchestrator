@@ -279,14 +279,19 @@ ls -A /var/lib/p43-sandbox-bridge/staging
 ```
 
 The check must end with `"verdict": "PASS"`, and the last two commands must print
-nothing. Otherwise remove the image:
+nothing. If `contained`, `memory_limited`, `stopped_at_the_limit` or `cancelled` is
+not `true`, or something is left behind, use `rollback`: Python checks share the same
+container options. If only another part failed, remove the image:
 
 ```bash
-docker rmi -f "$(docker image inspect -f '{{.Id}}' "$NODE_IMAGE")"
+docker rmi "$NODE_IMAGE"
+docker image inspect "$NODE_IMAGE"   # must fail: No such image
 ```
 
-Without it the Launcher runs no TypeScript check, and the review says so. Python
-checks are not affected.
+Do not force the removal or remove the image by its ID: this could affect other names
+or containers that use it. If the image is still there, use `rollback`. Without the
+image the Launcher runs no TypeScript check and never pulls one, and the review says
+so. Python checks are not affected.
 
 ### Starting the application again
 
