@@ -56,6 +56,7 @@ from app.services.orchestration.execution.sandbox_gateway import (
     SandboxLateResult,
     SandboxLocalExecutionRefused,
     _credential_like,
+    bound_sandbox_execution_context,
     resolve_attempt_authority,
     run_contained_tool,
     sandbox_candidate_operation,
@@ -63,7 +64,12 @@ from app.services.orchestration.execution.sandbox_gateway import (
 from app.services.orchestration.execution.step_assessment import (
     _persist_terminal_execution_failure,
 )
-from app.services.orchestration.execution.type_check import errors_to_correct
+from app.services.orchestration.execution.type_check import (
+    checks_types_of,
+    errors_to_correct,
+    observation,
+    observe_type_check,
+)
 from app.services.orchestration.phases.execution_loop import (
     _reserve_mutation_authority,
 )
@@ -279,6 +285,8 @@ class _Workspace:
     # Selections that did not pass before an edit. Only a run on the final change
     # settles them.
     unsettled: set[str] = field(default_factory=set)
+    # Type check runs by content, so that the original is checked once.
+    type_runs: dict = field(default_factory=dict)
 
     def require_attempt(self) -> None:
         """This Worker still owns a running attempt, or everything ends here."""
@@ -393,14 +401,21 @@ class _Workspace:
         self._apply(
             {"op": "write_file", "path": path, "content": source.replace(old, new)}
         )
-        return f"Changed {seen.path.value}. Earlier test results no longer count."
+        return f"Changed {self._changed(seen.path.value)}"
 
     def create_file(self, path: str, content: str) -> str:
         name = declare(path)
         if os.path.lexists(self.root / name.value):
             raise _Refused("this path exists; change a file with edit_file")
         self._apply({"op": "write_file", "path": path, "content": content})
-        return f"Added {name.value}. Earlier test results no longer count."
+        return f"Added {self._changed(name.value)}"
+
+    def _changed(self, name: str) -> str:
+        said = f"{name}. Earlier test results no longer count."
+        if checks_types_of(name, self.root):
+            # Said here, so that only a project with TypeScript hears of it.
+            said += " run_tests with this path alone checks its types."
+        return said
 
     def delete_file(self, path: str) -> str:
         name = _observe_entry(self.root, path, require_file=True).path
@@ -438,6 +453,8 @@ class _Workspace:
             not p or p.startswith("-") or p.split() != [p] for p in paths
         ):
             raise _Refused("name test files, folders or path::name, without options")
+        if all(checks_types_of(path, self.root) for path in paths):
+            return self._check_types(paths)
         selection = " ".join(paths)
         command = f"python -m pytest -q --tb=short {selection}"
         operation = sandbox_candidate_operation(command, self.root)
@@ -452,6 +469,26 @@ class _Workspace:
         if code == 0 and len(output) > MAX_PASSED_CHARS:
             return f"{result}\n[...]\n{output[-MAX_PASSED_CHARS:]}"
         return f"{result}\n{_clip(output, keep_end=True)}"
+
+    def _check_types(self, paths: list[str]) -> str:
+        """What Completion will find. An observation: Completion checks again."""
+
+        names = [self._readable(path).path.value for path in paths]
+        try:
+            with bound_sandbox_execution_context(self.context):
+                record = observe_type_check(
+                    self.root,
+                    {"snapshot_path": str(self.original)},
+                    names,
+                    timeout_seconds=max(1, int(min(TEST_SECONDS, self.seconds_left()))),
+                    cache=self.type_runs,
+                )
+        except SandboxLateResult as exc:
+            raise TaskCompletionRejected(str(exc)) from exc
+        self.require_attempt()
+        return (
+            _clip(observation(record)) if record else "These files have no type check."
+        )
 
     def run_temporary_test(self, code: str) -> str:
         """Observation only: neither the workspace nor ``checks`` learns of it."""

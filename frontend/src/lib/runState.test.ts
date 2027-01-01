@@ -247,7 +247,7 @@ describe('describeVerificationEvidence', () => {
     expect(wrong.result).toContain('cannot be accepted');
     expect(wrong.tests).toEqual(['web/a.ts:3 TS2322: Type mismatch']);
     const older = line({ status: 'older_errors_only', older_errors: [error], older_count: 1, resolved_count: 2 }).result;
-    expect(older).toContain('No new errors. This does not show correct behavior');
+    expect(older).toContain("The project's own compiler reports no new errors. This does not show correct behavior");
     expect(older).toContain('1 error(s) are older than this change. 2 earlier error(s) are gone');
     const open = line({
       status: 'not_established', version: null,

@@ -10,7 +10,9 @@ are only the parts that are TypeScript's own: which configuration applies, which
 installed declaration files and compiler the run needs, and how to read its errors.
 
 The compiler is the project's installed ``typescript``. It runs in the Sandbox
-only; here installed packages are read, never executed.
+only; here installed packages are read, never executed. Its report is therefore only
+as trustworthy as that package: it is read as untrusted text, and a manipulated
+compiler could still report no errors.
 """
 
 from __future__ import annotations
@@ -40,6 +42,8 @@ _MAX_PACKAGE_FILE_BYTES = 16 * 1024 * 1024
 _MAX_UNPACKED_BYTES = 36 * 1024 * 1024
 _MAX_CONFIGURATIONS = 3
 _MAX_NAMED = 20
+_MAX_MESSAGE_CHARS = 300
+_MAX_SOURCE_BYTES = 8 * 1024 * 1024
 _REPORT = re.compile(r"^type-check-report:(\{.*\})$", re.MULTILINE)
 _IMPORTED = re.compile(
     r"""(?:\bfrom|\bimport|\b(?:import|require)\s*\(|\btypes\s*=)\s*["']([^"'\n]+)["']"""
@@ -110,6 +114,10 @@ class _Packages:
     def _add(self, path: Path) -> str:
         name = path.relative_to(self.root).as_posix()
         if name not in self.files:
+            # ``path`` starts at a resolved package; a linked folder inside it could
+            # lead out of the project.
+            if path.parent.resolve() != path.parent:
+                return ""
             data = _read_file(path, _MAX_PACKAGE_FILE_BYTES)
             if data is None:
                 return ""
@@ -193,7 +201,7 @@ class _Packages:
         try:
             version = str(json.loads(self._add(place / "package.json"))["version"])
             major = int(version.partition(".")[0])
-        except (ValueError, LookupError, TypeError):
+        except (ValueError, LookupError, TypeError, RecursionError):
             version, major = "unknown", 0
         if major not in _SUPPORTED_MAJOR_VERSIONS:
             supported = " and ".join(map(str, _SUPPORTED_MAJOR_VERSIONS))
@@ -245,6 +253,19 @@ def _packed(
 # ------------------------------------------------------- what the compiler reports
 
 
+def _text(value: str, limit: int = _MAX_MESSAGE_CHARS) -> str:
+    """Bounded, and storable: JSON can hold characters that UTF-8 cannot."""
+
+    return value[:limit].encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _inside(path: str) -> bool:
+    """A plain path below the project, or none. Files are read by these names."""
+
+    parts = path.split("/")
+    return not path or ("\0" not in path and not {"", ".", ".."} & set(parts))
+
+
 def read_report(exit_code: int | None, output: str) -> dict[str, Any]:
     """The one complete report of a run, or why there is none."""
 
@@ -256,23 +277,32 @@ def read_report(exit_code: int | None, output: str) -> dict[str, Any]:
     try:
         report = json.loads(lines[0]) if len(lines) == 1 else {}
         found = [
-            {"path": path, "line": line, "code": code, "message": message}
+            {
+                "path": _text(path, 1_000),
+                "line": line,
+                "code": code,
+                "message": _text(message),
+            }
             for path, line, code, message in report["found"]
             if (type(path), type(line), type(code), type(message))
             == (str, int, int, str)
+            and _inside(path)
         ]
         if len(found) != len(report["found"]) or exit_code != (2 if found else 0):
             raise ValueError
+        if report["files"] < 0 or report["left_out"] < 0:
+            raise ValueError
         return {
-            "version": str(report["version"])[:40],
+            "version": _text(str(report["version"]), 40),
             "files": int(report["files"]),
             "unchecked": {str(path) for path in report["unchecked"]},
             "found": found,
             "left_out": int(report["left_out"]),
         }
-    except (ValueError, LookupError, TypeError):
+    except (ValueError, LookupError, TypeError, RecursionError):
         raise Unavailable(
-            "no_report", f"the compiler ended without a result (exit code {exit_code})"
+            "no_report",
+            f"the compiler ended without a usable result (exit code {exit_code})",
         ) from None
 
 
@@ -324,6 +354,15 @@ def compare(
     return {"older": older, "changed": changed, "new": new, "resolved": gone[::-1]}
 
 
+def _source(place: Path, path: str) -> bytes:
+    """A project file by a name from the compiler's report; empty if it is none."""
+
+    file = place / path
+    if file.parent.resolve() != file.parent:
+        return b""
+    return _read_file(file, _MAX_SOURCE_BYTES) or b""
+
+
 def _unchanged_lines(original: Path, project: Path) -> Any:
     """Maps a line of a changed file to its number in the original, or None."""
 
@@ -331,16 +370,11 @@ def _unchanged_lines(original: Path, project: Path) -> Any:
 
     def original_line(path: str, line: int) -> Optional[int]:
         if path not in maps:
-            try:
-                texts = [
-                    (place / path).read_text(encoding="utf-8").splitlines()
-                    for place in (original, project)
-                ]
-            except (OSError, UnicodeError, ValueError):
-                texts = [[], []]
-            blocks = difflib.SequenceMatcher(
-                None, *texts, autojunk=False
-            ).get_matching_blocks()
+            texts = [_source(place, path) for place in (original, project)]
+            lines = [text.decode(errors="replace").splitlines() for text in texts]
+            # Frequent lines are no anchors; without that a large repetitive file
+            # takes minutes.
+            blocks = difflib.SequenceMatcher(None, *lines).get_matching_blocks()
             maps[path] = {
                 block.b + offset + 1: block.a + offset + 1
                 for block in blocks
@@ -369,13 +403,15 @@ def _missing_packages(
         name = "/".join(parts[: 2 if named[1].startswith("@") else 1])
         for folder in PurePosixPath(error["path"] or "package.json").parents:
             try:
-                declared = json.loads((project / folder / "package.json").read_bytes())
+                declared = json.loads(
+                    _source(project, (folder / "package.json").as_posix())
+                )
                 declared = {
                     item
                     for kind in ("dependencies", "devDependencies", "peerDependencies")
                     for item in declared.get(kind) or ()
                 }
-            except (OSError, ValueError, AttributeError, TypeError):
+            except (ValueError, AttributeError, TypeError, RecursionError):
                 continue
             if name in declared and not packages.find(name, packages.root / folder):
                 found.setdefault(error["path"], set()).add(name)
@@ -659,6 +695,29 @@ def observe_type_check(
         )
     )
     return record
+
+
+def observation(record: Mapping[str, Any]) -> str:
+    """For a model that works on the change: the result, and what it has to do."""
+
+    said = []
+    if errors := errors_to_correct({"type_check": record}):
+        said.append(f"FAILED. {errors}")
+    if record.get("incomplete"):
+        said.append(f"No complete type check: {record['incomplete']['message']}.")
+    if not said:
+        said.append("PASSED: no new type errors. Types do not show correct behavior.")
+    if older := record["older_count"] + record["changed_count"]:
+        said.append(f"{older} error(s) are older than this change; leave them.")
+    return "\n".join(said)
+
+
+def checks_types_of(path: str, place: Path) -> bool:
+    """Whether a type check can look at this file."""
+
+    return PurePosixPath(path).suffix.lower() in _TYPESCRIPT and bool(
+        _configuration_of(path, [place])
+    )
 
 
 def described(error: Mapping[str, Any]) -> str:

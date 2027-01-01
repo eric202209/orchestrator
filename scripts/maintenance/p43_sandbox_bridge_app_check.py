@@ -30,20 +30,31 @@ def test_known_answer():
 """
 
 
-# In place of the compiler: what code in this container could do.
+# In place of the compiler: what a hostile one could do in this container.
 PROBE = """
 const fs = require('node:fs'), os = require('node:os');
+const { execFileSync, spawn } = require('node:child_process');
 const tries = (action) => { try { action(); return true; } catch { return false; } };
 const wrote = ['/', '/ws', '/ws/src', '/home', '/usr'].filter((place) =>
   tries(() => fs.writeFileSync(place + '/probe', '')));
-const reached = ['/var/run/docker.sock', '/run/secrets', '/run/p43-sandbox-bridge',
-  '/root/.openclaw'].filter((place) => tries(() => fs.readdirSync(place))
-  || fs.existsSync(place));
+const reached = ['/var/run/docker.sock', '/run/docker.sock', '/run/secrets',
+  '/run/p43-sandbox-bridge', '/etc/p43-sandbox-bridge', '/root/.openclaw']
+  .filter((place) => tries(() => fs.readdirSync(place)) || fs.existsSync(place));
 const networks = Object.keys(os.networkInterfaces()).filter((name) => name !== 'lo');
 const ran = tries(() => { fs.writeFileSync('/tmp/run', '#!/bin/sh', { mode: 0o755 });
-  require('node:child_process').execFileSync('/tmp/run'); });
+  execFileSync('/tmp/run'); });
+let megabytes = 0;
+tries(() => { for (; megabytes < 160; megabytes += 8)
+  fs.writeFileSync('/tmp/fill' + megabytes, Buffer.alloc(8 << 20)); });
+let processes = 0;
+for (let i = 0; i < 100; i++) {
+  const child = spawn('sleep', ['9'], { stdio: 'ignore' });
+  child.on('error', () => {});
+  if (child.pid) processes++;
+}
 console.log('probe:' + JSON.stringify({ user: [process.getuid(), process.getgid()],
-  env: Object.keys(process.env).sort(), wrote, reached, networks, ran }));
+  env: Object.keys(process.env).sort(), wrote, reached, networks, ran,
+  storage_limited: megabytes <= 64, processes_limited: processes < 64 }));
 process.exit(0);
 """
 CONTAINED = {
@@ -53,7 +64,12 @@ CONTAINED = {
     "reached": [],
     "networks": [],
     "ran": False,
+    "storage_limited": True,
+    "processes_limited": True,
 }
+MEMORY = "const kept = []; for (;;) kept.push(Buffer.alloc(16 << 20, 1));"
+ENDLESS = "for (;;);"
+SILENT = "process.exit(0);"
 
 
 def processes() -> list[str]:
@@ -236,6 +252,7 @@ def throwaway(scratch: Path) -> None:
 def genuine_types(scratch: Path) -> dict[str, object]:
     throwaway(scratch)
     import gzip
+    import threading
 
     from app.database import SessionLocal
     from app.services.orchestration.execution import sandbox_gateway as gateway
@@ -248,64 +265,97 @@ def genuine_types(scratch: Path) -> dict[str, object]:
         target.parent.mkdir(parents=True, exist_ok=True)
         (shutil.copytree if source.is_dir() else shutil.copyfile)(source, target)
     planted = "frontend/src/planted.ts"
-    (workspace / planted).write_text('export const size: number = "1";\n')
     only = type_check._sent("frontend")
-    sources = [
-        (path, (workspace / path).read_bytes())
-        for path in sorted(
-            item.relative_to(workspace).as_posix()
-            for item in workspace.rglob("*")
-            if item.is_file()
+    bridge = gateway.SandboxExecutionGateway.from_environment()
+    submit = bridge.client.execute
+
+    def packed() -> bytes:
+        paths = (path for path in workspace.rglob("*") if path.is_file())
+        names = sorted(path.relative_to(workspace).as_posix() for path in paths)
+        sources = [(n, (workspace / n).read_bytes()) for n in names if only(n)]
+        return type_check._packed(installed, config, sources, [planted])
+
+    def instead(program: str) -> bytes:
+        header = {"ask": [], "compiler": "c", "links": {}}
+        header["files"] = [["c/lib/typescript.js", len(program.encode())]]
+        return gzip.compress(json.dumps(header).encode() + b"\n" + program.encode())
+
+    def run(packages: bytes, seconds: int):
+        outcome = bridge.execute_type_check(
+            context, [config], workspace, seconds, packages=packages, only=only
         )
-        if only(path)
-    ]
-    packed = type_check._packed(installed, config, sources, [planted])
-    header = {"ask": [], "compiler": "c", "links": {}}
-    header["files"] = [["c/lib/typescript.js", len(PROBE.encode())]]
-    probe = gzip.compress(json.dumps(header).encode() + b"\n" + PROBE.encode())
+        if outcome.result is None:
+            raise RuntimeError(f"not run: {outcome.reason}")
+        return outcome.result
+
+    def report(result) -> dict[str, object]:
+        try:
+            return type_check.read_report(
+                None if result.execution_status == "TIMEOUT" else result.exit_code,
+                result.stdout + result.stderr,
+            )
+        except type_check.Unavailable as exc:
+            return {"found": None, "cause": exc.cause}
+
+    def cancelled(request):
+        stop = (request.request_id, request.cancellation_token)
+        timer = threading.Timer(3, bridge.client.cancel, stop)
+        timer.start()
+        try:
+            return submit(request)
+        finally:
+            timer.cancel()
+
     db = SessionLocal()
     try:
         context = claimed_attempt(db)
-        outcomes = {
-            name: gateway.SandboxExecutionGateway.from_environment().execute_type_check(
-                context, [config], workspace, seconds, packages=packages, only=only
-            )
-            for name, packages, seconds in (
-                ("types", packed, 60),
-                ("probe", probe, 20),
-                ("limit", packed, 1),
-            )
-        }
+        clean = run(packed(), 60)
+        (workspace / planted).write_text('export const size: number = "1";\n')
+        wrong = run(packed(), 60)
+        probe = run(instead(PROBE), 20)
+        memory = run(instead(MEMORY), 30)
+        silent = run(instead(SILENT), 20)
+        limit = run(instead(ENDLESS), 2)
+        bridge.client.execute = cancelled
+        ended = run(instead(ENDLESS), 30)
+    except RuntimeError as exc:
+        return {"reason": str(exc), "verdict": "FAIL"}
     finally:
         db.close()
-    results = {name: outcome.result for name, outcome in outcomes.items()}
-    reasons = {name: outcome.reason for name, outcome in outcomes.items()}
-    if any(result is None for result in results.values()) or any(reasons.values()):
-        return {"reasons": reasons, "verdict": "FAIL"}
-    output = results["types"].stdout + results["types"].stderr
-    try:
-        report = type_check.read_report(results["types"].exit_code, output)
-    except type_check.Unavailable as exc:
-        report = {"found": [], "unchecked": {planted}, "cause": exc.cause}
-    _, _, probed = results["probe"].stdout.partition("probe:")
+    found = report(wrong)
+    _, _, probed = probe.stdout.partition("probe:")
     checks = {
-        "only_the_planted_error": [
-            (error["path"], error["code"]) for error in report["found"]
+        "correct_types_pass": report(clean)["found"] == [],
+        "only_the_new_error": [
+            (error["path"], error["code"]) for error in found["found"] or ()
         ]
         == [(planted, 2322)],
-        "planted_file_checked": not report["unchecked"],
+        "new_file_checked": found.get("unchecked") == set(),
         "contained": bool(probed) and json.loads(probed) == CONTAINED,
-        "stopped_at_the_limit": results["limit"].execution_status == "TIMEOUT",
+        "memory_limited": report(memory).get("cause") == "out_of_memory",
+        "silence_is_no_pass": report(silent).get("cause") == "no_report",
+        "stopped_at_the_limit": report(limit).get("cause") == "time_limit",
+        "cancelled": (ended.execution_status, ended.duration < 20)
+        == ("CANCELLED", True),
     }
     passed = all(checks.values())
+    runs = (clean, wrong, probe, memory, silent, limit, ended)
     return {
-        "compiler": report.get("version"),
-        "files": report.get("files"),
-        "seconds": round(results["types"].duration, 1),
-        "request_id": results["types"].request_id,
+        "compiler": found.get("version"),
+        "files": found.get("files"),
+        "seconds": [round(result.duration, 1) for result in runs],
+        "request_ids": [result.request_id for result in runs],
         "checks": checks,
         "verdict": "PASS" if passed else "FAIL",
-        **({} if passed else {"output": output[-2000:], "probe": probed[-1000:]}),
+        **(
+            {}
+            if passed
+            else {
+                "probe": probed[-1000:],
+                "ends": [(r.execution_status, r.exit_code) for r in runs],
+                "output": (wrong.stdout + wrong.stderr)[-1000:],
+            }
+        ),
     }
 
 

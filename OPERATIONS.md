@@ -261,27 +261,39 @@ bash /root/p50/original/tools/p43_sandbox_bridge_activate.sh rollback
 It refuses a damaged backup before it changes anything. It keeps the key and the
 replay ledger in place, because an older ledger would allow replays.
 
-After a passed `restore` or `rollback`, start the application in `ai-agent` with
-`./stop_all.sh && ./start.sh`. Then `/health` must show
-`generated_code_execution` as `configured`.
+### TypeScript checks
 
-For TypeScript checks the Host also needs their image. Pull it at any time, then run
-the known-answer check, which needs the installed packages in
-`frontend/node_modules`:
+After a passed `restore`, and before you start the application, pull the image for
+TypeScript checks and prove it. The check takes about a minute and needs the
+installed packages in `frontend/node_modules`:
 
 ```bash
 SRC=/root/p50/src
 APP=/root/.openclaw/workspace/vault/orchestrator
-docker pull "$(sed -n 's/^NODE_IMAGE = "\(.*\)"$/\1/p' $SRC/app/services/sandbox_bridge/docker_executor.py)"
+NODE_IMAGE=$(sed -n 's/^NODE_IMAGE = "\(.*\)"$/\1/p' $SRC/app/services/sandbox_bridge/docker_executor.py)
+docker pull "$NODE_IMAGE"
 docker exec -i -w $APP ai-agent $APP/venv/bin/python3 -B - types \
   < $SRC/scripts/maintenance/p43_sandbox_bridge_app_check.py
+docker ps -aq --filter name=^/p43-sbx-
+ls -A /var/lib/p43-sandbox-bridge/staging
 ```
 
-It must end with `"verdict": "PASS"`. Without the image only TypeScript checks are
-unavailable, and the review says so.
+The check must end with `"verdict": "PASS"`, and the last two commands must print
+nothing. Otherwise remove the image:
 
-Delete `/root/p50` only when the
-result is accepted: it holds the backup and the record of every attempt.
+```bash
+docker rmi -f "$(docker image inspect -f '{{.Id}}' "$NODE_IMAGE")"
+```
+
+Without it the Launcher runs no TypeScript check, and the review says so. Python
+checks are not affected.
+
+### Starting the application again
+
+After a passed `restore` or `rollback`, start the application in `ai-agent` with
+`./stop_all.sh && ./start.sh`. Then `/health` must show
+`generated_code_execution` as `configured`. Delete `/root/p50` only when the result
+is accepted: it holds the backup and the record of every attempt.
 
 ## Review and Promotion
 

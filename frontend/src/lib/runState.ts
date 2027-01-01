@@ -589,7 +589,7 @@ export function describeVerificationEvidence(
           ? `${types.new_count} new error(s), so it cannot be accepted. Use Request Changes to have them corrected`
           : '',
         types.incomplete ? `Not complete: ${types.incomplete.message}` : '',
-        types.new_count === 0 && !types.incomplete ? 'No new errors. This does not show correct behavior' : '',
+        types.new_count === 0 && !types.incomplete ? "The project's own compiler reports no new errors. This does not show correct behavior" : '',
         older > 0 ? `${older} error(s) are older than this change` : '',
         types.resolved_count > 0 ? `${types.resolved_count} earlier error(s) are gone` : '',
         types.changed_configuration ? `The change edits ${types.changed_configuration.join(', ')}, which decides what is checked` : '',

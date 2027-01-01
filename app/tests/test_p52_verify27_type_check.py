@@ -7,6 +7,7 @@ the Launcher's own program. Containment itself is checked on the Host.
 
 import base64
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -453,6 +454,109 @@ def test_declarations_follow_imports_and_stay_inside_the_project(tmp_path):
         ".store/linked/index.d.ts",
     }
     assert links == {"web/node_modules/linked": ".store/linked"}
+
+
+# ------------------------------------------------- a compiler or package that lies
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        {"found": [["/dev/zero", 1, 2322, "x"]]},
+        {"found": [["../outside.ts", 1, 2322, "x"]]},
+        {"found": [["a/./b.ts", 1, 2322, "x"]]},
+        {"left_out": -1},
+        {"files": -1},
+        '{"found": ' + "[" * 20_000 + "]" * 20_000 + "}",
+    ],
+)
+def test_a_manipulated_report_is_no_result(line):
+    if isinstance(line, dict):
+        line = json.dumps(
+            {"version": "5", "files": 1, "unchecked": [], "found": [], "left_out": 0}
+            | line
+        )
+    with pytest.raises(tc.Unavailable) as error:
+        tc.read_report(2 if "2322" in line else 0, f"type-check-report:{line}")
+    assert error.value.cause == "no_report"
+
+
+def test_reported_text_is_bounded_and_can_be_stored():
+    error = tc.read_report(*report([["a.ts", 1, 2322, "\ud800" + "x" * 9_000]]))[
+        "found"
+    ][0]
+    assert len(error["message"]) == 300
+    assert json.dumps(error, ensure_ascii=False).encode()
+
+
+def test_a_reported_name_never_leads_out_of_the_project(tmp_path):
+    original, project = tmp_path / "original", tmp_path / "project"
+    for place in (original, project):
+        write(place, {"a.ts": "same\n"})
+        (place / "linked").symlink_to(tmp_path)
+    write(tmp_path, {"outside.ts": "same\n"})
+    line = tc._unchanged_lines(original, project)
+    assert line("a.ts", 1) == 1
+    assert line("linked/outside.ts", 1) is None
+
+
+def test_hostile_package_folders_expose_and_block_nothing(tmp_path):
+    root = tmp_path / "project"
+    install(root)
+    modules = root / "web/node_modules"
+    write(tmp_path / "host", {"index.d.ts": "secret", "typescript.js": "secret"})
+    write(modules, {"dep/index.d.ts": "", "deep/package.json": "[" * 99_999})
+    (modules / "dep/types").symlink_to(tmp_path / "host")
+    os.mkfifo(modules / "dep/pipe.d.ts")  # Opening it would wait forever.
+    source = {"web/a.ts": b"import 'dep'; import 'deep';"}
+    files, _links = packed(root, source)
+    assert "web/node_modules/dep/index.d.ts" in files
+    assert not [name for name in files if "pipe" in name or "dep/types" in name]
+
+    shutil.rmtree(modules / "typescript/lib")
+    (modules / "typescript/lib").symlink_to(tmp_path / "host")
+    assert not [name for name in packed(root, source)[0] if "/lib/" in name]
+
+
+# ----------------------------------------------- during the work of the iterative one
+
+
+def test_the_iterative_workflow_can_check_types_before_it_finishes(types):
+    types.start(**{"web/old.ts": BAD})
+    look = call("run_tests", paths=["web/a.ts"])
+    state = types.work(change("1", '"1"'), look, change('"1"', "3"), look, DONE)
+
+    assert "run_tests with this path alone checks its types" in types.model.seen(2)
+    first, second = types.model.seen(3), types.model.seen(5)
+    assert first.startswith("FAILED.") and "web/a.ts(1): TS2322" in first
+    assert "1 error(s) are older than this change" in first
+    assert second.startswith("PASSED") and "old.ts" not in second
+    # Two for the first look, one for the second; then Completion checks by itself.
+    assert len(types.runs) == 3 + 2
+    assert behavior(state)["type_check"]["status"] == "older_errors_only"
+    assert state["review"]["held_for_review"] is True
+
+
+def test_a_look_at_types_says_when_there_is_no_result(types):
+    types.start()
+    types.launcher.profiles = frozenset
+    look = call("run_tests", paths=["web/a.ts"])
+    mixed = call("run_tests", paths=["web/a.ts", "tests/test_area.py"])
+    types.work(change("1", "2"), look, mixed, edit(), DONE)
+    assert types.model.seen(3).startswith("No complete type check: the installed Host")
+    assert "PASSED" not in types.model.seen(3) + types.model.seen(4)
+    # A project file without TypeScript gets the answer it always got.
+    assert types.model.seen(5) == (
+        "Changed shapes/area.py. Earlier test results no longer count."
+    )
+
+
+def test_a_stop_during_a_look_at_types_ends_the_attempt(types):
+    types.start()
+    types.answer = lambda _sources: types.stop() or report()
+    look = call("run_tests", paths=["web/a.ts"])
+    plan_world._assert_stopped(types.work(change("1", "2"), look, DONE))
+    assert (len(types.runs), len(types.model.requests)) == (1, 2)
 
 
 # ------------------------------------------------------------- comparing errors

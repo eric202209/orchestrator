@@ -167,7 +167,8 @@ def _imported_modules(source: bytes) -> set[str]:
 
 def _read_file(path: Path, limit: int) -> bytes | None:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # A pipe in place of a file must not block the Worker.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
     try:

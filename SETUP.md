@@ -555,6 +555,8 @@ work yet.
 The review shows new, older and resolved errors, or why there is no result. A change
 with new type errors cannot be accepted; use **Request Changes**. TypeScript changes
 always wait for your review, because correct types do not show correct behavior.
+The compiler is your project's own package: a manipulated one could hide errors, but
+it runs only in the sandbox.
 JavaScript tests and builds do not run.
 
 **Tests a Task must pass.** Examples in the Task text guide the model, but nothing
