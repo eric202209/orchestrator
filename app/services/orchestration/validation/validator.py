@@ -1434,12 +1434,16 @@ def _task_behavior_verification_continuity(
     ]
     if checks_not_executed:
         base["checks_not_executed"] = checks_not_executed
-    # The contained checks run Python only. A passing test says nothing about a
+    type_check = getattr(candidate_checks, "type_check", None)
+    if type_check:
+        base["type_check"] = type_check
+    # The contained tests run Python only. A passing test says nothing about a
     # changed program file in another language.
     files_without_check = [
         path
         for path in observed_scope
         if Path(path).suffix.lower() in PROGRAM_SOURCE_SUFFIXES - {".py"}
+        and path not in (type_check or {}).get("checked_files", ())
     ]
     if files_without_check:
         base["files_without_check"] = files_without_check[:20]
@@ -4974,6 +4978,8 @@ class ValidatorService:
             for name in (
                 "checks_not_executed",
                 "files_without_check",
+                # Also when it passes: types say nothing about behavior.
+                "type_check",
                 "failures_before_task",
                 "incomplete_run",
                 "new_failures",

@@ -88,6 +88,8 @@ class CandidateCheckRun:
     original_test_versions: dict[str, Any] | None = None
     # Tests that failed on the changes this candidate continues, and now.
     earlier_failures: dict[str, Any] | None = None
+    # What the TypeScript compiler reports for the candidate and the original.
+    type_check: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -2363,7 +2365,25 @@ def validate_candidate_delta(
             ),
         )
 
+    type_check = None
+    if sandbox_c2_mode_enabled() and not any(
+        finding.severity == "error" for finding in findings
+    ):
+        from app.services.orchestration.execution.type_check import observe_type_check
+
+        type_check = observe_type_check(
+            project_dir,
+            change_set,
+            candidate_observed_paths(change_set),
+            earlier=earlier_failures,
+            timeout_seconds=timeout_seconds,
+            cache=results_cache,
+        )
+
     earlier_observed = None
+    earlier_failures = [
+        item for item in earlier_failures if item["tests"] or item.get("files")
+    ]
     if earlier_failures:
         earlier_observed = earlier_failures_record(earlier_failures)
         if sandbox_c2_mode_enabled() and not any(
@@ -2676,4 +2696,5 @@ def validate_candidate_delta(
         untested_changes=untested,
         original_test_versions=original_test_versions,
         earlier_failures=earlier_observed,
+        type_check=type_check,
     )

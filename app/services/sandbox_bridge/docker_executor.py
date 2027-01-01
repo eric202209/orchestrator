@@ -12,6 +12,8 @@ import uuid
 
 from .contract import (
     PYTEST_PROFILE,
+    SNAPSHOT_TOOLS,
+    TYPE_CHECK_PROFILE,
     ExecutionRequest,
     ExecutionResult,
     MAX_OUTPUT_BYTES,
@@ -30,6 +32,9 @@ PYTEST_IMAGE: str | None = (
     "sha256:4fe5ac69330c35161326f6737210c24163ed525a230a24d894b1cb3b1b2fd42b"
 )
 PYTEST_IMAGE_ENV = "P43_SANDBOX_BRIDGE_PYTEST_IMAGE"
+# The official multi-architecture image of Node 26, for the type check only. The
+# compiler is not in it: it comes with the project's own packages.
+NODE_IMAGE = "node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e"
 _PINNED_IMAGE = re.compile(r"^sha256:[0-9a-f]{64}$")
 # Fixed in-container bootstrap, run with cwd /ws/src. The request supplies only
 # /ws/args.json, read before any workspace code runs. ``compileall`` mirrors
@@ -58,6 +63,85 @@ PYTEST_BOOTSTRAP = (
     "sys.exit(int(pytest.main(['-p','no:cacheprovider',*spec['args']])))\n"
 )
 
+# P52-VERIFY-27: what ``tsc --noEmit`` does, through the compiler's interface. The
+# command itself would not say which files it checked, and it reports success for a
+# configuration that only refers to others. The project is copied to the temporary
+# folder, where the packages can be put at their own places beside it.
+TYPE_CHECK_BOOTSTRAP = r"""
+const fs = require('node:fs'), path = require('node:path'), zlib = require('node:zlib');
+const src = '/ws/src', root = '/tmp/project';
+const config = JSON.parse(fs.readFileSync('/ws/args.json', 'utf8')).args[0];
+const put = (name, data) => {
+  const target = path.join(root, name);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, data);
+};
+for (const entry of fs.readdirSync(src, { recursive: true, withFileTypes: true }))
+  if (entry.isFile()) {
+    const file = path.join(entry.parentPath, entry.name);
+    put(path.relative(src, file), fs.readFileSync(file));
+  }
+// One line of JSON, then the files one after another. Nothing of it stays in memory.
+const unpack = () => {
+  const data = zlib.gunzipSync(fs.readFileSync(path.join(src, '.sandbox-deps/types.gz')));
+  let start = data.indexOf(10) + 1;
+  const { files, ...rest } = JSON.parse(data.subarray(0, start));
+  for (const [name, size] of files) put(name, data.subarray(start, (start += size)));
+  return rest;
+};
+const pack = unpack();
+for (const [name, target] of Object.entries(pack.links)) {
+  fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+  fs.symlinkSync(target, path.join(root, name));
+}
+process.chdir(root);
+const compiler = path.join(root, pack.compiler, 'lib/typescript.js');
+const ts = require(compiler);
+fs.rmSync(compiler); // the temporary folder counts as memory
+const shown = (file) => path.relative(root, file);
+const found = new Map(), covered = new Set(), seen = new Set();
+const note = (d) => {
+  if (d.category !== ts.DiagnosticCategory.Error) return;
+  const line = d.file && d.start !== undefined ? d.file.getLineAndCharacterOfPosition(d.start).line + 1 : 0;
+  const text = ts.flattenDiagnosticMessageText(d.messageText, ' ').replaceAll(root + '/', '').slice(0, 300);
+  const item = JSON.stringify([d.file ? shown(d.file.fileName) : '', line, d.code, text]);
+  found.set(item + (d.start ?? ''), item);
+};
+const check = (file) => {
+  if (seen.has(file) || seen.size >= 16) return;
+  seen.add(file);
+  const host = { ...ts.sys, onUnRecoverableConfigFileDiagnostic: note };
+  const parsed = ts.getParsedCommandLineOfConfigFile(file, { noEmit: true }, host);
+  if (!parsed) return;
+  const references = parsed.projectReferences ?? [];
+  if (!parsed.fileNames.length && references.length) {
+    for (const item of references) check(ts.resolveProjectReferencePath(item));
+    return;
+  }
+  const program = ts.createProgram({
+    rootNames: parsed.fileNames,
+    options: parsed.options,
+    projectReferences: references,
+    configFileParsingDiagnostics: parsed.errors,
+  });
+  ts.getPreEmitDiagnostics(program).forEach(note);
+  for (const item of program.getSourceFiles()) covered.add(shown(item.fileName));
+};
+check(path.join(root, config));
+const own = [...covered].filter((name) => !name.split('/').includes('node_modules'));
+const sorted = [...found.values()].sort();
+let size = 0;
+const kept = sorted.filter((item) => (size += Buffer.byteLength(item) + 1) < 40000);
+console.log('type-check-report:' + JSON.stringify({
+  version: ts.version,
+  files: own.length,
+  unchecked: pack.ask.filter((name) => !covered.has(name)),
+  found: kept.map((item) => JSON.parse(item)),
+  left_out: sorted.length - kept.length,
+}));
+process.exitCode = sorted.length ? 2 : 0;
+"""
+
 
 def pinned_pytest_image() -> str | None:
     # A set but invalid Host pin is refused; it never falls back to the default.
@@ -79,8 +163,8 @@ class DockerExecutor:
     def _argv(
         self, name: str, workspace: Path, profile: str | None = None
     ) -> list[str]:
-        if profile == PYTEST_PROFILE:
-            return self._pytest_argv(name, workspace)
+        if profile in SNAPSHOT_TOOLS:
+            return self._snapshot_argv(name, workspace, profile)
         return [
             self.docker,
             "run",
@@ -118,11 +202,19 @@ class DockerExecutor:
             "/ws/input.py",
         ]
 
-    def _pytest_argv(self, name: str, workspace: Path) -> list[str]:
+    def _snapshot_argv(self, name: str, workspace: Path, profile: str) -> list[str]:
         # Same fixed isolation as the script profile. The bind is read-only
         # and the only writable path is a size-capped noexec tmpfs, so nothing
         # the sandbox writes survives it or reaches the Worker.
-        image = pinned_pytest_image()
+        if profile == TYPE_CHECK_PROFILE:
+            image, workdir = NODE_IMAGE, "/"
+            # Both leave room for the rest of Node and the temporary folder within
+            # the memory limit; Node does not know that limit.
+            heap = ["--max-old-space-size=340", "--max-semi-space-size=4"]
+            command = ["node", *heap, "-e", TYPE_CHECK_BOOTSTRAP]
+        else:
+            image, workdir = pinned_pytest_image(), "/ws/src"
+            command = ["python3", "-B", "-E", "-s", "-c", PYTEST_BOOTSTRAP]
         if image is None:
             raise RuntimeError("pytest_image_unpinned")
         return [
@@ -150,7 +242,7 @@ class DockerExecutor:
             f"type=bind,src={workspace},dst=/ws,readonly",
             "--tmpfs",
             "/tmp:rw,noexec,nosuid,nodev,size=67108864,mode=1777",
-            "--workdir=/ws/src",
+            f"--workdir={workdir}",
             "--entrypoint",
             "/usr/bin/env",
             image,
@@ -159,12 +251,7 @@ class DockerExecutor:
             "TMPDIR=/tmp",
             "PATH=/usr/local/bin:/usr/bin:/bin",
             "LC_CTYPE=C.UTF-8",
-            "python3",
-            "-B",
-            "-E",
-            "-s",
-            "-c",
-            PYTEST_BOOTSTRAP,
+            *command,
         ]
 
     def _docker_control(self, *args: str) -> bool:
@@ -193,8 +280,11 @@ class DockerExecutor:
         status, code, error = "EXECUTION_FAILED", None, None
         manifest, artifacts = [], []
         cleanup_ok = True
-        pytest_profile = request.execution_profile == PYTEST_PROFILE
-        if pytest_profile and pinned_pytest_image() is None:
+        with_snapshot = request.execution_profile in SNAPSHOT_TOOLS
+        if (
+            request.execution_profile == PYTEST_PROFILE
+            and pinned_pytest_image() is None
+        ):
             return ExecutionResult(
                 request.request_id,
                 "REJECTED",
@@ -206,7 +296,7 @@ class DockerExecutor:
         try:
             snapshot = (
                 decode_workspace_snapshot(request.workspace_snapshot)[0]
-                if pytest_profile
+                if with_snapshot
                 else None
             )
             staged = StagedWorkspace(self.staging_root, request.code, snapshot)
@@ -266,7 +356,7 @@ class DockerExecutor:
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
-            if status == "SUCCESS" and not pytest_profile:
+            if status == "SUCCESS" and not with_snapshot:
                 # v3 returns no artifacts: sandbox files never propagate.
                 manifest, artifacts = staged.collect()
         except FileNotFoundError:

@@ -6,14 +6,17 @@ container, with the application source as working directory:
   idle      nothing is running, reserved, scheduled or queued
   stopped   idle, and no API, scheduler, worker or provider process is left
   pytest    one known-answer test through the real Gateway and Launcher
+  types     the TypeScript check of a copy of the Dashboard, and what its container
+            can reach; needs the installed packages in ``frontend/node_modules``
 
-``idle`` and ``stopped`` only read. ``pytest`` uses a throwaway database and
-workspace; no provider is contacted and no stored Task is touched.
+``idle`` and ``stopped`` only read. ``pytest`` and ``types`` use a throwaway
+database and workspace; no provider is contacted and no stored Task is touched.
 """
 
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 
@@ -25,6 +28,32 @@ def test_known_answer():
     assert 6 * 7 == 42
     assert os.geteuid() == 65534  # the sandbox user; a local run fails here
 """
+
+
+# In place of the compiler: what code in this container could do.
+PROBE = """
+const fs = require('node:fs'), os = require('node:os');
+const tries = (action) => { try { action(); return true; } catch { return false; } };
+const wrote = ['/', '/ws', '/ws/src', '/home', '/usr'].filter((place) =>
+  tries(() => fs.writeFileSync(place + '/probe', '')));
+const reached = ['/var/run/docker.sock', '/run/secrets', '/run/p43-sandbox-bridge',
+  '/root/.openclaw'].filter((place) => tries(() => fs.readdirSync(place))
+  || fs.existsSync(place));
+const networks = Object.keys(os.networkInterfaces()).filter((name) => name !== 'lo');
+const ran = tries(() => { fs.writeFileSync('/tmp/run', '#!/bin/sh', { mode: 0o755 });
+  require('node:child_process').execFileSync('/tmp/run'); });
+console.log('probe:' + JSON.stringify({ user: [process.getuid(), process.getgid()],
+  env: Object.keys(process.env).sort(), wrote, reached, networks, ran }));
+process.exit(0);
+"""
+CONTAINED = {
+    "user": [65534, 65534],
+    "env": ["HOME", "LC_CTYPE", "PATH", "TMPDIR"],
+    "wrote": [],
+    "reached": [],
+    "networks": [],
+    "ran": False,
+}
 
 
 def processes() -> list[str]:
@@ -180,7 +209,7 @@ def claimed_attempt(db):
     )
 
 
-def genuine_pytest(scratch: Path) -> dict[str, object]:
+def throwaway(scratch: Path) -> None:
     # Set before the application is imported: its settings and database
     # connection come from here, never from the deployment's .env.
     os.environ.update(
@@ -197,12 +226,94 @@ def genuine_pytest(scratch: Path) -> dict[str, object]:
     os.environ.setdefault(
         "SANDBOX_BRIDGE_KEY_FILE", "/run/secrets/p43-sandbox-bridge.key"
     )
-    from app.database import SessionLocal, engine, init_db
-    from app.services.orchestration.execution import sandbox_gateway as gateway
+    from app.database import engine, init_db
 
     if engine.url.database != f"{scratch}/check.db":
         raise RuntimeError("the throwaway database is not in use")
     init_db()
+
+
+def genuine_types(scratch: Path) -> dict[str, object]:
+    throwaway(scratch)
+    import gzip
+
+    from app.database import SessionLocal
+    from app.services.orchestration.execution import sandbox_gateway as gateway
+    from app.services.orchestration.execution import type_check
+
+    installed, config = Path.cwd(), "frontend/tsconfig.json"
+    workspace = scratch / "workspace"
+    for name in ("src", "tsconfig.json", "tsconfig.node.json", "package.json"):
+        source, target = installed / "frontend" / name, workspace / "frontend" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        (shutil.copytree if source.is_dir() else shutil.copyfile)(source, target)
+    planted = "frontend/src/planted.ts"
+    (workspace / planted).write_text('export const size: number = "1";\n')
+    only = type_check._sent("frontend")
+    sources = [
+        (path, (workspace / path).read_bytes())
+        for path in sorted(
+            item.relative_to(workspace).as_posix()
+            for item in workspace.rglob("*")
+            if item.is_file()
+        )
+        if only(path)
+    ]
+    packed = type_check._packed(installed, config, sources, [planted])
+    header = {"ask": [], "compiler": "c", "links": {}}
+    header["files"] = [["c/lib/typescript.js", len(PROBE.encode())]]
+    probe = gzip.compress(json.dumps(header).encode() + b"\n" + PROBE.encode())
+    db = SessionLocal()
+    try:
+        context = claimed_attempt(db)
+        outcomes = {
+            name: gateway.SandboxExecutionGateway.from_environment().execute_type_check(
+                context, [config], workspace, seconds, packages=packages, only=only
+            )
+            for name, packages, seconds in (
+                ("types", packed, 60),
+                ("probe", probe, 20),
+                ("limit", packed, 1),
+            )
+        }
+    finally:
+        db.close()
+    results = {name: outcome.result for name, outcome in outcomes.items()}
+    reasons = {name: outcome.reason for name, outcome in outcomes.items()}
+    if any(result is None for result in results.values()) or any(reasons.values()):
+        return {"reasons": reasons, "verdict": "FAIL"}
+    output = results["types"].stdout + results["types"].stderr
+    try:
+        report = type_check.read_report(results["types"].exit_code, output)
+    except type_check.Unavailable as exc:
+        report = {"found": [], "unchecked": {planted}, "cause": exc.cause}
+    _, _, probed = results["probe"].stdout.partition("probe:")
+    checks = {
+        "only_the_planted_error": [
+            (error["path"], error["code"]) for error in report["found"]
+        ]
+        == [(planted, 2322)],
+        "planted_file_checked": not report["unchecked"],
+        "contained": bool(probed) and json.loads(probed) == CONTAINED,
+        "stopped_at_the_limit": results["limit"].execution_status == "TIMEOUT",
+    }
+    passed = all(checks.values())
+    return {
+        "compiler": report.get("version"),
+        "files": report.get("files"),
+        "seconds": round(results["types"].duration, 1),
+        "request_id": results["types"].request_id,
+        "checks": checks,
+        "verdict": "PASS" if passed else "FAIL",
+        **({} if passed else {"output": output[-2000:], "probe": probed[-1000:]}),
+    }
+
+
+def genuine_pytest(scratch: Path) -> dict[str, object]:
+    throwaway(scratch)
+    from app.database import SessionLocal
+    from app.services.orchestration.execution import sandbox_gateway as gateway
+
     workspace = scratch / "workspace"
     workspace.mkdir()
     (workspace / "test_known_answer.py").write_text(KNOWN_ANSWER)
@@ -248,12 +359,13 @@ def main(command: str) -> int:
         found = unfinished(stopped=command == "stopped")
         print(json.dumps({"unfinished": found}, sort_keys=True))
         return 1 if found else 0
-    if command == "pytest":
+    if command in ("pytest", "types"):
+        check = genuine_pytest if command == "pytest" else genuine_types
         with tempfile.TemporaryDirectory(prefix="launcher-check-") as scratch:
-            report = genuine_pytest(Path(scratch).resolve())
+            report = check(Path(scratch).resolve())
         print(json.dumps(report, sort_keys=True))
         return 0 if report["verdict"] == "PASS" else 1
-    print("usage: python3 - idle|stopped|pytest", file=sys.stderr)
+    print("usage: python3 - idle|stopped|pytest|types", file=sys.stderr)
     return 64
 
 

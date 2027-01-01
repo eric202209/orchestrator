@@ -544,6 +544,19 @@ with 1 MiB per file. Packages without compiled code are sent compressed. Package
 with a compiled file over 1 MiB, such as `pydantic` and `cryptography`, do not
 work yet.
 
+**TypeScript.** When a Task changes TypeScript, or JavaScript below a
+`tsconfig.json`, the sandbox also runs the project's own compiler, like
+`tsc --noEmit`, on the change and on the original. It needs:
+
+- `typescript` 5 or 6 and the project's packages, installed with your package
+  manager in the project folder before the Task starts
+- the image for these checks on the Host ([Host requirements](#host-requirements))
+
+The review shows new, older and resolved errors, or why there is no result. A change
+with new type errors cannot be accepted; use **Request Changes**. TypeScript changes
+always wait for your review, because correct types do not show correct behavior.
+JavaScript tests and builds do not run.
+
 **Tests a Task must pass.** Examples in the Task text guide the model, but nothing
 runs them. To let a test of your own decide, put it into the project before the
 Task starts and end the Task description with this section:
@@ -576,6 +589,7 @@ and `verify`. It requires:
 - the base image pinned as `IMAGE` in `app/services/sandbox_bridge/docker_executor.py`.
   The pin covers several architectures; pull it by its full name and digest
 - a pytest image built from it on this Host
+- only for TypeScript checks: the image pinned as `NODE_IMAGE` in the same file
 
 A local build has its own identity, so each Host pins its own pytest image. As
 root, in the root-owned copy, build it and give its ID to the installer:
@@ -602,6 +616,7 @@ git clone <repository-url> /opt/orchestrator-source
 cd /opt/orchestrator-source
 git checkout <commit of the application>
 docker pull "$(sed -n 's/^IMAGE = "\(.*\)"$/\1/p' app/services/sandbox_bridge/docker_executor.py)"
+docker pull "$(sed -n 's/^NODE_IMAGE = "\(.*\)"$/\1/p' app/services/sandbox_bridge/docker_executor.py)" # only for TypeScript
 export P43_SANDBOX_CLIENT=<account>
 export P43_SANDBOX_PYTEST_IMAGE="$(docker build -q scripts/sandbox/pytest-image)"
 scripts/maintenance/p43_sandbox_bridge_host.sh preflight

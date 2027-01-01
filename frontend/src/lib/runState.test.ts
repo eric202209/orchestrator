@@ -234,6 +234,29 @@ describe('describeVerificationEvidence', () => {
     expect(lines[1].tests).toEqual(['tests/t.py::test_new']);
   });
 
+  it('tells new, older and unestablished type errors apart', () => {
+    const error = { path: 'web/a.ts', line: 3, code: 2322, message: 'Type mismatch' };
+    const none = {
+      version: '5.9.3', new_errors: [], new_count: 0, changed_errors: [], changed_count: 0,
+      older_errors: [], older_count: 0, resolved_count: 0,
+    };
+    const line = (record: object) =>
+      describeBehavior({ ...generated, type_check: { ...none, ...record } })[1];
+    const wrong = line({ status: 'new_errors', new_errors: [error], new_count: 1 });
+    expect(wrong.label).toBe('Type check (TypeScript 5.9.3)');
+    expect(wrong.result).toContain('cannot be accepted');
+    expect(wrong.tests).toEqual(['web/a.ts:3 TS2322: Type mismatch']);
+    const older = line({ status: 'older_errors_only', older_errors: [error], older_count: 1, resolved_count: 2 }).result;
+    expect(older).toContain('No new errors. This does not show correct behavior');
+    expect(older).toContain('1 error(s) are older than this change. 2 earlier error(s) are gone');
+    const open = line({
+      status: 'not_established', version: null,
+      incomplete: { causes: ['time_limit'], message: 'the type check did not finish in time' },
+    });
+    expect(open.label).toBe('Type check');
+    expect(open.result).toBe('Not complete: the type check did not finish in time');
+  });
+
   it('distinguishes a baseline pass from an unestablished comparison', () => {
     const baseline = (value: object) =>
       describeBehavior({ ...generated, generated_test_baseline: value })[1].result;

@@ -263,7 +263,24 @@ replay ledger in place, because an older ledger would allow replays.
 
 After a passed `restore` or `rollback`, start the application in `ai-agent` with
 `./stop_all.sh && ./start.sh`. Then `/health` must show
-`generated_code_execution` as `configured`. Delete `/root/p50` only when the
+`generated_code_execution` as `configured`.
+
+For TypeScript checks the Host also needs their image. Pull it at any time, then run
+the known-answer check, which needs the installed packages in
+`frontend/node_modules`:
+
+```bash
+SRC=/root/p50/src
+APP=/root/.openclaw/workspace/vault/orchestrator
+docker pull "$(sed -n 's/^NODE_IMAGE = "\(.*\)"$/\1/p' $SRC/app/services/sandbox_bridge/docker_executor.py)"
+docker exec -i -w $APP ai-agent $APP/venv/bin/python3 -B - types \
+  < $SRC/scripts/maintenance/p43_sandbox_bridge_app_check.py
+```
+
+It must end with `"verdict": "PASS"`. Without the image only TypeScript checks are
+unavailable, and the review says so.
+
+Delete `/root/p50` only when the
 result is accepted: it holds the backup and the record of every attempt.
 
 ## Review and Promotion

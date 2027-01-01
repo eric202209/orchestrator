@@ -25,6 +25,7 @@ from app.services.orchestration.validation.rules.core_execution_capability impor
     local_executor_command_examples,
 )
 from app.services.sandbox_bridge import docker_executor
+from app.services.sandbox_bridge.contract import PYTEST_PROFILE
 from app.services.tasks.attempt_facts import explain_failure
 from app.tests.test_p46c01_c3_planning_circuit_breaker import _Product
 
@@ -146,12 +147,12 @@ def test_docker_profiles_force_no_platform(tmp_path):
     executor = docker_executor.DockerExecutor(tmp_path)
     for argv in (
         executor._argv("p43-sbx-" + "0" * 32, tmp_path),
-        executor._pytest_argv("p43-sbx-" + "1" * 32, tmp_path),
+        executor._argv("p43-sbx-" + "1" * 32, tmp_path, PYTEST_PROFILE),
     ):
         assert "--platform" not in argv
         assert "--pull=never" in argv and "--network=none" in argv
-    assert docker_executor.pinned_pytest_image() in executor._pytest_argv(
-        "p43-sbx-" + "2" * 32, tmp_path
+    assert docker_executor.pinned_pytest_image() in executor._argv(
+        "p43-sbx-" + "2" * 32, tmp_path, PYTEST_PROFILE
     )
 
 

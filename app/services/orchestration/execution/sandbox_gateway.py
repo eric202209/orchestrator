@@ -61,6 +61,7 @@ from app.services.sandbox_bridge.contract import (
     PREVIOUS_CAPACITY,
     PROFILE,
     PYTEST_PROFILE,
+    TYPE_CHECK_PROFILE,
     ExecutionRequest,
     ExecutionResult,
     RequestRejected,
@@ -504,11 +505,14 @@ def run_contained_tool(
     *,
     command: str | None = None,
     report_outcomes: bool = False,
+    packages: bytes | None = None,
+    only: Callable[[str], bool] | None = None,
 ) -> tuple[int | None, str]:
     """One recorded Sandbox run of admitted arguments; raises as above.
 
     With ``report_outcomes`` pytest runs every selected test and its output ends
-    with the line that ``baseline_comparison.parse_report`` reads.
+    with the line that ``baseline_comparison.parse_report`` reads. ``packages`` and
+    ``only`` belong to the type check (``execute_type_check``).
     """
 
     try:
@@ -516,14 +520,24 @@ def run_contained_tool(
     except SandboxAuthorityError as exc:
         raise OSError(f"sandbox_gateway_refused:{exc.reason}") from None
     started_at = datetime.now(UTC).isoformat()
-    outcome = gateway.execute_pytest(
-        context,
-        args,
-        Path(project_dir),
-        max(1, int(timeout_seconds)),
-        tool=tool,
-        **({"report_outcomes": True} if report_outcomes else {}),
-    )
+    if packages is not None:
+        outcome = gateway.execute_type_check(
+            context,
+            args,
+            Path(project_dir),
+            max(1, int(timeout_seconds)),
+            packages=packages,
+            only=only,
+        )
+    else:
+        outcome = gateway.execute_pytest(
+            context,
+            args,
+            Path(project_dir),
+            max(1, int(timeout_seconds)),
+            tool=tool,
+            **({"report_outcomes": True} if report_outcomes else {}),
+        )
     ended_at = datetime.now(UTC).isoformat()
     if str(outcome.reason or "").startswith("late_result:"):
         # P46D-04: no candidate finding. The stale completion ends here,
@@ -776,7 +790,10 @@ def _within_limits(sizes: dict[str, int]) -> set[str]:
 
 
 def _snapshot_files(
-    root: Path, *, task_sandbox_root: bool
+    root: Path,
+    *,
+    task_sandbox_root: bool,
+    only: Callable[[str], bool] | None = None,
 ) -> tuple[dict[str, tuple[Path, os.stat_result]], list[str]]:
     """Files to send by path, and the project files that are left out."""
 
@@ -838,7 +855,12 @@ def _snapshot_files(
         walk(root, "")
     except OSError:
         raise SandboxSnapshotRejected("snapshot_read_failed") from None
+    if only is not None:
+        found = {path: item for path, item in found.items() if only(path)}
     sent = _within_limits({path: st.st_size for path, (_source, st) in found.items()})
+    if only is not None and len(sent) < len(found):
+        # Chosen because the run reads them: without one its result is wrong.
+        raise SandboxSnapshotRejected("snapshot_too_large")
     return (
         {path: found[path] for path in sorted(sent)},
         sorted([*withheld, *(found.keys() - sent)]),
@@ -862,6 +884,7 @@ def build_workspace_snapshot(
     project_dir: Path,
     *,
     task_sandbox_root: bool = False,
+    only: Callable[[str], bool] | None = None,
 ) -> tuple[list[dict[str, object]], str]:
     """Read the Task workspace into the bounded v3 wire snapshot.
 
@@ -878,6 +901,8 @@ def build_workspace_snapshot(
     ``runtime.json`` is skipped only when ``task_sandbox_root`` says the root
     is this attempt's Task Sandbox, whose allocator writes it there (hydration
     never copies a project's own). Neither skip applies below the root.
+
+    ``only`` selects the files that a run reads. Then none may be left out.
     """
 
     root = Path(project_dir)
@@ -885,7 +910,9 @@ def build_workspace_snapshot(
         raise SandboxSnapshotRejected("snapshot_root_invalid")
     if root.resolve() != root:
         raise SandboxSnapshotRejected("snapshot_root_not_canonical")
-    files, _unsent = _snapshot_files(root, task_sandbox_root=task_sandbox_root)
+    files, _unsent = _snapshot_files(
+        root, task_sandbox_root=task_sandbox_root, only=only
+    )
     entries: list[dict[str, object]] = []
     for rel, (source, st) in files.items():
         try:
@@ -1062,6 +1089,8 @@ def _with_project_dependencies(
 
 
 _OUTCOME_PLUGIN = "sandbox_outcome_report"
+# Where the Launcher's type check program expects the installed packages.
+TYPE_PACKAGES = f"{DEPENDENCY_DIR}/types.gz"
 # The complete run without what is only for a person to read.
 _OUTCOME_OPTIONS = ("-q", "--tb=no", "--disable-warnings", "--maxfail=0")
 
@@ -1077,18 +1106,26 @@ def _with_outcome_report(
 
     options = list(_OUTCOME_OPTIONS)
     data = Path(__file__).with_name(f"{_OUTCOME_PLUGIN}.py").read_bytes()
+    try:
+        combined, combined_digest = _with_file(snapshot, f"{_OUTCOME_PLUGIN}.py", data)
+    except RequestRejected:
+        return snapshot, digest, options
+    return combined, combined_digest, [*options, "-p", _OUTCOME_PLUGIN]
+
+
+def _with_file(
+    snapshot: list[dict[str, object]], path: str, data: bytes
+) -> tuple[list[dict[str, object]], str]:
+    """The snapshot and its digest with one more file, within the same limits."""
+
     entry = {
-        "path": f"{_OUTCOME_PLUGIN}.py",
+        "path": path,
         "size": len(data),
         "sha256": hashlib.sha256(data).hexdigest(),
         "content": base64.b64encode(data).decode("ascii"),
     }
     combined = sorted([*snapshot, entry], key=lambda item: str(item["path"]))
-    try:
-        _files, combined_digest = decode_workspace_snapshot(combined)
-    except RequestRejected:
-        return snapshot, digest, options
-    return combined, combined_digest, [*options, "-p", _OUTCOME_PLUGIN]
+    return combined, decode_workspace_snapshot(combined)[1]
 
 
 def _project_root(context: SandboxExecutionContext) -> Path | None:
@@ -1253,6 +1290,16 @@ def _run_seconds(context: SandboxExecutionContext, timeout_seconds: int) -> int:
     return max(1, min(int(timeout_seconds), MAX_TIMEOUT_SECONDS, cap))
 
 
+def _is_task_sandbox(context: SandboxExecutionContext, root: Path) -> bool:
+    """The allocator's layout: RUNTIME_ROOT/tasks/<project>/<task execution>."""
+
+    from app.services.workspace.system_settings import get_effective_runtime_root
+
+    return root.name == str(context.task_execution_id) and (
+        root.parent.parent == get_effective_runtime_root(context.db) / "tasks"
+    )
+
+
 class SandboxExecutionGateway:
     def __init__(self, client: Any, *, clock: Callable[[], float] = time.time):
         self.client, self.clock = client, clock
@@ -1287,16 +1334,10 @@ class SandboxExecutionGateway:
             resolve_attempt_authority(context)
         except SandboxAuthorityError as exc:
             return SandboxGatewayOutcome(False, exc.reason)
-        from app.services.workspace.system_settings import get_effective_runtime_root
-
         root = Path(project_dir)
-        # The allocator's layout: RUNTIME_ROOT/tasks/<project>/<task execution>.
-        task_sandbox_root = root.name == str(context.task_execution_id) and (
-            root.parent.parent == get_effective_runtime_root(context.db) / "tasks"
-        )
         try:
             snapshot, digest = build_workspace_snapshot(
-                root, task_sandbox_root=task_sandbox_root
+                root, task_sandbox_root=_is_task_sandbox(context, root)
             )
             arguments = list(pytest_args)
             if tool == "pytest":
@@ -1346,6 +1387,48 @@ class SandboxExecutionGateway:
             logger.info("[C2_SANDBOX] no thread for the hang report; run without it")
             outcome = run([arg for arg in arguments if _HANG_REPORT_OPTION not in arg])
         return outcome
+
+    def execute_type_check(
+        self,
+        context: SandboxExecutionContext,
+        args: list[str],
+        project_dir: Path,
+        timeout_seconds: int,
+        *,
+        packages: bytes,
+        only: Callable[[str], bool] | None,
+    ) -> SandboxGatewayOutcome:
+        """Check the types of the current Task workspace (P52-VERIFY-27).
+
+        ``packages`` is the archive of the project's installed compiler and
+        declaration files; it travels inside the same digest-bound snapshot.
+        """
+
+        try:
+            resolve_attempt_authority(context)
+        except SandboxAuthorityError as exc:
+            return SandboxGatewayOutcome(False, exc.reason)
+        try:
+            if TYPE_CHECK_PROFILE not in self.client.profiles():
+                return SandboxGatewayOutcome(False, "launcher_without_type_check")
+        except (OSError, TimeoutError):
+            return SandboxGatewayOutcome(False, "launcher_unreachable")
+        root = Path(project_dir)
+        try:
+            snapshot, _digest = build_workspace_snapshot(
+                root, task_sandbox_root=_is_task_sandbox(context, root), only=only
+            )
+            snapshot, digest = _with_file(snapshot, TYPE_PACKAGES, packages)
+        except (SandboxSnapshotRejected, RequestRejected) as exc:
+            return SandboxGatewayOutcome(False, str(exc))
+        return self._execute(
+            context,
+            TYPE_CHECK_PROFILE,
+            encode_tool_invocation("tsc", args),
+            timeout_seconds,
+            snapshot=snapshot,
+            snapshot_sha256=digest,
+        )
 
     def _execute(
         self,

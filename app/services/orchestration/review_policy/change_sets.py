@@ -54,11 +54,12 @@ def _string_list(value: Any) -> list[str]:
 
 
 def known_failure_refusal(evidence: Any) -> Optional[str]:
-    """Why a candidate that is known to fail tests cannot be published.
+    """Why a candidate that is known to fail its checks cannot be published.
 
     ``evidence`` is a review decision, or the validation evidence of the
-    Completion verdict. It counts the tests the candidate added, and those that
-    pass on the original project. Not among them: older failures, results that
+    Completion verdict. It counts the tests the candidate added, those that pass
+    on the original project, and type errors that the original project does not
+    have. Not among them: older failures, results that
     could not be established, and an original test the candidate itself changed.
     The reviewer decides about these.
     """
@@ -68,8 +69,9 @@ def known_failure_refusal(evidence: Any) -> Optional[str]:
     )
     kinds = ("new_failures", "own_failing_tests")
     failing = [test for kind in kinds for test in _string_list(behavior.get(kind))]
+    types = _type_error_refusal(_contract_mapping(behavior.get("type_check")))
     if not failing:
-        return None
+        return types
     left_out = _contract_mapping(behavior.get("not_named"))
     count = len(failing) + sum(_int_or_zero(left_out.get(kind)) for kind in kinds)
     # One name per function: a parameter can be a whole document.
@@ -78,6 +80,22 @@ def known_failure_refusal(evidence: Any) -> Optional[str]:
         f"{count} test(s) fail that this change added or that pass without it: "
         f"{', '.join(named[:5])}. Use Request Changes to have the change "
         "corrected, or the test if the Task asks for the new behavior"
+        + (f". Also: {types}" if types else "")
+    )
+
+
+def _type_error_refusal(type_check: dict[str, Any]) -> Optional[str]:
+    errors = [_contract_mapping(item) for item in type_check.get("new_errors") or ()]
+    if not errors:
+        return None
+    count = max(_int_or_zero(type_check.get("new_count")), len(errors))
+    named = dict.fromkeys(
+        f"{item.get('path')}:{item.get('line')} (TS{item.get('code')})"
+        for item in errors
+    )
+    return (
+        f"{count} type error(s) that the original project does not have: "
+        f"{', '.join(list(named)[:5])}. Use Request Changes to have them corrected"
     )
 
 

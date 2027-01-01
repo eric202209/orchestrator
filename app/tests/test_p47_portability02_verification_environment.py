@@ -32,6 +32,7 @@ from app.services.orchestration.phases import planning_verification as pv
 from app.services.sandbox_bridge import docker_executor
 from app.services.sandbox_bridge.contract import (
     MAX_PYTEST_ARGS,
+    PYTEST_PROFILE,
     ExecutionResult,
     decode_tool_invocation,
 )
@@ -242,7 +243,9 @@ def test_environment_overrides_stay_refused(workspace, command):
 
 
 def test_container_environment_and_limits_are_unchanged(tmp_path):
-    argv = docker_executor.DockerExecutor(tmp_path)._pytest_argv("n", tmp_path / "w")
+    argv = docker_executor.DockerExecutor(tmp_path)._argv(
+        "n", tmp_path / "w", PYTEST_PROFILE
+    )
     for flag in (
         "--network=none",
         "--read-only",

@@ -63,6 +63,28 @@ export interface TaskExecutionChangeSet {
   disposition?: string | null;
 }
 
+export interface TypeCheckError {
+  path: string;
+  line: number;
+  code: number;
+  message: string;
+}
+
+export interface TypeCheckRecord {
+  status: 'passed' | 'older_errors_only' | 'new_errors' | 'not_established';
+  version: string | null;
+  new_errors: TypeCheckError[];
+  new_count: number;
+  changed_errors: TypeCheckError[];
+  changed_count: number;
+  older_errors: TypeCheckError[];
+  older_count: number;
+  resolved_count: number;
+  changed_configuration?: string[];
+  incomplete?: { causes: string[]; message: string };
+  earlier_not_known?: TypeCheckError[];
+}
+
 export interface ChangeSetReviewDecision {
   outcome?: string;
   workspace_review_policy: string;
@@ -81,6 +103,7 @@ export interface ChangeSetReviewDecision {
     executed_commands?: string[];
     checks_not_executed?: string[];
     files_without_check?: string[];
+    type_check?: TypeCheckRecord;
     failures_before_task?: {
       count: number;
       tests: string[];

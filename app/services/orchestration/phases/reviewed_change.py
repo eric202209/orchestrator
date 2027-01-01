@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from app.services.orchestration.events.telemetry import emit_phase_event
+from app.services.orchestration.execution.type_check import errors_to_correct
 from app.services.orchestration.phases.plan_target_refinement import (
     show_plan_targets,
 )
@@ -204,6 +205,8 @@ def _problems(note: str, change: dict, steps: list[dict[str, Any]]) -> list[str]
             "from the Task whether the code or the test is wrong, and correct that "
             f"one.\n{str(behavior.get('own_failure_report') or '')}".strip()
         )
+    if type_errors := errors_to_correct(behavior):
+        problems.append(type_errors)
     return problems
 
 
@@ -238,7 +241,7 @@ def sent_back_change(ctx: OrchestrationRunContext) -> tuple[Any, dict] | None:
 
 
 def earlier_failures(ctx: OrchestrationRunContext) -> list[dict[str, Any]]:
-    """Tests that failed on the changes this one continues, the latest first.
+    """What failed on the changes this one continues, the latest first.
 
     Each with the attempt and the content it failed on. They say nothing about
     the present content until they are run on it. An attempt started anew
@@ -271,7 +274,8 @@ def earlier_failures(ctx: OrchestrationRunContext) -> list[dict[str, Any]]:
         # A record names only the first failures. Where that left some out, or a
         # run had no complete result, the files are what is run again.
         files = behavior.get("failing_files") or []
-        if tests or files:
+        type_errors = (behavior.get("type_check") or {}).get("new_errors") or []
+        if tests or files or type_errors:
             validated = review.get("candidate_validation") or {}
             found.append(
                 {
@@ -282,6 +286,7 @@ def earlier_failures(ctx: OrchestrationRunContext) -> list[dict[str, Any]]:
                     ),
                     "tests": list(tests),
                     **({"files": list(files)} if files else {}),
+                    **({"type_errors": type_errors} if type_errors else {}),
                 }
             )
         # That attempt may itself have continued an earlier change.

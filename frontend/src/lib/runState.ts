@@ -6,6 +6,7 @@ import type {
   Session,
   Task,
   TaskExecutionChangeSet,
+  TypeCheckError,
 } from '@/types/api';
 
 /** What Request Changes does, for every place that offers it. */
@@ -574,6 +575,29 @@ export function describeVerificationEvidence(
     lines.push({
       label: 'Project checks not run',
       result: notExecuted.map((check) => check.replace(/_/g, ' ')).join(', '),
+    });
+  }
+  const types = behavior?.type_check;
+  if (types) {
+    const named = (errors: TypeCheckError[]) =>
+      errors.map((error) => `${error.path}:${error.line} TS${error.code}: ${error.message}`);
+    const older = types.older_count + types.changed_count;
+    lines.push({
+      label: types.version ? `Type check (TypeScript ${types.version})` : 'Type check',
+      result: [
+        types.new_count > 0
+          ? `${types.new_count} new error(s), so it cannot be accepted. Use Request Changes to have them corrected`
+          : '',
+        types.incomplete ? `Not complete: ${types.incomplete.message}` : '',
+        types.new_count === 0 && !types.incomplete ? 'No new errors. This does not show correct behavior' : '',
+        older > 0 ? `${older} error(s) are older than this change` : '',
+        types.resolved_count > 0 ? `${types.resolved_count} earlier error(s) are gone` : '',
+        types.changed_configuration ? `The change edits ${types.changed_configuration.join(', ')}, which decides what is checked` : '',
+        types.earlier_not_known ? `${types.earlier_not_known.length} error(s) of an earlier attempt could not be checked again` : '',
+      ]
+        .filter(Boolean)
+        .join('. '),
+      tests: named([...types.new_errors, ...(types.earlier_not_known || []), ...types.changed_errors, ...types.older_errors]),
     });
   }
   const unchecked = behavior?.files_without_check || [];

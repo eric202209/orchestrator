@@ -63,6 +63,7 @@ from app.services.orchestration.execution.sandbox_gateway import (
 from app.services.orchestration.execution.step_assessment import (
     _persist_terminal_execution_failure,
 )
+from app.services.orchestration.execution.type_check import errors_to_correct
 from app.services.orchestration.phases.execution_loop import (
     _reserve_mutation_authority,
 )
@@ -1015,6 +1016,7 @@ def _continue(ctx: Any, workspace: _Workspace) -> str:
         str(behavior.get("limitation") or ""),
         f"Its own tests that fail: {', '.join(failing[:10])}." if failing else "",
         str(behavior.get("own_failure_report") or "")[:MAX_CONTEXT_CHARS],
+        errors_to_correct(behavior)[:MAX_CONTEXT_CHARS],
     ]
     return "\n".join(
         (

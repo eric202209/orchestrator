@@ -37,7 +37,12 @@ from .contract import (
     ExecutionResult,
     RequestRejected,
 )
-from .docker_executor import IMAGE, DockerExecutor, pinned_pytest_image
+from .docker_executor import (
+    IMAGE,
+    NODE_IMAGE,
+    DockerExecutor,
+    pinned_pytest_image,
+)
 from .transport import HostSocketLauncher, SandboxClient, _mac, _receive, _send
 
 STATE_DIR = Path("/var/lib/p43-sandbox-bridge")
@@ -222,6 +227,7 @@ def recover_orphans(config: ServiceConfig) -> dict[str, int]:
         name, _, image = line.partition("\t")
         if not exact_name.fullmatch(name) or image not in {
             IMAGE,
+            NODE_IMAGE,
             pinned_pytest_image(),
         }:
             skipped += 1

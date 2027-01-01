@@ -18,7 +18,14 @@ PROFILE = "python312-no-network-v1"
 # read-only workspace snapshot (v3 only). ``code`` is a canonical JSON tool
 # invocation (see ``decode_tool_invocation``), never a script.
 PYTEST_PROFILE = "python312-pytest-no-network-v1"
-PROFILES = frozenset({PROFILE, PYTEST_PROFILE})
+# P52-VERIFY-27: the TypeScript check over the same kind of snapshot (v3 only).
+# An older Launcher does not name it when asked (``SandboxClient.profiles``).
+TYPE_CHECK_PROFILE = "node-typescript-no-network-v1"
+SNAPSHOT_TOOLS = {
+    PYTEST_PROFILE: frozenset({"pytest", "compileall"}),
+    TYPE_CHECK_PROFILE: frozenset({"tsc"}),
+}
+PROFILES = frozenset({PROFILE, *SNAPSHOT_TOOLS})
 MAX_CODE_BYTES = 64 * 1024
 # P47-PORTABILITY-01: sized to the transport frame (MAX_FRAME_BYTES), which
 # bounds per-request memory on both sides. A full ASCII-path snapshot fits it
@@ -142,9 +149,6 @@ def decode_workspace_snapshot(
     return files, snapshot_manifest_sha256(manifest)
 
 
-SANDBOX_TOOLS = frozenset({"pytest", "compileall"})
-
-
 def encode_tool_invocation(tool: str, args: list[str]) -> str:
     return json.dumps(
         {"tool": tool, "args": list(args)},
@@ -154,10 +158,12 @@ def encode_tool_invocation(tool: str, args: list[str]) -> str:
     )
 
 
-def decode_tool_invocation(code: str) -> tuple[str, list[str]]:
-    """v3 ``code``: canonical ``{"tool": "pytest"|"compileall", "args": [...]}``.
+def decode_tool_invocation(
+    code: str, profile: str = PYTEST_PROFILE
+) -> tuple[str, list[str]]:
+    """v3 ``code``: canonical ``{"tool": "pytest", "args": [...]}``.
 
-    The tool selects one of two fixed bootstrap branches; nothing in it is
+    The tool is one that the profile's fixed bootstrap knows; nothing in it is
     executed as code and it never reaches Docker options.
     """
 
@@ -168,7 +174,7 @@ def decode_tool_invocation(code: str) -> tuple[str, list[str]]:
     if (
         not isinstance(value, dict)
         or set(value) != {"tool", "args"}
-        or value["tool"] not in SANDBOX_TOOLS
+        or value["tool"] not in SNAPSHOT_TOOLS[profile]
     ):
         raise RequestRejected("invalid_tool_invocation")
     args = value["args"]
@@ -202,7 +208,7 @@ class ExecutionRequest:
     version: int = 1
     # v2/v3: C2-B operation binding (see authorization.py), HMAC-covered.
     authorization: dict[str, object] | None = None
-    # v3 only (pytest profile): bounded workspace snapshot, digest-bound.
+    # v3 only (snapshot profiles): bounded workspace snapshot, digest-bound.
     workspace_snapshot: list[dict[str, object]] | None = None
 
     def validate(self, *, now: int | None = None) -> None:
@@ -225,9 +231,9 @@ class ExecutionRequest:
             raise RequestRejected("invalid_authorization_presence")
         if self.execution_profile not in PROFILES:
             raise RequestRejected("unauthorized_execution_profile")
-        # The pytest profile exists only as v3 with a snapshot; v1/v2 keep
+        # The snapshot profiles exist only as v3 with a snapshot; v1/v2 keep
         # the original single-script profile and carry no snapshot.
-        if (self.version == 3) != (self.execution_profile == PYTEST_PROFILE):
+        if (self.version == 3) != (self.execution_profile in SNAPSHOT_TOOLS):
             raise RequestRejected("unauthorized_execution_profile")
         if (self.version == 3) != (self.workspace_snapshot is not None):
             raise RequestRejected("invalid_snapshot_presence")
@@ -238,7 +244,7 @@ class ExecutionRequest:
         ):
             raise RequestRejected("invalid_code_size")
         if self.version == 3:
-            decode_tool_invocation(self.code)
+            decode_tool_invocation(self.code, self.execution_profile)
             decode_workspace_snapshot(self.workspace_snapshot)
         if (
             type(self.timeout_seconds) is not int

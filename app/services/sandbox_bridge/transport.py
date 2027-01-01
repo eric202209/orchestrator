@@ -24,6 +24,7 @@ from .contract import (
     ExecutionResult,
     MAX_FRAME_BYTES,
     PREVIOUS_CAPACITY,
+    PROFILES,
     RequestRejected,
     SnapshotCapacity,
 )
@@ -226,6 +227,20 @@ class SandboxClient:
             min(reply["total_bytes"], CAPACITY.total_bytes),
         )
 
+    def profiles(self) -> frozenset[str]:
+        """What this Launcher can run; empty when it does not know the question.
+
+        Asked before a run that an older Launcher would refuse, because its refusal
+        names no request and reads like a broken answer.
+        Raises OSError/TimeoutError when unavailable.
+        """
+
+        try:
+            reply = self._ask("profiles", "profiles")["profiles"]
+        except RequestRejected:
+            return frozenset()
+        return frozenset(reply if isinstance(reply, list) else ())
+
     def _ask(self, operation: str, *names: str) -> dict[str, object]:
         """An authenticated question about the Launcher itself; it runs nothing."""
 
@@ -367,6 +382,7 @@ class HostSocketLauncher:
                 about = {
                     "epoch": {"launcher_epoch": self.epoch},
                     "capacity": asdict(CAPACITY),
+                    "profiles": {"profiles": sorted(PROFILES)},
                 }
                 operation = envelope.get("operation")
                 if isinstance(operation, str) and operation in about:

@@ -47,6 +47,7 @@ C2_STATE=/var/lib/p43-sandbox-bridge-c2
 C2_RUN=/run/p43-sandbox-bridge-c2
 C2_UNIT_DST=/etc/systemd/system/$C2_SERVICE
 IMAGE=$(sed -n 's/^IMAGE = "\(.*\)"$/\1/p' "$SRC/docker_executor.py")
+NODE_IMAGE=$(sed -n 's/^NODE_IMAGE = "\(.*\)"$/\1/p' "$SRC/docker_executor.py")
 # P43-PRODUCT-23B: the pytest image pin, parsed (never imported) from the staged
 # source, so black's wrapped form is read too. Empty while unpinned.
 PYTEST_IMAGE=$(/usr/bin/python3 -I - "$SRC/docker_executor.py" <<'PY' 2>/dev/null || true
@@ -375,6 +376,9 @@ preflight() {
   getent group docker >/dev/null && ok "docker group exists (gid $(getent group docker | cut -d: -f3))" || bad "docker group missing"
   [[ -n "$IMAGE" ]] && docker image inspect "$IMAGE" >/dev/null 2>&1 && ok "pinned image present locally" || bad "pinned image missing: $IMAGE"
   pytest_image_check
+  # Optional: without it only the TypeScript check is unavailable, and it says so.
+  if [[ -n "$NODE_IMAGE" ]] && docker image inspect "$NODE_IMAGE" >/dev/null 2>&1; then ok "image for TypeScript checks present locally"
+  else info "no TypeScript checks: image missing; docker pull $NODE_IMAGE"; fi
   /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' && ok "/usr/bin/python3 $(/usr/bin/python3 -c 'import platform;print(platform.python_version())')" || bad "/usr/bin/python3 >= 3.10 required"
   client_identity_check
   for m in "${MODULES[@]}"; do [[ -f "$SRC/$m" && ! -L "$SRC/$m" ]] || bad "missing source module $m"; done
