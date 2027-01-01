@@ -1407,18 +1407,23 @@ def _earlier_failures_limitation(observed: Any) -> str | None:
         for item in reversed(observed["attempts"])
         for test in item["tests"]
     }
-    return (
-        "; ".join(
-            f"{len(tests)} test(s) that failed in an earlier attempt {what}: "
-            + ", ".join(f"{test} (attempt {attempts[test]})" for test in tests[:5])
-            for name, what in (
-                ("still_fail", "still fail"),
-                ("not_known", "gave no result on this change"),
-            )
-            if (tests := observed[name])
+    found = [
+        f"{len(tests)} test(s) that failed in an earlier attempt {what}: "
+        + ", ".join(f"{test} (attempt {attempts[test]})" for test in tests[:5])
+        for name, what in (
+            ("still_fail", "still fail"),
+            ("not_known", "gave no result on this change"),
         )
-        or None
-    )
+        if (tests := observed[name])
+    ]
+    unnamed = observed.get("unnamed")
+    if unnamed and not unnamed["run_again"]:
+        found.append(
+            "an earlier attempt had more failures than its record names, or a run "
+            "without a complete result, and these tests have no complete result on "
+            f"this change: {', '.join(unnamed['files'][:5])}"
+        )
+    return "; ".join(found) or None
 
 
 def _task_behavior_verification_continuity(
@@ -1511,6 +1516,9 @@ def _task_behavior_verification_continuity(
     repair_not_applied = ""
     new_failures: dict[str, None] = {}
     no_longer_run: dict[str, None] = {}
+    # How many there are at least: records of one attempt may overlap.
+    counted: dict[str, int] = {}
+    failing_files: set[str] = set()
     for comparison in filter(None, comparisons):
         repair_not_applied = comparison.get("repair_not_applied") or repair_not_applied
         evidence = comparison_evidence(comparison)
@@ -1519,6 +1527,14 @@ def _task_behavior_verification_continuity(
         own_report = evidence.get("own_failure_report") or own_report
         new_failures.update(dict.fromkeys(evidence.get("new_failures") or ()))
         no_longer_run.update(dict.fromkeys(evidence.get("tests_no_longer_run") or ()))
+        for name in ("new_failures", "own_failing_tests", "tests_no_longer_run"):
+            if evidence.get(name):
+                count = len(evidence[name]) + evidence.get("not_named", {}).get(name, 0)
+                known = 0 if name == "own_failing_tests" else counted.get(name, 0)
+                counted[name] = max(known, count)
+        failing_files.update(evidence.get("failing_files") or ())
+        if "incomplete_run" in evidence:
+            base["incomplete_run"] = evidence["incomplete_run"]
         if "tests_without_module" in evidence:
             base["tests_without_module"] = evidence["tests_without_module"]
         unsteady.update(
@@ -1544,6 +1560,15 @@ def _task_behavior_verification_continuity(
         base["own_failure_report"] = "\n\n".join(
             filter(None, (repair_not_applied, own_report))
         )
+    not_named = {
+        name: count - len(base[name])
+        for name, count in counted.items()
+        if count > len(base[name])
+    }
+    if not_named:
+        base["not_named"] = not_named
+    if failing_files:
+        base["failing_files"] = sorted(failing_files)
     # P50-CORE-13: product-source mutation, not the wording-derived profile,
     # decides applicability. The verification profile has no source mutation.
     if not requirement_present or not candidate_source_mutation:
@@ -5020,6 +5045,7 @@ class ValidatorService:
             for name in (
                 "checks_not_executed",
                 "failures_before_task",
+                "incomplete_run",
                 "new_failures",
                 "tests_no_longer_run",
                 "tests_without_module",

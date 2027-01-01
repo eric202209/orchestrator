@@ -533,12 +533,12 @@ class _Workspace:
         }
 
     def compared_failures(self) -> BaselineComparison | None:
-        """The failed test runs on the final change, against the original project."""
+        """The runs on the final change that did not pass, against the original."""
 
         failed = {
             selection: output
             for selection, (passed, output) in self.checks.items()
-            if passed is False
+            if not passed
         }
         paths = dict.fromkeys(
             path for selection in failed for path in selection.split()
@@ -617,7 +617,7 @@ class _Workspace:
             )
             + "."
         )
-        if not any(passed is False for passed, _ in self.checks.values()):
+        if all(passed for passed, _ in self.checks.values()):
             return text, None
         comparison = self.compared_failures()
         return f"{text} {describe_comparison(comparison)}.", comparison

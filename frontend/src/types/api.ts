@@ -93,7 +93,10 @@ export interface ChangeSetReviewDecision {
       pass_now: string[];
       still_fail: string[];
       not_known: string[];
+      unnamed?: { files: string[]; run_again: boolean };
     };
+    not_named?: Record<string, number>;
+    incomplete_run?: { how: string; running: string; original_passes: boolean };
     original_test_versions?: {
       status: 'pass' | 'conflict' | 'not_established';
       files: string[];
@@ -172,6 +175,8 @@ export interface TaskExecutionChangeSetResponse {
   task_execution_id: number | null;
   change_set: TaskExecutionChangeSet;
   review_decision?: ChangeSetReviewDecision;
+  /** Why Accept would be refused for what was recorded; null when it would not. */
+  acceptance_refusal?: string | null;
   recorded_at: string | null;
   /** P50-CORE-20: the project's unresolved publication attempt, if any. */
   publication_unresolved?: Record<string, unknown> | null;

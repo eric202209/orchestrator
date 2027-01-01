@@ -16,7 +16,7 @@ import pytest
 
 from app.models import (
     LogEntry,
-    PermissionRequest,
+    InterventionRequest,
     Project,
     Session as SessionModel,
     SessionTask,
@@ -2270,11 +2270,12 @@ def test_session_reconciliation_audit_explains_paused_session(db_session):
     task = _make_task(db_session, project, status=TaskStatus.PENDING)
     task.plan_position = 1
     db_session.add(
-        PermissionRequest(
+        InterventionRequest(
             project_id=project.id,
             session_id=session.id,
             task_id=task.id,
-            operation_type="file_write",
+            intervention_type="approval",
+            prompt="May I go on?",
             status="pending",
         )
     )
@@ -2283,7 +2284,7 @@ def test_session_reconciliation_audit_explains_paused_session(db_session):
     audit = get_session_reconciliation_audit_payload(db_session, session.id)
 
     assert audit["session_status"] == "paused"
-    assert audit["explicit_pause_reason"] == "waiting_permission"
+    assert audit["explicit_pause_reason"] == "waiting_intervention"
     assert audit["scheduler_bug"] is False
     assert audit["pending_task_count"] == 1
 

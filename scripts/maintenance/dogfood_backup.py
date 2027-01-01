@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sqlite3
 import tarfile
@@ -28,7 +29,10 @@ from pathlib import Path
 
 DEFAULT_DB_PATH = "orchestrator.db"
 DEFAULT_BACKUP_ROOT = "/root/.openclaw/workspace/vault/backups/orchestrator"
-DEFAULT_RETENTION_DAYS = 14
+# A run of this helper without a label. Anything else in the backup root, such as
+# a labelled checkpoint or a copy an operator put there, is never pruned.
+_ROUTINE_RUN = re.compile(r"\d{8}-\d{6}")
+_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 @dataclass
@@ -131,14 +135,19 @@ def archive_journals(journal_dirs: list[Path], dest_archive: Path) -> tuple[int,
 def prune_old_runs(
     backup_root: Path, retention_days: int, keep_run_id: str
 ) -> list[str]:
-    """Delete run directories older than retention_days. Never deletes the
-    run just created."""
+    """Delete routine runs older than retention_days. Never deletes the run
+    just created, a labelled checkpoint or a directory of another origin."""
     if not backup_root.is_dir():
         return []
     cutoff = time.time() - retention_days * 86400
     pruned: list[str] = []
     for entry in sorted(backup_root.iterdir()):
-        if not entry.is_dir() or entry.name == keep_run_id:
+        if (
+            entry.is_symlink()
+            or not entry.is_dir()
+            or not _ROUTINE_RUN.fullmatch(entry.name)
+            or entry.name == keep_run_id
+        ):
             continue
         try:
             marker = entry / "manifest.json"
@@ -155,12 +164,19 @@ def run_backup(
     *,
     db_path: Path,
     backup_root: Path,
-    retention_days: int,
+    retention_days: int | None = None,
+    label: str | None = None,
 ) -> BackupResult:
     if not db_path.exists():
         raise FileNotFoundError(f"Database not found: {db_path}")
+    if label is not None and not _LABEL.fullmatch(label):
+        raise ValueError("label may hold letters, digits, '.', '_' and '-' only")
+    if retention_days is not None and retention_days < 1:
+        raise ValueError("retention_days must be at least 1")
 
     run_id = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    if label:
+        run_id = f"{run_id}-{label}"
     run_dir = backup_root / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -172,7 +188,12 @@ def run_backup(
     journal_archive_path = run_dir / "journals.tar.gz"
     journal_count, journal_bytes = archive_journals(journal_dirs, journal_archive_path)
 
-    pruned = prune_old_runs(backup_root, retention_days, keep_run_id=run_id)
+    # Older runs go only when this one can replace them.
+    pruned = (
+        prune_old_runs(backup_root, retention_days, keep_run_id=run_id)
+        if retention_days is not None and integrity_ok
+        else []
+    )
 
     result = BackupResult(
         run_id=run_id,
@@ -199,7 +220,15 @@ def main() -> int:
     )
     parser.add_argument("--db", default=DEFAULT_DB_PATH, type=Path)
     parser.add_argument("--backup-root", default=DEFAULT_BACKUP_ROOT, type=Path)
-    parser.add_argument("--retention-days", default=DEFAULT_RETENTION_DAYS, type=int)
+    parser.add_argument(
+        "--retention-days",
+        type=int,
+        help="delete routine runs older than this; without it nothing is deleted",
+    )
+    parser.add_argument(
+        "--label",
+        help="keep this run as a checkpoint, for example before-upgrade; never deleted",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
@@ -207,6 +236,7 @@ def main() -> int:
         db_path=args.db,
         backup_root=args.backup_root,
         retention_days=args.retention_days,
+        label=args.label,
     )
 
     if args.json:

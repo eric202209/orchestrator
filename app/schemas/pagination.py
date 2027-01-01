@@ -16,13 +16,6 @@ T = TypeVar("T")
 MAX_PER_PAGE = 200
 
 
-class QueryOptions(BaseModel):
-    page: int = Field(default=1, ge=1)
-    per_page: int = Field(default=25, ge=1, le=MAX_PER_PAGE)
-    order_by: str = "created_at"
-    order_dir: str = "desc"
-
-
 class Page(BaseModel, Generic[T]):
     items: List[T]
     page: int

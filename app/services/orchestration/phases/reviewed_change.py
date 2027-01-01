@@ -268,7 +268,10 @@ def earlier_failures(ctx: OrchestrationRunContext) -> list[dict[str, Any]]:
                 *(older.get("tests") or ()),
             )
         )
-        if tests:
+        # A record names only the first failures. Where that left some out, or a
+        # run had no complete result, the files are what is run again.
+        files = behavior.get("failing_files") or []
+        if tests or files:
             validated = review.get("candidate_validation") or {}
             found.append(
                 {
@@ -278,6 +281,7 @@ def earlier_failures(ctx: OrchestrationRunContext) -> list[dict[str, Any]]:
                         change, project_dir=Path(str(change.get("artifact_path") or ""))
                     ),
                     "tests": list(tests),
+                    **({"files": list(files)} if files else {}),
                 }
             )
         # That attempt may itself have continued an earlier change.

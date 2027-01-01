@@ -3,6 +3,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from scripts.maintenance.dogfood_backup import (
     archive_journals,
     backup_database,
@@ -155,3 +157,60 @@ def test_run_backup_end_to_end_and_restore_round_trip(tmp_path):
     assert restored.journal_members_restored == 1
     assert (restore_target / "orchestrator.db").exists()
     assert (restore_target / "journals").exists()
+
+
+def _aged(path: Path) -> Path:
+    import os
+
+    path.mkdir(parents=True)
+    (path / "manifest.json").write_text("{}")
+    os.utime(path / "manifest.json", (0, 0))
+    return path
+
+
+def test_nothing_is_deleted_unless_it_was_asked_for(tmp_path):
+    db_path, root = tmp_path / "orchestrator.db", tmp_path / "backups"
+    _make_db(db_path)
+    old = _aged(root / "20260708-141436")
+
+    assert run_backup(db_path=db_path, backup_root=root).pruned_runs == []
+    assert old.exists()
+
+
+def test_checkpoints_and_foreign_directories_are_never_pruned(tmp_path):
+    db_path, root = tmp_path / "orchestrator.db", tmp_path / "backups"
+    _make_db(db_path)
+    routine = _aged(root / "20260708-141436")
+    kept = [_aged(root / name) for name in ("20261231-220747-before-062", "manual")]
+    outside = _aged(tmp_path / "elsewhere")
+    (root / "20260101-000000").symlink_to(outside)
+
+    result = run_backup(
+        db_path=db_path, backup_root=root, retention_days=14, label="before-063"
+    )
+
+    assert result.pruned_runs == [routine.name] and not routine.exists()
+    assert all(path.exists() for path in kept) and outside.exists()
+    assert result.backup_dir.name.endswith("-before-063")
+    assert restore_run(backup_dir=result.backup_dir, target_dir=tmp_path / "drill")
+
+
+def test_a_damaged_new_run_replaces_nothing(tmp_path, monkeypatch):
+    from scripts.maintenance import dogfood_backup
+
+    db_path, root = tmp_path / "orchestrator.db", tmp_path / "backups"
+    _make_db(db_path)
+    old = _aged(root / "20260708-141436")
+    monkeypatch.setattr(dogfood_backup, "backup_database", lambda *_: (0, False))
+
+    result = run_backup(db_path=db_path, backup_root=root, retention_days=14)
+
+    assert not result.db_integrity_ok and old.exists()
+
+
+def test_a_label_cannot_leave_the_backup_root(tmp_path):
+    db_path = tmp_path / "orchestrator.db"
+    _make_db(db_path)
+    for wrong in ("../x", "a/b", "", "."):
+        with pytest.raises(ValueError):
+            run_backup(db_path=db_path, backup_root=tmp_path / "b", label=wrong)

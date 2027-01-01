@@ -413,7 +413,7 @@ function TaskDetail() {
         task,
         changeSet: latestChangeSet,
         taskExecutionId: changeSet?.task_execution_id,
-        reviewDecision,
+        acceptanceRefusal: changeSet?.acceptance_refusal,
         publicationUnresolved: Boolean(changeSet?.publication_unresolved),
       })
     : null;
@@ -803,7 +803,7 @@ function TaskDetail() {
                     <li>
                       {reviewActions?.canAccept
                         ? 'Accept publishes these changes into the project files.'
-                        : 'These changes cannot be accepted as they are.'}
+                        : `These changes cannot be accepted as they are. ${changeSet?.acceptance_refusal || ''}`}
                     </li>
                     <li>Request Changes records your note. You can queue a new run with it. {REQUEST_CHANGES_EFFECT}</li>
                     <li>Reject withdraws and archives these changes. The project files are not changed.</li>

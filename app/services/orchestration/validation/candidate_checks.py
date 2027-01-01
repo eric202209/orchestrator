@@ -932,11 +932,17 @@ def earlier_failures_record(
     *,
     passed: Collection[str] = (),
     failing: Collection[str] = (),
+    files_run_again: bool = False,
 ) -> dict[str, Any]:
     """Failures of the changes this one continues, by what is known of them now."""
 
     tests = list(dict.fromkeys(test for item in earlier for test in item["tests"]))
+    files = sorted({path for item in earlier for path in item.get("files") or ()})
     return {
+        # Files with failures that no record names, or with no complete result.
+        **(
+            {"unnamed": {"files": files, "run_again": files_run_again}} if files else {}
+        ),
         "attempts": [dict(item) for item in earlier],
         "pass_now": [test for test in tests if test in passed],
         "still_fail": [test for test in tests if test in failing],
@@ -963,8 +969,9 @@ def _observe_earlier_failures(
     )
 
     tests = {test for item in earlier for test in item["tests"]}
-    files = sorted({test.partition("::")[0] for test in tests})
-    files = [path for path in files if (project_dir / path).is_file()]
+    unnamed = {path for item in earlier for path in item.get("files") or ()}
+    files = sorted({*(test.partition("::")[0] for test in tests), *unnamed})
+    files = [path for path in files if (project_dir / path).exists()]
     if not files:
         return earlier_failures_record(earlier), {}
     command = _pytest_selection(project_dir, files, source="earlier_failures").command
@@ -990,7 +997,12 @@ def _observe_earlier_failures(
             *(evidence.get("failures_before_task") or {}).get("tests", ()),
         }
     return (
-        earlier_failures_record(earlier, passed=passed - failing, failing=failing),
+        earlier_failures_record(
+            earlier,
+            passed=passed - failing,
+            failing=failing,
+            files_run_again=report is not None and unnamed <= set(files),
+        ),
         compared,
     )
 

@@ -265,7 +265,7 @@ class Settings(BaseSettings):
     EXECUTION_BACKEND: Optional[str] = None
     # Opt-in deployment contract for machines that intentionally expose one
     # direct inference runtime and one generation model to every lifecycle
-    # role.  False preserves the existing role-specific GX10 configuration.
+    # role.  False preserves the existing role-specific configuration.
     LOW_RESOURCE_SINGLE_MODEL: bool = False
     DEBUG_REPAIR_BACKEND: Optional[str] = None
     # The historical repair lanes are OpenAI-compatible chat endpoints. An

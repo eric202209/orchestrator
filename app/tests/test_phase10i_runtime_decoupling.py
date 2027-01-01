@@ -22,7 +22,6 @@ from app.services.session.execution_policy import (
     classify_failure,
     resolve_ambiguous_execution,
     should_retry,
-    timeout_terminal_state_blocks_late_success,
 )
 from app.services.agents.backend_concurrency import (
     acquire_backend_slot,
@@ -854,27 +853,12 @@ def test_update_execution_failure_metadata_noop_on_missing(db_session):
     # no exception
 
 
-def test_timeout_terminal_state_blocks_late_success(db_session):
-    _, session, task = _make_project_session_task(db_session)
-    execution = TaskExecution(
-        session_id=session.id,
-        task_id=task.id,
-        attempt_number=1,
-        status=TaskStatus.FAILED,
-        failure_category="backend_timeout",
-        backend_id="local_openclaw",
-        completed_at=datetime.now(timezone.utc),
-    )
-    db_session.add(execution)
-    db_session.flush()
-
-    assert timeout_terminal_state_blocks_late_success(execution) is True
-
-
-def test_mark_execution_done_does_not_promote_after_backend_timeout(db_session):
+def test_completion_does_not_promote_after_backend_timeout(db_session):
     from app.models import SessionTask
-    from app.services.session.session_execution_service import mark_execution_done
-    from app.services.orchestration.run_state.transitions import TaskCompletionRejected
+    from app.services.orchestration.run_state.transitions import (
+        TaskCompletionRejected,
+        mark_task_attempt_done,
+    )
 
     _, session, task = _make_project_session_task(db_session)
     task.status = TaskStatus.FAILED
@@ -897,14 +881,14 @@ def test_mark_execution_done_does_not_promote_after_backend_timeout(db_session):
     db_session.flush()
 
     with pytest.raises(TaskCompletionRejected) as rejected:
-        mark_execution_done(
+        mark_task_attempt_done(
             task=task,
             session_task_link=link,
             task_execution=execution,
             completed_at=datetime.now(timezone.utc),
         )
 
-    assert rejected.value.reason == "backend_timeout_terminal"
+    assert rejected.value.reason == "task_completion_not_active"
     assert execution.status == TaskStatus.FAILED
     assert task.status == TaskStatus.FAILED
     assert link.status == TaskStatus.FAILED

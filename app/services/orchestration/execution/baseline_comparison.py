@@ -131,6 +131,13 @@ class BaselineComparison:
     # project has: whether the changed code works with it is not known here.
     lacking: tuple[str, ...] = ()
     lacking_modules: tuple[str, ...] = ()
+    # The run on the change gave no complete result although one on the original
+    # did: ``time_limit``, ``ended`` or ``passed_when_repeated``.
+    no_result: str = ""
+    # The test that was running at the time limit, if the Gateway could tell.
+    no_result_at: str = ""
+    # What that run was asked for.
+    selected: tuple[str, ...] = ()
 
     @property
     def no_regression(self) -> bool:
@@ -161,7 +168,36 @@ class BaselineComparison:
                 for test in list(tests)[:_LISTED_TESTS]
             ]
 
+        failing = [test for test in self.new if test not in self.lacking]
+        older = [*self.relevant, *self.established]
+        # How many of each a list of this length leaves out.
+        not_named = {
+            name: len(tests) - _LISTED_TESTS
+            for name, tests in (
+                ("new", failing),
+                ("own_failures", self.own_failures),
+                ("not_run", self.not_run),
+                ("lacking", self.lacking),
+                ("older", older),
+            )
+            if len(tests) > _LISTED_TESTS
+        }
+        # Enough to run them all again when the names alone are not.
+        files = {
+            test.partition("::")[0]
+            for name, tests in (
+                ("new", failing),
+                ("own_failures", self.own_failures),
+                ("older", older),
+            )
+            if name in not_named
+            for test in tests
+        }
         return {
+            "not_named": not_named,
+            "failing_files": sorted({*files, *self.selected}),
+            "no_result": self.no_result,
+            "no_result_at": self.no_result_at,
             "relation": self.relation,
             "no_regression": self.no_regression,
             "failures": rows([*self.relevant, *self.established]),
@@ -560,6 +596,13 @@ _HANGING_TEST = re.compile(
 )
 
 
+def _running_at_the_limit(output: str) -> str:
+    """The test a stopped run was in, by the Gateway's own record of it."""
+
+    found = _HANGING_TEST.search(output)
+    return f"{found[2]}::{found[1]}" if found else ""
+
+
 def hanging_own_test(output: str, original: Path, project_dir: Path) -> str:
     """The test this attempt added that never finished, or an empty string."""
 
@@ -792,14 +835,34 @@ def compare_with_original_project(
                 return None
             stopped = ran[0] is None
             hanging = hanging_own_test(ran[1], original, root) if stopped else ""
-            return ran[0], parse_report(ran[1]), hanging, ran[1] if hanging else ""
+            return (
+                ran[0],
+                parse_report(ran[1]),
+                hanging,
+                ran[1] if hanging else "",
+                _running_at_the_limit(ran[1]) if stopped else "",
+            )
 
         key = (context.task_execution_id, entries[place][1], tuple(arguments))
         return _remembered(key, produce)
 
     unfinished = _known_unfinished(context, entries[root][1]) if repair_is_over else {}
 
-    def run_candidate() -> Optional[tuple[int | None, Any]]:
+    def without_result(
+        compared: BaselineComparison, ran: tuple[int | None, Any, str]
+    ) -> BaselineComparison:
+        """The original gave a result and this candidate none that compares.
+
+        A limit of the Sandbox ends a run as well as a fault of the change does,
+        so this names no failure and no cause.
+        """
+
+        how = {None: "time_limit", 0: "passed_when_repeated"}.get(ran[0], "ended")
+        return replace(
+            compared, no_result=how, no_result_at=ran[2], selected=tuple(targets)
+        )
+
+    def run_candidate() -> Optional[tuple[int | None, Any, str]]:
         """The candidate's run; when repair is over, past own tests that hang."""
 
         while True:
@@ -808,12 +871,12 @@ def compare_with_original_project(
             )
             if ran is None:
                 return None
-            exit_code, report, hanging, reported = ran
+            exit_code, report, hanging, reported, at = ran
             if not (repair_is_over and hanging) or len(unfinished) >= 2:
                 break
             unfinished[hanging] = reported
         # What is left may pass; the tests that never finished did not.
-        return (1 if unfinished and exit_code == 0 else exit_code), report
+        return (1 if unfinished and exit_code == 0 else exit_code), report, at
 
     def left_to_review(compared: BaselineComparison) -> Optional[BaselineComparison]:
         from app.services.orchestration.diagnostics.debug_feedback import (
@@ -855,9 +918,12 @@ def compare_with_original_project(
         )
         if passed_now or not repair_is_over or before is None:
             return result
-        exit_code, after = run_candidate() or (None, None)
-        if exit_code != 1 or after is None:
+        candidate = run_candidate()
+        if candidate is None:
             return result
+        exit_code, after, _at = candidate
+        if exit_code != 1 or after is None:
+            return without_result(result, candidate)
         compared = _without_rewritten(
             compare_reports(before, after, absent=_absent_module((original, root))),
             after,
@@ -876,9 +942,9 @@ def compare_with_original_project(
     candidate = run_candidate()
     if candidate is None:
         return None
-    exit_code, after = candidate
+    exit_code, after, _at = candidate
     if exit_code != 1 or after is None:
-        return BaselineComparison("indeterminate")
+        return without_result(BaselineComparison("indeterminate"), candidate)
 
     before_files, after_files = (
         {
@@ -1356,6 +1422,21 @@ def describe_comparison(comparison: Optional[BaselineComparison]) -> str:
         )
     if parts:
         return ". ".join(parts)
+    if comparison.no_result:
+        at = f" while {comparison.no_result_at} ran" if comparison.no_result_at else ""
+        original = (
+            "The original project passes the same tests"
+            if comparison.relation == "baseline_passed"
+            else "The original project gives a result for the same tests"
+        )
+        return {
+            "time_limit": f"The run on the change reached its time limit{at}",
+            "passed_when_repeated": "The same tests passed when they were "
+            "repeated on this change",
+        }.get(
+            comparison.no_result,
+            "The run on the change ended without a complete result",
+        ) + f". {original}. Whether the change is the cause is not known"
     if comparison.relation == "baseline_passed":
         return "The original project passes the same tests, so the change causes this"
     return (
@@ -1396,6 +1477,28 @@ def comparison_evidence(record: Mapping[str, Any]) -> dict[str, Any]:
     if tests("own_failures"):
         found["own_failing_tests"] = tests("own_failures")
         found["own_failure_report"] = record.get("own_failure_report") or ""
+    # A record from before this field may have left names out without a word.
+    left_out = record.get("not_named") or {}
+    named = {
+        shown: left_out[name]
+        for name, shown in (
+            ("new", "new_failures"),
+            ("own_failures", "own_failing_tests"),
+            ("not_run", "tests_no_longer_run"),
+            ("lacking", "tests_without_module"),
+        )
+        if name in left_out
+    }
+    if named:
+        found["not_named"] = named
+    if record.get("no_result"):
+        found["incomplete_run"] = {
+            "how": record["no_result"],
+            "running": record.get("no_result_at") or "",
+            "original_passes": record.get("relation") == "baseline_passed",
+        }
+    if record.get("failing_files"):
+        found["failing_files"] = list(record["failing_files"])
     return found
 
 

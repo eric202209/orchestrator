@@ -266,6 +266,7 @@ export const projectsAPI = {
           disposition?: string | null;
         };
         review_decision?: ChangeSetReviewDecision;
+        acceptance_refusal?: string | null;
       }>;
       ready_task_ids: number[];
     }>(`/projects/${projectId}/workspace-overview`),
@@ -902,16 +903,6 @@ export interface PilotTokenStats {
   }>;
 }
 
-export interface PilotPermissionStats {
-  computed_at: string;
-  project_id: number;
-  approvals: number;
-  denials: number;
-  pending: number;
-  avg_response_seconds: number | null;
-  max_response_seconds: number | null;
-}
-
 export interface QueueLatencyStats {
   computed_at: string;
   window_days: number;
@@ -949,11 +940,6 @@ export const pilotAPI = {
   getTokenStats: (projectId: number) =>
     apiClient.get<PilotTokenStats>(
       `/ops/pilot-token-stats?project_id=${projectId}`,
-    ),
-
-  getPermissionStats: (projectId: number) =>
-    apiClient.get<PilotPermissionStats>(
-      `/ops/pilot-permission-stats?project_id=${projectId}`,
     ),
 
   getQueueLatency: (days = 7) =>

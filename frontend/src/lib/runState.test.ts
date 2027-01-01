@@ -124,7 +124,7 @@ describe('deriveReviewActions', () => {
         task: canonicalTask,
         changeSet: { ...captured, snapshot_exists: false },
         taskExecutionId: 7,
-        reviewDecision: { evaluator_pending: true },
+        acceptanceRefusal: 'Evaluator assessment is still pending for this change set',
       })
     ).toEqual({ canAccept: false, canRequestChanges: false, canReject: true });
   });
@@ -335,25 +335,35 @@ describe('describeVerificationEvidence', () => {
       task: { status: 'done', workspace_status: 'ready', task_subfolder: null },
       changeSet: { changed_count: 1, snapshot_exists: true, disposition: 'captured' },
       taskExecutionId: 7,
-      reviewDecision: {
-        held_for_review: true,
-        task_behavior_verification: { own_failing_tests: ['tests/t.py::test_new'] },
-      },
+      acceptanceRefusal: '1 test(s) fail',
     });
     expect(actions).toEqual({ canAccept: false, canRequestChanges: true, canReject: true });
   });
 
-  it('does not offer Accept for a known new failure', () => {
-    const allowed = (evidence: object) =>
+  it('leaves the decision about Accept to the server', () => {
+    const allowed = (acceptanceRefusal?: string | null) =>
       deriveReviewActions({
         task: { status: 'done', workspace_status: 'ready', task_subfolder: null },
         changeSet: { changed_count: 1, snapshot_exists: true, disposition: 'captured' },
         taskExecutionId: 7,
-        reviewDecision: { held_for_review: true, task_behavior_verification: evidence },
+        acceptanceRefusal,
       }).canAccept;
-    expect(allowed({ new_failures: ['tests/t.py::test_a'] })).toBe(false);
-    expect(allowed({ failures_before_task: { count: 1, tests: ['tests/t.py::test_a'] } })).toBe(true);
-    expect(allowed({ tests_no_longer_run: ['tests/t.py::test_a'] })).toBe(true);
+    expect(allowed('1 test(s) fail')).toBe(false);
+    expect(allowed(null)).toBe(true);
+    expect(allowed()).toBe(true);
+  });
+
+  it('says what a record leaves out and claims no cause for a run without a result', () => {
+    const lines = describeBehavior({
+      ...generated,
+      new_failures: ['tests/t.py::test_a'],
+      not_named: { new_failures: 6 },
+      incomplete_run: { how: 'time_limit', running: 'tests/t.py::test_slow', original_passes: true },
+    });
+    const line = (label: string) => lines.find((item) => item.label === label)?.result;
+    expect(line('New failures')).toContain('6 more are not listed');
+    expect(line('Test run without a complete result')).toContain('while tests/t.py::test_slow ran');
+    expect(line('Test run without a complete result')).toContain('not known');
   });
 
   it('says what is known now of the failures of an earlier change', () => {

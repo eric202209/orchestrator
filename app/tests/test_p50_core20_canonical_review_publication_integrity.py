@@ -845,81 +845,26 @@ def test_k_ordinary_success_clears_witness_for_the_next_task(
 # ------------------------------------------------------------- permissions
 
 
-def _permission(db, project_id: int) -> PermissionRequest:
-    from app.services.permissions.approval import PermissionApprovalService
+def test_permission_requests_are_retired_and_their_records_readable(
+    client, db_session_factory
+):
+    """P52-MAINT-23: nothing created or consumed them. Recorded rows stay."""
 
-    return PermissionApprovalService(db).create_permission_request(
-        project_id=project_id,
-        operation_type="file_delete",
-        target_path="x.py",
-        description="d",
-    )
-
-
-def test_permission_mutation_routes_are_retired(client, actor, db_session_factory):
-    with db_session_factory() as db:
-        actor["user"] = _user(db, 1, "owner@example.invalid")
-        _user(db, 2, "other@example.invalid")
-        foreign = Project(name="foreign", workspace_path="/nonexistent", user_id=2)
-        db.add(foreign)
-        db.commit()
-        request = _permission(db, foreign.id)
-    for method, path in (
-        ("post", "/api/v1/permissions/permissions/request"),
-        ("post", f"/api/v1/permissions/permissions/{request.id}/approve"),
-        ("post", f"/api/v1/permissions/permissions/{request.id}/deny"),
-        ("post", "/api/v1/permissions/permissions/cleanup"),
-        ("post", f"/api/v1/mobile/permissions/{request.id}/approve"),
-        ("post", f"/api/v1/mobile/permissions/{request.id}/reject"),
-    ):
-        response = getattr(client, method)(path, json={})
-        assert response.status_code in (404, 405), (path, response.status_code)
-    with db_session_factory() as db:
-        assert db.get(PermissionRequest, request.id).status == "pending"
-    # P50-CORE-20-R1: the unscoped mobile list (gateway key, no actor) is gone
-    # from the route table, not merely refused by authentication.
-    assert not [
-        route
-        for route in client.app.routes
-        if getattr(route, "path", "").startswith("/api/v1/mobile/permissions")
-    ]
-
-
-def test_permission_reads_are_project_scoped(client, actor, db_session_factory):
+    paths = [getattr(route, "path", "") for route in client.app.routes]
+    assert not [path for path in paths if "permission" in path]
     with db_session_factory() as db:
         _user(db, 1, "owner@example.invalid")
-        _user(db, 2, "other@example.invalid")
-        _user(db, 3, "third@example.invalid")
-        mine = Project(name="mine", workspace_path="/nonexistent-a", user_id=2)
-        theirs = Project(name="theirs", workspace_path="/nonexistent-b", user_id=3)
-        db.add_all([mine, theirs])
+        project = Project(name="old", workspace_path="/nonexistent", user_id=1)
+        db.add(project)
+        db.flush()
+        db.add(
+            PermissionRequest(
+                project_id=project.id, operation_type="file_delete", status="denied"
+            )
+        )
         db.commit()
-        own_request = _permission(db, mine.id)
-        _permission(db, theirs.id)
-        actor["user"] = db.get(User, 2)
-    pending = client.get("/api/v1/permissions/permissions/pending").json()
-    assert [p["id"] for p in pending["permissions"]] == [own_request.id]
-    assert (
-        client.get(
-            "/api/v1/permissions/permissions/pending", params={"project_id": theirs.id}
-        ).status_code
-        == 404
-    )
-    assert (
-        client.get(f"/api/v1/permissions/permissions/history/{theirs.id}").status_code
-        == 404
-    )
-    assert (
-        client.post(
-            "/api/v1/permissions/permissions/check",
-            json={"operation_type": "file_delete", "project_id": theirs.id},
-        ).status_code
-        == 404
-    )
-    assert (
-        client.get(f"/api/v1/permissions/permissions/history/{mine.id}").json()["count"]
-        == 1
-    )
+    with db_session_factory() as db:
+        assert db.query(PermissionRequest).one().project.name == "old"
 
 
 # ---------------------------------------------------- Plan sanitizer contract

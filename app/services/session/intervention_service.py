@@ -597,43 +597,6 @@ def add_operator_guidance(
     }
 
 
-def _sync_linked_permission(
-    db: DBSession,
-    req: InterventionRequest,
-    *,
-    approved: bool,
-    operator_id: Optional[str] = None,
-    reason: Optional[str] = None,
-) -> None:
-    """If req was bridged from permission_service, sync the PermissionRequest status."""
-    try:
-        ctx = json.loads(req.context_snapshot) if req.context_snapshot else {}
-    except (TypeError, ValueError):
-        return
-    if not isinstance(ctx, dict):
-        return
-    permission_request_id = ctx.get("permission_request_id")
-    if not permission_request_id:
-        return
-    try:
-        from app.services.permissions.approval import PermissionApprovalService
-
-        svc = PermissionApprovalService(db)
-        if approved:
-            svc.approve_permission(
-                permission_request_id, approved_by=operator_id or "operator"
-            )
-        else:
-            svc.deny_permission(permission_request_id, reason=reason)
-    except Exception as exc:
-        logger.warning(
-            "Could not sync permission_request %s after intervention %s: %s",
-            permission_request_id,
-            req.id,
-            exc,
-        )
-
-
 def _dispatch_resume(
     db: DBSession,
     session: SessionModel,
@@ -779,9 +742,6 @@ def approve_intervention(
     req.operator_reply = "approved"
     db.commit()
 
-    # Sync linked PermissionRequest if this intervention was bridged from permission_service
-    _sync_linked_permission(db, req, approved=True, operator_id=operator_id)
-
     reply_checkpoint = _inject_reply_into_checkpoint(
         db, req.session_id, "Operator approved the proposed action.", "approval", req.id
     )
@@ -851,9 +811,6 @@ def deny_intervention(
     req.replied_at = now
     req.operator_reply = reason or "denied"
     db.commit()
-
-    # Sync linked PermissionRequest if this intervention was bridged from permission_service
-    _sync_linked_permission(db, req, approved=False, reason=reason)
 
     denial_text = (
         f"Operator denied the proposed action. Reason: {reason or 'none provided'}"

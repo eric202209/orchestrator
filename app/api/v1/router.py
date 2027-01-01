@@ -14,7 +14,7 @@ from app.api.v1.endpoints import (
     settings,
     admin,
 )
-from app.api.v1.endpoints import isolation, permissions, context
+from app.api.v1.endpoints import isolation, context
 from app.api.v1.endpoints.dashboard import router as dashboard_router
 from app.api.v1.endpoints.knowledge import router as knowledge_router
 from app.api.v1.endpoints.knowledge_lifecycle import (
@@ -117,14 +117,6 @@ api_router.include_router(
     isolation.router,
     # No prefix needed - endpoints already have /projects/{project_id}/isolation/...
     tags=["project-isolation"],
-    dependencies=[Depends(get_current_active_user)],
-)
-
-# Permission Approval
-api_router.include_router(
-    permissions.router,
-    prefix="/permissions",
-    tags=["permissions"],
     dependencies=[Depends(get_current_active_user)],
 )
 

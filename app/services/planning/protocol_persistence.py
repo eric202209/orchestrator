@@ -927,14 +927,6 @@ class PlanningProtocolPersistenceService:
 
     load_accepted_task_plan = load_accepted_structured_task_plan
 
-    def planning_brief_compatibility_projection(
-        self, session_id: int, *, task_plan: str | None = None
-    ) -> PlanningBriefCompatibilityProjection | None:
-        brief = self.load_accepted_planning_brief(session_id)
-        if brief is None:
-            return None
-        return project_compatibility(brief, task_plan=task_plan)
-
     def record_checkpoint(
         self,
         session_id: int,

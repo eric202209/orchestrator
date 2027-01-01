@@ -230,31 +230,6 @@ def test_bounded_debug_repair_diagnostic_label_architecture_alias():
     assert OpenClawSessionService._diagnostic_label_architecture("PLANNING") is None
 
 
-def test_debug_repair_direct_routing_accepts_legacy_and_architecture_labels(
-    db_session, monkeypatch
-):
-    monkeypatch.setattr(settings, "AGENT_BACKEND", "local_openclaw")
-    monkeypatch.setattr(settings, "AGENT_MODEL", "local")
-    session, task = _seed_service_models(db_session)
-    service = OpenClawSessionService(
-        db_session, session.id, task.id, use_demo_mode=False
-    )
-
-    assert (
-        service._should_use_structured_debug_repair_direct_chat(
-            "BOUNDED_EXECUTION_DEBUG_REPAIR"
-        )
-        is False
-    )
-    assert (
-        service._should_use_structured_debug_repair_direct_chat(
-            "BOUNDED_EXECUTION_DEBUG_REPAIR"
-        )
-        is False
-    )
-    assert service._should_use_structured_debug_repair_direct_chat("PLANNING") is False
-
-
 def test_phase7f_debug_repair_controls_are_provider_neutral():
     from app.services.agents.runtime_invocation import RuntimeInvocationOptions
 

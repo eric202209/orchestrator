@@ -34,7 +34,7 @@ from app.models import (
     TaskStatus,
     User,
 )
-from app.schemas.pagination import Page, QueryOptions, paginate
+from app.schemas.pagination import Page, paginate
 from app.services.query.attention_query_service import (
     AttentionQueryService,
 )
@@ -243,7 +243,7 @@ class TestPaginateHelper:
 
 
 # ===========================================================================
-# Section 2 — Page schema and QueryOptions
+# Section 2 — Page schema
 # ===========================================================================
 
 
@@ -260,21 +260,6 @@ class TestPaginationSchemas:
         )
         assert page.items == ["a", "b"]
         assert page.total == 2
-
-    def test_query_options_defaults(self):
-        opts = QueryOptions()
-        assert opts.page == 1
-        assert opts.per_page == 25
-        assert opts.order_by == "created_at"
-        assert opts.order_dir == "desc"
-
-    def test_query_options_validation(self):
-        with pytest.raises(Exception):
-            QueryOptions(page=0)
-
-    def test_query_options_max_per_page(self):
-        with pytest.raises(Exception):
-            QueryOptions(per_page=201)
 
 
 # ===========================================================================

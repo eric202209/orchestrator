@@ -9,7 +9,6 @@ from .isolation import router as isolation_router
 from .planner import router as planner_router
 from .planning import router as planning_router
 from .planning_reviews import router as planning_reviews_router
-from .permissions import router as permissions_router
 from .project_logs import router as project_logs_router
 from .projects import router as projects_router
 from .sessions import router as sessions_router
@@ -20,7 +19,6 @@ __all__ = [
     "context_router",
     "github_router",
     "isolation_router",
-    "permissions_router",
     "project_logs_router",
     "projects_router",
     "sessions_router",

@@ -8,7 +8,6 @@ from .agents import (
     create_agent_runtime,
 )
 from .tasks import TaskService, ToolTrackingService
-from .permissions import PermissionApprovalService
 from .observability import LogStreamService
 from .integrations import GitHubService
 from .orchestration.prompt_templates import PromptTemplates
@@ -84,7 +83,6 @@ __all__ = [
     "create_agent_runtime",
     "TaskService",
     "ContextPreservationService",
-    "PermissionApprovalService",
     "ProjectIsolationService",
     "LogStreamService",
     "GitHubService",

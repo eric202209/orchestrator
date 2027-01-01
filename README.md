@@ -30,7 +30,7 @@ Orchestrator is a FastAPI + React control plane for AI-driven development work. 
 | `local_openclaw` (application default) | Yes | Refused | Refused |
 | `remote_openclaw_gateway` | Not implemented | Not implemented | Not implemented |
 
-- **Structured** execution means that the Orchestrator applies file edits and runs checks itself. The model has no shell or tools.
+- **Structured** execution means that the Orchestrator applies file edits and runs checks itself. The model has no shell. In the optional [Iterative workflow](SETUP.md#plan-or-iterative-workflow), which needs `openai_chat_completions`, it asks for reads, edits and test runs through a fixed set of tools.
 - `openai_chat_completions` is for servers with a `/chat/completions` endpoint, such as vLLM or llama.cpp. It is the recommended backend for coding Tasks.
 - OpenClaw execution is refused because its native tools run outside the sandbox.
 
@@ -41,7 +41,7 @@ Each role has its own fallback order; see [Model configuration](SETUP.md#model-c
 | Platform | Guide |
 |---|---|
 | Linux (recommended for coding Tasks) | [Linux setup](SETUP.md#linux) |
-| Windows WSL2 with Ollama or llama.cpp | [Windows WSL2 setup](SETUP.md#windows-wsl2) |
+| Windows WSL2 with Ollama or llama.cpp (planning, read-only Tasks and review; no Tasks that change files) | [Windows WSL2 setup](SETUP.md#windows-wsl2) |
 
 After startup, the dashboard is at `http://localhost:3000` and the API documentation at `http://localhost:8080/docs`.
 

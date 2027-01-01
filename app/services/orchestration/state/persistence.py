@@ -2051,27 +2051,6 @@ def recorded_original_hashes(
     return hashes
 
 
-def load_accepted_path_authority_for_execution(
-    db: Session,
-    *,
-    task_id: int,
-    session_id: int,
-    task_execution_id: int | None,
-    plan: Any,
-    workspace_identity: str,
-):
-    """Compatibility name for the Execution consumer of the generic loader."""
-
-    return load_accepted_path_authority(
-        db,
-        task_id=task_id,
-        session_id=session_id,
-        task_execution_id=task_execution_id,
-        plan=plan,
-        workspace_identity=workspace_identity,
-    )
-
-
 def find_latest_orchestration_event(
     project_dir: Any,
     session_id: int,

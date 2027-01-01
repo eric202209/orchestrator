@@ -16,8 +16,6 @@
   - Health payloads, runtime build identity, log streaming, and streaming health telemetry.
 - `orchestration/`
   - Planning, execution, validation, failure handling, persistence, and policy.
-- `permissions/`
-  - Permission approval flow helpers used by session and agent execution.
 - `project/`
   - Project-facing indexing, naming, and state-summary helpers.
 - `session/`

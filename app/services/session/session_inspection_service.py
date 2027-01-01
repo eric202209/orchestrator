@@ -17,7 +17,6 @@ from app.config import settings
 from app.models import (
     InterventionRequest,
     LogEntry,
-    PermissionRequest,
     Session as SessionModel,
     SessionTask,
     Task,
@@ -579,23 +578,12 @@ def get_session_reconciliation_audit_payload(
         .order_by(InterventionRequest.created_at.desc().nullslast())
         .all()
     )
-    permission_requests = (
-        db.query(PermissionRequest)
-        .filter(
-            PermissionRequest.session_id == session_id,
-            PermissionRequest.status.in_(["pending", "requested", "awaiting_approval"]),
-        )
-        .order_by(PermissionRequest.created_at.desc().nullslast())
-        .all()
-    )
     reasons, category = _extract_stop_reasons(db, session)
     explicit_reason = None
     normalized_status = normalize_session_status(session.status)
     if normalized_status == SessionStatus.PAUSED.value:
         if intervention_requests:
             explicit_reason = "waiting_intervention"
-        elif permission_requests:
-            explicit_reason = "waiting_permission"
         elif active_task_executions:
             explicit_reason = "waiting_operator"
         elif pending_tasks:
@@ -617,7 +605,6 @@ def get_session_reconciliation_audit_payload(
         "active_task_execution_count": len(active_task_executions),
         "pending_task_count": len(pending_tasks),
         "intervention_request_count": len(intervention_requests),
-        "permission_request_count": len(permission_requests),
         "stop_category": category,
         "stop_reasons": reasons,
         "explicit_pause_reason": explicit_reason,
@@ -659,15 +646,6 @@ def get_session_reconciliation_audit_payload(
                 "intervention_type": req.intervention_type,
             }
             for req in intervention_requests[:10]
-        ],
-        "permission_requests": [
-            {
-                "permission_request_id": req.id,
-                "task_id": req.task_id,
-                "status": req.status,
-                "reason": getattr(req, "reason", None),
-            }
-            for req in permission_requests[:10]
         ],
     }
 

@@ -1926,13 +1926,6 @@ class OpenClawSessionService:
             return "debug_repair_wait_for"
         return "planning_wait_for"
 
-    def _should_use_structured_debug_repair_direct_chat(
-        self, diagnostic_label: Optional[str]
-    ) -> bool:
-        """Compatibility probe retained as a permanently disabled boundary."""
-
-        return False
-
     @staticmethod
     def _extract_responses_output_text(body: Any) -> str:
         """Extract text from an OpenAI Responses API body."""

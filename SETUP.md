@@ -6,7 +6,7 @@ installation, see the [Operations Guide](OPERATIONS.md).
 | Path | Use it for | Status |
 |---|---|---|
 | [Linux](#linux) | Native processes; recommended for coding Tasks | Live-verified on one arm64 deployment |
-| [Windows WSL2](#windows-wsl2) | Docker backend with Ollama or llama.cpp on Windows | Not re-verified for this version |
+| [Windows WSL2](#windows-wsl2) | Docker backend with Ollama or llama.cpp on Windows; cannot run Tasks that change files | Not re-verified for this version |
 
 macOS is not supported directly: `start.sh` needs Linux tools and `/proc`.
 
@@ -16,8 +16,8 @@ tokens of context for coding Tasks.
 
 Both paths install the API, worker, planning, read-only Tasks and review. Every
 Task that may change files also needs a sandbox, which is a separate
-[Host setup](#contained-execution-optional). It needs root once, for its
-installation. The Orchestrator itself runs as an ordinary account.
+[Host setup](#contained-execution-optional) on a Linux Host with systemd and
+Docker; WSL2 is not supported for it. It needs root once, for its installation. The Orchestrator itself runs as an ordinary account.
 
 ## Linux
 
@@ -168,11 +168,24 @@ Each Task uses one of two workflows. Choose it when you create or edit the Task.
 - **Iterative**: the model reads, edits and tests in turns, without a plan. Every
   result waits for your review.
 
-The iterative workflow needs `EXECUTION_BACKEND=openai_chat_completions` with a
-server and model that support tool calls, [Contained Execution](#contained-execution-optional),
-and enforced request limits (`WORKFLOW_BUDGET_ENFORCEMENT_ENABLED=true` and the
-other `WORKFLOW_BUDGET_` values in `config/env.reference.example`). For Ollama, use
-its `/v1` address. If something is missing, the Task is refused with the reason. It
+The iterative workflow needs [Contained Execution](#contained-execution-optional),
+the `openai_chat_completions` backend for execution with a server and model that
+support tool calls, and enforced request limits, for example:
+
+```ini
+WORKFLOW_BUDGET_ENFORCEMENT_ENABLED=true
+WORKFLOW_BUDGET_POLICY_ID=normal
+WORKFLOW_BUDGET_POLICY_VERSION=1
+WORKFLOW_BUDGET_MAX_REQUESTS=6
+WORKFLOW_BUDGET_MAX_DURATION_SECONDS=600
+```
+
+These five values limit each attempt of the Plan workflow. An iterative attempt has
+its own limits, `ITERATIVE_EXECUTOR_*` in `config/env.reference.example`. One of its
+requests is at most 64 KiB, about 22,000 tokens, so 32,000 tokens of context are
+enough. With less, down to 16,000, the model sees less of its earlier work.
+
+For Ollama, use its `/v1` address. If the limits or the backend do not fit, the Task is refused with the reason. It
 never changes to the other workflow by itself.
 
 ### Recommended: one OpenAI-compatible server
@@ -633,14 +646,14 @@ Platform support:
 
 | Platform | Status |
 |---|---|
-| Linux arm64 (one GX10 deployment) | Live-verified with the default pytest image pin. The Host pin above has not been installed there |
+| Linux arm64 | Live-verified with the default pytest image pin. The Host pin above has not been installed there |
 | Linux x86_64 | Installation and a contained `pytest` run checked on a new Ubuntu 24.04 machine with its own pytest image. No model server was there, so no coding Task has run |
 | Other architectures | Not verified. The code forces no architecture |
 | Application as a non-root user | Contained execution verified on a Host for a non-root container. The whole application was tested as non-root without Docker only |
 | WSL2 | Not supported for contained execution |
 
-The `c2-*` commands, the protected release and `WORKER_ISOLATION_MODE` belong to
-the separate protected and evaluation deployments. The normal product needs none
+The `c2-*` commands and `WORKER_ISOLATION_MODE` belong to separate protected
+deployments. The normal product needs none
 of them. Read the script before you use it. Its `preflight` command only checks
 the Host and changes nothing.
 
@@ -672,7 +685,7 @@ not a setup option.
 | Plan and Task checks | `pytest` |
 | Orchestrator's own check | Python syntax check (`compileall`) of changed files |
 | Not supported | Other languages, `black`, `flake8`, and other commands |
-| Time | 10 seconds for each check |
+| Time | 60 seconds for each run; 10 seconds while a database lock is held |
 | Workspace | 1,024 files, 1 MiB per file, 4 MiB in total |
 | Refused files | Symlinks, and credential-like names such as `.env` or `*.key` |
 

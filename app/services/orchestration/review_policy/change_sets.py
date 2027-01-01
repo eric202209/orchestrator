@@ -53,32 +53,48 @@ def _string_list(value: Any) -> list[str]:
     return [str(value)]
 
 
-def known_failing_tests(change_set: Optional[Mapping[str, Any]]) -> list[str]:
-    """Tests a held candidate is known to fail; it cannot be published.
+def known_failure_refusal(evidence: Any) -> Optional[str]:
+    """Why a candidate that is known to fail tests cannot be published.
 
-    Those it added, and those that pass on the original project. Not among them:
-    older failures, results that could not be established, and an original test
-    the candidate itself changed. The reviewer decides about these.
+    ``evidence`` is a review decision, or the validation evidence of the
+    Completion verdict. It counts the tests the candidate added, and those that
+    pass on the original project. Not among them: older failures, results that
+    could not be established, and an original test the candidate itself changed.
+    The reviewer decides about these.
     """
 
-    return _known_failing_tests((change_set or {}).get("review_decision"))
-
-
-def known_failing_tests_of_verdict(verdict: Optional[Mapping[str, Any]]) -> list[str]:
-    """The same from the Completion verdict that names the candidate itself."""
-
-    details = _contract_mapping((verdict or {}).get("details"))
-    return _known_failing_tests(details.get("validation_evidence"))
-
-
-def _known_failing_tests(evidence: Any) -> list[str]:
     behavior = _contract_mapping(
         _contract_mapping(evidence).get("task_behavior_verification")
     )
-    return [
-        *_string_list(behavior.get("new_failures")),
-        *_string_list(behavior.get("own_failing_tests")),
-    ]
+    kinds = ("new_failures", "own_failing_tests")
+    failing = [test for kind in kinds for test in _string_list(behavior.get(kind))]
+    if not failing:
+        return None
+    left_out = _contract_mapping(behavior.get("not_named"))
+    count = len(failing) + sum(_int_or_zero(left_out.get(kind)) for kind in kinds)
+    # One name per function: a parameter can be a whole document.
+    named = list(dict.fromkeys(test.partition("[")[0] for test in failing))
+    return (
+        f"{count} test(s) fail that this change added or that pass without it: "
+        f"{', '.join(named[:5])}. Use Request Changes to have the change "
+        "corrected, or the test if the Task asks for the new behavior"
+    )
+
+
+def evaluator_refusal(review_decision: Any) -> Optional[str]:
+    if _contract_mapping(review_decision).get("evaluator_pending"):
+        return "Evaluator assessment is still pending for this change set"
+    return None
+
+
+def acceptance_refusal(review_decision: Any) -> Optional[str]:
+    """What in its own review record prevents accepting a candidate, or None.
+
+    For every interface to show. Accept checks the same again, and also the state
+    of the Task and the project.
+    """
+
+    return evaluator_refusal(review_decision) or known_failure_refusal(review_decision)
 
 
 def _normalize_workspace_review_policy(value: str) -> str:

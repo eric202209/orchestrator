@@ -41,6 +41,10 @@ from app.services.orchestration.execution.runtime import (
     workspace_snapshot_key,
 )
 from app.services.orchestration.review_policy import build_operator_override_metadata
+from app.services.orchestration.review_policy.change_sets import (
+    acceptance_refusal,
+    evaluator_refusal,
+)
 from app.services.orchestration.state.persistence import append_orchestration_event
 from app.services.session.session_execution_service import (
     mark_execution_failed,
@@ -711,11 +715,9 @@ def _require_pending_change_set_review(change_set: dict) -> None:
             status_code=409,
             detail=f"Change set has already been {disposition}",
         )
-    if (change_set.get("review_decision") or {}).get("evaluator_pending"):
-        raise HTTPException(
-            status_code=409,
-            detail="Evaluator assessment is still pending for this change set",
-        )
+    pending = evaluator_refusal(change_set.get("review_decision"))
+    if pending:
+        raise HTTPException(status_code=409, detail=pending)
 
 
 def _change_set_already_promoted(change_set: dict) -> bool:
@@ -2168,6 +2170,7 @@ def get_latest_task_change_set(
         "task_execution_id": latest_change_set.get("task_execution_id"),
         "change_set": change_set,
         "review_decision": review_decision,
+        "acceptance_refusal": acceptance_refusal(review_decision),
         "recorded_at": latest_change_set.get("recorded_at"),
         "publication_unresolved": _project_publication_unresolved(
             db, task_service, task.project_id
@@ -2510,6 +2513,11 @@ def get_project_workspace_overview(
             continue
         if change_set_payload.get("disposition") != "captured":
             continue
+        review_decision = latest_change_set.get(
+            "review_decision"
+        ) or task_service.change_set_review_decision(
+            change_set_payload, workspace_review_policy=workspace_review_policy
+        )
         pending_change_sets.append(
             {
                 "task_id": task.id,
@@ -2518,11 +2526,8 @@ def get_project_workspace_overview(
                 "task_execution_id": latest_change_set.get("task_execution_id"),
                 "recorded_at": latest_change_set.get("recorded_at"),
                 "change_set": change_set_payload,
-                "review_decision": latest_change_set.get("review_decision")
-                or task_service.change_set_review_decision(
-                    change_set_payload,
-                    workspace_review_policy=workspace_review_policy,
-                ),
+                "review_decision": review_decision,
+                "acceptance_refusal": acceptance_refusal(review_decision),
             }
         )
 

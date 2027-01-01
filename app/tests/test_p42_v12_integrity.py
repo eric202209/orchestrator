@@ -200,14 +200,16 @@ def test_valid_workspace_and_updates(
 
 
 def test_internal_completion_still_updates_attempt_graph(db_session):
-    from app.services.session.session_execution_service import mark_execution_done
+    from app.services.orchestration.run_state.transitions import (
+        mark_task_attempt_done,
+    )
 
     _, task, _ = graph(
         db_session, TaskStatus.RUNNING, TaskStatus.RUNNING, "running", True
     )
     execution = db_session.query(TaskExecution).one()
     link = db_session.query(SessionTask).one()
-    mark_execution_done(task=task, session_task_link=link, task_execution=execution)
+    mark_task_attempt_done(task=task, session_task_link=link, task_execution=execution)
     db_session.commit()
     assert task.status == execution.status == link.status == TaskStatus.DONE
 

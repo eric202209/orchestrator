@@ -1,7 +1,8 @@
 """Provider-free OI-A bounded one-hop import-neighbor orientation regressions.
 
-OI1-OI3 replay retained task texts against this repository's Git index; the
-others build small tracked fixtures.  No provider, planner, or executor call.
+OI1 and OI2 replay retained task texts on the router and endpoint they were
+about, OI3 on this repository's Git index; the others build small tracked
+fixtures.  No provider, planner, or executor call.
 """
 
 from __future__ import annotations
@@ -91,13 +92,28 @@ def _require_repository_index() -> None:
         pytest.skip("repository Git index unavailable")
 
 
-# --- OI1-OI3: retained task texts on this repository -------------------------
+# --- OI1-OI3: retained task texts ---------------------------------------------
 
 
-def test_oi1_reentry13_router_surfaces_as_neutral_import_fact():
-    _require_repository_index()
-    before = derive_repository_orientation(REPOSITORY_ROOT, REENTRY13_TEXT)
-    after = _oia(REPOSITORY_ROOT, REENTRY13_TEXT)
+def _permissions_project(tmp_path: Path) -> Path:
+    return _project(
+        tmp_path,
+        {
+            ROUTER: (
+                "from app.api.v1.endpoints import permissions, tasks\n"
+                "api_router.include_router(permissions.router, prefix='/permissions')\n"
+            ),
+            PERMISSIONS: "",
+            "app/api/v1/endpoints/tasks.py": "",
+            "app/services/workspace/permissions.py": "",
+        },
+    )
+
+
+def test_oi1_reentry13_router_surfaces_as_neutral_import_fact(tmp_path: Path):
+    root = _permissions_project(tmp_path)
+    before = derive_repository_orientation(root, REENTRY13_TEXT)
+    after = _oia(root, REENTRY13_TEXT)
 
     assert ROUTER not in before.paths and not before.import_neighbors
     assert PERMISSIONS in before.paths and PERMISSIONS in after.paths
@@ -112,12 +128,12 @@ def test_oi1_reentry13_router_surfaces_as_neutral_import_fact():
     assert "include_router" not in rendered and "prefix=" not in rendered
 
 
-def test_oi2_reentry11_lexical_router_is_preserved_not_duplicated():
-    _require_repository_index()
-    before = derive_repository_orientation(REPOSITORY_ROOT, REENTRY11_TEXT)
-    after = _oia(REPOSITORY_ROOT, REENTRY11_TEXT)
+def test_oi2_reentry11_lexical_router_is_preserved_not_duplicated(tmp_path: Path):
+    root = _permissions_project(tmp_path)
+    before = derive_repository_orientation(root, REENTRY11_TEXT)
+    after = _oia(root, REENTRY11_TEXT)
 
-    assert before.paths.index(ROUTER) == after.paths.index(ROUTER) == 4
+    assert before.paths.index(ROUTER) == after.paths.index(ROUTER)
     assert ROUTER not in _importers(after)
 
 

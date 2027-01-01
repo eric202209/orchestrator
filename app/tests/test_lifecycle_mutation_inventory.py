@@ -97,7 +97,6 @@ EXPECTED_TASK_ATTEMPT_CALLS = {
     },
     "app/services/session/session_execution_service.py": {
         "mark_task_attempt_cancelled": 1,
-        "mark_task_attempt_done": 1,
         "mark_task_attempt_failed": 1,
         "mark_task_attempt_pending": 1,
         "mark_task_attempt_running": 1,

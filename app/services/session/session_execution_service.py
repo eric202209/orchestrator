@@ -28,9 +28,6 @@ from app.services.orchestration.state.session_state import (
     normalize_session_status,
     SessionStatus,
 )
-from app.services.session.execution_policy import (
-    timeout_terminal_state_blocks_late_success,
-)
 from app.services.tasks.tool_tracking import ToolTrackingService
 
 logger = logging.getLogger(__name__)
@@ -190,26 +187,6 @@ def mark_execution_failed(
         error_message=error_message,
         completed_at=completed_at,
         workspace_status=workspace_status,
-    )
-
-
-def mark_execution_done(
-    *,
-    task: object | None,
-    session_task_link: object | None = None,
-    task_execution: object | None = None,
-    completed_at: datetime | None = None,
-) -> datetime:
-    """Mark an attempt complete through the session execution service boundary."""
-
-    if timeout_terminal_state_blocks_late_success(task_execution):
-        raise TaskCompletionRejected("backend_timeout_terminal")
-
-    return mark_task_attempt_done(
-        task=task,
-        session_task_link=session_task_link,
-        task_execution=task_execution,
-        completed_at=completed_at,
     )
 
 

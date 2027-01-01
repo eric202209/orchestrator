@@ -105,6 +105,7 @@ function ProjectDetail() {
         warning_flags: string[];
       };
       review_decision?: ChangeSetReviewDecision;
+      acceptance_refusal?: string | null;
     }>;
     ready_task_ids: number[];
   } | null>(null);
@@ -353,6 +354,7 @@ function ProjectDetail() {
         deleted_files: [],
         warning_flags: ['diff_unavailable'],
       },
+      acceptance_refusal: null,
       review_decision:
         task.workspace_status === 'ready'
           ? {
@@ -1246,7 +1248,7 @@ function ProjectDetail() {
                       task: reviewTask,
                       changeSet: item.change_set,
                       taskExecutionId: item.task_execution_id,
-                      reviewDecision: item.review_decision,
+                      acceptanceRefusal: item.acceptance_refusal,
                     })
                   : null;
                 const canShowAccept = Boolean(reviewActions?.canAccept);
@@ -1593,7 +1595,7 @@ function ProjectDetail() {
                     task,
                     changeSet: pendingRunChanges?.change_set,
                     taskExecutionId: pendingRunChanges?.task_execution_id,
-                    reviewDecision: pendingRunChanges?.review_decision,
+                    acceptanceRefusal: pendingRunChanges?.acceptance_refusal,
                   });
                   return (
                   <div key={task.id} className="px-4 py-4 hover:bg-[color:var(--oc-surface-raised)] transition-colors">

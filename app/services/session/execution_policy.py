@@ -234,17 +234,6 @@ def classify_failure(exit_reason: str, backend_id: str, context: dict) -> str:
     return "execution_failure"
 
 
-def timeout_terminal_state_blocks_late_success(execution: TaskExecution | None) -> bool:
-    """Return True when timeout already owns the terminal state for this execution."""
-
-    if execution is None:
-        return False
-    return execution.failure_category == "backend_timeout" and execution.status in {
-        TaskStatus.FAILED,
-        TaskStatus.CANCELLED,
-    }
-
-
 def should_retry(db: Session, task_execution_id: int, failure_category: str) -> bool:
     """Return True if a new attempt is warranted, based on persisted attempt history.
 

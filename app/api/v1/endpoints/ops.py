@@ -23,7 +23,6 @@ from app.models import (
     HumanGuidanceConflict,
     HumanGuidanceUsage,
     LogEntry,
-    PermissionRequest,
     Project,
     Session as SessionModel,
     Task,
@@ -1085,58 +1084,4 @@ def ops_pilot_token_stats(
         "total_tokens_in": total_in,
         "total_tokens_out": total_out,
         "top_consumers": top_consumers,
-    }
-
-
-@router.get("/pilot-permission-stats")
-def ops_pilot_permission_stats(
-    project_id: int = Query(..., description="Project ID"),
-    current_user=Depends(get_current_admin_user),
-    db: Session = Depends(get_db),
-) -> Dict[str, Any]:
-    """Permission request counts and response time stats for a project."""
-    session_ids = _project_session_ids(db, project_id)
-
-    # Also include permission requests linked directly to project (no session)
-    perm_rows = (
-        db.query(PermissionRequest)
-        .filter(
-            or_(
-                PermissionRequest.session_id.in_(session_ids),
-                PermissionRequest.project_id == project_id,
-            )
-        )
-        .all()
-    )
-
-    approvals = sum(1 for p in perm_rows if p.status == "approved")
-    denials = sum(1 for p in perm_rows if p.status == "denied")
-    pending = sum(1 for p in perm_rows if p.status == "pending")
-
-    response_seconds: list[float] = []
-    for p in perm_rows:
-        if p.status == "approved" and p.approved_at and p.created_at:
-            delta = (p.approved_at - p.created_at).total_seconds()
-            if delta >= 0:
-                response_seconds.append(delta)
-        elif p.status == "denied" and p.updated_at and p.created_at:
-            delta = (p.updated_at - p.created_at).total_seconds()
-            if delta >= 0:
-                response_seconds.append(delta)
-
-    avg_response = (
-        round(sum(response_seconds) / len(response_seconds), 1)
-        if response_seconds
-        else None
-    )
-    max_response = round(max(response_seconds), 1) if response_seconds else None
-
-    return {
-        "computed_at": datetime.now(UTC).isoformat(),
-        "project_id": project_id,
-        "approvals": approvals,
-        "denials": denials,
-        "pending": pending,
-        "avg_response_seconds": avg_response,
-        "max_response_seconds": max_response,
     }

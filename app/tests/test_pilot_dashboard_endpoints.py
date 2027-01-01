@@ -4,7 +4,6 @@ Covers:
 - GET /ops/pilot-summary
 - GET /ops/pilot-guidance-stats
 - GET /ops/pilot-token-stats
-- GET /ops/pilot-permission-stats
 - GET /ops/queue-latency (p95 field added)
 """
 
@@ -19,7 +18,6 @@ from app.models import (
     HumanGuidanceConflict,
     HumanGuidanceUsage,
     LogEntry,
-    PermissionRequest,
     Project,
     Session as SessionModel,
     Task,
@@ -457,74 +455,6 @@ class TestPilotTokenStatsEndpoint:
         body = resp.json()
         # Top consumer should be the one with more tokens (2000+1500=3500)
         assert body["top_consumers"][0]["tokens_in"] == 2000
-
-
-# ── pilot-permission-stats ────────────────────────────────────────────────────
-
-
-class TestPilotPermissionStatsEndpoint:
-    def test_empty_project_returns_zero(
-        self, authenticated_client: TestClient, project: Project
-    ):
-        resp = authenticated_client.get(
-            f"/api/v1/ops/pilot-permission-stats?project_id={project.id}"
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["approvals"] == 0
-        assert body["pending"] == 0
-        assert body["avg_response_seconds"] is None
-
-    def test_counts_by_status(
-        self,
-        authenticated_client: TestClient,
-        db_session: Session,
-        project: Project,
-        session: SessionModel,
-        task: Task,
-    ):
-        db_session.add(
-            PermissionRequest(
-                project_id=project.id,
-                session_id=session.id,
-                task_id=task.id,
-                operation_type="file_write",
-                status="approved",
-            )
-        )
-        db_session.add(
-            PermissionRequest(
-                project_id=project.id,
-                session_id=session.id,
-                task_id=task.id,
-                operation_type="file_write",
-                status="pending",
-            )
-        )
-        db_session.commit()
-        resp = authenticated_client.get(
-            f"/api/v1/ops/pilot-permission-stats?project_id={project.id}"
-        )
-        body = resp.json()
-        assert body["approvals"] == 1
-        assert body["pending"] == 1
-        assert body["denials"] == 0
-
-    def test_response_shape(self, authenticated_client: TestClient, project: Project):
-        resp = authenticated_client.get(
-            f"/api/v1/ops/pilot-permission-stats?project_id={project.id}"
-        )
-        body = resp.json()
-        for key in (
-            "computed_at",
-            "project_id",
-            "approvals",
-            "denials",
-            "pending",
-            "avg_response_seconds",
-            "max_response_seconds",
-        ):
-            assert key in body, f"Missing key: {key}"
 
 
 # ── queue-latency p95 ─────────────────────────────────────────────────────────

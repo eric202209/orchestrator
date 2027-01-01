@@ -32,8 +32,7 @@ Deployment and runtime control:
   `start.sh`.
 - `project_process.py`, `redis_process_lifecycle.py` - project-scoped process
   identity and service-owned Redis lifecycle.
-- `dogfood_backup.py`, `dogfood_restore.py`, `backup_preflight.py` - database
-  backup and recovery (see `OPERATIONS.md`).
+- `dogfood_backup.py`, `dogfood_restore.py` - database backup and recovery (see `OPERATIONS.md`).
 
 C2 contained execution (see `SETUP.md` and `OPERATIONS.md`):
 
@@ -43,9 +42,6 @@ C2 contained execution (see `SETUP.md` and `OPERATIONS.md`):
 - `p43_sandbox_bridge_activate.sh`, `p43_sandbox_bridge_app_check.py` - one
   Host maintenance operation that replaces the installed Launcher, verifies it
   and can undo it (see `OPERATIONS.md`). The installer does every installation.
-- `p43_c2_live_run.sh`, `p43_c2_worker_release.sh`,
-  `p43_c2_trusted_submitter.py`, `p43_c2_provider_relay.py` - bounded C2
-  Worker release, submission and single-route provider relay.
 - `p43_ai_agent_preserve.py` - ai-agent container-layer preservation.
 
 Worker identity and release (Phase 39 protected infrastructure):

@@ -8,7 +8,6 @@ import {
   type PilotSummary,
   type PilotGuidanceStats,
   type PilotTokenStats,
-  type PilotPermissionStats,
   type QueueLatencyStats,
   type AuditEventsResponse,
 } from '@/api/client';
@@ -274,44 +273,8 @@ function TokenCard({ data, loading }: { data: PilotTokenStats | null; loading: b
   );
 }
 
-function PermissionCard({
-  data, loading,
-}: { data: PilotPermissionStats | null; loading: boolean }) {
-  return (
-    <Card title="Permission Activity">
-      {loading ? (
-        <Skeleton className="h-20 w-full" />
-      ) : !data ? (
-        <EmptyState title="No data" description="No permission data for this project." />
-      ) : (
-        <div>
-          <div className="grid grid-cols-3 gap-1 mb-3 text-center">
-            <div>
-              <p className="text-lg font-semibold text-emerald-400">{data.approvals}</p>
-              <p className="text-[10px] text-slate-500">approved</p>
-            </div>
-            <div>
-              <p className="text-lg font-semibold text-red-400">{data.denials}</p>
-              <p className="text-[10px] text-slate-500">denied</p>
-            </div>
-            <div>
-              <p className="text-lg font-semibold text-amber-400">{data.pending}</p>
-              <p className="text-[10px] text-slate-500">pending</p>
-            </div>
-          </div>
-          <StatRow label="Avg response" value={fmtSec(data.avg_response_seconds)} />
-          <StatRow label="Max response" value={fmtSec(data.max_response_seconds)} />
-        </div>
-      )}
-    </Card>
-  );
-}
-
 const EVENT_TYPE_OPTIONS = [
   { value: '', label: 'All events' },
-  { value: 'PERMISSION_APPROVED', label: 'Permission approved' },
-  { value: 'PERMISSION_DENIED', label: 'Permission denied' },
-  { value: 'PERMISSION_REQUIRED', label: 'Permission required' },
   { value: 'TOKEN_USAGE_RECORDED', label: 'Token usage' },
   { value: 'COMPLETION_SYMBOL_VERIFICATION_FAILED', label: 'Symbol verification failed' },
   { value: 'GUIDANCE_CONFLICT_WARNING', label: 'Guidance conflict' },
@@ -433,7 +396,6 @@ export default function AdminPilotDashboard() {
   const [summary, setSummary] = useState<PilotSummary | null>(null);
   const [guidance, setGuidance] = useState<PilotGuidanceStats | null>(null);
   const [tokens, setTokens] = useState<PilotTokenStats | null>(null);
-  const [perms, setPerms] = useState<PilotPermissionStats | null>(null);
   const [queue, setQueue] = useState<QueueLatencyStats | null>(null);
 
   useEffect(() => {
@@ -452,17 +414,15 @@ export default function AdminPilotDashboard() {
   const fetchAll = useCallback(async () => {
     if (!selectedProjectId) return;
     setLoading(true);
-    const [s, g, t, p, q] = await Promise.allSettled([
+    const [s, g, t, q] = await Promise.allSettled([
       pilotAPI.getSummary(selectedProjectId),
       pilotAPI.getGuidanceStats(selectedProjectId),
       pilotAPI.getTokenStats(selectedProjectId),
-      pilotAPI.getPermissionStats(selectedProjectId),
       pilotAPI.getQueueLatency(7),
     ]);
     if (s.status === 'fulfilled') setSummary(s.value.data);
     if (g.status === 'fulfilled') setGuidance(g.value.data);
     if (t.status === 'fulfilled') setTokens(t.value.data);
-    if (p.status === 'fulfilled') setPerms(p.value.data);
     if (q.status === 'fulfilled') setQueue(q.value.data);
     setLastRefreshed(new Date().toISOString());
     setLoading(false);
@@ -524,7 +484,7 @@ export default function AdminPilotDashboard() {
               </p>
               <ul className="text-xs text-slate-500 space-y-0.5 list-none">
                 <li>• Run at least one orchestrator session against this project to populate:</li>
-                <li className="pl-3">Human Guidance metrics · Token metrics · Queue latency · Audit events · Permission activity</li>
+                <li className="pl-3">Human Guidance metrics · Token metrics · Queue latency · Audit events</li>
               </ul>
             </div>
           )}
@@ -536,7 +496,6 @@ export default function AdminPilotDashboard() {
             <VerificationCard data={summary} loading={loading} />
             <QueueCard data={queue} loading={loading} />
             <TokenCard data={tokens} loading={loading} />
-            <PermissionCard data={perms} loading={loading} />
           </div>
 
           {/* Audit Timeline — full width */}

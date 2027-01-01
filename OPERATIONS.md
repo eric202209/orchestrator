@@ -443,11 +443,12 @@ too.
 
 ```bash
 PYTHONPATH=. venv/bin/python scripts/maintenance/dogfood_backup.py \
-  --db /path/to/orchestrator.db --backup-root /path/to/backup-root --retention-days 14
+  --db /path/to/orchestrator.db --backup-root /path/to/backup-root
 ```
 
-Always set `--backup-root`. The helper deletes runs in it that are older than the
-retention period. `dogfood_restore.py` restores such a run into a scratch
+Always set `--backup-root`. Nothing is deleted unless you ask for it.
+
+`dogfood_restore.py` restores such a run into a scratch
 `--target-dir` to test it. Never point it at a live installation.
 
 ### Qdrant Snapshots
@@ -634,6 +635,6 @@ find relay -maxdepth 1 -type f -exec chmod 664 {} +
   every path is ignored by Git, so check `git status` before you add files.
 - `scripts/maintenance/dogfood_deploy.sh` works only for one maintainer checkout.
   It is not a general deployment tool.
-- `./start.sh dev` and `scripts/maintenance/backup_preflight.py` are retired.
+- `./start.sh dev` is retired.
 - The protected Worker deployment is suspended. Do not use it as an operating
   procedure.

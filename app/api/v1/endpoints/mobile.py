@@ -1525,6 +1525,9 @@ def get_mobile_latest_task_change_set(
         _earlier_candidate_summary,
         _project_publication_unresolved,
     )
+    from app.services.orchestration.review_policy.change_sets import (
+        acceptance_refusal,
+    )
 
     task_service = TaskService(db)
     latest_change_set = task_service.get_latest_task_change_set_for_task(task_id)
@@ -1549,6 +1552,7 @@ def get_mobile_latest_task_change_set(
         "task_execution_id": latest_change_set.get("task_execution_id"),
         "change_set": change_set,
         "review_decision": review_decision,
+        "acceptance_refusal": acceptance_refusal(review_decision),
         "recorded_at": latest_change_set.get("recorded_at"),
         "publication_unresolved": _project_publication_unresolved(
             db, task_service, task.project_id
@@ -1780,13 +1784,6 @@ def trigger_mobile_replan(
     from app.services import trigger_replan
 
     return trigger_replan(db, session_id)
-
-
-# P50-CORE-20 / P50-CORE-20-R1: the mobile PermissionRequest routes (list,
-# approve, reject) are retired. The shared gateway key names no actor and
-# grants no project authority, so an unscoped list disclosed every project's
-# requests. ClawMobile no longer has its approval screen. Project-scoped reads remain at
-# /api/v1/permissions under the authenticated web actor.
 
 
 # ── HG-P4d: Mobile Human Guidance Routes ─────────────────────────────────────

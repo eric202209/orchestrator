@@ -45,7 +45,7 @@ from app.services.orchestration.validation.accepted_path_authority import (
     accepted_plan_identity,
 )
 from app.services.orchestration.state.persistence import (
-    load_accepted_path_authority_for_execution,
+    load_accepted_path_authority,
 )
 from app.services.orchestration.execution.executor import ExecutorService
 from app.services.orchestration.error_handler import error_handler
@@ -844,7 +844,7 @@ def test_persisted_authority_loads_for_exact_task_session_plan_and_workspace(
         authority=authority,
     )
 
-    restored = load_accepted_path_authority_for_execution(
+    restored = load_accepted_path_authority(
         db_session,
         task_id=task_id,
         session_id=session_id,
@@ -885,7 +885,7 @@ def test_authority_loader_fails_closed_for_missing_or_malformed_checkpoint(
         db_session.commit()
 
     with pytest.raises(PathAuthorityError) as exc_info:
-        load_accepted_path_authority_for_execution(
+        load_accepted_path_authority(
             db_session,
             task_id=task_id,
             session_id=session_id,
@@ -926,7 +926,7 @@ def test_authority_loader_rejects_tampered_identity_and_wrong_plan_or_workspace(
     db_session.commit()
 
     with pytest.raises(PathAuthorityError, match="authority_identity_mismatch"):
-        load_accepted_path_authority_for_execution(
+        load_accepted_path_authority(
             db_session,
             task_id=task_id,
             session_id=session_id,
@@ -943,7 +943,7 @@ def test_authority_loader_rejects_tampered_identity_and_wrong_plan_or_workspace(
         authority=authority,
     )
     with pytest.raises(PathAuthorityError, match="authority_plan_identity_mismatch"):
-        load_accepted_path_authority_for_execution(
+        load_accepted_path_authority(
             db_session,
             task_id=task_id,
             session_id=session_id,
@@ -952,7 +952,7 @@ def test_authority_loader_rejects_tampered_identity_and_wrong_plan_or_workspace(
             workspace_identity=str(tmp_path.resolve()),
         )
     with pytest.raises(PathAuthorityError, match="authority_workspace_mismatch"):
-        load_accepted_path_authority_for_execution(
+        load_accepted_path_authority(
             db_session,
             task_id=task_id,
             session_id=session_id,
@@ -982,7 +982,7 @@ def test_authority_loader_rejects_wrong_execution_context_and_conflicting_matche
     with pytest.raises(
         PathAuthorityError, match="authority_execution_context_mismatch"
     ):
-        load_accepted_path_authority_for_execution(
+        load_accepted_path_authority(
             db_session,
             task_id=task_id + 999,
             session_id=session_id,
@@ -1004,7 +1004,7 @@ def test_authority_loader_rejects_wrong_execution_context_and_conflicting_matche
         authority=second,
     )
     with pytest.raises(PathAuthorityError, match="authority_ambiguous"):
-        load_accepted_path_authority_for_execution(
+        load_accepted_path_authority(
             db_session,
             task_id=task_id,
             session_id=session_id,

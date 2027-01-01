@@ -461,9 +461,3 @@ def test_brief_checkpoint_persists_canonical_json_metadata_and_stage_context(
     )
     assert result.status == StageStatus.COMPLETED
     assert observed["hash"] == brief.content_hash
-    assert (
-        persistence.planning_brief_compatibility_projection(
-            session.id
-        ).source_brief_hash
-        == brief.content_hash
-    )

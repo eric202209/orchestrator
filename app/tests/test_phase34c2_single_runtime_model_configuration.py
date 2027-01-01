@@ -209,7 +209,7 @@ def test_low_resource_direct_planning_provider_uses_canonical_model_and_endpoint
     assert configuration.endpoint == ("http://single-runtime:11434/v1/chat/completions")
 
 
-def test_gx10_hybrid_role_routing_remains_unchanged(db_session, monkeypatch):
+def test_hybrid_role_routing_remains_unchanged(db_session, monkeypatch):
     monkeypatch.setattr(settings, "LOW_RESOURCE_SINGLE_MODEL", False, raising=False)
     monkeypatch.setattr(settings, "AGENT_BACKEND", "local_openclaw")
     monkeypatch.setattr(settings, "PLANNING_BACKEND", "openai_chat_completions")

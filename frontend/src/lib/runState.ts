@@ -139,12 +139,8 @@ export interface ReviewActionInput {
     Pick<TaskExecutionChangeSet, 'changed_count' | 'snapshot_exists' | 'disposition'>
   > | null;
   taskExecutionId?: number | null;
-  reviewDecision?: Partial<
-    Pick<
-      ChangeSetReviewDecision,
-      'held_for_review' | 'evaluator_pending' | 'task_behavior_verification'
-    >
-  > | null;
+  /** Why the server would refuse Accept for what was recorded; it alone decides. */
+  acceptanceRefusal?: string | null;
   /** An unresolved publication blocks every review decision (backend 409). */
   publicationUnresolved?: boolean;
 }
@@ -166,7 +162,7 @@ export interface ReviewActions {
  * authoritative and repeats every check.
  */
 export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
-  const { task, changeSet, taskExecutionId, reviewDecision } = input;
+  const { task, changeSet, taskExecutionId, acceptanceRefusal } = input;
   if (input.publicationUnresolved) {
     return { canAccept: false, canRequestChanges: false, canReject: false };
   }
@@ -180,10 +176,6 @@ export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
     hasChanges &&
     taskExecutionId != null &&
     (disposition === '' || disposition === 'captured');
-  // Kept to be corrected, not to be published (backend 409).
-  const behavior = reviewDecision?.task_behavior_verification;
-  const knownFailures =
-    (behavior?.own_failing_tests || []).length > 0 || (behavior?.new_failures || []).length > 0;
   const legacyWorkspace = !hasChanges && Boolean(task.task_subfolder);
 
   // Request Changes withdraws the candidate from acceptance (backend 409).
@@ -194,7 +186,7 @@ export function deriveReviewActions(input: ReviewActionInput): ReviewActions {
       done &&
       !published &&
       !withdrawn &&
-      ((candidateOpen && !reviewDecision?.evaluator_pending && !knownFailures) || legacyWorkspace),
+      ((candidateOpen && !acceptanceRefusal) || legacyWorkspace),
     canRequestChanges:
       !published &&
       ((candidateOpen && changeSet?.snapshot_exists === true && (done || ended)) ||
@@ -425,12 +417,19 @@ export function describeVerificationEvidence(
     });
   }
 
+  // A record names the first tests of each kind and counts the rest.
+  const left = (kind: string) => {
+    const count = behavior?.not_named?.[kind] || 0;
+    return count > 0 ? `. ${count} more are not listed` : '';
+  };
+
   const newFailures = behavior?.new_failures || [];
   if (newFailures.length > 0) {
     lines.push({
       label: 'New failures',
       result:
-        'These pass on the original code and fail on the changed code, so it cannot be accepted. Use Request Changes to have the change corrected, or the test if the Task asks for the new behavior',
+        'These pass on the original code and fail on the changed code, so it cannot be accepted. Use Request Changes to have the change corrected, or the test if the Task asks for the new behavior' +
+        left('new_failures'),
       tests: newFailures,
     });
   }
@@ -439,8 +438,24 @@ export function describeVerificationEvidence(
   if (noLongerRun.length > 0) {
     lines.push({
       label: 'Tests that no longer run',
-      result: 'These pass on the original code and give no result on the changed code. Check that the Task asks for this',
+      result: 'These pass on the original code and give no result on the changed code. Check that the Task asks for this' + left('tests_no_longer_run'),
       tests: noLongerRun,
+    });
+  }
+
+  const incomplete = behavior?.incomplete_run;
+  if (incomplete) {
+    const ended =
+      incomplete.how === 'time_limit'
+        ? `Reached its time limit${incomplete.running ? ` while ${incomplete.running} ran` : ''}`
+        : incomplete.how === 'passed_when_repeated'
+          ? 'Failed, then passed when it was repeated'
+          : 'Ended without a complete result';
+    lines.push({
+      label: 'Test run without a complete result',
+      result: `${ended}. The original code ${
+        incomplete.original_passes ? 'passes' : 'gives a result for'
+      } the same tests. Whether the change is the cause is not known`,
     });
   }
 
@@ -464,6 +479,9 @@ export function describeVerificationEvidence(
           earlier.still_fail.length > 0 ? `${earlier.still_fail.length} still fail` : '',
           earlier.not_known.length > 0
             ? `${earlier.not_known.length} gave no result on this change, so their state is not known`
+            : '',
+          earlier.unnamed && !earlier.unnamed.run_again
+            ? `the tests in ${earlier.unnamed.files.join(', ')} have no complete result on this change`
             : '',
         ]
           .filter(Boolean)
@@ -499,7 +517,7 @@ export function describeVerificationEvidence(
   if (ownFailing.length > 0) {
     lines.push({
       label: 'New tests that still fail',
-      result: 'Repair ended without correcting these. Either the test or the change is wrong, so it cannot be accepted. Use Request Changes to have it corrected',
+      result: 'Repair ended without correcting these. Either the test or the change is wrong, so it cannot be accepted. Use Request Changes to have it corrected' + left('own_failing_tests'),
       tests: ownFailing,
       ...(behavior?.own_failure_report ? { report: behavior.own_failure_report } : {}),
     });

@@ -57,26 +57,6 @@ from app.services.session.auth import (
 router = APIRouter()
 
 
-# Helper dependency to get user by API key
-def get_user_by_api_key(api_key: str, db: Session) -> Optional[User]:
-    """Find user by API key hash."""
-    presented_hash = hashlib.sha256(api_key.encode()).hexdigest()
-    api_key_record = db.query(APIKey).filter(APIKey.key_hash == presented_hash).first()
-
-    if not api_key_record:
-        return None
-
-    # Update last_used timestamp
-    api_key_record.last_used = datetime.now(timezone.utc)
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-
-    return db.query(User).filter(User.id == api_key_record.user_id).first()
-
-
 @router.post(
     "/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED
 )

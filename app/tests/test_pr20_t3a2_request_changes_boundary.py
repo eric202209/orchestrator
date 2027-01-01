@@ -1619,7 +1619,9 @@ def test_repeated_request_changes_cycles_use_latest_note_but_original_authority(
     # these rows through its own DB session, so refresh and use the lifecycle
     # transition to persist terminal state across the Task, link, and execution.
     db_session.refresh(task)
-    from app.services.session.session_execution_service import mark_execution_done
+    from app.services.orchestration.run_state.transitions import (
+        mark_task_attempt_done,
+    )
 
     first_link = (
         db_session.query(SessionTask)
@@ -1628,7 +1630,7 @@ def test_repeated_request_changes_cycles_use_latest_note_but_original_authority(
         .first()
     )
     assert first_link is not None
-    mark_execution_done(
+    mark_task_attempt_done(
         task=task,
         session_task_link=first_link,
         task_execution=first_execution,
