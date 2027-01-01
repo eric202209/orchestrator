@@ -10,9 +10,12 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from app.source_languages import OTHER_PROGRAM_EXTENSIONS
+
 from .placeholder_policy import path_allows_placeholder_fixture_content
 
 SOURCE_EXTENSIONS = {
+    *OTHER_PROGRAM_EXTENSIONS,
     ".py",
     ".js",
     ".ts",

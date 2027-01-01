@@ -1617,19 +1617,10 @@ def maybe_queue_next_automatic_task(
             .first()
         )
         if pending_blocked_task:
-            blocked_by = task_service.get_blocking_prior_tasks(pending_blocked_task)
-            if blocked_by:
-                blocking_summary = ", ".join(
-                    f"#{item.plan_position} {item.title} ({item.status.value})"
-                    for item in blocked_by[:3]
-                )
+            waiting = task_service.waiting_reason(pending_blocked_task)
+            if waiting:
                 mark_session_paused(
-                    session,
-                    alert_level="warning",
-                    alert_message=(
-                        "Automatic execution is paused because an earlier ordered task "
-                        f"is incomplete: {blocking_summary}"
-                    )[:2000],
+                    session, alert_level="warning", alert_message=waiting
                 )
         else:
             mark_session_completed(session, completed_at=datetime.now(timezone.utc))

@@ -2139,6 +2139,34 @@ class TaskService:
                 return task
         return None
 
+    def waiting_reason(self, task: Task) -> Optional[str]:
+        """Why an automatic session does not start this pending Task, in words."""
+
+        blockers = self.get_blocking_prior_tasks(task)
+        if blockers:
+            names = ", ".join(
+                f"#{item.plan_position} {item.title} ({item.status.value})"
+                for item in blockers[:3]
+            )
+            return (
+                "Automatic execution is paused because an earlier ordered task "
+                f"is incomplete: {names}"
+            )[:2000]
+        held = [
+            item
+            for item in self._ordered_prior_tasks(task)
+            if self._has_unresolved_reviewable_change_set(item)
+        ]
+        if held:
+            names = ", ".join(
+                f"#{item.plan_position} {item.title}" for item in held[:3]
+            )
+            return (
+                f"Automatic execution is paused for your review of {names}. "
+                f"The next Task is {task.title}."
+            )[:2000]
+        return None
+
     def _ordered_prior_tasks(self, task: Task) -> list[Task]:
         """Return ordered predecessors, including successful tasks under review."""
         if not task or task.id is None:

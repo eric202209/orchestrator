@@ -1033,7 +1033,8 @@ def _continue(ctx: Any, workspace: _Workspace) -> str:
 
 
 def _background(ctx: Any) -> str:
-    """The operator's guidance, and a stored Plan as what it is here: advice."""
+    """The project's brief and rules, the operator's guidance, and a stored Plan
+    as what it is here: advice."""
 
     runtime = ctx.runtime_service
     metadata = (
@@ -1064,7 +1065,16 @@ def _background(ctx: Any) -> str:
         for step in (stored if isinstance(stored, list) else [])
         if isinstance(step, dict) and step.get("description")
     ]
+    project = [
+        f"{name}:\n{text.strip()[:MAX_CONTEXT_CHARS]}"
+        for name, text in (
+            ("About the project", getattr(ctx.project, "description", None)),
+            ("Rules of the project", getattr(ctx.project, "project_rules", None)),
+        )
+        if text and text.strip()
+    ]
     parts = (
+        *project,
         rules,
         remarks and f"Remarks of the operator:\n{remarks}",
         steps

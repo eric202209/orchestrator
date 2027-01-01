@@ -471,6 +471,7 @@ class CompletionCoordinator:
             workspace_consistency,
             plan=orchestration_state.plan,
             reported_changed_files=reported_changed_files,
+            change_set=_gating_change_set_cache[0],
         )
 
         # Phase 32P-2: the delta-scoped placeholder rule resolves its baseline

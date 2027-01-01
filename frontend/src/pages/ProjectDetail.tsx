@@ -516,7 +516,7 @@ function ProjectDetail() {
       setRequestChangesTask(null);
     } catch (error) {
       console.error('Failed to mark task workspace for changes:', error);
-      alert('Failed to update the review state. Please try again.');
+      alert(apiErrorMessage(error, 'Failed to update the review state. Please try again.'));
     } finally {
       setRequestChangesSubmitting(false);
     }
@@ -618,7 +618,7 @@ function ProjectDetail() {
       await loadReviewTaskDetails(workspaceRes.data, taskItems);
     } catch (error) {
       console.error('Failed to roll back changes:', error);
-      alert('Failed to roll back these changes. Please try again.');
+      alert(apiErrorMessage(error, 'Failed to roll back these changes. Please try again.'));
     } finally {
       setRejectingChangeSetTaskId(null);
     }
@@ -724,7 +724,7 @@ function ProjectDetail() {
     } catch (error) {
       setTasks(previousTasks);
       console.error('Failed to delete task:', error);
-      alert('Failed to delete task. Please try again.');
+      alert(apiErrorMessage(error, 'Failed to delete task. Please try again.'));
     }
   };
 
@@ -792,7 +792,7 @@ function ProjectDetail() {
       setTasks(previousTasks);
       setEditingTaskId(taskId);
       console.error('Failed to update task:', error);
-      alert('Failed to update task. Please try again.');
+      alert(apiErrorMessage(error, 'Failed to update task. Please try again.'));
     } finally {
       setUpdatingTask(false);
     }
@@ -820,7 +820,7 @@ function ProjectDetail() {
 
     const currentValue = project.github_url || '';
     const nextValue = window.prompt(
-      'Enter GitHub repository URL. Leave blank to remove the current link.',
+      'Enter GitHub repository URL. It is a reference only: no files are copied from it. Leave blank to remove the current link.',
       currentValue
     );
 
@@ -1026,6 +1026,11 @@ function ProjectDetail() {
 
       {/* Meta row */}
       <div className="flex items-center gap-4 text-xs text-slate-400">
+        {project.resolved_workspace_path && (
+          <span className="truncate max-w-[420px]" title={project.resolved_workspace_path}>
+            Folder: {project.resolved_workspace_path}
+          </span>
+        )}
         {project.github_url && (
           <span className="truncate max-w-[280px]">Repo: {project.github_url}</span>
         )}

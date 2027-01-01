@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Collection, Iterable, Mapping
 
 from app.config import settings
+from app.source_languages import OTHER_PROGRAM_EXTENSIONS
 from app.services.orchestration.planning.orientation_import_facts import is_test_path
 from app.services.orchestration.planning.planner_contract_registry import (
     planner_contract_source_paths,
@@ -75,7 +76,10 @@ def _read_source_text(
     return text
 
 
-IMPLEMENTATION_SOURCE_EXTENSIONS = ".py .js .jsx .ts .tsx .css .html".split()
+IMPLEMENTATION_SOURCE_EXTENSIONS = [
+    *".py .js .jsx .ts .tsx .css .html".split(),
+    *sorted(OTHER_PROGRAM_EXTENSIONS),
+]
 
 SOURCE_STATUS_EXISTING = "existing_file_with_materialized_source"
 SOURCE_STATUS_NEW = "new_file_authorized_for_creation"

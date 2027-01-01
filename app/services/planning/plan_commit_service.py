@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from typing import Optional, Sequence
 
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.models import Plan, Project, Task, TaskStatus
 from app.schemas import PlannerTaskCandidate
+from app.services.execution.coding_workflow import unsupported_reason
 from app.services.project.name_formatter import humanize_display_name
 from app.services.planning.task_position_integrity import (
     TaskPositionConflictError,
@@ -46,6 +48,13 @@ class PlanCommitService:
     ) -> tuple[Optional[Plan], list[Task]]:
         if not tasks:
             raise ValueError("At least one task is required")
+        for item in tasks:
+            workflow = getattr(item, "coding_workflow", None)  # not in parsed markdown
+            refused = workflow and unsupported_reason(
+                self.db, workflow, execution_profile=item.execution_profile
+            )
+            if refused:
+                raise HTTPException(status_code=409, detail=refused)
 
         try:
             acquire_sqlite_write_reservation(self.db)
@@ -78,6 +87,7 @@ class PlanCommitService:
                     title=humanize_display_name(item.title),
                     description=item.description,
                     execution_profile=item.execution_profile,
+                    coding_workflow=getattr(item, "coding_workflow", None),
                     workflow_stage=item.workflow_stage,
                     priority=item.priority,
                     plan_position=position,

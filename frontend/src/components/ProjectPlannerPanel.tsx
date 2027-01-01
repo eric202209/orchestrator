@@ -19,7 +19,10 @@ import {
 import { plannerAPI, planningAPI, projectsAPI } from '@/api/client'
 import { Button, TextArea } from '@/components/ui'
 import Card from '@/components/ui/Card'
+import { apiErrorMessage } from '@/lib/apiError'
+import { CODING_WORKFLOWS, CODING_WORKFLOW_HELP } from '@/lib/runState'
 import type {
+  CodingWorkflow,
   Plan,
   PlannerTaskCandidate,
   PlanningArtifact,
@@ -240,6 +243,7 @@ export function ProjectPlannerPanel({
   const [manualSaving, setManualSaving] = useState(false)
   const [manualCommitting, setManualCommitting] = useState(false)
   const [deletingPlanId, setDeletingPlanId] = useState<number | null>(null)
+  const [codingWorkflow, setCodingWorkflow] = useState<CodingWorkflow>('plan')
   const [plannerMode, setPlannerMode] = useState<PlannerWorkflowMode>('interactive')
 
   const loadSessions = useCallback(async () => {
@@ -364,7 +368,7 @@ export function ProjectPlannerPanel({
       await loadSessions()
     } catch (error) {
       console.error('Failed to start planning session:', error)
-      alert('Failed to start a planning session. Finish or cancel the current one first.')
+      alert(apiErrorMessage(error, 'Failed to start a planning session. Finish or cancel the current one first.'))
     } finally {
       setStartingSession(false)
     }
@@ -384,7 +388,7 @@ export function ProjectPlannerPanel({
       await loadPlans()
     } catch (error) {
       console.error('Failed to respond to planning session:', error)
-      alert('Failed to submit your response.')
+      alert(apiErrorMessage(error, 'Failed to submit your response.'))
     } finally {
       setReplying(false)
     }
@@ -401,7 +405,7 @@ export function ProjectPlannerPanel({
       await loadSessions()
     } catch (error) {
       console.error('Failed to retry planning session:', error)
-      alert('Failed to retry the planning session.')
+      alert(apiErrorMessage(error, 'Failed to retry the planning session.'))
     } finally {
       setRetryingSession(false)
     }
@@ -416,7 +420,7 @@ export function ProjectPlannerPanel({
       await loadSessions()
     } catch (error) {
       console.error('Failed to cancel planning session:', error)
-      alert('Failed to cancel the planning session.')
+      alert(apiErrorMessage(error, 'Failed to cancel the planning session.'))
     }
   }
 
@@ -441,7 +445,7 @@ export function ProjectPlannerPanel({
       await loadSessions()
     } catch (error) {
       console.error('Failed to delete planning session:', error)
-      alert('Failed to delete the planning session.')
+      alert(apiErrorMessage(error, 'Failed to delete the planning session.'))
     }
   }
 
@@ -489,6 +493,31 @@ export function ProjectPlannerPanel({
     }
   }
 
+  // Without a choice the Tasks are committed as before, and use the Plan workflow.
+  const withChosenWorkflow = (tasks: PlannerTaskCandidate[]) =>
+    codingWorkflow === 'plan'
+      ? tasks
+      : tasks.map((task) => ({ ...task, coding_workflow: codingWorkflow }))
+
+  const renderWorkflowChoice = () => (
+    <div className="mt-4">
+      <label htmlFor="planner-workflow" className="mb-1 block text-xs font-medium text-slate-400">
+        How these Tasks are worked on
+      </label>
+      <select
+        id="planner-workflow"
+        value={codingWorkflow}
+        onChange={(event) => setCodingWorkflow(event.target.value as CodingWorkflow)}
+        className="w-full rounded-md border border-[color:var(--oc-border)] bg-[color:var(--oc-surface-deep)] px-3 py-2 text-sm text-white"
+      >
+        {CODING_WORKFLOWS.map(({ value, label }) => (
+          <option key={value} value={value}>{label}</option>
+        ))}
+      </select>
+      <p className="mt-1 text-xs text-slate-500">{CODING_WORKFLOW_HELP}</p>
+    </div>
+  )
+
   const handleCommitSession = async () => {
     if (!activeSession) {
       return
@@ -505,7 +534,7 @@ export function ProjectPlannerPanel({
     try {
       setCommittingSession(true)
       const response = await planningAPI.commit(activeSession.id, {
-        selected_tasks: selectedTasks,
+        selected_tasks: withChosenWorkflow(selectedTasks),
         planner_markdown: plannerMarkdownDraft,
       })
       setActiveSession(response.data)
@@ -519,7 +548,7 @@ export function ProjectPlannerPanel({
       )
     } catch (error) {
       console.error('Failed to commit planning session:', error)
-      alert('Failed to commit the planning session.')
+      alert(apiErrorMessage(error, 'Failed to commit the planning session.'))
     } finally {
       setCommittingSession(false)
     }
@@ -543,7 +572,7 @@ export function ProjectPlannerPanel({
       await loadPlans()
     } catch (error) {
       console.error('Failed to generate legacy plan:', error)
-      alert('Failed to generate a manual planner draft.')
+      alert(apiErrorMessage(error, 'Failed to generate a manual planner draft.'))
     } finally {
       setManualGenerating(false)
     }
@@ -583,7 +612,7 @@ export function ProjectPlannerPanel({
       await loadPlans()
     } catch (error) {
       console.error('Failed to save manual plan:', error)
-      alert('Failed to save the manual planner draft.')
+      alert(apiErrorMessage(error, 'Failed to save the manual planner draft.'))
     } finally {
       setManualSaving(false)
     }
@@ -606,7 +635,7 @@ export function ProjectPlannerPanel({
         plan_title: activeLegacyPlan?.title || manualRequirement.trim(),
         requirement: manualRequirement.trim() || activeLegacyPlan?.requirement,
         source_brain: sourceBrain,
-        tasks: selectedTasks,
+        tasks: withChosenWorkflow(selectedTasks),
       })
       onTasksCommitted(response.data.tasks || [])
       await loadPlans()
@@ -617,7 +646,7 @@ export function ProjectPlannerPanel({
       )
     } catch (error) {
       console.error('Failed to commit manual planner draft:', error)
-      alert('Failed to commit the manual planner draft.')
+      alert(apiErrorMessage(error, 'Failed to commit the manual planner draft.'))
     } finally {
       setManualCommitting(false)
     }
@@ -653,7 +682,7 @@ export function ProjectPlannerPanel({
       await loadPlans()
     } catch (error) {
       console.error('Failed to delete plan:', error)
-      alert('Failed to delete the selected plan.')
+      alert(apiErrorMessage(error, 'Failed to delete the selected plan.'))
     } finally {
       setDeletingPlanId(null)
     }
@@ -1136,6 +1165,7 @@ export function ProjectPlannerPanel({
                         </div>
                       </div>
                       {renderTaskPreview(sessionDraftTasks, setSessionDraftTasks)}
+                      {activeSession.committed_task_ids.length === 0 && renderWorkflowChoice()}
                       <div className="mt-4 flex justify-end">
                         <Button
                           onClick={handleCommitSession}
@@ -1219,6 +1249,7 @@ export function ProjectPlannerPanel({
                   />
                 </div>
                 {renderTaskPreview(manualDraftTasks, setManualDraftTasks)}
+                {manualDraftTasks.length > 0 && renderWorkflowChoice()}
               </div>
 
               <div className="space-y-3">

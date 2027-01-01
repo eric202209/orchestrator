@@ -173,7 +173,7 @@ def _patch_coordinator_delegates(monkeypatch, *, validation_verdict):
     )
     monkeypatch.setattr(
         "app.services.orchestration.coordinators.completion_coordinator._scope_workspace_consistency_to_task_changes",
-        lambda ws, plan, reported_changed_files: ws,
+        lambda ws, plan, reported_changed_files, change_set: ws,
     )
     monkeypatch.setattr(
         "app.services.orchestration.validation.validator.ValidatorService.validate_task_completion",
@@ -213,7 +213,7 @@ def _patch_coordinator_delegates(monkeypatch, *, validation_verdict):
     )
     monkeypatch.setattr(
         "app.services.orchestration.coordinators.completion_coordinator._scope_workspace_consistency_to_task_changes",
-        lambda ws, plan, reported_changed_files: ws,
+        lambda ws, plan, reported_changed_files, change_set: ws,
     )
     # write_working_memory and post_write_check are deferred imports inside the method
     monkeypatch.setattr(

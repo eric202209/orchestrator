@@ -300,6 +300,43 @@ describe('ProjectPlannerPanel', () => {
     expect(onTasksCommitted).toHaveBeenCalledWith(committedTasks)
   })
 
+  it('commits with the chosen workflow and shows why the server refuses', async () => {
+    mockPlanningList.mockResolvedValue({
+      data: [{ ...summary, status: 'completed', current_prompt_id: null }],
+    })
+    mockPlanningGet.mockResolvedValue({ data: createCompletedSession() })
+    mockPlanningCommit.mockRejectedValue({
+      response: { data: { detail: 'The iterative workflow cannot run here.' } },
+    })
+    const alert = vi.spyOn(window, 'alert').mockImplementation(() => undefined)
+
+    await act(async () => {
+      root.render(<ProjectPlannerPanel project={project} onTasksCommitted={vi.fn()} />)
+    })
+    await flush()
+
+    const choice = container.querySelector<HTMLSelectElement>('#planner-workflow')
+    expect(choice?.value).toBe('plan')
+    await act(async () => {
+      choice!.value = 'iterative'
+      choice!.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find((button) => button.textContent?.includes('Commit Tasks to Project'))
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await flush()
+
+    expect(planningAPI.commit).toHaveBeenCalledWith(
+      42,
+      expect.objectContaining({
+        selected_tasks: [expect.objectContaining({ coding_workflow: 'iterative' })],
+      })
+    )
+    expect(alert).toHaveBeenCalledWith('The iterative workflow cannot run here.')
+  })
+
   it('allows discarding a completed uncommitted planning session', async () => {
     const completedSession = createCompletedSession()
     mockPlanningList.mockResolvedValue({

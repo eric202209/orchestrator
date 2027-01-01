@@ -14,6 +14,8 @@ from pathlib import Path
 from types import CodeType
 from typing import Any, Iterable, Iterator, Literal, Optional
 
+from app.source_languages import OTHER_PROGRAM_EXTENSIONS
+
 CommandQuality = Literal[
     "behavioral", "regression_test", "smoke_only", "insufficient", "missing"
 ]
@@ -182,7 +184,14 @@ def pre_existing_python_test_files(
     return [path for path in python_test_files(project_dir) if path not in added]
 
 
-_PRE_EXISTING_SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx"}
+PROGRAM_SOURCE_SUFFIXES = {
+    ".py",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    *OTHER_PROGRAM_EXTENSIONS,
+}
 
 
 def is_product_source_path(path: str | Path, *roots: str | Path) -> bool:
@@ -191,7 +200,7 @@ def is_product_source_path(path: str | Path, *roots: str | Path) -> bool:
     normalized = str(path).replace("\\", "/").lstrip("./")
     if is_python_test_path(normalized, *roots):
         return False
-    return Path(normalized).suffix.lower() in _PRE_EXISTING_SOURCE_SUFFIXES
+    return Path(normalized).suffix.lower() in PROGRAM_SOURCE_SUFFIXES
 
 
 def pre_existing_source_files(
@@ -226,7 +235,7 @@ def pre_existing_source_files(
     for path in root.rglob("*"):
         if not path.is_file():
             continue
-        if path.suffix.lower() not in _PRE_EXISTING_SOURCE_SUFFIXES:
+        if path.suffix.lower() not in PROGRAM_SOURCE_SUFFIXES:
             continue
         try:
             rel = path.relative_to(root)

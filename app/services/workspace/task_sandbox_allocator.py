@@ -23,6 +23,8 @@ from app.services.workspace.workspace_paths import (
     RUNTIME_METADATA_FILENAME,
     WorkspaceCopyRefused,
     copy_project_tree,
+    copy_regular_file,
+    is_hydration_excluded_path,
 )
 
 RUNTIME_SCHEMA_VERSION = 1
@@ -95,9 +97,15 @@ def runtime_task_dir(
 
 
 def _is_git_repo(project_root: Path) -> bool:
+    """Whether the project is a repository, not merely a folder inside one.
+
+    A worktree always holds the whole repository, so a project in a subfolder of
+    a larger one gets a copy of its own folder instead.
+    """
+
     try:
         result = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
+            ["git", "rev-parse", "--show-toplevel"],
             cwd=project_root,
             capture_output=True,
             text=True,
@@ -105,7 +113,8 @@ def _is_git_repo(project_root: Path) -> bool:
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return result.returncode == 0 and result.stdout.strip() == "true"
+    top = result.stdout.removesuffix("\n")
+    return result.returncode == 0 and bool(top) and Path(top) == project_root.resolve()
 
 
 def _build_metadata(
@@ -133,6 +142,42 @@ def _copy_project_tree(project_root: Path, destination: Path) -> None:
         destination,
         ignore=lambda relative: relative.name in HYDRATION_EXCLUDED_NAMES,
     )
+
+
+def _apply_uncommitted_changes(project_root: Path, worktree: Path) -> None:
+    """Give a checkout of the last commit the project's present tracked files.
+
+    Accepted changes are published into the project's files, not committed. A
+    Task that started from the commit would work on source that is out of date,
+    and its result could never be accepted. Files that Git does not track are
+    added by the hydration that follows.
+    """
+
+    listed = _git(
+        project_root,
+        *("diff", "--name-status", "--no-renames", "--no-ext-diff"),
+        *("--ignore-submodules", "-z", "HEAD"),
+    )
+    if listed.returncode != 0:
+        raise TaskSandboxError(
+            f"the changes since the last commit cannot be read: {listed.stderr.strip()}"
+        )
+    fields = listed.stdout.split("\0")
+    for status, relative in zip(fields[::2], fields[1::2]):
+        if is_hydration_excluded_path(Path(relative)):
+            continue
+        target = worktree / relative
+        # Git itself says whether the path exists; a folder that was replaced by
+        # a link counts as deleted, so nothing outside the project is read.
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        if status == "D":
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if (project_root / relative).is_symlink():
+            target.symlink_to((project_root / relative).readlink())
+        else:
+            copy_regular_file(project_root, Path(relative), target)
 
 
 @contextmanager
@@ -468,6 +513,19 @@ def allocate_task_sandbox(
                 f"git worktree add failed for {project_root} -> {sandbox_dir}: "
                 f"{result.stderr.strip()}"
             )
+        try:
+            _apply_uncommitted_changes(project_root, sandbox_dir)
+        except (OSError, ValueError, WorkspaceCopyRefused, TaskSandboxError) as exc:
+            # As below: never leave a partial Runtime Workspace behind.
+            with _git_worktree_lock(project_root):
+                _git(project_root, "worktree", "remove", "--force", str(sandbox_dir))
+            error = TaskSandboxError(
+                f"Failed to bring the Runtime Workspace of {project_root} up to date: "
+                f"{exc}"
+            )
+            if isinstance(exc, WorkspaceCopyRefused):
+                error.failure_category = exc.failure_category
+            raise error from exc
     else:
         try:
             _copy_project_tree(project_root, sandbox_dir)

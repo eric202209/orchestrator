@@ -66,7 +66,7 @@ EXPECTED_SESSION_CALLS = {
     },
     "app/services/orchestration/lifecycle/completion.py": {
         "mark_session_completed": 1,
-        "mark_session_paused": 5,
+        "mark_session_paused": 4,
         "mark_session_running": 1,
     },
     "app/services/orchestration/coordinators/completion_coordinator.py": {

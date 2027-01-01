@@ -6,6 +6,7 @@ export interface Project {
   github_url: string | null;
   branch: string;
   workspace_path?: string | null;
+  resolved_workspace_path?: string;
   created_at: string;
   updated_at: string | null;
 }
@@ -267,6 +268,7 @@ export interface PlannerTaskCandidate {
   plan_position?: number | null;
   estimated_effort?: string | null;
   include?: boolean;
+  coding_workflow?: CodingWorkflow | null;
 }
 
 export type PlanningSessionStatus =

@@ -332,3 +332,56 @@ class TestCollisionAudit:
 
         assert report.total_projects == 1
         assert report.collisions == []
+
+
+def test_git_sandbox_starts_from_the_present_tracked_files(tmp_path):
+    """P52-PRODUCT-25: accepted changes are published, but not committed."""
+
+    repo = _init_git_repo(tmp_path / "project")
+    for name in ("gone.txt", "edited.txt", "linked.txt", "folder/inner.txt"):
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_text("committed\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "files"], cwd=repo, check=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "inner.txt").write_text("outside the project\n")
+
+    (repo / "gone.txt").unlink()
+    (repo / "edited.txt").write_text("published\n")
+    (repo / "linked.txt").unlink()
+    (repo / "linked.txt").symlink_to("edited.txt")
+    (repo / "folder/inner.txt").unlink()
+    (repo / "folder").rmdir()
+    (repo / "folder").symlink_to(outside)
+
+    sandbox = allocate_task_sandbox(
+        repo, project_id=1, task_execution_id=1, runtime_root=tmp_path / "runtime"
+    )
+
+    assert not (sandbox.path / "gone.txt").exists()
+    assert (sandbox.path / "edited.txt").read_text() == "published\n"
+    assert (sandbox.path / "linked.txt").is_symlink()
+    assert not (sandbox.path / "folder/inner.txt").exists()
+    # The project itself and its history are only read.
+    assert (repo / "edited.txt").read_text() == "published\n"
+    assert dispose_task_sandbox(sandbox, project_root=repo).cleanup_complete
+
+
+def test_failed_update_leaves_no_partial_git_sandbox(tmp_path, monkeypatch):
+    from app.services.workspace import task_sandbox_allocator
+
+    repo = _init_git_repo(tmp_path / "project")
+    (repo / "README.md").write_text("published\n")
+    options = dict(project_id=1, task_execution_id=1, runtime_root=tmp_path / "r")
+
+    def full(*_):
+        raise OSError("no space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_sandbox_allocator, "copy_regular_file", full)
+        with pytest.raises(TaskSandboxError, match="no space left"):
+            allocate_task_sandbox(repo, **options)
+    assert not runtime_task_dir(tmp_path / "r", 1, 1).exists()
+    again = allocate_task_sandbox(repo, **options)
+    assert (again.path / "README.md").read_text() == "published\n"

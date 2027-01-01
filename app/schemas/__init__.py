@@ -206,6 +206,7 @@ class PlannerTaskCandidate(BaseModel):
     plan_position: Optional[int] = None
     estimated_effort: Optional[str] = None
     include: bool = True
+    coding_workflow: Optional[Literal["plan", "iterative"]] = None
 
 
 class PlanResponse(BaseModel):

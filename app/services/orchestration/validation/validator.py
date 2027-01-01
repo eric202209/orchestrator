@@ -70,6 +70,7 @@ from .candidate_checks import (
     validate_candidate_delta,
 )
 from .integrity import (
+    PROGRAM_SOURCE_SUFFIXES,
     changed_original_tests,
     check_test_preservation,
     classify_verification_command,
@@ -1778,7 +1779,7 @@ def _has_implementation_source(project_dir: Path, existing_files: set[str]) -> b
     )
 
     return any(
-        Path(path).suffix in {".py", ".js", ".jsx", ".ts", ".tsx"}
+        Path(path).suffix in PROGRAM_SOURCE_SUFFIXES
         and not is_test_path(path)
         and Path(path).name not in {"conftest.py", "setup.py"}
         and (
@@ -4781,8 +4782,10 @@ class ValidatorService:
         if (
             profile == "implementation"
             and not (
-                # What was changed, not what the Task or a Plan names.
-                source_mutation_paths or declared_deletions.intersection(observed_scope)
+                # What was changed, not what the Task or a Plan names. A test, a
+                # document or a setting can be the whole Task: nothing here knows
+                # better, and a person reviews every such change.
+                any(not is_orchestration_internal_path(p) for p in observed_scope)
                 if task_scoped
                 else candidate_files
             )

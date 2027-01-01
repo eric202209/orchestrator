@@ -369,6 +369,10 @@ def _resume_automatic_chain_after_promotion(
     session = db.query(SessionModel).filter(SessionModel.id == session_id).first()
     if not session or session.execution_mode != "automatic":
         return
+    # A review pauses the session. One that was stopped, or had finished its work,
+    # is started again only by the operator.
+    if session.status not in {"paused", "running"} or session.deleted_at:
+        return
     next_task = _get_next_pending_project_task(db, task.project_id)
     if not next_task:
         return

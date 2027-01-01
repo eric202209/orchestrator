@@ -6,7 +6,7 @@ installation, see the [Operations Guide](OPERATIONS.md).
 | Path | Use it for | Status |
 |---|---|---|
 | [Linux](#linux) | Native processes; recommended for coding Tasks | Live-verified on one arm64 deployment |
-| [Windows WSL2](#windows-wsl2) | Docker backend with Ollama or llama.cpp on Windows; cannot run Tasks that change files | Not re-verified for this version |
+| [Windows WSL2](#windows-wsl2) | Docker Desktop backend with Ollama or llama.cpp on Windows; cannot run Tasks that change files | Not re-verified for this version |
 
 macOS is not supported directly: `start.sh` needs Linux tools and `/proc`.
 
@@ -17,7 +17,8 @@ tokens of context for coding Tasks.
 Both paths install the API, worker, planning, read-only Tasks and review. Every
 Task that may change files also needs a sandbox, which is a separate
 [Host setup](#contained-execution-optional) on a Linux Host with systemd and
-Docker; WSL2 is not supported for it. It needs root once, for its installation. The Orchestrator itself runs as an ordinary account.
+its own Docker Engine. Docker Desktop, which the WSL2 path uses, does not fit. It needs
+root once, for its installation. The Orchestrator itself runs as an ordinary account.
 
 ## Linux
 
@@ -160,6 +161,16 @@ Values can come from three places:
 `PLANNING_BACKEND`, `EXECUTION_BACKEND` and `REPAIR_BACKEND` set, the default
 `local_openclaw` does not require an OpenClaw installation.
 
+### Connect a project
+
+In **Projects**, create a project. To work on code that you already have, enter the
+name of its folder in `WORKSPACE_ROOT` under **Existing folder**. If you leave it
+empty, or the folder does not exist, a new folder is created. A repository link is
+kept for reference only; it does not copy files.
+
+Each Task starts from the files that are in the project folder now, including
+changes that are not committed.
+
 ### Plan or Iterative workflow
 
 Each Task uses one of two workflows. Choose it when you create or edit the Task.
@@ -185,7 +196,9 @@ its own limits, `ITERATIVE_EXECUTOR_*` in `config/env.reference.example`. One of
 requests is at most 64 KiB, about 22,000 tokens, so 32,000 tokens of context are
 enough. With less, down to 16,000, the model sees less of its earlier work.
 
-For Ollama, use its `/v1` address. If the limits or the backend do not fit, the Task is refused with the reason. It
+For Ollama, use its `/v1` address. Some of OpenAI's newest models accept tool calls
+only through the Responses API, so they cannot run this workflow; choose Plan for them.
+If the limits or the backend do not fit, the Task is refused with the reason. It
 never changes to the other workflow by itself.
 
 ### Recommended: one OpenAI-compatible server
@@ -327,6 +340,8 @@ Limitations of both profiles:
   [Model Configuration](#model-configuration).
 - **No contained execution.** Tasks that need generated code or tests are refused
   before Planning, with no model request. Inspection-only (`review_only`) Tasks run.
+  The sandbox needs a Docker Engine that runs as a systemd service in the same Linux
+  system. Docker Desktop runs it in a separate one.
 
 ### 1. Prepare Windows and WSL2
 
@@ -501,6 +516,9 @@ To stop the installation, see [WSL2 and Docker](OPERATIONS.md#wsl2-and-docker).
 
 ## Contained Execution (Optional)
 
+Every Task that may change files needs this. Planning, read-only Tasks and review
+work without it.
+
 Generated code and tests run in a disposable Docker container. A small service on
 the Linux Host, the Host Launcher, starts it. The worker reaches the Launcher
 through the Sandbox Gateway, with a Unix socket and a shared key.
@@ -650,7 +668,8 @@ Platform support:
 | Linux x86_64 | Installation and a contained `pytest` run checked on a new Ubuntu 24.04 machine with its own pytest image. No model server was there, so no coding Task has run |
 | Other architectures | Not verified. The code forces no architecture |
 | Application as a non-root user | Contained execution verified on a Host for a non-root container. The whole application was tested as non-root without Docker only |
-| WSL2 | Not supported for contained execution |
+| WSL2 with Docker Desktop | Not supported: `preflight` refuses it, because no `docker.service` runs in the distribution |
+| WSL2 with systemd and its own Docker Engine, installed like Linux | Never tried. The code does not exclude it; `preflight` and `verify` decide |
 
 The `c2-*` commands and `WORKER_ISOLATION_MODE` belong to separate protected
 deployments. The normal product needs none
@@ -684,7 +703,7 @@ not a setup option.
 |---|---|
 | Plan and Task checks | `pytest` |
 | Orchestrator's own check | Python syntax check (`compileall`) of changed files |
-| Not supported | Other languages, `black`, `flake8`, and other commands |
+| Not supported | Running other languages, `black`, `flake8`, and other commands. Tasks can still change such files; review and test these changes yourself |
 | Time | 60 seconds for each run; 10 seconds while a database lock is held |
 | Workspace | 1,024 files, 1 MiB per file, 4 MiB in total |
 | Refused files | Symlinks, and credential-like names such as `.env` or `*.key` |

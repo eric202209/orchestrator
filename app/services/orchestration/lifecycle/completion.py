@@ -275,23 +275,12 @@ class TaskCompletionFinalizer:
                     )[:2000],
                 )
             elif blocked_pending_task:
-                mark_session_paused(session)
-                blockers = type(task_service)(db).get_blocking_prior_tasks(
-                    blocked_pending_task
+                waiting = type(task_service)(db).waiting_reason(blocked_pending_task)
+                mark_session_paused(
+                    session,
+                    alert_level="warning" if waiting else None,
+                    alert_message=waiting,
                 )
-                if blockers:
-                    blocking_summary = ", ".join(
-                        f"#{item.plan_position} {item.title} ({item.status.value})"
-                        for item in blockers[:3]
-                    )
-                    mark_session_paused(
-                        session,
-                        alert_level="warning",
-                        alert_message=(
-                            "Automatic execution is paused because an earlier ordered task "
-                            f"is incomplete: {blocking_summary}"
-                        )[:2000],
-                    )
             else:
                 mark_session_completed(session, completed_at=datetime.now(UTC))
 

@@ -2,6 +2,7 @@ import { apiDate } from '@/lib/apiDate';
 import { useCallback, useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { projectsAPI, tasksAPI } from '../api/client';
+import { apiErrorMessage } from '../lib/apiError';
 import type { Page, Project, Task } from '../types/api';
 import {
   GitBranch,
@@ -27,6 +28,7 @@ function ProjectsList() {
   const [newProjectName, setNewProjectName] = useState('');
   const [newProjectDescription, setNewProjectDescription] = useState('');
   const [newProjectRules, setNewProjectRules] = useState('');
+  const [newProjectFolder, setNewProjectFolder] = useState('');
   const [creatingProject, setCreatingProject] = useState(false);
   const [updatingProject, setUpdatingProject] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -56,6 +58,7 @@ function ProjectsList() {
     setNewProjectName('');
     setNewProjectDescription('');
     setNewProjectRules('');
+    setNewProjectFolder('');
     setShowCreateProject(false);
 
     try {
@@ -63,6 +66,7 @@ function ProjectsList() {
         name: trimmedName,
         description: newProjectDescription.trim() || undefined,
         project_rules: newProjectRules.trim() || undefined,
+        workspace_path: newProjectFolder.trim() || undefined,
       });
       setProjects((current) =>
         current.map((project) => (project.id === tempId ? response.data : project))
@@ -72,9 +76,10 @@ function ProjectsList() {
       setNewProjectName(trimmedName);
       setNewProjectDescription(optimisticProject.description || '');
       setNewProjectRules(optimisticProject.project_rules || '');
+      setNewProjectFolder(newProjectFolder);
       setShowCreateProject(true);
       console.error('Failed to create project:', error);
-      alert('Failed to create project. Please try again.');
+      alert(apiErrorMessage(error, 'Failed to create project. Please try again.'));
     } finally {
       setCreatingProject(false);
     }
@@ -404,6 +409,24 @@ function ProjectsList() {
                   />
                 </div>
                 <div>
+                  <label htmlFor="project-folder" className="block text-xs font-medium text-slate-400 mb-1.5">
+                    Existing folder (optional)
+                  </label>
+                  <input
+                    id="project-folder"
+                    type="text"
+                    value={newProjectFolder}
+                    onChange={(e) => setNewProjectFolder(e.target.value)}
+                    className="w-full rounded-md border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface-deep)] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500/50"
+                    placeholder="my-app"
+                  />
+                  <p className="mt-1 text-xs text-slate-500">
+                    To work on code you already have, put it in a folder inside the projects
+                    directory (see Settings) and name that folder here. A folder that does not exist is
+                    created. Leave it empty to start new.
+                  </p>
+                </div>
+                <div>
                   <label className="block text-xs font-medium text-slate-400 mb-1.5">
                     Project Brief
                   </label>
@@ -433,6 +456,7 @@ function ProjectsList() {
                       setNewProjectName('');
                       setNewProjectDescription('');
                       setNewProjectRules('');
+                      setNewProjectFolder('');
                     }}
                     className="flex-1 rounded-md border border-[color:var(--oc-border-soft)] bg-[color:var(--oc-surface-deep)] px-3 py-2 text-sm text-slate-300 transition-colors hover:border-[color:var(--oc-border)] hover:text-white"
                   >
