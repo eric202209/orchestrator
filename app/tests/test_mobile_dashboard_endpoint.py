@@ -19,7 +19,15 @@ from starlette.requests import Request
 from app.api.v1.endpoints.mobile import get_mobile_connection_info
 from app.config import settings
 from app.dependencies import get_current_active_user
-from app.models import LogEntry, Project, Task, TaskStatus, User
+from app.models import (
+    LogEntry,
+    Project,
+    SessionTask,
+    Task,
+    TaskExecution,
+    TaskStatus,
+    User,
+)
 from app.models import Session as SessionModel
 
 MOBILE_KEY = "test-mobile-key-22b"
@@ -354,11 +362,12 @@ def test_phone_and_administrator_dashboard_report_the_same_statistics(
     assert phone["sessions"] == {"total": 2, "active": 2, "running": 2}
     assert (web["active_sessions"], web["running_sessions"]) == (2, 2)
 
-    status_body = api_client.get(
-        f"/api/v1/mobile/projects/{visible[0].id}/status", headers=MOBILE_HEADERS
-    ).json()
-    assert status_body["tasks"]["total"] == 5
-    assert status_body["tasks"]["pending"] == 1
+    # Opened directly, a retired project still shows its own numbers.
+    for project in (visible[0], hidden[0]):
+        status_body = api_client.get(
+            f"/api/v1/mobile/projects/{project.id}/status", headers=MOBILE_HEADERS
+        ).json()
+        assert status_body["tasks"] == listed["projects"][0]["tasks"]
 
     # The list carries the same numbers, so the phone asks for no project alone.
     for item in listed["projects"]:
@@ -380,6 +389,60 @@ def test_phone_and_administrator_dashboard_report_the_same_statistics(
     api_app.dependency_overrides[get_current_active_user] = lambda: owner
     own = api_client.get("/api/v1/dashboard/attention").json()
     assert (own["total_projects"], own["total_tasks"]) == (1, 5)
+
+
+def test_session_summary_says_why_its_own_attempt_failed(
+    api_client, db_session, monkeypatch
+):
+    """A Task that failed elsewhere in the project is no failure of this session."""
+
+    _enable_mobile_key(monkeypatch)
+    project = _make_project(db_session)
+    summaries = []
+    for attempt, category in (
+        (TaskStatus.FAILED, "resource_exhaustion"),
+        # What Pause leaves behind.
+        (TaskStatus.CANCELLED, None),
+    ):
+        session = _make_session(db_session, project.id, status="paused")
+        session.name = f"{attempt.value} attempt"
+        task = _make_task(
+            db_session,
+            project.id,
+            status=(
+                TaskStatus.FAILED
+                if attempt == TaskStatus.FAILED
+                else TaskStatus.PENDING
+            ),
+        )
+        db_session.add_all(
+            [
+                SessionTask(session_id=session.id, task_id=task.id, status=attempt),
+                TaskExecution(
+                    session_id=session.id,
+                    task_id=task.id,
+                    attempt_number=1,
+                    status=attempt,
+                    failure_category=category,
+                ),
+            ]
+        )
+        db_session.commit()
+        response = api_client.get(
+            f"/api/v1/mobile/sessions/{session.id}/summary", headers=MOBILE_HEADERS
+        )
+        assert response.status_code == 200
+        summaries.append(response.json())
+
+    failed, paused = summaries
+    assert failed["status"] == paused["status"] == "paused"
+    assert "reached its limit" in failed["attempt_failure_explanation"]
+    assert failed["orchestration_state"]["attempt_status"] == "failed"
+    assert "resume_session" not in failed["orchestration_state"]["allowed_actions"]
+
+    assert paused["attempt_failure_explanation"] is None
+    assert paused["task_progress"]["failed"] == 1
+    assert "resume_session" in paused["orchestration_state"]["allowed_actions"]
 
 
 def test_task_search_covers_all_visible_projects_page_by_page(

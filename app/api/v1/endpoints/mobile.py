@@ -118,6 +118,7 @@ from app.schemas import TaskPromotionRequest
 from app.schemas.pagination import paginate
 from app.services.project.lifecycle import assert_project_launch_eligible
 from app.services.query.attention_query_service import AttentionQueryService
+from app.services.tasks.attempt_facts import explain_end
 from app.services.tasks.service import TaskService
 from app.services.planning.task_position_integrity import (
     RetryableTaskPositionLockError,
@@ -196,25 +197,11 @@ def _get_mobile_intervention_or_404(db: Session, session_id: int, intervention_i
     return intervention
 
 
-def _build_task_counts(tasks: list[Task]) -> dict[str, int]:
-    counts = {
-        "total": len(tasks),
-        "pending": 0,
-        "running": 0,
-        "done": 0,
-        "failed": 0,
+def _task_totals(counts: dict[str, int]) -> dict[str, int]:
+    return {
+        "total": sum(counts.values()),
+        **{state.value: counts.get(state.value, 0) for state in TaskStatus},
     }
-    for task in tasks:
-        status_value = _status_value(task.status).lower()
-        if status_value == TaskStatus.RUNNING.value:
-            counts["running"] += 1
-        elif status_value == TaskStatus.DONE.value:
-            counts["done"] += 1
-        elif status_value == TaskStatus.FAILED.value:
-            counts["failed"] += 1
-        elif status_value == TaskStatus.PENDING.value:
-            counts["pending"] += 1
-    return counts
 
 
 def require_mobile_gateway_key(
@@ -461,13 +448,7 @@ def list_projects(request: Request, db: Session = Depends(get_db)):
                 "description": p.description,
                 "created_at": p.created_at.isoformat() if p.created_at else None,
                 "active_sessions": active_sessions.get(p.id, 0),
-                "tasks": {
-                    "total": sum(task_counts.get(p.id, {}).values()),
-                    **{
-                        state.value: task_counts.get(p.id, {}).get(state.value, 0)
-                        for state in TaskStatus
-                    },
-                },
+                "tasks": _task_totals(task_counts.get(p.id, {})),
             }
             for p in projects
         ],
@@ -512,8 +493,9 @@ def get_project_status(
     )
 
     # Get task stats
-    tasks = db.query(Task).filter(Task.project_id == project_id).all()
-    task_stats = _build_task_counts(tasks)
+    task_stats = _task_totals(
+        AttentionQueryService(db).get_task_status_counts_of_project(project_id)
+    )
 
     return {
         "project_id": project_id,
@@ -708,9 +690,10 @@ def get_session_summary(
         .all()
     )
 
-    # Get task progress
-    tasks = db.query(Task).filter(Task.project_id == session.project_id).all()
-    task_counts = _build_task_counts(tasks)
+    # Of the whole project, not only of this session
+    task_progress = _task_totals(
+        AttentionQueryService(db).get_task_status_counts_of_project(session.project_id)
+    )
     dispatch_watchdog = refresh_session_dispatch_watchdog_alert(db, session_id)
     latest_failure = dispatch_watchdog.get("latest_failure")
 
@@ -734,13 +717,7 @@ def get_session_summary(
             if getattr(session, "last_alert_message", None)
             else None
         ),
-        "task_progress": {
-            "total": task_counts["total"],
-            "pending": task_counts["pending"],
-            "done": task_counts["done"],
-            "running": task_counts["running"],
-            "failed": task_counts["failed"],
-        },
+        "task_progress": task_progress,
         "dispatch_watchdog": dispatch_watchdog,
         "latest_failure": latest_failure,
         "recent_logs": [
@@ -752,7 +729,23 @@ def get_session_summary(
             for log in reversed(recent_logs)
         ],
         "orchestration_state": derive_orchestration_state_block(db, session),
+        "attempt_failure_explanation": _attempt_failure_explanation(db, session_id),
     }
+
+
+def _attempt_failure_explanation(db: Session, session_id: int) -> Optional[str]:
+    """Why the session's latest attempt failed; None when it did not fail."""
+
+    latest = (
+        db.query(TaskExecution)
+        .filter(TaskExecution.session_id == session_id)
+        .order_by(TaskExecution.id.desc())
+        .first()
+    )
+    # An attempt that Pause ended is cancelled, not failed.
+    if latest is None or latest.status != TaskStatus.FAILED:
+        return None
+    return explain_end(latest, latest.task.error_message if latest.task else None)
 
 
 @router.get("/mobile/sessions/{session_id}/recovery-context")

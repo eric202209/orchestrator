@@ -258,6 +258,16 @@ class AttentionQueryService:
             counts.setdefault(project_id, {})[status.value] = count
         return counts
 
+    def get_task_status_counts_of_project(self, project_id: int) -> Dict[str, int]:
+        """The same counts for one project the caller was authorized for."""
+        rows = (
+            self.db.query(Task.status, func.count(Task.id))
+            .filter(Task.project_id == project_id)
+            .group_by(Task.status)
+            .all()
+        )
+        return {status.value: count for status, count in rows}
+
     def get_active_sessions_by_project(self, current_user) -> Dict[int, int]:
         """Count of active sessions for each project that has one."""
         rows = (
