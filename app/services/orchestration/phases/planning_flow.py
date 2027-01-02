@@ -654,7 +654,6 @@ def execute_planning_phase(
 
     baseline_results: dict[Any, dict[str, Any]] = {}
     last_problems: list[str] = []
-    guidance_enforced = False
     try:
         while True:
             # Persisted failures of prior executions count too, so a worker
@@ -681,7 +680,7 @@ def execute_planning_phase(
                     workspace_violation_error_cls=workspace_violation_error_cls,
                 )
                 ground_plan(ctx, read)
-                check_plan(ctx, read, guidance_enforced=guidance_enforced)
+                check_plan(ctx, read)
                 verdict = validate_plan(ctx, read)
                 if verdict.accepted:
                     # Acceptance is final only after the pre-mutation baseline
@@ -699,7 +698,6 @@ def execute_planning_phase(
                     timeout_seconds=planning_timeout_seconds,
                 )
                 last_problems = problems
-                guidance_enforced |= rejected.code == "guidance_violation"
                 continue
             return _finish_planning(
                 ctx,

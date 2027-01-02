@@ -6,7 +6,6 @@ import { projectsAPI } from '@/api/client';
 import {
   pilotAPI,
   type PilotSummary,
-  type PilotGuidanceStats,
   type PilotTokenStats,
   type QueueLatencyStats,
   type AuditEventsResponse,
@@ -94,54 +93,6 @@ function PilotSummaryCard({ data, loading }: { data: PilotSummary | null; loadin
           <StatRow label="Success rate" value={fmtPct(data.rates.success_rate)} />
           <StatRow label="Rejection rate" value={fmtPct(data.rates.rejection_rate)} />
           <StatRow label="Timeout rate" value={fmtPct(data.rates.timeout_rate)} />
-        </div>
-      )}
-    </Card>
-  );
-}
-
-function GuidanceCard({ data, loading }: { data: PilotGuidanceStats | null; loading: boolean }) {
-  return (
-    <Card title="Human Guidance">
-      {loading ? (
-        <div className="space-y-2">
-          <Skeleton className="h-4 w-full" />
-          <Skeleton className="h-4 w-3/4" />
-        </div>
-      ) : !data ? (
-        <EmptyState title="No data" description="No guidance data for this project." />
-      ) : (
-        <div>
-          <div className="grid grid-cols-3 gap-1 mb-3 text-center">
-            <div>
-              <p className="text-lg font-semibold text-white">{data.usage.total_injections}</p>
-              <p className="text-[10px] text-slate-500">injections</p>
-            </div>
-            <div>
-              <p className="text-lg font-semibold text-white">{data.conflicts.total}</p>
-              <p className="text-[10px] text-slate-500">conflicts</p>
-            </div>
-            <div>
-              <p className="text-lg font-semibold text-white">{data.conflicts.resolved}</p>
-              <p className="text-[10px] text-slate-500">resolved</p>
-            </div>
-          </div>
-          <StatRow label="Conflict rate" value={fmtPct(data.conflicts.conflict_rate)} />
-          {data.usage.top_entries.length > 0 && (
-            <div className="mt-2">
-              <p className="text-[10px] text-slate-500 mb-1">Top entries</p>
-              {data.usage.top_entries.map((e) => (
-                <div key={e.guidance_id} className="flex items-center justify-between py-0.5">
-                  <span className="text-xs text-slate-400 truncate max-w-[75%]">
-                    · {e.message_preview || `#${e.guidance_id}`}
-                  </span>
-                  <span className="text-xs text-slate-300 tabular-nums ml-2">
-                    ×{e.injection_count}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
         </div>
       )}
     </Card>
@@ -277,7 +228,6 @@ const EVENT_TYPE_OPTIONS = [
   { value: '', label: 'All events' },
   { value: 'TOKEN_USAGE_RECORDED', label: 'Token usage' },
   { value: 'COMPLETION_SYMBOL_VERIFICATION_FAILED', label: 'Symbol verification failed' },
-  { value: 'GUIDANCE_CONFLICT_WARNING', label: 'Guidance conflict' },
 ];
 
 function AuditTimelineCard({
@@ -394,7 +344,6 @@ export default function AdminPilotDashboard() {
   const [lastRefreshed, setLastRefreshed] = useState<string | null>(null);
 
   const [summary, setSummary] = useState<PilotSummary | null>(null);
-  const [guidance, setGuidance] = useState<PilotGuidanceStats | null>(null);
   const [tokens, setTokens] = useState<PilotTokenStats | null>(null);
   const [queue, setQueue] = useState<QueueLatencyStats | null>(null);
 
@@ -414,14 +363,12 @@ export default function AdminPilotDashboard() {
   const fetchAll = useCallback(async () => {
     if (!selectedProjectId) return;
     setLoading(true);
-    const [s, g, t, q] = await Promise.allSettled([
+    const [s, t, q] = await Promise.allSettled([
       pilotAPI.getSummary(selectedProjectId),
-      pilotAPI.getGuidanceStats(selectedProjectId),
       pilotAPI.getTokenStats(selectedProjectId),
       pilotAPI.getQueueLatency(7),
     ]);
     if (s.status === 'fulfilled') setSummary(s.value.data);
-    if (g.status === 'fulfilled') setGuidance(g.value.data);
     if (t.status === 'fulfilled') setTokens(t.value.data);
     if (q.status === 'fulfilled') setQueue(q.value.data);
     setLastRefreshed(new Date().toISOString());
@@ -484,7 +431,7 @@ export default function AdminPilotDashboard() {
               </p>
               <ul className="text-xs text-slate-500 space-y-0.5 list-none">
                 <li>• Run at least one orchestrator session against this project to populate:</li>
-                <li className="pl-3">Human Guidance metrics · Token metrics · Queue latency · Audit events</li>
+                <li className="pl-3">Token metrics · Queue latency · Audit events</li>
               </ul>
             </div>
           )}
@@ -492,7 +439,6 @@ export default function AdminPilotDashboard() {
           {/* 2-column grid */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
             <PilotSummaryCard data={summary} loading={loading} />
-            <GuidanceCard data={guidance} loading={loading} />
             <VerificationCard data={summary} loading={loading} />
             <QueueCard data={queue} loading={loading} />
             <TokenCard data={tokens} loading={loading} />

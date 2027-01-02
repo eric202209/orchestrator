@@ -36,11 +36,6 @@ import type {
   SessionRecoveryContext,
   SessionDigest,
   SessionNarrativeTimeline,
-  HumanGuidanceEntry,
-  HumanGuidanceActivation,
-  HumanGuidanceReadiness,
-  HumanGuidanceConflict,
-  HumanGuidanceRendered,
   OperationalAnalytics,
   FailureAnalytics,
   KnowledgeAnalytics,
@@ -732,118 +727,6 @@ export const dashboardAPI = {
   getAttention: () => apiClient.get<DashboardAttention>("/dashboard/attention"),
 };
 
-export const guidanceAPI = {
-  getReadiness: (
-    projectId: number,
-    params?: { backend?: string; model_family?: string },
-  ) =>
-    apiClient.get<HumanGuidanceReadiness>(
-      `/projects/${projectId}/guidance/readiness`,
-      { params },
-    ),
-
-  patchActivation: (
-    projectId: number,
-    data: {
-      table_enabled: boolean;
-      persistence_enabled: boolean;
-      render_enabled: boolean;
-      injection_enabled: boolean;
-      conflict_detection_enabled: boolean;
-    },
-  ) =>
-    apiClient.patch<HumanGuidanceActivation>(
-      `/projects/${projectId}/guidance/activation`,
-      data,
-    ),
-
-  disableActivation: (projectId: number) =>
-    apiClient.post<HumanGuidanceActivation>(
-      `/projects/${projectId}/guidance/activation/disable`,
-    ),
-
-  list: (
-    projectId: number,
-    params?: { status?: string; limit?: number; offset?: number },
-  ) =>
-    apiClient.get<{ project_id: number; total: number; items: HumanGuidanceEntry[] }>(
-      `/projects/${projectId}/guidance`,
-      { params },
-    ),
-
-  create: (
-    projectId: number,
-    data: {
-      message: string;
-      scope?: string;
-      priority?: number;
-      expires_at?: string | null;
-      backend_targets?: string[] | null;
-      model_targets?: string[] | null;
-      purpose_targets?: string[] | null;
-    },
-  ) =>
-    apiClient.post<HumanGuidanceEntry>(
-      `/projects/${projectId}/guidance`,
-      data,
-    ),
-
-  patch: (
-    guidanceId: number,
-    data: {
-      message?: string;
-      status?: string;
-      priority?: number;
-      expires_at?: string | null;
-      change_reason?: string;
-    },
-  ) =>
-    apiClient.patch<HumanGuidanceEntry>(`/guidance/${guidanceId}`, data),
-
-  archive: (guidanceId: number) =>
-    apiClient.delete<{
-      id: number;
-      status: string;
-      archived_at: string | null;
-      message: string;
-    }>(`/guidance/${guidanceId}`),
-
-  getRendered: (
-    projectId: number,
-    params?: {
-      backend?: string;
-      model_family?: string;
-      purpose?: string;
-      session_id?: number;
-      task_id?: number;
-    },
-  ) =>
-    apiClient.get<HumanGuidanceRendered>(
-      `/projects/${projectId}/guidance/rendered`,
-      { params },
-    ),
-
-  listConflicts: (
-    projectId: number,
-    params?: { status?: string; limit?: number },
-  ) =>
-    apiClient.get<{
-      project_id: number;
-      total: number;
-      items: HumanGuidanceConflict[];
-    }>(`/projects/${projectId}/guidance/conflicts`, { params }),
-
-  patchConflict: (
-    projectId: number,
-    conflictId: number,
-    data: { status: string; resolution_note?: string },
-  ) =>
-    apiClient.patch(
-      `/projects/${projectId}/guidance/conflicts/${conflictId}`,
-      data,
-    ),
-};
-
 export interface PilotSummary {
   computed_at: string;
   project_id: number;
@@ -864,27 +747,6 @@ export interface PilotSummary {
     applicable_tasks: number;
     passed: number | null;
     failed: number;
-  };
-}
-
-export interface PilotGuidanceStats {
-  computed_at: string;
-  project_id: number;
-  usage: {
-    total_injections: number;
-    total_rendered: number;
-    tasks_with_guidance: number;
-    top_entries: Array<{
-      guidance_id: number;
-      message_preview: string;
-      injection_count: number;
-    }>;
-  };
-  conflicts: {
-    total: number;
-    open: number;
-    resolved: number;
-    conflict_rate: number | null;
   };
 }
 
@@ -933,11 +795,6 @@ export interface AuditEventsResponse {
 export const pilotAPI = {
   getSummary: (projectId: number) =>
     apiClient.get<PilotSummary>(`/ops/pilot-summary?project_id=${projectId}`),
-
-  getGuidanceStats: (projectId: number) =>
-    apiClient.get<PilotGuidanceStats>(
-      `/ops/pilot-guidance-stats?project_id=${projectId}`,
-    ),
 
   getTokenStats: (projectId: number) =>
     apiClient.get<PilotTokenStats>(

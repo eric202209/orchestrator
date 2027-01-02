@@ -7,7 +7,7 @@ No prompt injection occurs unless WORKING_MEMORY_INJECTION_ENABLED=True.
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 try:
     from app.services.workspace.file_lock import fcntl as _fcntl  # type: ignore[attr-defined]
@@ -93,23 +93,6 @@ def _extract_active_constraints(orchestration_state: Any) -> List[str]:
 
 _HUMAN_GUIDANCE_LIMIT = 10  # max entries stored/rendered
 
-# Entries whose purpose_targets are exclusively execution-targeted must not appear
-# in WM because WM is injected into the planning context, not the execution runtime.
-_WM_EXCLUDED_SOLE_PURPOSES = frozenset({"execution"})
-
-
-def _is_wm_eligible_entry(entry: Dict[str, Any]) -> bool:
-    """Return True if guidance should be stored in WM (planning-context compatible).
-
-    Excludes entries whose purpose_targets are exclusively {"execution"}.
-    All-purpose, planning, repair, and validation entries are included.
-    """
-    pts = entry.get("purpose_targets")
-    if not pts:
-        return True  # NULL/missing → defaults to "all" → include
-    targets = frozenset(pts) if isinstance(pts, list) else frozenset({str(pts)})
-    return not targets.issubset(_WM_EXCLUDED_SOLE_PURPOSES)
-
 
 def _extract_operator_guidance(
     db: Any,
@@ -193,9 +176,7 @@ def _extract_api_contract(summary: str) -> tuple:
 def render_guidance_block(entries: List) -> List[str]:
     """Return rendered body lines for the Operator Guidance section.
 
-    Shared by _render_content and the rendered-preview API endpoint so the
-    two never drift. Applies the same per-entry 200-char truncation and
-    _HUMAN_GUIDANCE_LIMIT cap used by the full WM render.
+    Each entry is cut at 200 characters; at most _HUMAN_GUIDANCE_LIMIT are shown.
     """
     out: List[str] = []
     for g in entries[-_HUMAN_GUIDANCE_LIMIT:]:
@@ -290,138 +271,6 @@ def _render_content(wm: Dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# HG-P1b: table-backed guidance helpers
-# ---------------------------------------------------------------------------
-
-
-def _resolve_session_context(db: Any, session_id: Any):
-    """Return (project_id, user_id) for a session, or (None, None) on failure."""
-    try:
-        from app.models import Project
-        from app.models import Session as SessionModel
-
-        numeric_sid = int(session_id)
-        session = db.query(SessionModel).filter(SessionModel.id == numeric_sid).first()
-        if not session:
-            return None, None
-        project = (
-            db.query(Project).filter(Project.id == session.project_id).first()
-            if session.project_id
-            else None
-        )
-        return (session.project_id, project.user_id if project else None)
-    except Exception:
-        return None, None
-
-
-def _wm_write_legacy_guidance(
-    db: Any, wm: Dict[str, Any], session_id: Any, task_id: Any
-) -> None:
-    """Write guidance from LogEntry into wm (legacy path, dedup by message)."""
-    existing_guidance: List[Dict[str, Any]] = wm.get("human_guidance") or []
-    seen_messages = {
-        g.get("message", "") if isinstance(g, dict) else str(g)
-        for g in existing_guidance
-    }
-    new_entries = _extract_operator_guidance(db, session_id, task_id)
-    to_add: List[Dict[str, Any]] = []
-    for g in new_entries:
-        msg = g.get("message", "")
-        if msg and msg not in seen_messages:
-            seen_messages.add(msg)
-            to_add.append(g)
-    if to_add:
-        all_guidance = existing_guidance + to_add
-        wm["human_guidance"] = all_guidance[-_HUMAN_GUIDANCE_LIMIT:]
-
-
-def _wm_write_table_guidance(
-    *,
-    db: Any,
-    wm: Dict[str, Any],
-    session_id: Any,
-    task_id: Any,
-    logger: Any,
-    backend: str = "all",
-    model_family: str = "all",
-    purpose: str = "execution",
-) -> None:
-    """HG-P1b: populate wm['human_guidance'] from HumanGuidance table and record usage."""
-    try:
-        from app.services.human_guidance.service import (
-            collect_active_guidance,
-            record_guidance_usage,
-        )
-        from app.services.human_guidance.selection import (
-            select_guidance_for_injection,
-        )
-
-        project_id, user_id = _resolve_session_context(db, session_id)
-
-        numeric_session_id: Optional[int] = None
-        try:
-            numeric_session_id = int(session_id)
-        except (TypeError, ValueError):
-            pass
-
-        numeric_task_id: Optional[int] = None
-        try:
-            numeric_task_id = int(task_id) if task_id is not None else None
-        except (TypeError, ValueError):
-            pass
-
-        all_entries = collect_active_guidance(
-            db,
-            user_id=user_id,
-            project_id=project_id,
-            session_id=numeric_session_id,
-            task_id=numeric_task_id,
-            backend=backend,
-            model_family=model_family,
-            purpose="all",
-        )
-        # Exclude entries targeted exclusively at execution — WM is planning-context.
-        table_entries = [e for e in all_entries if _is_wm_eligible_entry(e)]
-        # Annotate each entry with its effective purposes for downstream observability.
-        for e in table_entries:
-            pts = e.get("purpose_targets") or ["all"]
-            e["effective_purposes"] = pts if isinstance(pts, list) else [str(pts)]
-        logger.info(
-            "[HG_BACKEND] write_working_memory guidance_backend=%s guidance_model_family=%s"
-            " purpose=wm_planning_visible all_candidates=%d eligible=%d",
-            backend,
-            model_family,
-            len(all_entries),
-            len(table_entries),
-        )
-
-        selection = select_guidance_for_injection(table_entries, _INJECTION_BUDGET)
-        rendered_entries = selection["selected"][-_HUMAN_GUIDANCE_LIMIT:]
-        trimmed_entries = selection["trimmed"]
-        wm["human_guidance"] = rendered_entries
-
-        if rendered_entries or trimmed_entries:
-            try:
-                record_guidance_usage(
-                    db,
-                    entries=rendered_entries,
-                    project_id=project_id,
-                    session_id=numeric_session_id,
-                    task_id=numeric_task_id,
-                    trimmed_entries=trimmed_entries,
-                )
-            except Exception as telemetry_exc:
-                logger.warning(
-                    "[WORKING_MEMORY] Guidance usage telemetry failed (non-fatal): %s",
-                    telemetry_exc,
-                )
-    except Exception as exc:
-        logger.warning(
-            "[WORKING_MEMORY] Table-backed guidance write failed (non-fatal): %s", exc
-        )
-
-
-# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -433,8 +282,6 @@ def write_working_memory(
     summary: str,
     logger: Any,
     db: Any = None,
-    guidance_backend: str = "all",
-    guidance_model_family: str = "all",
 ) -> None:
     """Persist WorkingMemory to .agent/working_memory.json after task success.
 
@@ -496,69 +343,14 @@ def write_working_memory(
                     seen_observations.add(reason)
             wm["validation_observations"] = observations[-20:]
 
-            # human_guidance — two paths gated by HUMAN_GUIDANCE_TABLE_ENABLED + P1f activation
-            # P1f: resolve project_id for activation check
-            _project_id: Optional[int] = None
-            if db is not None and session_id is not None:
-                try:
-                    _project_id, _ = _resolve_session_context(db, session_id)
-                except Exception:
-                    pass
-
-            if db is not None and settings.HUMAN_GUIDANCE_TABLE_ENABLED:
-                # P1f: check per-project/session activation (backward compat: no row = True)
-                _use_table = True
-                try:
-                    from app.services.human_guidance.activation import (
-                        check_activation_flag as _check_act,
-                    )
-
-                    _numeric_sid: Optional[int] = None
-                    try:
-                        _numeric_sid = (
-                            int(session_id) if session_id is not None else None
-                        )
-                    except (TypeError, ValueError):
-                        pass
-                    _use_table = _check_act(
-                        db,
-                        project_id=_project_id,
-                        session_id=_numeric_sid,
-                        flag="table_enabled",
-                    )
-                except Exception:
-                    pass
-
-                logger.info(
-                    "[HG_ACTIVATION] project=%s session=%s table_path=%s",
-                    _project_id,
-                    session_id,
-                    _use_table,
-                )
-                logger.info(
-                    "[HG_RUNTIME_PATH] wm_persistence=on wm_table=%s",
-                    _use_table,
-                )
-
-                if _use_table:
-                    # HG-P1b: table-backed path (collects all purposes, filters execution-only)
-                    _wm_write_table_guidance(
-                        db=db,
-                        wm=wm,
-                        session_id=session_id,
-                        task_id=task_id,
-                        logger=logger,
-                        backend=guidance_backend,
-                        model_family=guidance_model_family,
-                        purpose="all",
-                    )
-                else:
-                    _wm_write_legacy_guidance(db, wm, session_id, task_id)
-            elif db is not None:
-                # Global flag off: legacy LogEntry path
-                _wm_write_legacy_guidance(db, wm, session_id, task_id)
-            elif "human_guidance" not in wm:
-                wm["human_guidance"] = []
+            # Remarks belong to the Session they were given in; standing rules
+            # are the project's own rules.
+            if db is not None:
+                remarks = {
+                    entry["message"]: entry
+                    for entry in _extract_operator_guidance(db, session_id, task_id)
+                }
+                wm["human_guidance"] = list(remarks.values())[-_HUMAN_GUIDANCE_LIMIT:]
 
             # implementation_strategy
             if summary:

@@ -373,15 +373,6 @@ class Settings(BaseSettings):
     REPO_MEMORY_INJECTION_ENABLED: bool = False
     # Has no effect any more; it stays because the worker identity records it.
     ARTIFACT_CONTINUATION_ENABLED: bool = False
-    # HG-P1a: dedicated HumanGuidance table.
-    # When False (default), the existing LogEntry path for operator-guidance is authoritative.
-    # When True, the new table is the authority (enabled in HG-P1b+).
-    HUMAN_GUIDANCE_TABLE_ENABLED: bool = False
-
-    # HG-P1c-2: heuristic conflict detection between active guidance and task descriptions.
-    # Warning-only — no task rejection, no planner mutation, no WM mutation.
-    # Only runs when HUMAN_GUIDANCE_TABLE_ENABLED=True.
-    HUMAN_GUIDANCE_CONFLICT_DETECTION_ENABLED: bool = False
 
     # PR20-A1: at completion candidate validation, also run pytest commands
     # quoted in the task's explicit "Acceptance criteria:" section. Off by

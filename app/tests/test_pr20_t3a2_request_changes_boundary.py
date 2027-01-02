@@ -840,15 +840,6 @@ def _run_worker_completion_seam(
     )
     monkeypatch.setattr(worker_module, "_run_virtual_merge_gate", lambda **kwargs: None)
     monkeypatch.setattr(worker_module, "_FailureCoordinator", _FailureCoordinator)
-    monkeypatch.setattr(
-        worker_module,
-        "resolve_guidance_runtime_target",
-        lambda *, backend, runtime_metadata, planning_backend, execution_backend: {
-            "backend": backend,
-            "model_name": runtime_metadata["model"],
-            "model_family": runtime_metadata["model_family"],
-        },
-    )
 
     def _offline_planning_phase(*, ctx, **_kwargs):
         planning_phase_calls.append(

@@ -1609,19 +1609,6 @@ class CompletionCoordinator:
                 summary=wm_summary,
                 logger=logger,
                 db=db,
-                guidance_backend=ctx.guidance_backend,
-                guidance_model_family=ctx.guidance_model_family,
-            ),
-        )
-
-        from app.services.human_guidance.post_write_checker import (
-            run_post_write_check_if_enabled,
-        )
-
-        _checkpointed(
-            "post_write_checker",
-            lambda: run_post_write_check_if_enabled(
-                ctx, reported_changed_files=effective_changed_files or []
             ),
         )
 

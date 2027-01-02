@@ -1084,87 +1084,6 @@ export interface SessionDigest {
   state_hash?: string | null;
 }
 
-// Human Guidance types (HG-P4a)
-export interface HumanGuidanceEntry {
-  id: number;
-  project_id: number | null;
-  session_id: number | null;
-  task_id: number | null;
-  scope: string;
-  message: string;
-  status: string;
-  priority: number;
-  created_at: string | null;
-  updated_at: string | null;
-  expires_at: string | null;
-  created_by: string | null;
-  revision: number;
-  backend_targets: string[];
-  model_targets: string[];
-  purpose_targets: string[];
-}
-
-export interface HumanGuidanceActivation {
-  id: number | null;
-  scope: string | null;
-  project_id: number | null;
-  session_id: number | null;
-  table_enabled: boolean;
-  persistence_enabled: boolean;
-  render_enabled: boolean;
-  injection_enabled: boolean;
-  conflict_detection_enabled: boolean;
-  status: string;
-  enabled_by: string | null;
-  disabled_at: string | null;
-  disabled_by: string | null;
-  created_at: string | null;
-  updated_at: string | null;
-}
-
-export interface HumanGuidanceReadiness {
-  project_id: number;
-  session_id: number | null;
-  requested: HumanGuidanceActivation | null;
-  effective: HumanGuidanceActivation | null;
-  runtime_effective: (HumanGuidanceActivation & { mode: string }) | null;
-  global_flags: Record<string, boolean>;
-  guidance_statistics: {
-    active_guidance: number;
-    selected_guidance: number;
-    trimmed_guidance: number;
-  };
-  backend_statistics: {
-    backend: string;
-    model_family: string;
-    matching_guidance: number;
-    filtered_guidance: number;
-  };
-  purpose_statistics: {
-    all: number;
-    planning: number;
-    execution: number;
-    repair: number;
-    validation: number;
-  };
-  ready: boolean;
-  blocking_reasons: string[];
-}
-
-export interface HumanGuidanceConflict {
-  id: number | null;
-  guidance_id: number | null;
-  guidance_message: string;
-  task_id: number | null;
-  task_title: string;
-  conflict_excerpt: string;
-  conflict_patterns: string[];
-  severity: string;
-  status: string;
-  detected_at: string | null;
-  resolved: boolean;
-}
-
 // Analytics types — Phase 15B-1
 
 export interface OperationalWindow {
@@ -1362,25 +1281,6 @@ export interface DecisionAnalytics {
 }
 
 export type AnalyticsWindow = '7d' | '30d' | 'all_time';
-
-export interface HumanGuidanceRendered {
-  project_id: number;
-  rendered_chars: number;
-  max_chars: number;
-  trimmed: boolean;
-  selected_count: number;
-  trimmed_count: number;
-  selected_ids: number[];
-  trimmed_ids: number[];
-  selection_metadata: Record<string, unknown>;
-  block: string;
-  backend: string;
-  model_family: string;
-  purpose: string;
-  filtered_backend_ids: number[];
-  filtered_target_ids: number[];
-  filtered_purpose_ids: number[];
-}
 
 // Knowledge Library (Phase 16A / 16B)
 

@@ -362,7 +362,6 @@ from app.services.tasks.execution import (
     create_task_execution,
     get_task_execution,
 )
-from app.services.human_guidance.service import resolve_guidance_runtime_target
 from app.services.orchestration.policy import get_policy_profile
 from app.services.orchestration.policy import (
     COMPLETION_REPAIR_TIMEOUT_SECONDS,
@@ -2699,31 +2698,6 @@ def execute_orchestration_task(
                         "planning_runtime": planning_runtime_metadata,
                     },
                 )
-        effective_guidance_planning_backend = (
-            planning_backend_override or resolved_planning_backend
-        )
-        guidance_runtime_metadata = (
-            planning_runtime_metadata
-            if planning_runtime_metadata is not None
-            else runtime_metadata
-        )
-        guidance_target = resolve_guidance_runtime_target(
-            backend=effective_guidance_planning_backend,
-            runtime_metadata=guidance_runtime_metadata,
-            planning_backend=effective_guidance_planning_backend,
-            execution_backend=_resolved_execution_backend,
-        )
-        guidance_backend = guidance_target["backend"]
-        guidance_model_name = guidance_target["model_name"]
-        guidance_model_family = guidance_target["model_family"]
-        logger.info(
-            "[HG_BACKEND] planning_backend=%s execution_backend=%s guidance_backend=%s model_name=%s model_family=%s",
-            effective_guidance_planning_backend,
-            _resolved_execution_backend,
-            guidance_backend,
-            guidance_model_name,
-            guidance_model_family,
-        )
         trace_context_manager = start_langfuse_observation(
             name="orchestrator-task-run",
             as_type="agent",
@@ -3232,13 +3206,10 @@ def execute_orchestration_task(
             task_execution_id=task_execution_id,
             claimed_session_instance_id=_claimed_session_instance_id,
             restore_workspace_snapshot_if_needed=restore_workspace_snapshot_if_needed,
-            planning_backend=effective_guidance_planning_backend,
+            planning_backend=planning_backend_override or resolved_planning_backend,
             execution_backend=_resolved_execution_backend,
-            guidance_backend=guidance_backend,
             acceptance_task_prompt=acceptance_task_prompt,
             acceptance_authority_status=acceptance_authority_status,
-            guidance_model_name=guidance_model_name,
-            guidance_model_family=guidance_model_family,
             runtime_workspace_used=_runtime_sandbox is not None,
             intent_mode=intent_mode,
             planner_contract=planner_contract,
@@ -3465,36 +3436,11 @@ def execute_orchestration_task(
                     inject_working_memory_into_context,
                 )
 
-                # P1f: check per-project/session injection activation (non-fatal)
-                _inject_ok = True
-                if project:
-                    try:
-                        from app.services.human_guidance.activation import (
-                            check_activation_flag as _check_act,
-                        )
-
-                        _inject_ok = _check_act(
-                            db,
-                            project_id=getattr(project, "id", None),
-                            session_id=session_id,
-                            flag="injection_enabled",
-                        )
-                    except Exception:
-                        pass
-
-                if _inject_ok:
-                    inject_working_memory_into_context(
-                        orchestration_state=orchestration_state,
-                        task=task,
-                        logger=logger,
-                    )
-                else:
-                    logger.info(
-                        "[HG_RUNTIME_PATH] wm_injection=off (activation disabled"
-                        " for project=%s session=%s)",
-                        getattr(project, "id", None),
-                        session_id,
-                    )
+                inject_working_memory_into_context(
+                    orchestration_state=orchestration_state,
+                    task=task,
+                    logger=logger,
+                )
             if settings.REPO_MEMORY_INJECTION_ENABLED:
                 from app.services.orchestration.repo_memory import (
                     inject_repo_memory_into_context,
@@ -3503,23 +3449,6 @@ def execute_orchestration_task(
                 inject_repo_memory_into_context(
                     orchestration_state=orchestration_state,
                     logger=logger,
-                )
-            # HG-P1c-2: guidance conflict detection (warning-only, non-blocking).
-            if project and task:
-                from app.services.human_guidance.conflicts import (
-                    run_conflict_detection_if_enabled,
-                )
-
-                run_conflict_detection_if_enabled(
-                    db=db,
-                    project_id=project.id,
-                    session_id=session_id,
-                    task_id=task_id,
-                    user_id=getattr(project, "user_id", None),
-                    task_title=getattr(task, "title", "") or "",
-                    task_description=getattr(task, "description", "") or "",
-                    backend=run_ctx.guidance_backend,
-                    model_family=run_ctx.guidance_model_family,
                 )
             active_failure_phase = "planning"
             _refuse_without_required_tests(run_ctx)
@@ -3539,23 +3468,6 @@ def execute_orchestration_task(
                     "phase": "planning",
                 },
             ) as planning_phase_observation:
-                # HG-P2c: emit backend/HG coverage diagnostic before planning.
-                try:
-                    from app.services.orchestration.phases.planning_guidance_enforcement import (
-                        emit_hg_p2b_worker_coverage as _emit_hg_coverage,
-                    )
-                    from app.config import settings as _cfg
-
-                    _emit_hg_coverage(
-                        execution_backend=_resolved_execution_backend,
-                        resolved_planning_backend=resolved_planning_backend,
-                        use_configured_planning_runtime=use_configured_planning_runtime,
-                        hg_table_enabled=_cfg.HUMAN_GUIDANCE_TABLE_ENABLED,
-                        logger=logger,
-                    )
-                except Exception:
-                    pass  # diagnostic only — never block planning
-
                 original_runtime_service = run_ctx.runtime_service
                 if planning_runtime_service is not None:
                     run_ctx.runtime_service = planning_runtime_service

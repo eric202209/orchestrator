@@ -19,9 +19,6 @@ from app.dependencies import get_current_admin_user, get_db
 from sqlalchemy import func as sa_func
 
 from app.models import (
-    HumanGuidance,
-    HumanGuidanceConflict,
-    HumanGuidanceUsage,
     LogEntry,
     Project,
     Session as SessionModel,
@@ -923,84 +920,6 @@ def ops_pilot_summary(
             "applicable_tasks": total,
             "passed": None,
             "failed": sym_failed,
-        },
-    }
-
-
-@router.get("/pilot-guidance-stats")
-def ops_pilot_guidance_stats(
-    project_id: int = Query(..., description="Project ID"),
-    current_user=Depends(get_current_admin_user),
-    db: Session = Depends(get_db),
-) -> Dict[str, Any]:
-    """HumanGuidanceUsage injection stats and conflict summary for a project."""
-    usage_rows = (
-        db.query(HumanGuidanceUsage)
-        .filter(
-            HumanGuidanceUsage.project_id == project_id,
-            HumanGuidanceUsage.selected.is_(True),
-        )
-        .all()
-    )
-    total_injections = len(usage_rows)
-    total_rendered = sum(1 for r in usage_rows if r.rendered)
-    task_ids_with_guidance: set[int] = {
-        r.task_id for r in usage_rows if r.task_id is not None
-    }
-    tasks_with_guidance = len(task_ids_with_guidance)
-
-    from collections import Counter
-
-    injection_by_guidance: Counter = Counter(
-        r.guidance_id for r in usage_rows if r.guidance_id is not None
-    )
-    top_guidance_ids = [gid for gid, _ in injection_by_guidance.most_common(5)]
-    guidance_map: Dict[int, str] = {}
-    if top_guidance_ids:
-        rows = (
-            db.query(HumanGuidance.id, HumanGuidance.message)
-            .filter(HumanGuidance.id.in_(top_guidance_ids))
-            .all()
-        )
-        guidance_map = {r.id: (r.message or "")[:60] for r in rows}
-
-    top_entries = [
-        {
-            "guidance_id": gid,
-            "message_preview": guidance_map.get(gid, ""),
-            "injection_count": cnt,
-        }
-        for gid, cnt in injection_by_guidance.most_common(5)
-    ]
-
-    conflicts = (
-        db.query(HumanGuidanceConflict)
-        .filter(HumanGuidanceConflict.project_id == project_id)
-        .all()
-    )
-    conflict_total = len(conflicts)
-    conflict_open = sum(1 for c in conflicts if c.status == "open")
-    conflict_resolved = sum(1 for c in conflicts if c.status == "resolved")
-    conflict_rate = (
-        round(conflict_total / tasks_with_guidance, 4)
-        if tasks_with_guidance > 0
-        else None
-    )
-
-    return {
-        "computed_at": datetime.now(UTC).isoformat(),
-        "project_id": project_id,
-        "usage": {
-            "total_injections": total_injections,
-            "total_rendered": total_rendered,
-            "tasks_with_guidance": tasks_with_guidance,
-            "top_entries": top_entries,
-        },
-        "conflicts": {
-            "total": conflict_total,
-            "open": conflict_open,
-            "resolved": conflict_resolved,
-            "conflict_rate": conflict_rate,
         },
     }
 

@@ -8,7 +8,7 @@ asserts the coordinator routes correctly.
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -153,9 +153,6 @@ def _make_ctx(tmp_path):
         restore_workspace_snapshot_if_needed=None,
         planning_backend="test",
         execution_backend="test",
-        guidance_backend="test",
-        guidance_model_name="test",
-        guidance_model_family="test",
     )
     return ctx
 
@@ -206,7 +203,7 @@ def _patch_coordinator_delegates(monkeypatch, *, validation_verdict):
         "app.services.orchestration.coordinators.completion_coordinator._generate_task_summary_with_fallback",
         lambda ctx, summary_prompt: {"output": "Task done", "pn_summary": "Task done"},
     )
-    # write_working_memory and post_write_check are deferred imports inside the method
+    # write_working_memory is a deferred import inside the method
     monkeypatch.setattr(
         "app.services.orchestration.working_memory.write_working_memory",
         _NOOP_FN,
@@ -235,15 +232,11 @@ def test_complete_task_validation_success(tmp_path, monkeypatch):
     accepted_verdict = _make_validation_verdict(status="accepted", accepted=True)
     _patch_coordinator_delegates(monkeypatch, validation_verdict=accepted_verdict)
 
-    with patch(
-        "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",
-        _NOOP_FN,
-    ):
-        result = CompletionCoordinator().complete_task(
-            ctx=ctx,
-            write_project_state_snapshot_fn=_NOOP_FN,
-            save_orchestration_checkpoint_fn=_NOOP_FN,
-        )
+    result = CompletionCoordinator().complete_task(
+        ctx=ctx,
+        write_project_state_snapshot_fn=_NOOP_FN,
+        save_orchestration_checkpoint_fn=_NOOP_FN,
+    )
 
     assert result["status"] == "completed"
     assert result["task_id"] == 1
@@ -308,15 +301,11 @@ def test_completion_publishes_an_eligible_change_set_automatically(
         validate_baseline_publish,
     )
 
-    with patch(
-        "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",
-        _NOOP_FN,
-    ):
-        result = CompletionCoordinator().complete_task(
-            ctx=ctx,
-            write_project_state_snapshot_fn=_NOOP_FN,
-            save_orchestration_checkpoint_fn=_NOOP_FN,
-        )
+    result = CompletionCoordinator().complete_task(
+        ctx=ctx,
+        write_project_state_snapshot_fn=_NOOP_FN,
+        save_orchestration_checkpoint_fn=_NOOP_FN,
+    )
 
     assert result["status"] == "completed"
     review_kwargs = ctx.task_service.change_set_review_decision.call_args.kwargs
@@ -396,15 +385,11 @@ def test_rejected_baseline_publish_never_materializes_captured_runtime_candidate
     ctx.task_service.promote_change_set_into_baseline.side_effect = (
         materialize_candidate
     )
-    with patch(
-        "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",
-        _NOOP_FN,
-    ):
-        result = CompletionCoordinator().complete_task(
-            ctx=ctx,
-            write_project_state_snapshot_fn=_NOOP_FN,
-            save_orchestration_checkpoint_fn=_NOOP_FN,
-        )
+    result = CompletionCoordinator().complete_task(
+        ctx=ctx,
+        write_project_state_snapshot_fn=_NOOP_FN,
+        save_orchestration_checkpoint_fn=_NOOP_FN,
+    )
 
     assert result["reason"] == "baseline_publish_validation_failed"
     assert (canonical / "existing.py").read_bytes() == canonical_before["existing.py"]
@@ -453,15 +438,11 @@ def test_baseline_publish_preflight_exception_never_materializes_candidate(
         lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("preflight exploded")),
     )
 
-    with patch(
-        "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",
-        _NOOP_FN,
-    ):
-        result = CompletionCoordinator().complete_task(
-            ctx=ctx,
-            write_project_state_snapshot_fn=_NOOP_FN,
-            save_orchestration_checkpoint_fn=_NOOP_FN,
-        )
+    result = CompletionCoordinator().complete_task(
+        ctx=ctx,
+        write_project_state_snapshot_fn=_NOOP_FN,
+        save_orchestration_checkpoint_fn=_NOOP_FN,
+    )
 
     assert result["status"] == "failed"
     assert result["reason"] == "baseline_publish_validation_failed"
@@ -498,15 +479,11 @@ def test_planning_contract_cannot_release_a_required_review(tmp_path, monkeypatc
         lambda default_policy, db=None: "hold_nontrivial",
     )
 
-    with patch(
-        "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",
-        _NOOP_FN,
-    ):
-        result = CompletionCoordinator().complete_task(
-            ctx=ctx,
-            write_project_state_snapshot_fn=_NOOP_FN,
-            save_orchestration_checkpoint_fn=_NOOP_FN,
-        )
+    result = CompletionCoordinator().complete_task(
+        ctx=ctx,
+        write_project_state_snapshot_fn=_NOOP_FN,
+        save_orchestration_checkpoint_fn=_NOOP_FN,
+    )
 
     assert result["status"] == "completed"
     projected = (
@@ -568,15 +545,11 @@ def test_canonical_change_set_is_restored_and_held_for_independent_acceptance(
         _CaptureFinalizer,
     )
 
-    with patch(
-        "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",
-        _NOOP_FN,
-    ):
-        result = CompletionCoordinator().complete_task(
-            ctx=ctx,
-            write_project_state_snapshot_fn=_NOOP_FN,
-            save_orchestration_checkpoint_fn=_NOOP_FN,
-        )
+    result = CompletionCoordinator().complete_task(
+        ctx=ctx,
+        write_project_state_snapshot_fn=_NOOP_FN,
+        save_orchestration_checkpoint_fn=_NOOP_FN,
+    )
 
     assert result["status"] == "completed"
     assert finalizer_args["baseline_publish_result"]["held_for_review"] is True
@@ -598,15 +571,11 @@ def test_complete_task_verification_success(tmp_path, monkeypatch):
     accepted_verdict = _make_validation_verdict(status="accepted", accepted=True)
     _patch_coordinator_delegates(monkeypatch, validation_verdict=accepted_verdict)
 
-    with patch(
-        "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",
-        _NOOP_FN,
-    ):
-        result = CompletionCoordinator().complete_task(
-            ctx=ctx,
-            write_project_state_snapshot_fn=_NOOP_FN,
-            save_orchestration_checkpoint_fn=_NOOP_FN,
-        )
+    result = CompletionCoordinator().complete_task(
+        ctx=ctx,
+        write_project_state_snapshot_fn=_NOOP_FN,
+        save_orchestration_checkpoint_fn=_NOOP_FN,
+    )
 
     assert result["status"] == "completed"
 
@@ -819,27 +788,23 @@ def test_complete_task_writes_report_to_durable_project_root(tmp_path, monkeypat
     accepted_verdict = _make_validation_verdict(status="accepted", accepted=True)
     _patch_coordinator_delegates(monkeypatch, validation_verdict=accepted_verdict)
 
-    with patch(
-        "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",
-        _NOOP_FN,
-    ):
-        result = CompletionCoordinator().complete_task(
-            ctx=ctx,
-            write_project_state_snapshot_fn=_NOOP_FN,
-            save_orchestration_checkpoint_fn=_NOOP_FN,
-            build_task_report_payload_fn=lambda db, task_id: {
-                "task_id": task_id,
-                "title": "Test task",
-                "status": "done",
-                "duration_seconds": 1,
-                "structured_state": {},
-                "logs": [],
-            },
-            render_task_report_fn=lambda payload, output_format: {
-                "report": "# Task Report: Test task\n",
-                "format": output_format,
-            },
-        )
+    result = CompletionCoordinator().complete_task(
+        ctx=ctx,
+        write_project_state_snapshot_fn=_NOOP_FN,
+        save_orchestration_checkpoint_fn=_NOOP_FN,
+        build_task_report_payload_fn=lambda db, task_id: {
+            "task_id": task_id,
+            "title": "Test task",
+            "status": "done",
+            "duration_seconds": 1,
+            "structured_state": {},
+            "logs": [],
+        },
+        render_task_report_fn=lambda payload, output_format: {
+            "report": "# Task Report: Test task\n",
+            "format": output_format,
+        },
+    )
 
     assert result["status"] == "completed"
     durable_report = (

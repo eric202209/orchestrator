@@ -2,7 +2,6 @@
 
 Covers:
 - GET /ops/pilot-summary
-- GET /ops/pilot-guidance-stats
 - GET /ops/pilot-token-stats
 - GET /ops/queue-latency (p95 field added)
 """
@@ -14,9 +13,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.models import (
-    HumanGuidance,
-    HumanGuidanceConflict,
-    HumanGuidanceUsage,
     LogEntry,
     Project,
     Session as SessionModel,
@@ -24,13 +20,6 @@ from app.models import (
     TaskExecution,
     TaskStatus,
 )
-
-try:
-    from app.models import GuidanceScope, GuidanceStatus
-except ImportError:
-    GuidanceScope = None
-    GuidanceStatus = None
-
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
 
@@ -218,139 +207,6 @@ class TestPilotSummaryEndpoint:
             f"/api/v1/ops/pilot-summary?project_id={project.id}"
         )
         assert "computed_at" in resp.json()
-
-
-# ── pilot-guidance-stats ──────────────────────────────────────────────────────
-
-
-class TestPilotGuidanceStatsEndpoint:
-    def _make_guidance(self, db: Session, project: Project) -> HumanGuidance:
-        kwargs: dict = {"message": "Test guidance entry", "project_id": project.id}
-        if GuidanceScope is not None:
-            kwargs["scope"] = GuidanceScope.PROJECT
-        if GuidanceStatus is not None:
-            kwargs["status"] = GuidanceStatus.ACTIVE
-        g = HumanGuidance(**kwargs)
-        db.add(g)
-        db.commit()
-        db.refresh(g)
-        return g
-
-    def test_empty_returns_zero_counts(
-        self, authenticated_client: TestClient, project: Project
-    ):
-        resp = authenticated_client.get(
-            f"/api/v1/ops/pilot-guidance-stats?project_id={project.id}"
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["usage"]["total_injections"] == 0
-        assert body["conflicts"]["total"] == 0
-
-    def test_injection_counts_selected_rows(
-        self,
-        authenticated_client: TestClient,
-        db_session: Session,
-        project: Project,
-        task: Task,
-    ):
-        g = self._make_guidance(db_session, project)
-        for i in range(3):
-            db_session.add(
-                HumanGuidanceUsage(
-                    guidance_id=g.id,
-                    project_id=project.id,
-                    task_id=task.id,
-                    selected=True,
-                    rendered=True,
-                )
-            )
-        # One unselected — must not count
-        db_session.add(
-            HumanGuidanceUsage(
-                guidance_id=g.id,
-                project_id=project.id,
-                task_id=task.id,
-                selected=False,
-                rendered=False,
-            )
-        )
-        db_session.commit()
-        resp = authenticated_client.get(
-            f"/api/v1/ops/pilot-guidance-stats?project_id={project.id}"
-        )
-        body = resp.json()
-        assert body["usage"]["total_injections"] == 3
-        assert body["usage"]["total_rendered"] == 3
-
-    def test_top_entries_sorted_by_count(
-        self,
-        authenticated_client: TestClient,
-        db_session: Session,
-        project: Project,
-        task: Task,
-    ):
-        g1 = self._make_guidance(db_session, project)
-        g2 = self._make_guidance(db_session, project)
-        for _ in range(5):
-            db_session.add(
-                HumanGuidanceUsage(
-                    guidance_id=g1.id,
-                    project_id=project.id,
-                    task_id=task.id,
-                    selected=True,
-                    rendered=True,
-                )
-            )
-        for _ in range(2):
-            db_session.add(
-                HumanGuidanceUsage(
-                    guidance_id=g2.id,
-                    project_id=project.id,
-                    task_id=task.id,
-                    selected=True,
-                    rendered=True,
-                )
-            )
-        db_session.commit()
-        resp = authenticated_client.get(
-            f"/api/v1/ops/pilot-guidance-stats?project_id={project.id}"
-        )
-        body = resp.json()
-        entries = body["usage"]["top_entries"]
-        assert entries[0]["guidance_id"] == g1.id
-        assert entries[0]["injection_count"] == 5
-
-    def test_conflict_counts(
-        self,
-        authenticated_client: TestClient,
-        db_session: Session,
-        project: Project,
-    ):
-        db_session.add(
-            HumanGuidanceConflict(
-                project_id=project.id,
-                guidance_message="conflict msg",
-                conflict_excerpt="some code",
-                status="open",
-            )
-        )
-        db_session.add(
-            HumanGuidanceConflict(
-                project_id=project.id,
-                guidance_message="conflict msg 2",
-                conflict_excerpt="other code",
-                status="resolved",
-            )
-        )
-        db_session.commit()
-        resp = authenticated_client.get(
-            f"/api/v1/ops/pilot-guidance-stats?project_id={project.id}"
-        )
-        body = resp.json()
-        assert body["conflicts"]["total"] == 2
-        assert body["conflicts"]["open"] == 1
-        assert body["conflicts"]["resolved"] == 1
 
 
 # ── pilot-token-stats ─────────────────────────────────────────────────────────

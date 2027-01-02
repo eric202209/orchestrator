@@ -16,9 +16,6 @@ from app.services.orchestration.events.telemetry import emit_phase_event
 from app.services.orchestration.phases.plan_target_refinement import (
     show_plan_targets,
 )
-from app.services.orchestration.phases.planning_guidance_enforcement import (
-    plan_guidance_violations,
-)
 from app.services.orchestration.phases.planning_plan_shape import (
     malformed_verification_reasons,
     prune_unmaterialized_expected_files,
@@ -348,10 +345,8 @@ def ground_plan(ctx: OrchestrationRunContext, read: ReadPlan) -> None:
     )
 
 
-def check_plan(
-    ctx: OrchestrationRunContext, read: ReadPlan, *, guidance_enforced: bool
-) -> None:
-    """Reject steps that cannot be executed and unheeded Operator Guidance."""
+def check_plan(ctx: OrchestrationRunContext, read: ReadPlan) -> None:
+    """Reject steps that cannot be executed."""
 
     issues = {
         key: value
@@ -386,22 +381,6 @@ def check_plan(
             output_text=read.output_text,
             codes=["replace_target_ambiguous"],
         )
-    violations = plan_guidance_violations(ctx)
-    if not violations:
-        return
-    if not guidance_enforced:
-        raise PlanRejected(
-            code="guidance_violation",
-            reasons=violations,
-            failure_type=VALIDATION_FAILED,
-            output_text=read.output_text,
-        )
-    ctx.logger.warning(
-        "[GUIDANCE_PLAN_VALIDATION] Plan still violates guidance after "
-        "correction (%d rule(s)); proceeding: %s",
-        len(violations),
-        "; ".join(violations[:2]),
-    )
 
 
 def _correction_reasons(verdict: Any) -> list[str]:

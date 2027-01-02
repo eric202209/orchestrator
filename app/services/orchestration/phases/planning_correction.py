@@ -7,12 +7,10 @@ import json
 import time
 from typing import Any, Iterable
 
+from app.services.orchestration.context.assembly import _recent_operator_guidance
 from app.services.orchestration.events.telemetry import emit_phase_event
 from app.services.orchestration.phases.plan_target_refinement import (
     admit_repair_rendered_sources,
-)
-from app.services.orchestration.phases.planning_guidance_enforcement import (
-    collect_repair_guidance_block,
 )
 from app.services.orchestration.planning.change_prompt import (
     render_observation_for_change,
@@ -37,6 +35,9 @@ from app.services.orchestration.planning.planner import (
 )
 from app.services.orchestration.planning.repair_evidence import (
     record_pending_planning_repair_triplet,
+)
+from app.services.orchestration.planning.repair_faithfulness import (
+    build_faithfulness_prompt_block,
 )
 from app.services.orchestration.planning.source_materialization import (
     describe_provider_visible_source,
@@ -90,9 +91,14 @@ def _correction_prompt(
     observation = render_observation_for_change(
         getattr(ctx, "read_only_observation", None), materialization
     )
+    remarks = _recent_operator_guidance(
+        ctx.db, session_id=ctx.session_id, task_id=ctx.task_id
+    )
     fixed = [
-        # Operator guidance, and the current source the attempt has seen.
-        collect_repair_guidance_block(ctx),
+        build_faithfulness_prompt_block(ctx.prompt or ""),
+        # The current source the attempt has seen.
+        materialization.to_prompt_block() if materialization is not None else "",
+        remarks and f"Remarks of the operator:\n{remarks}",
         render_create_only_guidance(getattr(ctx, "intent_mode", "default")),
         PlannerService._execution_capability_contract(
             runtime_service=ctx.runtime_service, project_dir=project_dir

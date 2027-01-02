@@ -23,7 +23,6 @@ vi.mock('@/api/client', () => ({
   },
   projectsAPI: { getById: vi.fn(), getWorkspaceOverview: vi.fn() },
   sessionsAPI: { getByProject: vi.fn() },
-  guidanceAPI: { getReadiness: vi.fn() },
 }));
 
 afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });

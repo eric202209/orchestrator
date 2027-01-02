@@ -32,9 +32,6 @@ vi.mock('@/api/client', () => ({
     delete: vi.fn(),
     generateSteps: vi.fn(),
   },
-  guidanceAPI: {
-    getReadiness: vi.fn(),
-  },
 }));
 
 // ── fixtures ──────────────────────────────────────────────────────────────────

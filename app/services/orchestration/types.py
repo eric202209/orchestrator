@@ -365,9 +365,6 @@ class OrchestrationRunContext:
     planning_backend: str = "all"
     planning_adaptation_profile: Optional[str] = None
     execution_backend: str = "all"
-    guidance_backend: str = "all"
-    guidance_model_name: str = "unknown"
-    guidance_model_family: str = "all"
     runtime_workspace_used: bool = False
     intent_mode: str = "default"
     planner_contract: Optional[Dict[str, Any]] = None

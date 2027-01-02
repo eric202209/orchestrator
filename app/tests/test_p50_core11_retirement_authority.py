@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from unittest.mock import patch
 
 import pytest
 
@@ -101,15 +100,11 @@ def test_evaluator_pass_needs_the_whole_candidate(
         "validate_baseline_publish",
         lambda **_kwargs: verdict,
     )
-    with patch(
-        "app.services.human_guidance.post_write_checker.run_post_write_check_if_enabled",
-        _NOOP_FN,
-    ):
-        result = CompletionCoordinator().complete_task(
-            ctx=ctx,
-            write_project_state_snapshot_fn=_NOOP_FN,
-            save_orchestration_checkpoint_fn=_NOOP_FN,
-        )
+    result = CompletionCoordinator().complete_task(
+        ctx=ctx,
+        write_project_state_snapshot_fn=_NOOP_FN,
+        save_orchestration_checkpoint_fn=_NOOP_FN,
+    )
 
     assert result["status"] == "completed"
     promoted = ctx.task_service.promote_change_set_into_baseline.called

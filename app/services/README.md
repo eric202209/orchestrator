@@ -6,8 +6,6 @@
   - Backend registry, runtime factory, and provider-specific adapters.
 - `auth/`
   - Authentication rate limiting and user/project authorization helpers.
-- `human_guidance/`
-  - Human Guidance storage, activation, selection, conflict checks, and plan/post-write validation.
 - `integrations/`
   - External service adapters such as GitHub.
 - `model_adaptation/`

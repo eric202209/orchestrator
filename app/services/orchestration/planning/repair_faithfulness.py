@@ -1,8 +1,8 @@
 """10K-a — Planning repair faithfulness guard.
 
-Ensures guidance-violation repairs preserve the original task objective.
-The repair LLM must fix the style violation (e.g. mutable default) without
-substituting unrelated function/class names or file paths.
+Ensures Plan corrections preserve the original task objective: the model must
+fix what was rejected without substituting unrelated function/class names or
+file paths.
 """
 
 from __future__ import annotations
@@ -58,11 +58,7 @@ def build_faithfulness_prompt_block(
         "Task objective (preserve exactly):",
         "- Preserve the original task objective."
         " Do not substitute the requested function, class, or module names with different ones.",
-        "- Only change the minimal parts needed to satisfy the rejection reason"
-        " (e.g. fix a mutable default without renaming the function).",
-        "- If the rejection is a mutable default (= [] or = {}),"
-        " fix only the default value (e.g. = None, initialize inside the function)."
-        " Keep the function name.",
+        "- Only change the minimal parts needed to satisfy the rejection reason.",
         "- Keep verification targeted to the originally requested artifact.",
         f"- Required named artifacts (do not rename or remove): {names}",
     ]

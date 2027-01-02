@@ -741,6 +741,20 @@ class TestInterventionAPIEndpoints:
         )
         assert resp.status_code == 400
 
+    def test_operator_remark_is_stored_without_pausing_the_session(
+        self, authenticated_client: TestClient, api_project_and_session: dict
+    ):
+        session_id = api_project_and_session["session_id"]
+        url = f"/api/v1/sessions/{session_id}/operator-guidance"
+        with patch(_CHECKPOINT_PATH) as mock_cs:
+            mock_cs.return_value.load_checkpoint.return_value = None
+            resp = authenticated_client.post(url, json={"guidance": "Use stdout."})
+            empty = authenticated_client.post(url, json={"guidance": " "})
+        assert resp.status_code == 200
+        assert resp.json()["session_id"] == session_id
+        assert resp.json()["non_blocking"] is True
+        assert empty.status_code == 400
+
     def test_list_interventions_empty(
         self, authenticated_client: TestClient, api_project_and_session: dict
     ):

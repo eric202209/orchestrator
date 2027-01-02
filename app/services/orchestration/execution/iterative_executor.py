@@ -82,7 +82,6 @@ from app.services.orchestration.execution.project_observation import (
 )
 from app.services.orchestration.context.assembly import (
     _recent_operator_guidance,
-    render_active_human_guidance_section,
 )
 from app.services.orchestration.phases.reviewed_change import (
     earlier_failures,
@@ -1073,26 +1072,9 @@ def _continue(ctx: Any, workspace: _Workspace) -> str:
 
 
 def _background(ctx: Any) -> str:
-    """The project's brief and rules, the operator's guidance, and a stored Plan
+    """The project's brief and rules, the operator's remarks, and a stored Plan
     as what it is here: advice."""
 
-    runtime = ctx.runtime_service
-    metadata = (
-        runtime.get_backend_metadata()
-        if hasattr(runtime, "get_backend_metadata")
-        else {}
-    )
-    rules = render_active_human_guidance_section(
-        ctx.db,
-        getattr(ctx.project, "id", None),
-        ctx.session_id,
-        ctx.task_id,
-        getattr(ctx.project, "user_id", None),
-        metadata.get("backend"),
-        metadata.get("model_family"),
-        "execution",
-        MAX_CONTEXT_CHARS,
-    )
     remarks = _recent_operator_guidance(
         ctx.db, session_id=ctx.session_id, task_id=ctx.task_id
     )
@@ -1115,7 +1097,6 @@ def _background(ctx: Any) -> str:
     ]
     parts = (
         *project,
-        rules,
         remarks and f"Remarks of the operator:\n{remarks}",
         steps
         and "A Plan stored for this Task. It is advice; the Task decides:\n"

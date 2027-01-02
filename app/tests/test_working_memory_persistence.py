@@ -10,12 +10,14 @@ Constraints enforced:
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
+from app.models import LogEntry
 from app.services.orchestration.working_memory import (
     SCHEMA_VERSION,
     _FILENAME,
@@ -1376,3 +1378,63 @@ class TestHumanGuidance:
         assert "Earlier Validation Observations" in rendered
         assert "Done with pytest" in rendered
         assert "use PYTHONPATH=src" in rendered
+
+
+def test_remarks_belong_to_the_session_they_were_given_in(
+    tmp_path, monkeypatch, db_session
+):
+    monkeypatch.setattr("app.config.settings.WORKING_MEMORY_PERSISTENCE_ENABLED", True)
+    for session_id, text in ((7, "Only for session 7"), (8, "For session 8")):
+        db_session.add(
+            LogEntry(
+                session_id=session_id,
+                task_id=1,
+                level="INFO",
+                message=f"[OPERATOR_GUIDANCE] {text}",
+            )
+        )
+    db_session.commit()
+
+    def remarks_after(session_id):
+        state = _make_orchestration_state(str(tmp_path))
+        state.session_id = session_id
+        write_working_memory(
+            orchestration_state=state,
+            task=_make_task(task_id=1),
+            summary="done",
+            logger=_make_logger(),
+            db=db_session,
+        )
+        stored = json.loads((tmp_path / ".agent" / _FILENAME).read_text())
+        return [entry["message"] for entry in stored["human_guidance"]]
+
+    assert remarks_after(7) == ["Only for session 7"]
+    assert remarks_after(8) == ["For session 8"]
+
+
+@pytest.mark.parametrize("with_lock", [True, False])
+def test_writes_survive_together_and_without_a_file_lock(
+    tmp_path, monkeypatch, with_lock
+):
+    monkeypatch.setattr("app.config.settings.WORKING_MEMORY_PERSISTENCE_ENABLED", True)
+    if not with_lock:
+        monkeypatch.setattr("app.services.orchestration.working_memory._fcntl", None)
+
+    def write(task_id):
+        write_working_memory(
+            orchestration_state=_make_orchestration_state(str(tmp_path)),
+            task=_make_task(task_id=task_id),
+            summary=f"summary-{task_id}",
+            logger=_make_logger(),
+        )
+
+    threads = [threading.Thread(target=write, args=(i,)) for i in (1, 2)]
+    for thread in threads:
+        thread.start()
+        if not with_lock:
+            thread.join()
+    for thread in threads:
+        thread.join()
+    stored = json.loads((tmp_path / ".agent" / _FILENAME).read_text())
+    assert set(stored["files_by_task"]) == {"1", "2"}
+    assert {s["task_id"] for s in stored["implementation_strategy"]} == {1, 2}

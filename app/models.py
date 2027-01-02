@@ -4856,6 +4856,8 @@ class KnowledgeLifecycleEvent(Base):
     knowledge_item = relationship("KnowledgeItem", back_populates="lifecycle_events")
 
 
+# The Human Guidance rule store is retired (P52-CORE-32-R1). Its five tables and
+# these models stay so that old rows remain readable and deletable.
 class GuidanceScope(str, enum.Enum):
     GLOBAL = "global"
     PROJECT = "project"
