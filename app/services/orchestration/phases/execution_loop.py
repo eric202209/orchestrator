@@ -14,9 +14,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from app.config import settings
-from sqlalchemy import update
 
-from app.models import Session as SessionModel, Task, TaskExecution, TaskStatus
+from app.models import TaskExecution
+from app.services.orchestration.lifecycle.transitions import (
+    SESSION_STOP_STATUSES,
+    reserve_mutation_authority,
+)
 from app.services.orchestration.context.assembly import (
     assemble_execution_prompt,
     render_knowledge_references_block,
@@ -307,50 +310,6 @@ def _persist_step_verification_evidence_records(
         summary["bounded_output_ref"] = evidence_ref
         summaries.append(summary)
     return evidence_ref, summaries
-
-
-_SESSION_STOP_STATUSES = ("stopped", "paused", "awaiting_input")
-
-
-def _committed_session_stop_status(db: Any, session_id: int) -> Optional[str]:
-    """P41-G2-B: the Session stop state as committed, or None if still running.
-
-    Column query, so the Worker's stale ORM ``session`` instance (and any
-    unflushed state on it) is neither trusted nor overwritten.
-    """
-
-    row = (
-        db.query(SessionModel.status, SessionModel.is_active)
-        .filter(SessionModel.id == session_id)
-        .first()
-    )
-    if row is None:
-        return "missing"
-    if row.status in _SESSION_STOP_STATUSES or not row.is_active:
-        return str(row.status)
-    return None
-
-
-def _reserve_mutation_authority(
-    db: Any, session_id: int, task_id: int
-) -> Optional[str]:
-    """Serialize mutation with cancellation using the caller-owned transaction.
-
-    As in G1 completion reservation, the unchanged Task update holds a row
-    write lock (SQLite: database writer lock) until caller commit/rollback.
-    No filesystem atomicity is implied. Never commit inside this helper.
-    Database errors propagate before mutation; the Worker owns rollback.
-    """
-    with db.no_autoflush:
-        result = db.execute(
-            update(Task)
-            .where(Task.id == task_id, Task.status == TaskStatus.RUNNING)
-            .values(status=Task.status, updated_at=Task.updated_at)
-            .execution_options(synchronize_session=False)
-        )
-    if result.rowcount != 1:
-        return "task_authority_lost"
-    return _committed_session_stop_status(db, session_id)
 
 
 def _sandbox_execution_context(
@@ -997,7 +956,7 @@ def execute_step_loop(
         """
 
         def _replace_files(files: Mapping[str, Optional[bytes]]) -> bool:
-            if _reserve_mutation_authority(db, session_id, task_id):
+            if reserve_mutation_authority(db, session_id, task_id):
                 db.rollback()
                 return False
             put_files_back(Path(orchestration_state.project_dir), files)
@@ -1053,7 +1012,7 @@ def execute_step_loop(
         step_index = orchestration_state.current_step_index
         step = orchestration_state.plan[step_index]
         db.refresh(session)
-        if session.status in _SESSION_STOP_STATUSES or not session.is_active:
+        if session.status in SESSION_STOP_STATUSES or not session.is_active:
             return _cancel_for_session_stop(
                 session.status, f"before step {step_index + 1}"
             )
@@ -1183,9 +1142,7 @@ def execute_step_loop(
             debug_repair_appended_tests=debug_repair_appended_tests_by_step.get(
                 step_index
             ),
-            authority_check=lambda: _reserve_mutation_authority(
-                db, session_id, task_id
-            ),
+            authority_check=lambda: reserve_mutation_authority(db, session_id, task_id),
             attempt_context=_sandbox_execution_context(
                 db, ctx, session, session_id, task_id
             ),
@@ -1345,7 +1302,7 @@ def execute_step_loop(
             if any(str(command or "").strip() for command in (step_commands or [])):
                 # P41-G2-B boundary B: no step command, verification, or
                 # runtime dispatch after a committed operator stop.
-                lost_status = _reserve_mutation_authority(db, session_id, task_id)
+                lost_status = reserve_mutation_authority(db, session_id, task_id)
                 if lost_status is not None:
                     return _cancel_for_session_stop(
                         lost_status, f"before step {step_index + 1} commands"
@@ -1375,7 +1332,7 @@ def execute_step_loop(
                     if local_verification_result is not None:
                         step_result = local_verification_result
                     else:
-                        lost_status = _reserve_mutation_authority(
+                        lost_status = reserve_mutation_authority(
                             db, session_id, task_id
                         )
                         if lost_status is not None:
@@ -1588,7 +1545,7 @@ def execute_step_loop(
 
         # Assessment can launch the declared verification even when commands
         # are empty. Reserve again in case an intervening checkpoint committed.
-        lost_status = _reserve_mutation_authority(db, session_id, task_id)
+        lost_status = reserve_mutation_authority(db, session_id, task_id)
         if lost_status is not None:
             return _cancel_for_session_stop(lost_status, "before step verification")
         if sandbox_c2_mode_enabled():
@@ -1612,7 +1569,7 @@ def execute_step_loop(
             ),
             task_execution_id=ctx.task_execution_id,
         )
-        lost_status = _reserve_mutation_authority(db, session_id, task_id)
+        lost_status = reserve_mutation_authority(db, session_id, task_id)
         if lost_status is not None:
             return _cancel_for_session_stop(lost_status, "during step verification")
         step_output = assessment.step_output
@@ -2152,7 +2109,7 @@ def execute_step_loop(
         if step_status == "failed" and assessment.verification_refusal:
             # P44-CORE-01: the verification never started, so no source edit
             # can resolve it. Keep cancellation first, as at every boundary.
-            lost_status = _reserve_mutation_authority(db, session_id, task_id)
+            lost_status = reserve_mutation_authority(db, session_id, task_id)
             if lost_status is not None:
                 return _cancel_for_session_stop(
                     lost_status, f"after step {step_index + 1} verification refusal"

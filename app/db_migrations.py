@@ -1045,6 +1045,203 @@ def _migration_027_protocol_v2_persistence(engine: Engine) -> None:
             connection.execute(text(statement))
 
 
+def _phase28b_compatibility_manifest(
+    *,
+    session_id: int,
+    session_generation_id: str,
+    planning_input_hash: str,
+    provider_identity: str,
+    model_configuration: dict,
+    repository_identity: str,
+) -> dict:
+    """What migration 028 records for a Phase 28B row of a Protocol v2 session.
+
+    Protocol v2 itself is retired (P52-CORE-32). This is the frozen form of its
+    compatibility manifest, so that an old database is upgraded as before.
+    """
+
+    def nfc(value):
+        if isinstance(value, str):
+            return unicodedata.normalize("NFC", value)
+        if isinstance(value, dict):
+            return {key: nfc(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [nfc(item) for item in value]
+        return value
+
+    def digest(value) -> str:
+        canonical = json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    generation = session_generation_id
+    identity = repository_identity.strip().replace("\\", "/")
+    identity = re.sub(r"(?i)(://)[^/@]+@", r"\1", identity).rstrip("/")
+    identity = identity.removesuffix(".git").lower() or None
+    repository = {
+        "identity": identity,
+        "workspace": repository_identity.replace("\\", "/") or None,
+        "revision": None,
+        "dirty": None,
+        "available": bool(identity),
+        "omission_reason": None if identity else "repository_unavailable",
+    }
+    context = {
+        "object_id": None,
+        "subsystem_version": None,
+        "content_hash": None,
+        "repository_revision": None,
+        "freshness": "not_selected",
+        "selection_reason": "not_selected",
+    }
+    structural = {
+        "object_id": None,
+        "schema_version": None,
+        "algorithm_version": None,
+        "content_hash": None,
+        "parent_context_id": None,
+        "freshness": "not_selected",
+    }
+    given = model_configuration
+    configuration = {
+        "provider": provider_identity or "unknown",
+        "backend": str(given.get("backend") or provider_identity or "unknown"),
+        "model": str(given.get("model") or given.get("planner_model") or "unknown"),
+        "reasoning_profile": str(given.get("reasoning_profile") or "default"),
+        "protocol_version": "v2",
+        "stage_configuration_fingerprint": str(
+            given.get("configuration_fingerprint") or digest({"stages": []})
+        ),
+    }
+    project = {"project_id": session_id}
+    # Type, stable key, content, identity and, when left out, the reason.
+    parts = (
+        (
+            "planning_request",
+            f"{generation}:session-request",
+            {"content_hash": planning_input_hash, "legacy_identity": True},
+            {"message_id": "session-request"},
+            None,
+        ),
+        (
+            "clarification_message",
+            f"{generation}:clarification-history",
+            [],
+            {"collection": "clarification_history"},
+            "no_clarifications",
+        ),
+        (
+            "project_metadata",
+            f"project:{session_id}:metadata",
+            {**project, "legacy_identity": True},
+            project,
+            None,
+        ),
+        (
+            "project_rules",
+            f"project:{session_id}:rules",
+            None,
+            project,
+            "not_configured",
+        ),
+        (
+            "repository",
+            f"repository:{identity or repository['workspace'] or generation}",
+            repository,
+            {"repository_identity": identity},
+            repository["omission_reason"],
+        ),
+        (
+            "engineering_context",
+            f"engineering-context:{generation}",
+            context,
+            {"object_id": None},
+            "not_selected",
+        ),
+        (
+            "structural_information",
+            f"structural-information:{generation}",
+            structural,
+            {"object_id": None},
+            "not_selected",
+        ),
+        (
+            "runtime_configuration",
+            f"runtime:{generation}",
+            configuration,
+            {
+                "configuration_fingerprint": configuration[
+                    "stage_configuration_fingerprint"
+                ]
+            },
+            None,
+        ),
+        (
+            "replanning_lineage",
+            f"replan:{generation}",
+            None,
+            {"lineage": False},
+            "not_replanning",
+        ),
+    )
+    sources = []
+    for ordinal, (kind, key, content, metadata, omitted) in enumerate(parts, 1):
+        content = nfc(content)
+        sources.append(
+            {
+                "source_id": (
+                    f"source:{kind}:"
+                    + hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+                ),
+                "source_type": kind,
+                "ordinal": ordinal,
+                "content_hash": digest(content),
+                "identity_metadata": nfc(metadata),
+                "included": omitted is None,
+                "omission_reason": omitted,
+                "redaction_state": "none",
+                "redaction_classes": [],
+                "content": content,
+            }
+        )
+    manifest = {
+        "schema_version": "protocol-v2-input-manifest/1.0",
+        "protocol_version": "v2",
+        "sources": sources,
+        "freshness": {
+            "repository_revision": None,
+            "repository_dirty": None,
+            "engineering_context_freshness": "not_selected",
+            "structural_information_freshness": "not_selected",
+            "selection_timestamps": {},
+            "manifest_built_at": "1970-01-01T00:00:00+00:00",
+        },
+        "redaction": {
+            "marker_version": "typed-redaction/1",
+            "source_count": len(sources),
+            "redacted_source_count": 0,
+            "classes": [],
+        },
+        "configuration_identity": configuration,
+        "repository_identity": repository,
+        "engineering_context_identity": context,
+        "structural_information_identity": structural,
+        "generation_identity": {
+            "session_id": session_id,
+            "session_generation_id": generation,
+            "manifest_generation": 1,
+        },
+    }
+    manifest["manifest_id"] = f"manifest:{digest(nfc(manifest))[:32]}"
+    manifest["manifest_hash"] = digest(nfc(manifest))
+    return manifest
+
+
 def _migration_028_protocol_v2_input_manifest(engine: Engine) -> None:
     """Add the complete immutable Input Manifest to the 28B envelope."""
 
@@ -1079,18 +1276,15 @@ def _migration_028_protocol_v2_input_manifest(engine: Engine) -> None:
             )
         )
 
-    # Phase 28B rows contain enough non-secret identity to form an explicit
-    # compatibility manifest without consulting live project state.  This is
-    # a one-time adapter; later recovery reads only manifest_json.
-    from app.services.planning.input_manifest import InputManifestBuilder
-
+    # Phase 28B rows contain enough identity to form an explicit compatibility
+    # manifest without consulting live project state.
     with engine.begin() as connection:
         rows = (
             connection.execute(
                 text(
                     "SELECT id, planning_session_id, session_generation_id, input_hash, "
-                    "engineering_context_identity, provider_identity, model_configuration, "
-                    "repository_identity FROM planning_protocol_inputs "
+                    "provider_identity, model_configuration, repository_identity "
+                    "FROM planning_protocol_inputs "
                     "WHERE protocol_version = 'v2' AND manifest_json IS NULL"
                 )
             )
@@ -1101,11 +1295,10 @@ def _migration_028_protocol_v2_input_manifest(engine: Engine) -> None:
             raw_configuration = row["model_configuration"]
             if isinstance(raw_configuration, str):
                 raw_configuration = json.loads(raw_configuration)
-            manifest = InputManifestBuilder.from_compatibility_identity(
+            manifest = _phase28b_compatibility_manifest(
                 session_id=int(row["planning_session_id"]),
                 session_generation_id=str(row["session_generation_id"]),
                 planning_input_hash=str(row["input_hash"]),
-                engineering_context_identity=str(row["engineering_context_identity"]),
                 provider_identity=str(row["provider_identity"]),
                 model_configuration=dict(raw_configuration),
                 repository_identity=str(row["repository_identity"]),
@@ -1119,11 +1312,11 @@ def _migration_028_protocol_v2_input_manifest(engine: Engine) -> None:
                 ),
                 {
                     "id": row["id"],
-                    "input_hash": manifest.manifest_hash,
-                    "manifest_id": manifest.manifest_id,
-                    "schema_version": manifest.schema_version,
-                    "manifest_hash": manifest.manifest_hash,
-                    "manifest_json": json.dumps(manifest.to_dict(), ensure_ascii=False),
+                    "input_hash": manifest["manifest_hash"],
+                    "manifest_id": manifest["manifest_id"],
+                    "schema_version": manifest["schema_version"],
+                    "manifest_hash": manifest["manifest_hash"],
+                    "manifest_json": json.dumps(manifest, ensure_ascii=False),
                 },
             )
 

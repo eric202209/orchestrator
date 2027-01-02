@@ -245,7 +245,6 @@ class Settings(BaseSettings):
         "local_openclaw"  # BACKEND_COUPLING: default names OpenClaw directly; future backends register here
     )
     AGENT_SECONDARY_BACKEND: Optional[str] = None
-    PLANNING_PROVIDER: str = "openclaw"
     # Full provider response capture is opt-in and intended for bounded
     # development investigations; normal deployments retain metadata only.
     PLANNING_PROVIDER_RESPONSE_EVIDENCE_CAPTURE: bool = False
@@ -259,8 +258,6 @@ class Settings(BaseSettings):
     PLANNING_DIRECT_MODEL: str = ""
     PLANNING_DIRECT_API_KEY: str = ""
     PLANNING_DIRECT_TIMEOUT_SECONDS: int = 360
-    PLANNING_DIRECT_MAX_COMPLETION_TOKENS: int = 16384
-    PLANNING_DIRECT_TEMPERATURE: float = 0.0
     PLANNING_BACKEND: Optional[str] = None
     EXECUTION_BACKEND: Optional[str] = None
     # Opt-in deployment contract for machines that intentionally expose one

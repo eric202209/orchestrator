@@ -45,7 +45,6 @@ from app.services.agents.interfaces import (
 from app.services.agents.runtime_adapters.openclaw_adapter import (
     has_verified_openclaw_provider_result,
     normalize_openclaw_execution_result,
-    parse_openclaw_provider_result,
 )
 from app.services.agents.runtime_configuration import RuntimeConfiguration
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
@@ -72,10 +71,7 @@ from app.services.orchestration.execution.executor_workspace_binding import (
     ExecutorWorkspaceBinding,
     ExecutorWorkspaceBindingError,
     bind_openclaw_workspace,
-    create_managed_binding,
-    project_local_openclaw_config,
     restricted_openclaw_environment,
-    write_projected_local_auth_profile,
 )
 from app.services.orchestration.validation.runtime_pollution_guard import (
     detect_runtime_pollution,
@@ -146,9 +142,6 @@ OPENCLAW_CLI_LOCK_MARKERS = (
     "session file locked",
     "sessions.json.lock",
 )
-STRICT_PROVIDER_SESSION_PREFIXES = frozenset({"planning-brief", "structured-task-plan"})
-PINNED_OPENCLAW_VERSION = "2026.4.10"
-STRICT_PROVIDER_MAX_OUTPUT_TOKENS = 16_384
 
 # Phase 22C-0: process-lifetime cache for `openclaw --version` diagnostics
 # (see OpenClawSessionService._resolve_openclaw_cli_version).
@@ -195,6 +188,8 @@ _NOISY_OPENCLAW_STDERR_PATTERNS = (
         r"(?:\x1b\[[0-9;]*m)*$"
     ),
 )
+# What a one-shot prompt may take beyond its own timeout, for the CLI to stop.
+PROMPT_TIMEOUT_GRACE_SECONDS = 30
 
 
 class OpenClawSessionError(AgentRuntimeError):
@@ -265,7 +260,7 @@ class OpenClawWorkspaceBindingError(OpenClawSessionError):
 
 
 class OpenClawProviderControlError(OpenClawSessionError):
-    """Raised when strict Protocol v2 controls cannot be proven/applied."""
+    """Raised when the configured OpenClaw model cannot be resolved."""
 
 
 class OpenClawSessionService:
@@ -362,15 +357,8 @@ class OpenClawSessionService:
         result: Any,
         *,
         expected_session_id: str | None = None,
-        strict_provider_result: bool = False,
         capture_response_diagnostics: bool = False,
     ) -> Dict[str, Any]:
-        if strict_provider_result:
-            return parse_openclaw_provider_result(
-                result,
-                expected_session_id=expected_session_id,
-            )
-
         parser_diagnostics = {
             "[OPENCLAW_PARSER][CLI_NONZERO_EXIT]": (
                 "provider_failure",
@@ -505,7 +493,6 @@ class OpenClawSessionService:
         self._runtime_executor_context: Optional[Any] = None
         self._runtime_runner_agent_id: Optional[str] = None
         self._runtime_workspace_previous_cwd_override: Optional[str] = None
-        self._strict_planning_binding: Optional[ExecutorWorkspaceBinding] = None
         self.runtime_configuration = runtime_configuration
         self.backend_role: Optional[str] = (
             runtime_configuration.role.value if runtime_configuration else None
@@ -514,7 +501,6 @@ class OpenClawSessionService:
         self.openclaw_session_key: Optional[str] = None
         self._task_session_id: Optional[str] = None
         self._last_selected_openclaw_agent_id: Optional[str] = None
-        self._strict_provider_controls: Optional[Dict[str, Any]] = None
         self._active_planning_provider_evidence = None
         self.process: Optional[subprocess.Popen] = None
         backend_name = (
@@ -728,7 +714,6 @@ class OpenClawSessionService:
         source_brain: str = "local",
         timeout_seconds: int = 180,
         session_prefix: str = "planning",
-        strict_provider_result: bool = False,
     ) -> List[str]:
         """Build a one-shot CLI agent command for synchronous planning-style tasks."""
 
@@ -737,16 +722,9 @@ class OpenClawSessionService:
         if session_prefix.startswith("planning"):
             runtime_session_key += f"-{uuid.uuid4().hex[:12]}"
             self._bind_planning_session_main_key(runtime_session_key)
-        if strict_provider_result:
-            full_cmd = self._build_openclaw_agent_command(
-                cmd,
-                cwd=self._resolve_execution_cwd(),
-                strict_provider_result=True,
-            )
-        else:
-            full_cmd = self._build_openclaw_agent_command(
-                cmd, cwd=self._resolve_execution_cwd()
-            )
+        full_cmd = self._build_openclaw_agent_command(
+            cmd, cwd=self._resolve_execution_cwd()
+        )
         if source_brain == "local":
             full_cmd.append("--local")
         full_cmd.extend(
@@ -760,8 +738,6 @@ class OpenClawSessionService:
                 str(timeout_seconds),
             ]
         )
-        if strict_provider_result:
-            full_cmd.extend(["--thinking", "off"])
         return full_cmd
 
     def _bind_planning_session_main_key(self, runtime_session_key: str) -> None:
@@ -822,7 +798,6 @@ class OpenClawSessionService:
         base_command: List[str],
         *,
         cwd: Optional[str],
-        strict_provider_result: bool = False,
     ) -> List[str]:
         """Select the explicitly bound invocation agent for the Runtime Workspace.
 
@@ -860,35 +835,24 @@ class OpenClawSessionService:
             _fail(f"Unable to read OpenClaw configuration for runner selection: {exc}")
 
         runtime_context = getattr(self, "_runtime_executor_context", None)
-        strict_binding = getattr(self, "_strict_planning_binding", None) is not None
-        if runtime_context is None and not strict_binding:
+        if runtime_context is None:
             _fail(
                 "OpenClaw invocation has no Runtime Workspace binding; refusing "
                 "direct ProjectRoot or default-agent execution."
             )
 
-        if runtime_context is not None:
-            binding = getattr(self, "_workspace_binding", None)
-            if binding is None:
-                _fail(
-                    "OpenClaw Runtime Workspace has no ephemeral binding; "
-                    "refusing persistent/default agent selection."
-                )
-            agent_id = str(getattr(binding, "agent_id", "") or "").strip()
-            if not agent_id:
-                _fail(
-                    "Ephemeral OpenClaw binding has no selected invocation agent; "
-                    "refusing fallback selection."
-                )
-        else:
-            agent_id = str(
-                getattr(self, "_last_selected_openclaw_agent_id", "") or ""
-            ).strip()
-            if not agent_id:
-                _fail(
-                    "Strict OpenClaw planning has no explicitly selected agent; "
-                    "refusing fallback selection."
-                )
+        binding = getattr(self, "_workspace_binding", None)
+        if binding is None:
+            _fail(
+                "OpenClaw Runtime Workspace has no ephemeral binding; "
+                "refusing persistent/default agent selection."
+            )
+        agent_id = str(getattr(binding, "agent_id", "") or "").strip()
+        if not agent_id:
+            _fail(
+                "Ephemeral OpenClaw binding has no selected invocation agent; "
+                "refusing fallback selection."
+            )
 
         selected_agent = next(
             (
@@ -1010,111 +974,6 @@ class OpenClawSessionService:
         # nested repair runtime from resolving its cwd back to the canonical
         # Project Workspace.
         self.execution_cwd_override = str(context.runtime_workspace)
-
-    def _configured_strict_planning_agent_id(self) -> Optional[str]:
-        configured = os.environ.get(
-            "ORCHESTRATOR_OPENCLAW_PROTOCOL_V2_PLANNING_AGENT", ""
-        ).strip()
-        if configured:
-            return configured
-        try:
-            config = json.loads(
-                self._openclaw_config_path().read_text(encoding="utf-8")
-            )
-        except (OSError, TypeError, ValueError):
-            return None
-        defaults = (config.get("agents") or {}).get("defaults") or {}
-        value = defaults.get("protocolV2PlanningAgent")
-        return str(value).strip() if value else None
-
-    def _bind_dedicated_strict_planning_agent(
-        self, runtime_workspace: Path, agent_id: str
-    ) -> None:
-        """Bind an explicitly configured dedicated planning agent.
-
-        This is Option A of the Protocol v2 isolation contract.  The agent
-        identity must already exist in the operator config; this method only
-        copies that config and rewrites its workspace/session store for one
-        invocation.  It never creates an agent identity or changes persistent
-        OpenClaw state.
-        """
-
-        if getattr(self, "_strict_planning_binding", None) is not None:
-            raise OpenClawAgentSelectionError(
-                "A dedicated Protocol v2 planning binding is already active; "
-                "refusing a second owner"
-            )
-        real_config_path = self._openclaw_config_path()
-        try:
-            config = json.loads(real_config_path.read_text(encoding="utf-8"))
-        except (OSError, TypeError, ValueError) as exc:
-            raise OpenClawAgentSelectionError(
-                "Unable to read configured Protocol v2 planning agent"
-            ) from exc
-        agents = (config.get("agents") or {}).get("list") or []
-        selected = next(
-            (
-                agent
-                for agent in agents
-                if isinstance(agent, dict)
-                and str(agent.get("id") or "").strip() == agent_id
-            ),
-            None,
-        )
-        if selected is None:
-            raise OpenClawAgentSelectionError(
-                f"Configured Protocol v2 planning agent {agent_id!r} does not exist"
-            )
-        model_ref = None
-        runtime_configuration = getattr(self, "runtime_configuration", None)
-        if runtime_configuration is not None:
-            model_ref = self._runtime_openclaw_model_ref_from_config(
-                config,
-                runtime_configuration.model_family,
-            )
-
-        def build_config(binding_dir: Path) -> Dict[str, Any]:
-            agent_dir = binding_dir / "agent"
-            agent_dir.mkdir(mode=0o700)
-            if model_ref is None:
-                raise OpenClawAgentSelectionError(
-                    "Dedicated Protocol v2 planning requires an explicit runtime model"
-                )
-            projected = project_local_openclaw_config(
-                config,
-                model_ref=model_ref,
-                agent_id=agent_id,
-                runtime_workspace=Path(runtime_workspace),
-                agent_dir=agent_dir,
-                state_dir=binding_dir / "state",
-            )
-            write_projected_local_auth_profile(agent_dir, projected)
-            return projected
-
-        # Phase 37 Pre-B-F2C: same managed lifecycle as the runtime binding
-        # (managed root, flock, metadata, 0600 config, forced-termination
-        # release, reconciler visibility). Only the projected local provider
-        # credential is written as a binding-local auth profile.
-        try:
-            binding = create_managed_binding(
-                agent_id=agent_id,
-                task_execution_id=getattr(self, "task_execution_id", None),
-                build_config=build_config,
-            )
-        except ExecutorWorkspaceBindingError as exc:
-            raise OpenClawAgentSelectionError(str(exc)) from exc
-        self._strict_planning_binding = binding
-        self._openclaw_config_path_override = binding.config_path
-        self._last_selected_openclaw_agent_id = agent_id
-
-    def _release_dedicated_strict_planning_agent(self) -> None:
-        binding = getattr(self, "_strict_planning_binding", None)
-        if binding is None:
-            return
-        binding.release()
-        self._strict_planning_binding = None
-        if self._workspace_binding is None:
-            self._openclaw_config_path_override = None
 
     def release_runtime_workspace_binding(self) -> None:
         """Discard the ephemeral config copy from ``bind_runtime_workspace``.
@@ -1254,10 +1113,7 @@ class OpenClawSessionService:
                 ),
             )
             raise error
-        if (
-            self._workspace_binding is None
-            and getattr(self, "_strict_planning_binding", None) is None
-        ) or not self._openclaw_config_path_override:
+        if self._workspace_binding is None or not self._openclaw_config_path_override:
             error = OpenClawWorkspaceBindingError(
                 "Sandboxed OpenClaw invocation has no ephemeral workspace binding"
             )
@@ -1303,146 +1159,6 @@ class OpenClawSessionService:
                 selected_agent_workspace=agent.get("workspace"),
             )
             raise error
-
-    def _configure_strict_provider_controls(self, agent_id: str) -> Dict[str, Any]:
-        """Apply Protocol v2 controls to the ephemeral OpenClaw config.
-
-        OpenClaw 2026.4.10 has no CLI flags for sampling or Qwen reasoning.
-        Its OpenAI-compatible model adapter does propagate
-        ``chat_template_kwargs.enable_thinking`` when the model compatibility
-        mode is ``qwen-chat-template``.  Strict planning therefore mutates
-        only the per-invocation config copy created by workspace binding.
-        """
-
-        # Fail closed unless the override is the active binding's own copy;
-        # never fall back to OPENCLAW_CONFIG_PATH or the persistent config.
-        bound_paths = set()
-        binding = getattr(self, "_workspace_binding", None)
-        if binding is not None:
-            bound_paths.add(Path(binding.config_path))
-        planning_binding = getattr(self, "_strict_planning_binding", None)
-        if planning_binding is not None:
-            bound_paths.add(Path(planning_binding.config_path))
-        config_path = getattr(self, "_openclaw_config_path_override", None)
-        if config_path is None or Path(config_path) not in bound_paths:
-            raise OpenClawProviderControlError(
-                "Strict planning controls require the active ephemeral OpenClaw config"
-            )
-        config_path = Path(config_path)
-        try:
-            config = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, TypeError, ValueError) as exc:
-            raise OpenClawProviderControlError(
-                "Unable to read the ephemeral OpenClaw config for strict planning"
-            ) from exc
-
-        agents = (config.get("agents") or {}).get("list") or []
-        selected = next(
-            (
-                agent
-                for agent in agents
-                if isinstance(agent, dict)
-                and str(agent.get("id") or "").strip() == agent_id
-            ),
-            None,
-        )
-        if selected is None:
-            raise OpenClawAgentSelectionError(
-                f"Selected Protocol v2 planning agent {agent_id!r} is not configured"
-            )
-
-        params = dict(selected.get("params") or {})
-        params["temperature"] = 0
-        params["maxTokens"] = STRICT_PROVIDER_MAX_OUTPUT_TOKENS
-        selected["params"] = params
-
-        defaults = (config.get("agents") or {}).get("defaults") or {}
-        memory_search = defaults.get("memorySearch")
-        if isinstance(memory_search, dict):
-            defaults["memorySearch"] = {**memory_search, "enabled": False}
-        runtime_configuration = getattr(self, "runtime_configuration", None)
-        model_ref = (
-            self._runtime_openclaw_model_ref_from_config(
-                config,
-                runtime_configuration.model_family,
-            )
-            if runtime_configuration is not None
-            else selected.get("model") or defaults.get("model")
-        )
-        if isinstance(model_ref, dict):
-            model_ref = model_ref.get("primary") or model_ref.get("id")
-        model_ref = str(model_ref or "").strip()
-        provider_name, separator, model_id = model_ref.partition("/")
-        if not separator:
-            provider_name, model_id = "openai", model_ref
-        provider_config = ((config.get("models") or {}).get("providers") or {}).get(
-            provider_name
-        )
-        model_entry = next(
-            (
-                model
-                for model in (provider_config or {}).get("models", [])
-                if isinstance(model, dict)
-                and str(model.get("id") or "").strip() == model_id
-            ),
-            None,
-        )
-        if model_entry is None:
-            raise OpenClawProviderControlError(
-                f"Configured planning model {model_ref!r} has no model compatibility entry"
-            )
-
-        compat = dict(model_entry.get("compat") or {})
-        thinking_format = str(compat.get("thinkingFormat") or "").strip()
-        model_is_qwen = "qwen" in model_id.lower()
-        if model_is_qwen:
-            # This is the pinned pi-ai boundary that emits the provider-level
-            # enable_thinking=false request parameter for --thinking off.
-            compat["thinkingFormat"] = "qwen-chat-template"
-            reasoning_parameter = "chat_template_kwargs.enable_thinking=false"
-        elif thinking_format in {
-            "openai",
-            "openrouter",
-            "zai",
-            "qwen",
-            "qwen-chat-template",
-        }:
-            reasoning_parameter = (
-                "enable_thinking=false"
-                if thinking_format in {"zai", "qwen"}
-                else "chat_template_kwargs.enable_thinking=false"
-            )
-        else:
-            raise OpenClawProviderControlError(
-                "Pinned OpenClaw cannot prove reasoning disablement for the configured "
-                f"model {model_ref!r}; no compatible reasoning request format is configured"
-            )
-        model_entry["compat"] = compat
-        config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
-        controls = {
-            "openclaw_version": PINNED_OPENCLAW_VERSION,
-            "agent_id": agent_id,
-            "model": model_ref,
-            "reasoning_disabled": True,
-            "reasoning_request_parameter": reasoning_parameter,
-            "memory_search_enabled": False,
-            "temperature": 0,
-            "max_output_tokens": STRICT_PROVIDER_MAX_OUTPUT_TOKENS,
-            "top_p": {
-                "configured": False,
-                "status": "unsupported_by_pinned_openclaw_cli_adapter",
-            },
-            "stop": {
-                "configured": False,
-                "status": "provider_envelope_boundary_only",
-            },
-            "response_format": {
-                "configured": False,
-                "status": "openclaw_json_envelope_is_adapter_boundary",
-            },
-        }
-        self._strict_provider_controls = controls
-        return controls
 
     def _runtime_result_contract(self) -> Dict[str, Any]:
         project_workspace = None
@@ -1496,19 +1212,9 @@ class OpenClawSessionService:
         not the real, persistent config.
         """
         binding = getattr(self, "_workspace_binding", None)
-        planning_binding = getattr(self, "_strict_planning_binding", None)
-        if binding is not None or planning_binding is not None:
-            env = restricted_openclaw_environment(env)
         if binding is not None:
+            env = restricted_openclaw_environment(env)
             env.update(binding.environment)
-        elif (
-            getattr(self, "_openclaw_config_path_override", None)
-            and planning_binding is not None
-        ):
-            # Dedicated Protocol v2 planning (Phase 37 Pre-B-F2C): a managed
-            # ExecutorWorkspaceBinding whose OPENCLAW_CONFIG_PATH is the same
-            # file as the override and whose state dir is invocation-local.
-            env.update(planning_binding.environment)
         return env
 
     def _workspace_binding_spawn_kwargs(self) -> Dict[str, Any]:
@@ -1518,9 +1224,7 @@ class OpenClawSessionService:
         a SIGKILLed worker; holding the inherited flock keeps its binding
         classified ACTIVE so reconciliation never removes it underneath it.
         """
-        binding = getattr(self, "_workspace_binding", None) or getattr(
-            self, "_strict_planning_binding", None
-        )
+        binding = getattr(self, "_workspace_binding", None)
         pass_fds = binding.subprocess_pass_fds() if binding is not None else ()
         return {"pass_fds": pass_fds} if pass_fds else {}
 
@@ -1794,11 +1498,9 @@ class OpenClawSessionService:
         invocation_kind: str,
         isolate_workspace_context: bool = False,
         no_output_timeout_seconds: Optional[int] = None,
-        strict_provider_result: bool = False,
         expected_project_root: Optional[str] = None,
         openclaw_version: Optional[str] = None,
         git_containment_active: bool = False,
-        provider_controls: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Return comparable OpenClaw subprocess metadata without logging prompt text."""
 
@@ -1858,8 +1560,6 @@ class OpenClawSessionService:
                 (prompt or "").encode("utf-8")
             ).hexdigest()[:12],
             "no_output_timeout_seconds": no_output_timeout_seconds,
-            "strict_provider_result": strict_provider_result,
-            "provider_controls": provider_controls,
             # Phase 22C-0 diagnostics: make selected agent, resolved project
             # root, OpenClaw version, and git containment status directly
             # readable from run-start identity without reconstructing them
@@ -1877,15 +1577,6 @@ class OpenClawSessionService:
         if not text:
             return 0
         return max(1, (len(text) + 3) // 4)
-
-    @staticmethod
-    def _provider_deadline_remaining(
-        started_at: float, timeout_seconds: int, *, now: float | None = None
-    ) -> float:
-        """Return remaining strict-provider time without resetting on output."""
-
-        observed_at = time.monotonic() if now is None else now
-        return max(0.0, started_at + timeout_seconds - observed_at)
 
     @staticmethod
     def _is_bounded_debug_repair_diagnostic_label(
@@ -1990,14 +1681,8 @@ class OpenClawSessionService:
         invocation_kind: str = "prompt",
         isolate_workspace_context: bool = False,
         no_output_timeout_seconds: Optional[int] = None,
-        strict_provider_result: bool = False,
     ) -> tuple[subprocess.CompletedProcess[str], Dict[str, Any]]:
         self._require_protected_provider_execution()
-        if strict_provider_result and cwd is None:
-            raise OpenClawAgentSelectionError(
-                "Strict Protocol v2 planning cannot launch without an explicitly "
-                "resolved project-scoped agent workspace"
-            )
         if cwd is None and (
             self.task_model is not None or self.session_model is not None
         ):
@@ -2007,9 +1692,6 @@ class OpenClawSessionService:
         self._validate_runtime_invocation_boundary(cwd)
 
         started_at = time.monotonic()
-        effective_no_output_timeout_seconds = (
-            None if strict_provider_result else no_output_timeout_seconds
-        )
         first_output_at: Optional[float] = None
         last_output_at: Optional[float] = None
         previous_output_at: Optional[float] = None
@@ -2061,11 +1743,8 @@ class OpenClawSessionService:
                         model=model,
                         provider_endpoint_class=endpoint or f"openclaw_cli:{backend}",
                         effective_timeout_seconds=timeout_seconds,
-                        transport_timeout_seconds=(
-                            timeout_seconds
-                            if strict_provider_result
-                            else timeout_seconds + 30
-                        ),
+                        transport_timeout_seconds=timeout_seconds
+                        + PROMPT_TIMEOUT_GRACE_SECONDS,
                         invocation_kind=invocation_kind,
                         provider_api_streaming=None,
                         partial_response_available_in_current_nonstreaming_path=None,
@@ -2077,14 +1756,9 @@ class OpenClawSessionService:
                 )
         diagnostics: Dict[str, Any] = {
             "timeout_seconds": timeout_seconds,
-            "timeout_with_cleanup_seconds": (
-                timeout_seconds if strict_provider_result else timeout_seconds + 30
-            ),
-            "provider_deadline_seconds": (
-                timeout_seconds if strict_provider_result else None
-            ),
-            "cleanup_grace_seconds": 5 if strict_provider_result else None,
-            "no_output_timeout_seconds": effective_no_output_timeout_seconds,
+            "timeout_with_cleanup_seconds": timeout_seconds
+            + PROMPT_TIMEOUT_GRACE_SECONDS,
+            "no_output_timeout_seconds": no_output_timeout_seconds,
             "no_output_timeout": False,
             "timed_out": False,
             "cancelled": False,
@@ -2113,11 +1787,9 @@ class OpenClawSessionService:
                 cwd=cwd,
                 invocation_kind=invocation_kind,
                 isolate_workspace_context=isolate_workspace_context,
-                no_output_timeout_seconds=effective_no_output_timeout_seconds,
-                strict_provider_result=strict_provider_result,
+                no_output_timeout_seconds=no_output_timeout_seconds,
                 expected_project_root=expected_project_root,
                 git_containment_active=git_guard_shim_dir is not None,
-                provider_controls=getattr(self, "_strict_provider_controls", None),
             ),
         }
 
@@ -2211,16 +1883,11 @@ class OpenClawSessionService:
                 partial_response_seen = self._partial_model_content_seen(
                     stdout_text, stderr_text
                 )
-                if strict_provider_result:
-                    response_received = has_verified_openclaw_provider_result(
-                        stdout_text, stderr_text
+                response_received = self._text_contains_model_content(stdout_text)
+                if not response_received:
+                    response_received = bool(
+                        self._recover_json_like_output_from_stderr(stderr_text)
                     )
-                else:
-                    response_received = self._text_contains_model_content(stdout_text)
-                    if not response_received:
-                        response_received = bool(
-                            self._recover_json_like_output_from_stderr(stderr_text)
-                        )
                 if response_received:
                     activity_state = "terminal_response"
                     response_ready_event.set()
@@ -2252,12 +1919,12 @@ class OpenClawSessionService:
             )
         )
         try:
-            if effective_no_output_timeout_seconds:
+            if no_output_timeout_seconds:
                 first_output_task = asyncio.create_task(first_output_event.wait())
                 try:
                     done, _ = await asyncio.wait(
                         {first_output_task, stream_task},
-                        timeout=effective_no_output_timeout_seconds,
+                        timeout=no_output_timeout_seconds,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if first_output_task not in done and stream_task not in done:
@@ -2270,12 +1937,9 @@ class OpenClawSessionService:
                         diagnostics["no_output_timeout_elapsed_seconds"] = round(
                             no_output_elapsed, 3
                         )
-                        if strict_provider_result:
-                            await cleanup_process()
-                        else:
-                            await self._terminate_process_with_bounded_reap(
-                                process, diagnostics
-                            )
+                        await self._terminate_process_with_bounded_reap(
+                            process, diagnostics
+                        )
                         diagnostics["return_code"] = process.returncode
                         stream_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
@@ -2283,7 +1947,7 @@ class OpenClawSessionService:
                         raise OpenClawNoOutputTimeoutError(
                             (
                                 "OpenClaw prompt produced no output before "
-                                f"{effective_no_output_timeout_seconds}s"
+                                f"{no_output_timeout_seconds}s"
                             ),
                             diagnostics,
                         )
@@ -2295,11 +1959,7 @@ class OpenClawSessionService:
             try:
                 done, _ = await asyncio.wait(
                     {stream_task, response_ready_task},
-                    timeout=(
-                        self._provider_deadline_remaining(started_at, timeout_seconds)
-                        if strict_provider_result
-                        else timeout_seconds + 30
-                    ),
+                    timeout=timeout_seconds + PROMPT_TIMEOUT_GRACE_SECONDS,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
@@ -2317,13 +1977,7 @@ class OpenClawSessionService:
                     await stream_task
                     await asyncio.wait_for(
                         process.wait(),
-                        timeout=(
-                            self._provider_deadline_remaining(
-                                started_at, timeout_seconds
-                            )
-                            if strict_provider_result
-                            else timeout_seconds + 30
-                        ),
+                        timeout=timeout_seconds + PROMPT_TIMEOUT_GRACE_SECONDS,
                     )
                     diagnostics["cleanup_status"] = "completed"
                 return_code = process.returncode
@@ -2341,12 +1995,9 @@ class OpenClawSessionService:
             diagnostics["timed_out"] = True
             diagnostics["diagnostic_category"] = "timeout"
             diagnostics["timeout_boundary"] = diagnostics.get("timeout_boundary") or (
-                "provider_timeout" if strict_provider_result else "process_timeout"
+                "process_timeout"
             )
-            if strict_provider_result:
-                await cleanup_process()
-            else:
-                await self._terminate_process_with_bounded_reap(process, diagnostics)
+            await self._terminate_process_with_bounded_reap(process, diagnostics)
             diagnostics["return_code"] = process.returncode
             timeout_error = asyncio.TimeoutError()
             timeout_error.runtime_diagnostics = diagnostics
@@ -2356,10 +2007,7 @@ class OpenClawSessionService:
             diagnostics["timeout_boundary"] = (
                 diagnostics.get("timeout_boundary") or "caller_cancelled"
             )
-            if strict_provider_result:
-                await cleanup_process()
-            else:
-                await self._terminate_process_with_bounded_reap(process, diagnostics)
+            await self._terminate_process_with_bounded_reap(process, diagnostics)
             diagnostics["return_code"] = process.returncode
             exc.runtime_diagnostics = diagnostics
             raise
@@ -2581,14 +2229,12 @@ class OpenClawSessionService:
         proc: subprocess.CompletedProcess[str],
         *,
         expected_session_id: str | None = None,
-        strict_provider_result: bool = False,
     ) -> Dict[str, Any]:
         """Normalize subprocess output into the same payload shape as streaming execution."""
 
         return self._parse_openclaw_response(
             proc,
             expected_session_id=expected_session_id,
-            strict_provider_result=strict_provider_result,
         )
 
     def reports_context_overflow(self, result: Optional[Dict[str, Any]]) -> bool:
@@ -3390,11 +3036,12 @@ class OpenClawSessionService:
                                 emit_live_logs=True,
                             ),
                         ),
-                        timeout=timeout_seconds + 30,
+                        timeout=timeout_seconds + PROMPT_TIMEOUT_GRACE_SECONDS,
                     )
 
                     return_code = await asyncio.wait_for(
-                        process.wait(), timeout=timeout_seconds + 30
+                        process.wait(),
+                        timeout=timeout_seconds + PROMPT_TIMEOUT_GRACE_SECONDS,
                     )
                     cleanup_status = "completed"
                     unregister_process_group(process.pid)
@@ -3467,7 +3114,8 @@ class OpenClawSessionService:
                             self._diagnostic_label_architecture(diagnostic_label)
                         ),
                         "timeout_seconds": timeout_seconds,
-                        "timeout_with_cleanup_seconds": timeout_seconds + 30,
+                        "timeout_with_cleanup_seconds": timeout_seconds
+                        + PROMPT_TIMEOUT_GRACE_SECONDS,
                         "duration_seconds": round(time.monotonic() - started_at, 3),
                         "stdout_chars": len(stdout_text),
                         "stderr_chars": len(stderr_text),
@@ -3588,7 +3236,8 @@ class OpenClawSessionService:
                             self._diagnostic_label_architecture(diagnostic_label)
                         ),
                         "timeout_seconds": timeout_seconds,
-                        "timeout_with_cleanup_seconds": timeout_seconds + 30,
+                        "timeout_with_cleanup_seconds": timeout_seconds
+                        + PROMPT_TIMEOUT_GRACE_SECONDS,
                         "planning_prompt_size": len(prompt or ""),
                         "planning_duration": round(duration_seconds, 3),
                         "duration_seconds": round(duration_seconds, 3),
@@ -3899,21 +3548,14 @@ class OpenClawSessionService:
                 "The OpenClaw adapter cannot represent provider-specific invocation options."
             )
         self._require_supported_enforcement_route()
-        strict_provider_result = session_prefix in STRICT_PROVIDER_SESSION_PREFIXES
         planning_temp_dir = None
         previous_cwd_override = self.execution_cwd_override
         try:
-            if (
-                session_prefix in {"planning", *STRICT_PROVIDER_SESSION_PREFIXES}
-                and self.project_id is not None
-            ):
+            if session_prefix == "planning" and self.project_id is not None:
                 # Phase 37 Pre-B-F2B-S2: this block's `finally` releases the
                 # service's binding, so it must never run on a binding owned
                 # by another lifecycle (e.g. a worker dispatch).
-                if (
-                    self._workspace_binding is not None
-                    or getattr(self, "_strict_planning_binding", None) is not None
-                ):
+                if self._workspace_binding is not None:
                     raise OpenClawAgentSelectionError(
                         "Planning invocation requires an unbound OpenClaw "
                         "runtime; refusing to replace or release a workspace "
@@ -3959,32 +3601,13 @@ class OpenClawSessionService:
                     is_sandboxed=True,
                 )
                 self.execution_cwd_override = str(runtime_workspace)
-                dedicated_agent_id = (
-                    self._configured_strict_planning_agent_id()
-                    if strict_provider_result
-                    else None
-                )
-                if dedicated_agent_id:
-                    self._bind_dedicated_strict_planning_agent(
-                        runtime_workspace, dedicated_agent_id
-                    )
-                else:
-                    self.bind_runtime_workspace(context)
-                if strict_provider_result:
-                    selected_agent_id = self._last_selected_openclaw_agent_id
-                    if not selected_agent_id:
-                        raise OpenClawAgentSelectionError(
-                            "No explicitly selected Protocol v2 planning agent "
-                            "matches the bound runtime workspace"
-                        )
-                    self._configure_strict_provider_controls(selected_agent_id)
+                self.bind_runtime_workspace(context)
 
             full_cmd = self.build_cli_agent_command(
                 prompt,
                 source_brain=source_brain,
                 timeout_seconds=timeout_seconds,
                 session_prefix=session_prefix,
-                strict_provider_result=strict_provider_result,
             )
             isolated_temp_dir = None
             if isolate_workspace_context:
@@ -4003,7 +3626,6 @@ class OpenClawSessionService:
                     invocation_kind=session_prefix,
                     isolate_workspace_context=isolate_workspace_context,
                     no_output_timeout_seconds=no_output_timeout_seconds,
-                    strict_provider_result=strict_provider_result,
                 )
             finally:
                 if isolated_temp_dir is not None:
@@ -4060,7 +3682,6 @@ class OpenClawSessionService:
         finally:
             if planning_temp_dir is not None:
                 self.release_runtime_workspace_binding()
-                self._release_dedicated_strict_planning_agent()
                 self.execution_cwd_override = previous_cwd_override
                 planning_temp_dir.cleanup()
         runtime_session_id = full_cmd[full_cmd.index("--session-id") + 1]
@@ -4072,7 +3693,6 @@ class OpenClawSessionService:
                     if session_prefix.startswith("planning")
                     else None
                 ),
-                strict_provider_result=strict_provider_result,
             )
         except Exception as exc:
             evidence = self._finish_active_planning_provider_evidence(

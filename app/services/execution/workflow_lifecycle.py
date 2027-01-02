@@ -2058,7 +2058,7 @@ def propagate_workflow_identity(parent: Any, child: Any, role: Any) -> None:
 
 # Interactive Planning runs synchronously under one claimed PlanningSession
 # generation; the scope carries that identity into ``invoke_runtime_prompt``
-# for both Protocol v1 synthesis and Protocol v2 stage providers.
+# for the synthesis requests of a planning session.
 _PLANNING_IDENTITY: ContextVar[WorkflowRuntimeIdentity | None] = ContextVar(
     "planning_workflow_identity", default=None
 )

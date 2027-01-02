@@ -22,19 +22,8 @@ from app.models import (
     TaskExecution,
     TaskStatus,
 )
-from app.services.planning.providers.base import (
-    PlanningArtifactKind,
-    PlanningProviderExecutionError,
-    PlanningRequest,
-    PlanningRuntimeOptions,
-    ReasoningControls,
-    SamplingControls,
-)
-from app.services.planning.providers.direct_openai_compatible import (
-    DirectOpenAICompatiblePlanningProvider,
-    _reported_usage,
-)
-from app.services.planning.providers.openclaw import OpenClawPlanningProvider
+from app.services.agents.agent_runtime import invoke_runtime_prompt
+from app.services.agents.runtime_configuration import BackendRole
 from app.services.agents.providers.ollama_adapter import OllamaRuntime
 from app.services.agents.providers.openai_adapter import OpenAIResponsesRuntime
 from app.services.agents.providers.openai_chat_adapter import (
@@ -98,42 +87,6 @@ class _AsyncClient:
         if self.usage is not None:
             body["usage"] = self.usage
         return _Response(body)
-
-
-class _SyncResponse:
-    status_code = 200
-    headers = {"content-type": "text/event-stream"}
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def iter_bytes(self):
-        yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
-        yield b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
-        yield b"data: [DONE]\n\n"
-
-
-class _SyncClient:
-    calls: list[dict] = []
-
-    def __init__(self, *, timeout):
-        self.timeout = timeout
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def stream(self, method, url, *, headers, content):
-        self.calls.append({"method": method, "url": url, "body": json.loads(content)})
-        return _SyncResponse()
-
-    def close(self):
-        return None
 
 
 @pytest.fixture
@@ -398,18 +351,6 @@ def test_usage_normalization_keeps_missing_counts_missing(reported, expected):
     assert (tuple(usage.values()) if usage else None) == expected
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        b'{"choices": [], "usage": {"prompt_tokens": 9}}',
-        b'data: {"choices": []}\n\ndata: {"usage": {"prompt_tokens": 9}}\n\n'
-        b"data: [DONE]\n\n",
-    ],
-)
-def test_direct_planning_usage_is_read_from_either_response_mode(body):
-    assert _reported_usage(body) == {"prompt_tokens": 9}
-
-
 def test_exhausted_request_is_refused_before_transport(
     budget_db, enforced, monkeypatch
 ):
@@ -471,17 +412,16 @@ def test_enforced_openclaw_planning_refusal_keeps_unsupported_classification(
     monkeypatch.setattr(settings, "LOW_RESOURCE_SINGLE_MODEL", False)
     monkeypatch.setattr(settings, "PLANNING_BACKEND", "local_openclaw")
     monkeypatch.setattr(settings, "PLANNER_MODEL", "qwen-local")
-    request = PlanningRequest(
-        artifact_kind=PlanningArtifactKind.PLANNING_BRIEF,
-        prompt="planning prompt",
-        protocol_input={"bounded": True},
-        runtime_options=PlanningRuntimeOptions(timeout_seconds=60),
-    )
 
-    with pytest.raises(PlanningProviderExecutionError) as exc_info:
-        OpenClawPlanningProvider(db).generate(request)
+    with pytest.raises(wl.WorkflowEnforcementUnsupported) as exc_info:
+        invoke_runtime_prompt(
+            db,
+            "planning prompt",
+            timeout_seconds=60,
+            session_prefix="planning",
+            role=BackendRole.PLANNING,
+        )
 
-    assert exc_info.value.classification == "workflow_enforcement_unsupported"
     assert wl.is_workflow_dispatch_refusal(exc_info.value)
 
 
@@ -856,19 +796,19 @@ def test_other_http_owners_share_the_same_admission_boundary(
     ) == [(ReservationStatus.COMPLETED.value, "legacy")]
 
 
-def test_protocol_v2_direct_provider_uses_planning_identity_admission(
+def test_planning_session_request_uses_planning_identity_admission(
     budget_db, enforced, monkeypatch
 ):
     db_path, db = budget_db
-    monkeypatch.setattr(settings, "PLANNING_DIRECT_BASE_URL", "http://direct.test/v1")
-    monkeypatch.setattr(settings, "PLANNING_DIRECT_MODEL", "qwen-local")
-    monkeypatch.setattr(settings, "PLANNING_DIRECT_API_KEY", "")
-    monkeypatch.setattr(settings, "PLANNING_DIRECT_TIMEOUT_SECONDS", 60)
-    monkeypatch.setattr(settings, "PLANNING_DIRECT_MAX_COMPLETION_TOKENS", 128)
     monkeypatch.setattr(
-        "app.services.planning.providers.direct_openai_compatible.httpx.Client",
-        _SyncClient,
+        "app.services.agents.providers.openai_chat_adapter.httpx.AsyncClient",
+        _AsyncClient,
     )
+    monkeypatch.setattr(settings, "LOW_RESOURCE_SINGLE_MODEL", False)
+    monkeypatch.setattr(settings, "PLANNING_BACKEND", "openai_chat_completions")
+    monkeypatch.setattr(settings, "PLANNING_DIRECT_BASE_URL", "http://direct.test/v1")
+    monkeypatch.setattr(settings, "PLANNING_DIRECT_API_KEY", "")
+    monkeypatch.setattr(settings, "PLANNER_MODEL", "qwen-local")
     project = Project(name="P49 ARCH 10 planning")
     db.add(project)
     db.flush()
@@ -883,20 +823,18 @@ def test_protocol_v2_direct_provider_uses_planning_identity_admission(
     db.commit()
     assert wl.bind_planning_root(db, planning.id).value == "CREATED"
     identity = wl.require_planning_identity(db, planning.id, planning.generation_id)
-    request = PlanningRequest(
-        artifact_kind=PlanningArtifactKind.PLANNING_BRIEF,
-        prompt="application-owned planning prompt",
-        protocol_input={"bounded": True},
-        runtime_options=PlanningRuntimeOptions(timeout_seconds=60),
-        reasoning=ReasoningControls(enabled=False),
-        sampling=SamplingControls(temperature=0),
-    )
 
     with planning_identity_scope(identity):
-        response = DirectOpenAICompatiblePlanningProvider(db).generate(request)
+        result = invoke_runtime_prompt(
+            db,
+            "application-owned planning prompt",
+            timeout_seconds=60,
+            session_prefix="planning",
+            role=BackendRole.PLANNING,
+        )
 
-    assert response.candidate_text == "ok"
-    assert len(_SyncClient.calls) == 1
+    assert result["output"] == "ok"
+    assert len(_AsyncClient.calls) == 1
     assert _raw(
         db_path,
         "SELECT status FROM provider_request_reservations WHERE workflow_uuid = ?",

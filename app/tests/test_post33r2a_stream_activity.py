@@ -10,8 +10,14 @@ import sys
 import pytest
 
 import app.services.agents.openclaw_service as openclaw_service_module
+from app.services.agents import openclaw_service
 from app.services.agents.openclaw_service import OpenClawSessionError
 from app.services.agents.openclaw_service import OpenClawSessionService
+
+
+@pytest.fixture(autouse=True)
+def _no_timeout_grace(monkeypatch):
+    monkeypatch.setattr(openclaw_service, "PROMPT_TIMEOUT_GRACE_SECONDS", 0)
 
 
 def _service() -> OpenClawSessionService:
@@ -29,7 +35,6 @@ def _service() -> OpenClawSessionService:
     service.task_model = None
     service.execution_cwd_override = None
     service.logged_entries = []
-    service._strict_provider_controls = None
     service._log_entry = lambda level, message, metadata=None, commit=False: service.logged_entries.append(
         (level, message, metadata)
     )
@@ -83,7 +88,6 @@ async def _invoke(
             _command(body),
             timeout_seconds=timeout_seconds,
             cwd=cwd,
-            strict_provider_result=True,
         )
     except BaseException as exc:
         diagnostics = getattr(exc, "runtime_diagnostics", None)
@@ -198,7 +202,7 @@ async def test_diagnostic_only_stderr_timeout_has_no_partial_model_response(tmp_
 async def test_timeout_log_uses_metadata_only_schema(tmp_path):
     service = _service()
     canary = "synthetic-timeout-response-canary"
-    partial = json.dumps({"payloads": [{"text": canary}]})
+    partial = json.dumps({"payloads": [{"text": canary}]})[:-1]
 
     _, runtime_diagnostics = await _invoke(
         service,
@@ -314,7 +318,6 @@ async def test_caller_cancellation_is_distinguished_and_cleaned(tmp_path):
             _command("import time; time.sleep(60)"),
             timeout_seconds=2,
             cwd=str(tmp_path),
-            strict_provider_result=True,
         )
     )
     await asyncio.sleep(0.05)

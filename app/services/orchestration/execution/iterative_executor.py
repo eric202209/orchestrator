@@ -70,15 +70,15 @@ from app.services.orchestration.execution.type_check import (
     observation,
     observe_type_check,
 )
-from app.services.orchestration.phases.execution_loop import (
-    _reserve_mutation_authority,
+from app.services.orchestration.lifecycle.transitions import (
+    reserve_mutation_authority,
 )
-from app.services.orchestration.planning.read_only_discovery import (
+from app.services.orchestration.execution.project_observation import (
     DiscoveryContractError,
     DiscoveryRequest,
-    _observe_entry,
-    _validate_search_scope,
     execute_discovery_request,
+    observe_entry,
+    validate_search_scope,
 )
 from app.services.orchestration.context.assembly import (
     _recent_operator_guidance,
@@ -142,7 +142,8 @@ test contradicts what you expect, look at the source again before you decide whi
 of them is wrong.
 
 Rules:
-- Every answer is a tool call.
+- Every answer is a tool call. Send related actions together in one answer, for \
+example reading several files, or several edits and the test that checks them.
 - You can change and add files where the Task needs it, also tests, data and \
 project configuration. Add a test to the project when the Task asks for one or \
 nothing existing checks the change. Do not weaken existing tests.
@@ -319,10 +320,10 @@ class _Workspace:
         return min(REQUEST_SECONDS, left)
 
     def list_files(self, path: str) -> str:
-        scope = _validate_search_scope(path)
+        scope = validate_search_scope(path)
         base = self.root
         if scope != ".":
-            _observe_entry(self.root, scope)
+            observe_entry(self.root, scope)
             base = self.root / scope
         if base.is_file():
             return scope
@@ -345,7 +346,7 @@ class _Workspace:
     def _readable(self, path: str) -> Any:
         if _credential_like(Path(path).name):
             raise _Refused("this file may hold credentials and is not shown")
-        return _observe_entry(self.root, path, require_file=True)
+        return observe_entry(self.root, path, require_file=True)
 
     def read_file(self, path: str, start_line: int = 1, end_line: int = 0) -> str:
         seen = self._readable(path)
@@ -371,7 +372,7 @@ class _Workspace:
         found = execute_discovery_request(
             self.root,
             DiscoveryRequest(
-                "search_text", query=pattern, paths=(_validate_search_scope(path),)
+                "search_text", query=pattern, paths=(validate_search_scope(path),)
             ),
         )
         lines = [
@@ -418,7 +419,7 @@ class _Workspace:
         return said
 
     def delete_file(self, path: str) -> str:
-        name = _observe_entry(self.root, path, require_file=True).path
+        name = observe_entry(self.root, path, require_file=True).path
         self._apply({"op": "delete_file", "path": path})
         return f"Deleted {name.value}. Earlier test results no longer count."
 
@@ -432,7 +433,7 @@ class _Workspace:
             self.root,
             list(operations),
             accepted_path_authority=self.scope,
-            authority_check=lambda: _reserve_mutation_authority(
+            authority_check=lambda: reserve_mutation_authority(
                 self.ctx.db, self.ctx.session_id, self.ctx.task_id
             ),
             attempt_context=self.context,

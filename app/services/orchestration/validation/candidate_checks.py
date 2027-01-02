@@ -1705,6 +1705,32 @@ def missing_required_acceptance_files(task_text: str, snapshot: Path) -> list[st
     ]
 
 
+def required_tests(task_text: str, project_dir: Path) -> list[str]:
+    """What the Task's required acceptance commands run, as far as it can run here.
+
+    Completion runs these commands itself and decides; it also reports a file
+    that is missing or was changed.
+    """
+
+    from app.services.orchestration.execution.sandbox_gateway import (
+        sandbox_pytest_arguments,
+    )
+
+    targets = [
+        argument
+        for command in independent_acceptance_pytest_commands(task_text).admitted
+        for argument in command.pytest_args
+        if not argument.startswith("-")
+    ]
+    return [
+        target
+        for target in targets
+        if (project_dir / target.partition("::")[0]).is_file()
+        and sandbox_pytest_arguments(f"python -m pytest {target}", project_dir)
+        is not None
+    ]
+
+
 def _run_task_acceptance(
     *,
     project_dir: Path,

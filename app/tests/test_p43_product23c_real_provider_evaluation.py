@@ -26,6 +26,7 @@ from app.services.orchestration.coordinators.failure_coordinator import (
     FailureCoordinator,
 )
 from app.services.orchestration.error_handler import EnhancedErrorHandler
+from app.services.orchestration.execution import project_observation
 from app.services.orchestration.planning import read_only_discovery
 from app.services.orchestration.worker_boundary import disposable_c2_execution_mode
 from app.tests import test_p43_product22_c2_c3b_live_execution as c3b
@@ -221,7 +222,7 @@ def test_discovery_search_runs_rg_with_fixed_argv_and_no_shell(tmp_path, monkeyp
         calls.append((argv, kwargs))
         return real_run(argv, **kwargs)
 
-    monkeypatch.setattr(read_only_discovery.subprocess, "run", run)
+    monkeypatch.setattr(project_observation.subprocess, "run", run)
     request = read_only_discovery.parse_discovery_request(
         json.dumps(
             {
@@ -242,7 +243,7 @@ def test_discovery_search_runs_rg_with_fixed_argv_and_no_shell(tmp_path, monkeyp
 
 def test_discovery_search_still_fails_closed_without_rg(tmp_path, monkeypatch):
     (tmp_path / "pkg").mkdir()
-    monkeypatch.setattr(read_only_discovery.shutil, "which", lambda name: None)
+    monkeypatch.setattr(project_observation.shutil, "which", lambda name: None)
     request = read_only_discovery.DiscoveryRequest(
         action="search_text", query="x", paths=("pkg",)
     )

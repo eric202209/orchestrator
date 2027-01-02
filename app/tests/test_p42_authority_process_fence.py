@@ -6,7 +6,7 @@ import sqlite3
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app.services.orchestration.phases.execution_loop import _reserve_mutation_authority
+from app.services.orchestration.lifecycle.transitions import reserve_mutation_authority
 
 
 def _cancel(path, attempted, blocked, release, committed):
@@ -45,7 +45,7 @@ def test_cross_process_mutation_and_cancellation_order(tmp_path):
     )
     try:
         with Session(engine) as db:
-            assert _reserve_mutation_authority(db, 1, 1) is None
+            assert reserve_mutation_authority(db, 1, 1) is None
             process.start()
             assert attempted.wait(10)
             assert blocked.wait(10)
@@ -58,7 +58,7 @@ def test_cross_process_mutation_and_cancellation_order(tmp_path):
             process.join(10)
             assert process.exitcode == 0
             # Cancellation now wins: a new mutation authorization is rejected.
-            assert _reserve_mutation_authority(db, 1, 1) == "task_authority_lost"
+            assert reserve_mutation_authority(db, 1, 1) == "task_authority_lost"
             assert target.read_text() == "authorized"
             db.rollback()
     finally:

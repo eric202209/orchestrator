@@ -6,10 +6,10 @@ import hashlib
 import json
 import re
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Callable, Dict
 
 from app.models import LogEntry, TaskExecution, TaskStatus
+from app.services.execution.coding_workflow import ITERATIVE, attempt_workflow
 from app.services.orchestration.context.assembly import compress_orchestration_context
 from app.services.orchestration.lifecycle.transitions import (
     LifecycleTransitionError,
@@ -1194,72 +1194,6 @@ def _terminalize_open_planning_circuit(
     }
 
 
-def refuse_without_generated_code_execution(
-    execution_profile: str, *, emit_live: Callable[..., Any]
-) -> None:
-    """P48-ARCH-02: refuse before Discovery or Planning sends a request.
-
-    A Task whose profile needs generated-code execution is refused when this
-    deployment is already known to lack a contained route. ``review_only`` is
-    the inspection-only profile and needs none. The refusal is the existing
-    typed containment terminal (no retry, recovery or repair); the execution
-    route still enforces containment on its own.
-    """
-
-    if execution_profile == "review_only":
-        return
-    from app.services.orchestration.execution.sandbox_gateway import (
-        SandboxLocalExecutionRefused,
-        generated_code_execution_unavailable_reason,
-    )
-
-    reason = generated_code_execution_unavailable_reason()
-    if reason is None:
-        return
-    emit_live(
-        "ERROR",
-        "[ORCHESTRATION] Task refused before Planning: this deployment cannot "
-        f"run generated code ({reason})",
-        metadata={
-            "event_type": "execution_capability_refused",
-            "phase": "admission",
-            "reason": reason,
-            "execution_profile": execution_profile,
-        },
-    )
-    raise SandboxLocalExecutionRefused(
-        f"generated_code_execution_unavailable:{reason}:"
-        f"execution_profile={execution_profile}"
-    )
-
-
-def refuse_without_required_tests(ctx: Any) -> None:
-    """Refuse before Discovery or Planning sends a request.
-
-    Without a snapshot to look at, Completion decides alone, as it does about
-    everything else that concerns the required tests.
-    """
-
-    from app.services.orchestration.execution.runtime import pre_run_baseline
-    from app.services.orchestration.validation.candidate_checks import (
-        missing_required_acceptance_files,
-    )
-
-    recorded = pre_run_baseline(
-        ctx.orchestration_state.project_dir, ctx.task_id, ctx.task_execution_id
-    )
-    snapshot = Path(recorded["snapshot_path"]) if recorded else None
-    if snapshot is None or not snapshot.is_dir():
-        return
-    text = getattr(ctx, "acceptance_task_prompt", None) or ctx.prompt or ""
-    missing = missing_required_acceptance_files(text, snapshot)
-    if missing:
-        raise FileNotFoundError(
-            "The Task requires a test that the project does not have: "
-            f"{', '.join(missing)}. Add it to the project, then start the Task again."
-        )
-
-
 def _attempt_failed_in_planning(records: list[dict[str, Any]]) -> bool:
     """Whether one FAILED attempt's structured log evidence is a Planning failure.
 
@@ -1308,14 +1242,17 @@ def _count_prior_failed_planning_executions(ctx: OrchestrationRunContext) -> int
     if not ctx.db or not ctx.task_id or not ctx.session_id:
         return 0
     try:
-        query = ctx.db.query(TaskExecution.id).filter(
+        query = ctx.db.query(TaskExecution).filter(
             TaskExecution.task_id == ctx.task_id,
             TaskExecution.session_id == ctx.session_id,
             TaskExecution.status == TaskStatus.FAILED,
         )
         if ctx.task_execution_id:
             query = query.filter(TaskExecution.id < ctx.task_execution_id)
-        evidence: dict[int, list[dict[str, Any]]] = {row.id: [] for row in query}
+        # An attempt of the iterative workflow never entered Planning.
+        evidence: dict[int, list[dict[str, Any]]] = {
+            row.id: [] for row in query if attempt_workflow(ctx.db, row) != ITERATIVE
+        }
         if not evidence:
             return 0
         for execution_id, log_metadata in (

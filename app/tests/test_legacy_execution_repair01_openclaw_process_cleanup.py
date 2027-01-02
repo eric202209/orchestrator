@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 
 import app.services.agents.subprocess_lifecycle as sl
+from app.services.agents import openclaw_service
 from app.tests.test_post33r2a_stream_activity import (
     _command,
     _last_diagnostics,
@@ -29,6 +30,11 @@ from app.tests.test_post33r2a_stream_activity import (
 # A single stdout line larger than STREAM_READ_LIMIT makes StreamReader.readline
 # raise ValueError: an unexpected (non-timeout, non-cancel) runner failure.
 _OVERSIZED_LINE = "sys.stdout.write('x' * 400000); sys.stdout.flush(); "
+
+
+@pytest.fixture(autouse=True)
+def _no_timeout_grace(monkeypatch):
+    monkeypatch.setattr(openclaw_service, "PROMPT_TIMEOUT_GRACE_SECONDS", 0)
 
 
 def _body(pid_file, extra: str = "", sleep: float = 30) -> str:
@@ -132,7 +138,6 @@ async def test_c_timeout_terminates_and_reaps_owned_child(tmp_path):
                 _command(_body(pid_file)),
                 timeout_seconds=0.3,
                 cwd=str(tmp_path),
-                strict_provider_result=True,
             )
         pid = int(pid_file.read_text())
         diagnostics = exc_info.value.runtime_diagnostics

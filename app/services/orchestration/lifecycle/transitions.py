@@ -19,7 +19,7 @@ import socket
 import uuid
 from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import func, update
 from sqlalchemy.orm import Session as DbSession
 
 from app.models import (
@@ -1620,3 +1620,47 @@ __all__ = [
     "begin_new_generation",
     "start_new_generation",
 ]
+
+
+SESSION_STOP_STATUSES = ("stopped", "paused", "awaiting_input")
+
+
+def _committed_session_stop_status(db: DbSession, session_id: int) -> str | None:
+    """P41-G2-B: the Session stop state as committed, or None if still running.
+
+    Column query, so the Worker's stale ORM ``session`` instance (and any
+    unflushed state on it) is neither trusted nor overwritten.
+    """
+
+    row = (
+        db.query(SessionModel.status, SessionModel.is_active)
+        .filter(SessionModel.id == session_id)
+        .first()
+    )
+    if row is None:
+        return "missing"
+    if row.status in SESSION_STOP_STATUSES or not row.is_active:
+        return str(row.status)
+    return None
+
+
+def reserve_mutation_authority(
+    db: DbSession, session_id: int, task_id: int
+) -> str | None:
+    """Serialize mutation with cancellation using the caller-owned transaction.
+
+    As in G1 completion reservation, the unchanged Task update holds a row
+    write lock (SQLite: database writer lock) until caller commit/rollback.
+    No filesystem atomicity is implied. Never commit inside this helper.
+    Database errors propagate before mutation; the Worker owns rollback.
+    """
+    with db.no_autoflush:
+        result = db.execute(
+            update(Task)
+            .where(Task.id == task_id, Task.status == TaskStatus.RUNNING)
+            .values(status=Task.status, updated_at=Task.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+    if result.rowcount != 1:
+        return "task_authority_lost"
+    return _committed_session_stop_status(db, session_id)

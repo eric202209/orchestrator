@@ -261,10 +261,6 @@ class PlanningSessionSummaryResponse(BaseModel):
     status: str
     source_brain: str
     protocol_version: str = "v1"
-    target_stage: Optional[
-        Literal["planning_brief", "structured_task_plan", "full_planning"]
-    ] = None
-    planning_completion_state: Optional[str] = None
     planning_backend: Optional[str] = None
     planner_model: Optional[str] = None
     reasoning_profile: Optional[str] = None
@@ -283,20 +279,6 @@ class PlanningSessionResponse(PlanningSessionSummaryResponse):
     artifacts: List[PlanningArtifactResponse] = []
     tasks_preview: List[PlannerTaskCandidate] = []
     committed_task_ids: List[int] = []
-    # Protocol v2 review lifecycle projections.  These remain nullable so
-    # Protocol v1 response fields retain their legacy meaning.
-    review_state: Optional[str] = None
-    pending_review_count: Optional[int] = None
-    pending_review_stage: Optional[str] = None
-    review_required_reasons: Optional[List[str]] = None
-    current_review_id: Optional[str] = None
-    allowed_review_actions: Optional[List[str]] = None
-    accepted_brief_checkpoint_id: Optional[int] = None
-    accepted_brief_checkpoint_hash: Optional[str] = None
-    accepted_task_plan_checkpoint_id: Optional[int] = None
-    accepted_task_plan_checkpoint_hash: Optional[str] = None
-    planning_completion_state: Optional[str] = None
-    completion_blockers: Optional[List[str]] = None
 
 
 class PlanningSessionCreateRequest(BaseModel):
@@ -304,19 +286,12 @@ class PlanningSessionCreateRequest(BaseModel):
     prompt: str = Field(min_length=3)
     source_brain: str = "local"
     skip_clarification: bool = False
-    protocol_version: str = "v1"
-    target_stage: Optional[
-        Literal["planning_brief", "structured_task_plan", "full_planning"]
-    ] = None
+    # Protocol v2 is retired; asking for it is refused, not silently changed.
+    protocol_version: Literal["v1"] = "v1"
 
 
 class PlanningSessionRespondRequest(BaseModel):
     response: str = Field(min_length=1)
-
-
-class PlanningStageAdvanceRequest(BaseModel):
-    target_stage: Literal["planning_brief", "structured_task_plan", "full_planning"]
-    accepted_brief_checkpoint_id: Optional[int] = None
 
 
 class PlanningSessionCommitRequest(BaseModel):

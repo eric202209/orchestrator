@@ -331,10 +331,14 @@ from app.services.orchestration.execution.runtime_context import (
 from app.services.orchestration.phases.execution_loop import (
     execute_step_loop as _execute_step_loop,
 )
+from app.services.orchestration.execution.runtime import (
+    refuse_without_required_tests as _refuse_without_required_tests,
+)
+from app.services.orchestration.execution.sandbox_gateway import (
+    refuse_without_generated_code_execution as _refuse_without_generated_code_execution,
+)
 from app.services.orchestration.phases.planning_flow import (
     execute_planning_phase as _execute_planning_phase,
-    refuse_without_generated_code_execution as _refuse_without_generated_code_execution,
-    refuse_without_required_tests as _refuse_without_required_tests,
 )
 from app.services.orchestration.error_handler import error_handler
 from app.services.workspace.checkpoint_service import CheckpointService
@@ -3245,30 +3249,33 @@ def execute_orchestration_task(
             planner_grounding_evidence,
         )
 
-        emit_live(
-            "INFO",
-            "[ORCHESTRATION] Planner contract grounding propagated",
-            metadata={
-                "event_type": "planner_contract_grounding_propagated",
-                "phase": "planning",
-                "planner_grounding": planner_grounding_evidence(
-                    planner_contract,
-                    runtime_context={
-                        "session_id": session_id,
-                        "task_id": task_id,
-                        "task_execution_id": task_execution_id,
-                        "intent_mode": intent_mode,
-                        "project_context_available": bool(
-                            orchestration_state.project_context
-                        ),
-                        "execution_profile": execution_profile,
-                        "workflow_stage": getattr(task, "workflow_stage", None),
-                        "planning_backend": resolved_planning_backend,
-                        "project_dir": str(orchestration_state.project_dir),
-                    },
-                ),
-            },
-        )
+        # A Task that is worked on without a Plan has no planner to ground.
+        iterative = attempt_workflow(db, task_execution) == ITERATIVE
+        if not iterative:
+            emit_live(
+                "INFO",
+                "[ORCHESTRATION] Planner contract grounding propagated",
+                metadata={
+                    "event_type": "planner_contract_grounding_propagated",
+                    "phase": "planning",
+                    "planner_grounding": planner_grounding_evidence(
+                        planner_contract,
+                        runtime_context={
+                            "session_id": session_id,
+                            "task_id": task_id,
+                            "task_execution_id": task_execution_id,
+                            "intent_mode": intent_mode,
+                            "project_context_available": bool(
+                                orchestration_state.project_context
+                            ),
+                            "execution_profile": execution_profile,
+                            "workflow_stage": getattr(task, "workflow_stage", None),
+                            "planning_backend": resolved_planning_backend,
+                            "project_dir": str(orchestration_state.project_dir),
+                        },
+                    ),
+                },
+            )
 
         gate_error = _run_virtual_merge_gate(
             db=db,
@@ -3333,7 +3340,6 @@ def execute_orchestration_task(
             _write_project_state_snapshot(db, project, task, session_id)
             return {"status": "failed", "reason": "virtual_merge_gate_failed"}
 
-        iterative = attempt_workflow(db, task_execution) == ITERATIVE
         if iterative:
             _refuse_without_generated_code_execution(
                 execution_profile, emit_live=emit_live
@@ -3705,30 +3711,31 @@ def execute_orchestration_task(
             db, session_id, task_id, prompt, orchestration_state
         )
 
-        emit_live(
-            "INFO",
-            "[ORCHESTRATION] Planner execution start reached",
-            metadata={
-                "event_type": "planner_execution_start",
-                "phase": "execution",
-                "planner_grounding": planner_grounding_evidence(
-                    planner_contract,
-                    runtime_context={
-                        "session_id": session_id,
-                        "task_id": task_id,
-                        "task_execution_id": task_execution_id,
-                        "stage": "execution_start",
-                        "execution_profile": execution_profile,
-                        "workflow_stage": getattr(task, "workflow_stage", None),
-                        "planning_backend": resolved_planning_backend,
-                        "project_dir": str(orchestration_state.project_dir),
-                    },
-                ),
-                "compiled_plan_summary": compiled_plan_log_summary(
-                    orchestration_state.plan
-                ),
-            },
-        )
+        if not iterative:
+            emit_live(
+                "INFO",
+                "[ORCHESTRATION] Planner execution start reached",
+                metadata={
+                    "event_type": "planner_execution_start",
+                    "phase": "execution",
+                    "planner_grounding": planner_grounding_evidence(
+                        planner_contract,
+                        runtime_context={
+                            "session_id": session_id,
+                            "task_id": task_id,
+                            "task_execution_id": task_execution_id,
+                            "stage": "execution_start",
+                            "execution_profile": execution_profile,
+                            "workflow_stage": getattr(task, "workflow_stage", None),
+                            "planning_backend": resolved_planning_backend,
+                            "project_dir": str(orchestration_state.project_dir),
+                        },
+                    ),
+                    "compiled_plan_summary": compiled_plan_log_summary(
+                        orchestration_state.plan
+                    ),
+                },
+            )
 
         with start_langfuse_observation(
             name="execution-phase",

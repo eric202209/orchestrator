@@ -168,14 +168,12 @@ def test_stale_worker_identity_is_rejected_before_disposable_task_run(monkeypatc
 def test_structured_provider_contract_fails_closed(backend):
     with pytest.raises(WorkerBoundaryViolation, match="structured HTTP"):
         validate_structured_http_provider_contract(
-            provider_name="direct_openai_compatible",
             backend_values={"EXECUTION_BACKEND": backend},
         )
 
 
 def test_structured_provider_contract_accepts_only_selected_http_topology():
     validate_structured_http_provider_contract(
-        provider_name="direct_openai_compatible",
         backend_values={
             "AGENT_BACKEND": "direct_ollama",
             "PLANNING_BACKEND": "openai_chat_completions",

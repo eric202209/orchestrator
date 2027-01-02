@@ -350,7 +350,7 @@ class _ModelServer:
 def test_the_model_server_check_says_what_was_observed(
     authenticated_client, monkeypatch, answer, expected
 ):
-    from app.services.planning.providers import direct_openai_compatible as direct
+    from app.services.agents import agent_runtime
 
     asked = []
 
@@ -370,7 +370,7 @@ def test_the_model_server_check_says_what_was_observed(
                 raise answer
             return answer
 
-    monkeypatch.setattr(direct.httpx, "Client", Client)
+    monkeypatch.setattr(agent_runtime.httpx, "Client", Client)
     for name, value in {
         "PLANNING_BACKEND": "openai_chat_completions",
         "PLANNING_DIRECT_BASE_URL": "http://models.test/v1",

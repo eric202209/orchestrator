@@ -247,6 +247,32 @@ def pre_run_baseline(
     return {"snapshot_path": str(Path(project_dir) / AUTO_SNAPSHOT_ROOT / key)}
 
 
+def refuse_without_required_tests(ctx: Any) -> None:
+    """Refuse before Discovery or Planning sends a request.
+
+    Without a snapshot to look at, Completion decides alone, as it does about
+    everything else that concerns the required tests.
+    """
+
+    from app.services.orchestration.validation.candidate_checks import (
+        missing_required_acceptance_files,
+    )
+
+    recorded = pre_run_baseline(
+        ctx.orchestration_state.project_dir, ctx.task_id, ctx.task_execution_id
+    )
+    snapshot = Path(recorded["snapshot_path"]) if recorded else None
+    if snapshot is None or not snapshot.is_dir():
+        return
+    text = getattr(ctx, "acceptance_task_prompt", None) or ctx.prompt or ""
+    missing = missing_required_acceptance_files(text, snapshot)
+    if missing:
+        raise FileNotFoundError(
+            "The Task requires a test that the project does not have: "
+            f"{', '.join(missing)}. Add it to the project, then start the Task again."
+        )
+
+
 def snapshot_workspace_before_run(
     task_service: TaskService,
     project: Optional[Project],

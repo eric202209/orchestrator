@@ -778,7 +778,9 @@ def compare_with_original_project(
         build_workspace_snapshot,
         run_contained_tool,
     )
-    from app.services.orchestration.planning.plan_checks import required_tests
+    from app.services.orchestration.validation.candidate_checks import (
+        required_tests,
+    )
 
     root = Path(project_dir)
     pytest_args = list(pytest_args)

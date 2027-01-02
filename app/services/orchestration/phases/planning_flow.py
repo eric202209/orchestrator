@@ -79,10 +79,6 @@ from app.services.orchestration.phases.planning_phase_persistence import (
     emit_planning_phase_ended,
     emit_planning_phase_finished as _emit_planning_phase_finished,
 )
-from app.services.orchestration.phases.planning_support import (  # noqa: F401 - Worker entry point
-    refuse_without_generated_code_execution,
-    refuse_without_required_tests,
-)
 from app.services.orchestration.phases.planning_support import (
     _PlanningRetryState,
     _build_reasoning_artifact,

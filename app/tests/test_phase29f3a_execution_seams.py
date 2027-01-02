@@ -18,15 +18,12 @@ EXECUTION_MODULES = tuple(
 WORKER = "app.tasks.worker"
 PLANNING_SESSION = "app.services.planning.planning_session_service"
 PLANNING_TASK = "app.tasks.planning_tasks"
-BRIEF_STAGE = "app.services.orchestration.planning.planning_brief_stage"
-STRUCTURED_STAGE = "app.services.orchestration.planning.structured_task_plan_stage"
 
 FORBIDDEN_ORCHESTRATION_PREFIXES = (
     "app.services.orchestration.coordinators",
     "app.services.orchestration.phases",
     "app.services.orchestration.recovery",
     "app.services.orchestration.state",
-    "app.services.orchestration.stage_engine",
 )
 
 
@@ -82,9 +79,6 @@ def test_task_adapter_owns_celery_registration() -> None:
     )
 
 
-def test_existing_planning_cycles_and_canonical_stages_remain_stable() -> None:
+def test_planning_session_service_does_not_import_its_task_module() -> None:
     assert PLANNING_TASK not in _imports(PLANNING_SESSION)
-    assert "app.services.planning.planning_brief_stage_support" in _imports(BRIEF_STAGE)
-    assert "app.services.planning.structured_task_plan_stage_support" in _imports(
-        STRUCTURED_STAGE
-    )
+    assert "app.tasks" not in _imports(PLANNING_SESSION)

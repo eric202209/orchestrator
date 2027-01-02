@@ -414,15 +414,10 @@ def validate_worker_authority_paths(
 
 def validate_structured_http_provider_contract(
     *,
-    provider_name: str | None,
     backend_values: Mapping[str, str | None],
 ) -> None:
     """Keep every disposable Worker role on the structured HTTP topology."""
 
-    if str(provider_name or "").strip() != "direct_openai_compatible":
-        raise WorkerBoundaryViolation(
-            "disposable Worker requires PLANNING_PROVIDER=direct_openai_compatible"
-        )
     for name, value in backend_values.items():
         normalized = str(value or "").strip()
         if normalized and normalized not in STRUCTURED_HTTP_BACKENDS:

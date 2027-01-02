@@ -4055,18 +4055,29 @@ class ValidatorService:
                 },
                 findings=[finding],
             )
-        bootstrap_contract = build_task1_bootstrap_contract(
-            plan=plan,
-            task_prompt=" ".join(
-                str(value or "") for value in (title, description, task_prompt)
-            ),
-            existing_files={
-                str(path.relative_to(project_dir))
-                for path in project_dir.rglob("*")
-                if path.is_file()
-            },
+        # Authority from the Task instead of a Plan: permission to change a file
+        # says nothing about whether it was or should be changed.
+        task_scoped = isinstance(accepted_path_authority, TaskScopeAuthority)
+        # The bootstrap contract compares a Plan with its result. Without a Plan
+        # it would only guess from the wording of the Task.
+        bootstrap_contract = (
+            None
+            if task_scoped
+            else build_task1_bootstrap_contract(
+                plan=plan,
+                task_prompt=" ".join(
+                    str(value or "") for value in (title, description, task_prompt)
+                ),
+                existing_files={
+                    str(path.relative_to(project_dir))
+                    for path in project_dir.rglob("*")
+                    if path.is_file()
+                },
+            )
         )
-        bootstrap_task_type = bootstrap_contract.bootstrap_task_type
+        bootstrap_task_type = (
+            bootstrap_contract.bootstrap_task_type if bootstrap_contract else None
+        )
         artifact_only_completion = (
             bootstrap_task_type == BootstrapTaskType.ARTIFACT_ONLY
             and profile in {"implementation", "integration"}
@@ -4134,20 +4145,23 @@ class ValidatorService:
                 completion_evidence.get("execution_results_count") or 0
             ),
             "requires_source_outputs": profile in {"implementation", "integration"},
-            "bootstrap_task_type": str(bootstrap_task_type),
-            "artifact_only_completion": artifact_only_completion,
         }
         details["completion_contract"] = contract
-        details["bootstrap_task_classification"] = {
-            "bootstrap_task_type": str(bootstrap_task_type),
-            "classification_evidence": dict(bootstrap_contract.classification_evidence),
-            "required_artifacts": list(bootstrap_contract.required_artifacts),
-            "required_source_files": list(bootstrap_contract.required_source_files),
-            "minimum_artifact_evidence": bootstrap_contract.minimum_artifact_evidence,
-            "minimum_implementation_evidence": (
-                bootstrap_contract.minimum_implementation_evidence
-            ),
-        }
+        if bootstrap_contract is not None:
+            contract["bootstrap_task_type"] = str(bootstrap_task_type)
+            contract["artifact_only_completion"] = artifact_only_completion
+            details["bootstrap_task_classification"] = {
+                "bootstrap_task_type": str(bootstrap_task_type),
+                "classification_evidence": dict(
+                    bootstrap_contract.classification_evidence
+                ),
+                "required_artifacts": list(bootstrap_contract.required_artifacts),
+                "required_source_files": list(bootstrap_contract.required_source_files),
+                "minimum_artifact_evidence": bootstrap_contract.minimum_artifact_evidence,
+                "minimum_implementation_evidence": (
+                    bootstrap_contract.minimum_implementation_evidence
+                ),
+            }
         details["mutation_completion"] = mutation_completion
         command_quality_rank = {
             "missing": 0,
@@ -4262,9 +4276,6 @@ class ValidatorService:
                 "No effective implementation change was produced relative to the baseline"
             )
             details["effective_change_count"] = 0
-        # Authority from the Task instead of a Plan: permission to change a file
-        # says nothing about whether it was or should be changed.
-        task_scoped = isinstance(accepted_path_authority, TaskScopeAuthority)
         observed_scope: tuple[str, ...] = ()
         authorized_scope: tuple[str, ...] = ()
         verification_scope: tuple[str, ...] = ()
@@ -4453,11 +4464,15 @@ class ValidatorService:
             str(path).replace("\\", "/").lstrip("./")
             for path in ((change_set or {}).get("added_files") or [])
         }
-        required_bootstrap_files = set(bootstrap_contract.required_source_files) | set(
-            bootstrap_contract.required_test_files
+        required_bootstrap_files = (
+            set(bootstrap_contract.required_source_files)
+            | set(bootstrap_contract.required_test_files)
+            if bootstrap_contract
+            else set()
         )
         fresh_bootstrap_generated_test_evidence = bool(
-            repair_keyword_match
+            bootstrap_contract
+            and repair_keyword_match
             # Explicit repair intent normally demands independent pre-existing
             # evidence — unless the workspace contained no source at all, in
             # which case the demanded evidence cannot exist: the first-task
@@ -4752,7 +4767,9 @@ class ValidatorService:
             if workspace_summary["file_count"] <= 0:
                 rejected.append("Workspace is empty after completion")
             elif (
-                workspace_summary["source_file_count"] <= 0
+                # Of a Task scope, the change itself was judged above.
+                not task_scoped
+                and workspace_summary["source_file_count"] <= 0
                 and workspace_summary["config_file_count"] > 0
                 and not mutation_completion["supported"]
                 and not artifact_only_completion

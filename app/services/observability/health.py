@@ -9,7 +9,6 @@ from sqlalchemy import text
 from app.config import settings
 from app.database import SessionLocal, engine, get_pool_status
 from app.services.agents.agent_backends import (
-    UnsupportedAgentBackendError,
     get_backend_descriptor,
 )
 from app.services.agents.backend_concurrency import make_redis_client
@@ -93,6 +92,52 @@ def api_root_payload() -> dict:
     }
 
 
+def _coding_backend() -> dict:
+    """The backend that works on Tasks, which is not always AGENT_BACKEND."""
+
+    from app.services.agents.agent_runtime import resolve_backend_name_for_role
+    from app.services.agents.runtime_configuration import BackendRole
+    from app.services.execution.workflow_lifecycle import (
+        WorkflowEnforcementUnsupported,
+        require_supported_provider_route,
+    )
+
+    with SessionLocal() as db:
+        name = resolve_backend_name_for_role(db, BackendRole.EXECUTION)
+    if settings.ENABLE_TEST_RUNTIME_BACKENDS and name in TEST_RUNTIME_BACKENDS:
+        # Test-only backends are intentionally not registered as provider
+        # descriptors.  They are nevertheless an admitted isolated runtime
+        # mode and must not make the startup health endpoint misleading.
+        return {
+            "name": name,
+            "display_name": "Test runtime backend",
+            "status": "ready",
+            "available": True,
+            "ready": True,
+            "errors": [],
+            "warnings": ["test-only runtime backend"],
+        }
+    backend = get_backend_descriptor(name)
+    reported = {
+        "name": backend.name,
+        "display_name": backend.display_name,
+        "status": backend.health.status,
+        "available": backend.health.available,
+        "ready": backend.health.ready,
+        "errors": list(backend.health.errors),
+        "warnings": list(backend.health.warnings),
+    }
+    try:
+        require_supported_provider_route(
+            backend=backend.name, runtime_role=BackendRole.EXECUTION.value
+        )
+    except WorkflowEnforcementUnsupported as exc:
+        # Every Task would be refused, whatever the backend itself reports.
+        reported.update(status="unsupported", ready=False)
+        reported["errors"].append(str(exc))
+    return reported
+
+
 def health_payload() -> tuple[dict, int]:
     checks = {
         "api": "ok",
@@ -103,7 +148,6 @@ def health_payload() -> tuple[dict, int]:
     details = {
         "version": settings.VERSION,
         "runtime_profile": settings.RUNTIME_PROFILE,
-        "agent_backend": settings.AGENT_BACKEND,
         "capabilities": {
             "control_plane": {"status": "ready"},
             "generated_code_execution": execution_capability_payload(),
@@ -135,39 +179,15 @@ def health_payload() -> tuple[dict, int]:
         details["redis_error"] = str(exc)
         overall_status = "degraded"
 
-    if (
-        settings.ENABLE_TEST_RUNTIME_BACKENDS
-        and settings.AGENT_BACKEND in TEST_RUNTIME_BACKENDS
-    ):
-        # Test-only backends are intentionally not registered as provider
-        # descriptors.  They are nevertheless an admitted isolated runtime
-        # mode and must not make the startup health endpoint misleading.
-        checks["backend"] = "ok"
-        details["backend"] = {
-            "name": settings.AGENT_BACKEND,
-            "display_name": "Test runtime backend",
-            "status": "ready",
-            "available": True,
-            "ready": True,
-            "errors": [],
-            "warnings": ["test-only runtime backend"],
-        }
-    else:
-        try:
-            backend = get_backend_descriptor(settings.AGENT_BACKEND)
-            checks["backend"] = "ok" if backend.health.ready else "degraded"
-            details["backend"] = {
-                "name": backend.name,
-                "display_name": backend.display_name,
-                "status": backend.health.status,
-                "available": backend.health.available,
-                "ready": backend.health.ready,
-                "errors": backend.health.errors,
-                "warnings": backend.health.warnings,
-            }
-        except UnsupportedAgentBackendError as exc:
-            checks["backend"] = "degraded"
-            details["backend_error"] = str(exc)
+    try:
+        backend = _coding_backend()
+        checks["backend"] = "ok" if backend["ready"] else "degraded"
+        details["agent_backend"] = backend["name"]
+        details["backend"] = backend
+    except Exception as exc:
+        checks["backend"] = "degraded"
+        details["agent_backend"] = None
+        details["backend_error"] = str(exc)
 
     payload = {
         "status": overall_status,

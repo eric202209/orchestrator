@@ -769,7 +769,6 @@ def test_g1_protected_worker_template_keeps_all_execution_repair_roles_structure
     env = dict(
         line.split("=", 1) for line in lines if line and not line.startswith("#")
     )
-    assert env["PLANNING_PROVIDER"] == "direct_openai_compatible"
     for name in (
         "AGENT_BACKEND",
         "PLANNING_BACKEND",

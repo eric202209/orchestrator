@@ -174,7 +174,6 @@ def _validate_disposable_runtime_contract() -> None:
     if not _controlled_worker_enabled():
         return
     validate_structured_http_provider_contract(
-        provider_name=os.environ.get("PLANNING_PROVIDER"),
         backend_values={
             name: os.environ.get(name)
             for name in (

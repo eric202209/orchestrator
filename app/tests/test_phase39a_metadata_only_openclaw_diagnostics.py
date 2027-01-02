@@ -48,7 +48,6 @@ def _execution_service(tmp_path, body: str, *, fail_commit: bool = False):
     service.session_model = None
     service.task_model = None
     service.execution_cwd_override = None
-    service._strict_provider_controls = None
     service._last_selected_openclaw_agent_id = None
     service._resolve_openclaw_command = lambda: [sys.executable]
     service._resolve_execution_cwd = lambda: str(tmp_path)

@@ -1,6 +1,6 @@
 """Which of the two coding workflows a Task and each of its attempts use.
 
-The operator chooses per Task; without a choice it is the Plan workflow. An
+The operator chooses per Task; without a choice it is the default. An
 attempt keeps the workflow it was started with, in its immutable dispatch
 invocation, and its continuations take it from there. Nothing falls back.
 """
@@ -22,6 +22,9 @@ from app.models import (
 
 PLAN = "plan"
 ITERATIVE = "iterative"
+# For a Task without a choice. Finished attempts keep what they were started with,
+# so this is the only value a change of the default needs here.
+DEFAULT_WORKFLOW = PLAN
 # Recorded in the budgets of finished attempts; the name is history, not a state.
 ITERATIVE_POLICY_ID = "p52-iterative-experiment"
 INVOCATION_KEY = "coding_workflow"
@@ -73,7 +76,9 @@ def task_workflow(db: Session, task: Task) -> str:
         .limit(1)
         .scalar()
     )
-    return ITERATIVE if latest and _was_iterative(db, latest) else PLAN
+    if latest and _was_iterative(db, latest):
+        return ITERATIVE
+    return DEFAULT_WORKFLOW
 
 
 def attempt_workflow(db: Session, attempt: TaskExecution) -> str:
@@ -86,7 +91,7 @@ def attempt_workflow(db: Session, attempt: TaskExecution) -> str:
         return ITERATIVE if _was_iterative(db, attempt.id) else PLAN
     # Not a managed attempt: what the operator chose still counts.
     task = db.query(Task).filter(Task.id == attempt.task_id).first()
-    return task.coding_workflow or PLAN
+    return task.coding_workflow or DEFAULT_WORKFLOW
 
 
 def new_attempt_workflow(

@@ -7,7 +7,6 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -67,33 +66,20 @@ from app.services.planning.planning_dispatch import (
     PlanningTaskDispatcher,
     get_planning_task_dispatcher,
 )
-from app.services.planning.protocol_persistence import (
-    PROTOCOL_V1,
-    PROTOCOL_V2,
-    PlanningProtocolPersistenceService,
-    SUPPORTED_PROTOCOL_VERSIONS,
-)
-from app.services.planning.providers import PlanningProvider
-from app.services.orchestration.planning.stage_sequence import (
-    build_protocol_v2_stage_configuration,
-    build_protocol_v2_stage_definitions,
-)
-from app.services.planning.input_manifest import (
-    InputManifestBuilder,
-    collect_repository_snapshot,
-)
-from app.services.orchestration.stage_engine import (
-    StageDefinition,
-    StageExecutor,
-    StageStatus,
-    normalize_stage_target,
-)
 from app.services.orchestration.prompt_optimization import optimize_prompt
 from app.services.orchestration.policy import PLANNING_REPAIR_NO_OUTPUT_TIMEOUT_SECONDS
 from app.services.observability.planning_identity import active_planning_identity
 from app.services.workspace.workspace_paths import resolve_project_root
 
 logger = logging.getLogger(__name__)
+
+
+CURRENT_PROTOCOL_VERSION = "v1"
+# Sessions of Protocol v2 stay readable and can be cancelled or deleted.
+RETIRED_PROTOCOL_MESSAGE = (
+    "This planning session used Planning Protocol v2, which is retired. "
+    "Start a new planning session."
+)
 
 
 class StalePlanningOwnerError(RuntimeError):
@@ -123,9 +109,6 @@ class PlanningSessionService:
         db: Session,
         *,
         engineering_context_service: EngineeringContextService | None = None,
-        stage_definitions: Iterable[StageDefinition] | None = None,
-        stage_executor: StageExecutor | None = None,
-        planning_provider: PlanningProvider | None = None,
         planning_dispatcher: PlanningTaskDispatcher | None = None,
     ):
         self.db = db
@@ -133,33 +116,6 @@ class PlanningSessionService:
         self.engineering_context_service = (
             engineering_context_service or EngineeringContextService()
         )
-        if stage_executor is not None:
-            self.stage_executor = stage_executor
-        else:
-            if stage_definitions is not None:
-                definitions = tuple(stage_definitions)
-                configuration = {
-                    "stages": [
-                        {
-                            "identifier": definition.identifier,
-                            "version": definition.version,
-                            "prerequisites": list(definition.prerequisites),
-                        }
-                        for definition in definitions
-                    ]
-                }
-            else:
-                definitions = build_protocol_v2_stage_definitions(
-                    db,
-                    planning_provider=planning_provider,
-                )
-                configuration = build_protocol_v2_stage_configuration(definitions)
-            self.stage_executor = StageExecutor(
-                db,
-                stage_definitions=definitions,
-                configuration=configuration,
-            )
-        self.protocol_persistence = PlanningProtocolPersistenceService(db)
 
     def list_sessions(self, project_id: Optional[int] = None) -> list[PlanningSession]:
         query = self.db.query(PlanningSession).join(Project)
@@ -188,23 +144,7 @@ class PlanningSessionService:
         prompt: str,
         source_brain: str = "local",
         skip_clarification: bool = False,
-        protocol_version: str = PROTOCOL_V1,
-        target_stage: str | None = None,
     ) -> PlanningSession:
-        normalized_protocol_version = (
-            str(protocol_version or PROTOCOL_V1).strip().lower()
-        )
-        if normalized_protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Unsupported planning protocol version: {protocol_version}",
-            )
-        normalized_target = normalize_stage_target(target_stage)
-        if normalized_target and normalized_protocol_version != PROTOCOL_V2:
-            raise HTTPException(
-                status_code=422,
-                detail="target_stage is supported only for Protocol v2 planning",
-            )
         existing = (
             self.db.query(PlanningSession)
             .filter(
@@ -226,9 +166,6 @@ class PlanningSessionService:
             prompt=prompt.strip(),
             status="active",
             source_brain=source_brain,
-            # Current Planning remains on the legacy protocol until a later
-            # phase opts a session into Protocol v2 explicitly.
-            protocol_version=normalized_protocol_version,
             **identity,
         )
         self.db.add(session)
@@ -244,16 +181,9 @@ class PlanningSessionService:
         msg_metadata: dict = {"kind": "prompt"}
         if skip_clarification:
             msg_metadata["skip_clarification"] = True
-        if normalized_target:
-            msg_metadata["target_stage"] = normalized_target
         if skip_clarification and self._looks_like_replan_prompt(prompt):
             msg_metadata["replan_recovery"] = True
-        initial_message = self._add_message(
-            session, "user", prompt.strip(), metadata=msg_metadata
-        )
-        if normalized_protocol_version == PROTOCOL_V2:
-            self.db.flush()
-            self._persist_protocol_v2_manifest(session, project, initial_message)
+        self._add_message(session, "user", prompt.strip(), metadata=msg_metadata)
         self.db.commit()
         # The committed generation owns its own PLANNING_SESSION workflow.
         binding_outcome = bind_planning_root(self.db, session.id)
@@ -281,132 +211,6 @@ class PlanningSessionService:
         self.db.refresh(session)
         return session
 
-    def _persist_protocol_v2_manifest(
-        self,
-        session: PlanningSession,
-        project: Project,
-        initial_message: PlanningMessage,
-    ) -> None:
-        """Select and persist all v2 inputs before any stage can execute."""
-
-        selection = self._select_engineering_context(session, project)
-        try:
-            project_root = resolve_project_root(project, self.db)
-            repository = collect_repository_snapshot(project_root)
-        except Exception as exc:
-            logger.warning(
-                "[PROTOCOL_V2] repository identity collection unavailable reason=%s",
-                str(exc)[:240],
-            )
-            repository = {
-                "available": False,
-                "identity": project.workspace_path or f"project:{project.id}",
-                "workspace": project.workspace_path,
-                "omission_reason": "repository_identity_unavailable",
-            }
-
-        context = selection.context
-        context_identity = {
-            "freshness": ("fresh" if context is not None else "not_selected"),
-            "selection_reason": selection.reason,
-        }
-        if context is not None:
-            context_identity.update(
-                {
-                    "object_id": context.object_id,
-                    "subsystem_version": context.subsystem_version,
-                    "content_hash": context.commit_fingerprint,
-                    "repository_revision": context.commit_sha,
-                }
-            )
-        structural = selection.structural_information
-        structural_identity = {
-            "freshness": str(
-                selection.diagnostics.get(
-                    "structural_information_reason", "not_selected"
-                )
-            ),
-        }
-        if structural is not None:
-            structural_identity.update(
-                {
-                    "object_id": structural.object_id,
-                    "schema_version": structural.to_dict().get("schema_version"),
-                    "algorithm_version": structural.to_dict().get("algorithm_version"),
-                    "content_hash": structural.content_hash,
-                    "freshness": "fresh",
-                }
-            )
-        stage_configuration = dict(self.stage_executor.configuration)
-        stage_configuration["stages"] = [
-            {
-                "identifier": definition.identifier,
-                "version": definition.version,
-                "prerequisites": list(definition.prerequisites),
-            }
-            for definition in self.stage_executor.graph.definitions
-        ]
-        messages = [
-            {
-                "id": message.id,
-                "role": message.role,
-                "prompt_id": message.prompt_id,
-                "content": message.content,
-                "metadata": message.metadata_json or {},
-                "created_at": (
-                    message.created_at.isoformat() if message.created_at else None
-                ),
-            }
-            for message in session.messages
-            if message.id != initial_message.id
-        ]
-        now = datetime.now(timezone.utc).isoformat()
-        manifest = InputManifestBuilder.build(
-            session_id=session.id,
-            session_generation_id=session.generation_id,
-            planning_request={
-                "message_id": initial_message.id,
-                "role": initial_message.role,
-                "content": initial_message.content,
-                "metadata": initial_message.metadata_json or {},
-            },
-            clarification_messages=messages,
-            project_metadata={
-                "project_id": project.id,
-                "name": project.name,
-                "description": project.description,
-                "github_url": project.github_url,
-                "branch": project.branch,
-            },
-            project_rules=project.project_rules,
-            repository=repository,
-            engineering_context=context_identity,
-            structural_information=structural_identity,
-            runtime_configuration={
-                "provider": session.planning_backend
-                or session.source_brain
-                or "unknown",
-                "backend": session.planning_backend or "unknown",
-                "model": session.planner_model or "unknown",
-                "reasoning_profile": session.reasoning_profile or "default",
-            },
-            stage_configuration=stage_configuration,
-            selection_timestamps={
-                "engineering_context": now,
-                "structural_information": now,
-            },
-        )
-        self.protocol_persistence.record_input_manifest(
-            session.id,
-            manifest=manifest,
-            model_configuration={
-                "planner_model": session.planner_model or "unknown",
-                "reasoning_profile": session.reasoning_profile or "default",
-                "configuration_fingerprint": session.configuration_fingerprint
-                or manifest.configuration_identity.stage_configuration_fingerprint,
-            },
-        )
-
     def respond(self, session_id: int, response: str) -> PlanningSession:
         session = self.get_session(session_id)
         if session.status != "waiting_for_input" or not session.current_prompt_id:
@@ -427,95 +231,6 @@ class PlanningSessionService:
         session.processing_token = None
         session.processing_started_at = None
         session.processing_task_id = None
-        session.updated_at = datetime.now(timezone.utc)
-        self.db.commit()
-        self.schedule_processing(session.id)
-        self.db.refresh(session)
-        return session
-
-    def advance_to_stage(
-        self,
-        session_id: int,
-        target_stage: str,
-        *,
-        accepted_brief_checkpoint_id: int | None = None,
-    ) -> PlanningSession:
-        """Persist an explicit Protocol v2 stage command and schedule it."""
-
-        session = self.get_session(session_id)
-        if session.protocol_version != PROTOCOL_V2:
-            raise HTTPException(
-                status_code=422,
-                detail="stage advancement is supported only for Protocol v2 planning",
-            )
-        normalized_target = normalize_stage_target(target_stage)
-        if normalized_target is None:
-            raise HTTPException(status_code=422, detail="target_stage is required")
-        if session.status not in {"paused", "active", "failed"}:
-            raise HTTPException(
-                status_code=409,
-                detail="Only an active, paused, or authorized failed Protocol v2 session can advance stages",
-            )
-
-        accepted_brief = self.protocol_persistence.effective_checkpoints(
-            session.id,
-            stage_versions={"planning_brief": 1},
-        ).get(("planning_brief", 1))
-        if normalized_target == "structured_task_plan":
-            if accepted_brief is None or accepted_brief.status != "accepted":
-                raise HTTPException(
-                    status_code=409,
-                    detail="structured_task_plan requires an accepted Planning Brief",
-                )
-            if (
-                accepted_brief_checkpoint_id is not None
-                and accepted_brief.id != accepted_brief_checkpoint_id
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="accepted Brief checkpoint authority does not match",
-                )
-
-        task_plan_checkpoint = self.protocol_persistence.effective_checkpoints(
-            session.id,
-            stage_versions={"structured_task_plan": 1},
-        ).get(("structured_task_plan", 1))
-        independent_attempt = bool(
-            normalized_target == "structured_task_plan"
-            and task_plan_checkpoint is not None
-            and task_plan_checkpoint.status in {"failed", "invalidated"}
-        )
-        if session.status == "failed" and not independent_attempt:
-            raise HTTPException(
-                status_code=409,
-                detail="Failed planning session has no separately authorized stage attempt",
-            )
-
-        self._require_schedulable_workflow(session)
-
-        self._add_message(
-            session,
-            "system",
-            f"Advance Protocol v2 planning to {normalized_target}.",
-            metadata={
-                "kind": "stage_control",
-                "target_stage": normalized_target,
-                "accepted_brief_checkpoint_id": (
-                    accepted_brief.id
-                    if normalized_target == "structured_task_plan"
-                    and accepted_brief is not None
-                    else None
-                ),
-                "independent_attempt": independent_attempt,
-            },
-        )
-        session.status = "active"
-        session.last_error = None
-        session.current_prompt_id = None
-        session.processing_token = None
-        session.processing_started_at = None
-        session.processing_task_id = None
-        session.completed_at = None
         session.updated_at = datetime.now(timezone.utc)
         self.db.commit()
         self.schedule_processing(session.id)
@@ -708,7 +423,19 @@ class PlanningSessionService:
         return None
 
     def _require_schedulable_workflow(self, session: PlanningSession) -> None:
-        """Reject expired or unbound planning generations before mutation/publication."""
+        """Reject expired, unbound or retired planning sessions before mutation."""
+
+        if session.protocol_version != CURRENT_PROTOCOL_VERSION:
+            session_id = session.id
+            self.db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "PLANNING_PROTOCOL_RETIRED",
+                    "reason": RETIRED_PROTOCOL_MESSAGE,
+                    "planning_session_id": session_id,
+                },
+            )
 
         try:
             require_planning_identity(self.db, session.id, session.generation_id)
@@ -749,6 +476,8 @@ class PlanningSessionService:
 
         session = claim
         try:
+            if session.protocol_version != CURRENT_PROTOCOL_VERSION:
+                raise RuntimeError(RETIRED_PROTOCOL_MESSAGE)
             project = session.project
             # Enforced: this generation must own an OPEN workflow before any
             # provider request; disabled returns None without a query.
@@ -756,19 +485,12 @@ class PlanningSessionService:
                 self.db, session.id, generation_id
             )
             with planning_identity_scope(workflow_identity):
-                if session.protocol_version == PROTOCOL_V2:
-                    self._advance_protocol_v2(
-                        session,
-                        generation_id=generation_id,
-                        owner_token=owner_token,
-                    )
-                else:
-                    self._advance_or_finalize(
-                        session,
-                        project,
-                        generation_id=generation_id,
-                        owner_token=owner_token,
-                    )
+                self._advance_or_finalize(
+                    session,
+                    project,
+                    generation_id=generation_id,
+                    owner_token=owner_token,
+                )
             self._assert_owner(session.id, generation_id, owner_token)
             self._clear_processing_lease(session)
             self.db.commit()
@@ -821,6 +543,7 @@ class PlanningSessionService:
             .join(Project)
             .filter(Project.deleted_at.is_(None), Project.retired_at.is_(None))
             .filter(PlanningSession.status == "active")
+            .filter(PlanningSession.protocol_version == CURRENT_PROTOCOL_VERSION)
             .filter(PlanningSession.current_prompt_id.is_(None))
             .filter(
                 or_(
@@ -841,16 +564,6 @@ class PlanningSessionService:
             session.updated_at = datetime.now(timezone.utc)
         self.db.commit()
         for session_id, generation_id in session_details:
-            session = self.db.get(PlanningSession, session_id)
-            if session is not None and session.protocol_version == PROTOCOL_V2:
-                recovery = self.stage_executor.recover(session_id)
-                logger.info(
-                    "Protocol v2 stage recovery session=%s resumable=%s next=%s reason=%s",
-                    session_id,
-                    recovery.resumable,
-                    recovery.next_stage,
-                    recovery.reason,
-                )
             self.schedule_processing(session_id)
         return [session_id for session_id, _ in session_details]
 
@@ -1002,16 +715,7 @@ class PlanningSessionService:
             raise
 
     def build_session_payload(self, session: PlanningSession) -> dict[str, Any]:
-        target_stage = self._requested_stage_target(session)
-        if session.status == "paused" and target_stage:
-            planning_completion_state = "target_reached"
-        elif session.status == "failed":
-            planning_completion_state = "failed"
-        elif session.status == "completed":
-            planning_completion_state = "completed"
-        else:
-            planning_completion_state = None
-        payload = {
+        return {
             "id": session.id,
             "project_id": session.project_id,
             "title": session.title,
@@ -1019,8 +723,6 @@ class PlanningSessionService:
             "status": session.status,
             "source_brain": session.source_brain,
             "protocol_version": session.protocol_version,
-            "target_stage": target_stage,
-            "planning_completion_state": planning_completion_state,
             "planning_backend": session.planning_backend,
             "planner_model": session.planner_model,
             "reasoning_profile": session.reasoning_profile,
@@ -1050,40 +752,6 @@ class PlanningSessionService:
             ],
             "committed_task_ids": self._load_committed_task_ids(session),
         }
-        if session.protocol_version == PROTOCOL_V2:
-            from app.services.planning.operator_review_persistence import (
-                OperatorReviewPersistenceService,
-            )
-
-            payload.update(
-                OperatorReviewPersistenceService(self.db).build_lifecycle_projection(
-                    session.id
-                )
-            )
-            if session.status == "paused" and target_stage:
-                payload["planning_completion_state"] = "target_reached"
-            elif session.status == "failed":
-                payload["planning_completion_state"] = "failed"
-        return payload
-
-    @staticmethod
-    def _requested_stage_command(session: PlanningSession) -> tuple[str | None, bool]:
-        """Read the persisted target and explicit-attempt marker."""
-
-        for message in reversed(session.messages or []):
-            metadata = message.metadata_json
-            if not isinstance(metadata, dict):
-                continue
-            value = metadata.get("target_stage")
-            if value is not None:
-                return normalize_stage_target(value), bool(
-                    metadata.get("independent_attempt")
-                )
-        return None, False
-
-    @classmethod
-    def _requested_stage_target(cls, session: PlanningSession) -> str | None:
-        return cls._requested_stage_command(session)[0]
 
     def _prepare_direct_owner(
         self, session_id: int
@@ -1359,44 +1027,6 @@ class PlanningSessionService:
             ),
             "planner_markdown": planner_markdown,
         }
-
-    def _advance_protocol_v2(
-        self,
-        session: PlanningSession,
-        *,
-        generation_id: str,
-        owner_token: str,
-    ) -> None:
-        """Advance Protocol v2 stages without entering legacy synthesis."""
-
-        target_stage, independent_attempt = self._requested_stage_command(session)
-        result = self.stage_executor.advance(
-            session.id,
-            session_generation_id=generation_id,
-            fencing_token=owner_token,
-            target_stage=target_stage,
-            independent_attempt=independent_attempt,
-        )
-        self._assert_owner(session.id, generation_id, owner_token)
-        if result.status == StageStatus.COMPLETED:
-            session.status = "completed"
-            session.current_prompt_id = None
-            session.completed_at = datetime.now(timezone.utc)
-            session.last_error = None
-            session.updated_at = datetime.now(timezone.utc)
-            return
-        if result.status == StageStatus.PAUSED and result.target_reached:
-            session.status = "paused"
-            session.current_prompt_id = None
-            session.last_error = None
-            session.completed_at = None
-            session.updated_at = datetime.now(timezone.utc)
-            return
-        if result.status in {StageStatus.FAILED, StageStatus.BLOCKED}:
-            session.status = "failed"
-            session.current_prompt_id = None
-            session.last_error = result.reason or "Protocol v2 stage execution failed"
-            session.updated_at = datetime.now(timezone.utc)
 
     def _advance_or_finalize(
         self,

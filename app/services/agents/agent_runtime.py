@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
+import httpx
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -744,6 +745,7 @@ def runtime_provider_role_matrix(db: Session) -> dict[str, dict[str, Any]]:
     return matrix
 
 
+_MODELS_PROBE_TIMEOUT_SECONDS = 5.0
 _SETTINGS_ROLES = (
     (BackendRole.PLANNING, "Planning"),
     (BackendRole.EXECUTION, "Execution"),
@@ -785,10 +787,6 @@ def check_model_servers(db: Session) -> list[dict[str, Any]]:
     that it answers a Task.
     """
 
-    from app.services.planning.providers.direct_openai_compatible import (
-        probe_models_endpoint,
-    )
-
     probed: dict[tuple[str, str], tuple[str, set[str] | None]] = {}
     checks = []
     for role, label in _SETTINGS_ROLES:
@@ -805,8 +803,8 @@ def check_model_servers(db: Session) -> list[dict[str, Any]]:
             checks.append({"label": label, "status": "not_checked"})
             continue
         if server not in probed:
-            health, response = probe_models_endpoint(f"{server[0]}/models", server[1])
-            probed[server] = health.status, _offered_models(response)
+            status, response = _probe_models_endpoint(f"{server[0]}/models", server[1])
+            probed[server] = status, _offered_models(response)
         status, offered = probed[server]
         if status == "misconfigured":
             status = "key_refused"
@@ -817,6 +815,32 @@ def check_model_servers(db: Session) -> list[dict[str, Any]]:
             status = "model_offered" if model in offered else "model_missing"
         checks.append({"label": label, "status": status})
     return checks
+
+
+def _probe_models_endpoint(
+    endpoint: str, api_key: str
+) -> tuple[str, httpx.Response | None]:
+    """Ask a server for its models. No model is run."""
+
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        with httpx.Client(timeout=_MODELS_PROBE_TIMEOUT_SECONDS) as client:
+            response = client.get(endpoint, headers=headers)
+        status_code = int(response.status_code)
+    except Exception:
+        return "unreachable", None
+    if 200 <= status_code < 300:
+        return "reachable", response
+    status = {
+        404: "unsupported",
+        405: "unsupported",
+        501: "unsupported",
+        401: "misconfigured",
+        403: "misconfigured",
+    }.get(status_code, "unreachable")
+    return status, response
 
 
 def _offered_models(response: Any) -> set[str] | None:

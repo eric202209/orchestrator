@@ -8,10 +8,8 @@ investigation.
 
 import json
 import os
-import stat
 import subprocess
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -20,10 +18,6 @@ from app.services.agents.openclaw_service import (
     OpenClawSessionService,
 )
 from app.services.observability.openclaw_diagnostics import openclaw_diagnostic_message
-from app.services.agents.runtime_configuration import (
-    BackendRole,
-    RoleRuntimeConfiguration,
-)
 from app.services.orchestration.execution.runtime_context import RuntimeExecutorContext
 from app.services.orchestration.validation.git_containment_guard import (
     BLOCKED_GIT_MUTATION_SUBCOMMANDS,
@@ -144,179 +138,6 @@ def test_no_cwd_fails_closed_without_implicit_selection(monkeypatch, tmp_path):
     service = object.__new__(OpenClawSessionService)
     with pytest.raises(OpenClawAgentSelectionError):
         service._build_openclaw_agent_command(["openclaw"], cwd=None)
-
-
-def test_strict_v2_no_cwd_fails_closed_before_default_agent(monkeypatch, tmp_path):
-    config_path = tmp_path / "openclaw.json"
-    config_path.write_text(json.dumps({"agents": {"list": []}}), encoding="utf-8")
-    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(config_path))
-
-    service = object.__new__(OpenClawSessionService)
-    service._log_entry = lambda level, message, **kwargs: None
-
-    with pytest.raises(OpenClawAgentSelectionError):
-        service._build_openclaw_agent_command(
-            ["openclaw"], cwd=None, strict_provider_result=True
-        )
-
-
-def test_strict_v2_explicit_agent_is_selected(monkeypatch, tmp_path):
-    project_root, runtime_root, runtime_workspace, context = _runtime_command_context(
-        tmp_path
-    )
-    config_path = tmp_path / "openclaw.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "agents": {
-                    "list": [
-                        {"id": "planning", "workspace": str(runtime_workspace)},
-                    ]
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(config_path))
-    monkeypatch.setenv("OPENCLAW_RUNNER_AGENT_ID", "planning")
-
-    service = object.__new__(OpenClawSessionService)
-    service._runtime_executor_context = context
-    service._workspace_binding = type("Binding", (), {"agent_id": "planning"})()
-    result = service._build_openclaw_agent_command(
-        ["openclaw"], cwd=str(runtime_workspace), strict_provider_result=True
-    )
-
-    assert result == ["openclaw", "agent", "--agent", "planning"]
-
-
-def test_strict_v2_no_matching_agent_fails_closed(monkeypatch, tmp_path):
-    project_root = tmp_path / "project"
-    project_root.mkdir()
-    config_path = tmp_path / "openclaw.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "agents": {
-                    "list": [
-                        {"id": "other", "workspace": str(tmp_path / "other")},
-                    ]
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(config_path))
-    service = object.__new__(OpenClawSessionService)
-    service._log_entry = lambda level, message, **kwargs: None
-
-    with pytest.raises(OpenClawAgentSelectionError):
-        service._build_openclaw_agent_command(
-            ["openclaw"], cwd=str(project_root), strict_provider_result=True
-        )
-
-
-def test_strict_provider_controls_are_written_to_ephemeral_config(
-    monkeypatch, tmp_path
-):
-    config_path = tmp_path / "openclaw.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "agents": {
-                    "defaults": {"model": "openai/qwen-local"},
-                    "list": [
-                        {
-                            "id": "planning",
-                            "workspace": str(tmp_path),
-                            "model": "openai/qwen-local",
-                        }
-                    ],
-                },
-                "models": {
-                    "providers": {
-                        "openai": {
-                            "baseUrl": "http://synthetic-ai-gateway:8000/v1",
-                            "api": "openai-completions",
-                            "apiKey": "synthetic-local-gateway-token-not-real",
-                            "models": [{"id": "qwen-local", "reasoning": True}],
-                        }
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    service = object.__new__(OpenClawSessionService)
-    # Production reaches this only with an active binding whose own config
-    # copy is the override (Phase 37 Pre-B F2A guard).
-    service._workspace_binding = SimpleNamespace(config_path=config_path)
-    service._openclaw_config_path_override = config_path
-
-    controls = service._configure_strict_provider_controls("planning")
-    config = json.loads(config_path.read_text(encoding="utf-8"))
-    agent = config["agents"]["list"][0]
-    model = config["models"]["providers"]["openai"]["models"][0]
-
-    assert agent["params"] == {"temperature": 0, "maxTokens": 16_384}
-    assert model["compat"]["thinkingFormat"] == "qwen-chat-template"
-    assert controls["reasoning_request_parameter"].endswith("=false")
-    assert controls["temperature"] == 0
-    assert controls["top_p"]["configured"] is False
-
-
-def test_explicit_dedicated_planning_agent_binds_without_project_match(
-    monkeypatch, tmp_path
-):
-    config_path = tmp_path / "openclaw.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "agents": {
-                    "defaults": {"protocolV2PlanningAgent": "planning"},
-                    "list": [
-                        {
-                            "id": "planning",
-                            "workspace": str(tmp_path / "dedicated"),
-                            "model": "openai/qwen-local",
-                        }
-                    ],
-                },
-                "models": {
-                    "providers": {
-                        "openai": {
-                            "baseUrl": "http://synthetic-ai-gateway:8000/v1",
-                            "api": "openai-completions",
-                            "apiKey": "synthetic-local-gateway-token-not-real",
-                            "models": [{"id": "qwen-local", "reasoning": True}],
-                        }
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    service = object.__new__(OpenClawSessionService)
-    service._openclaw_config_path_override = None
-    service._strict_planning_binding = None
-    service._last_selected_openclaw_agent_id = None
-    service._workspace_binding = None
-    service.runtime_configuration = RoleRuntimeConfiguration(
-        role=BackendRole.EXECUTION,
-        backend_name="local_openclaw",
-        model_family="qwen-local",
-        adaptation_profile="openclaw_default",
-    )
-    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(config_path))
-
-    runtime_workspace = tmp_path / "runtime"
-    runtime_workspace.mkdir()
-    service._bind_dedicated_strict_planning_agent(runtime_workspace, "planning")
-    try:
-        assert service._last_selected_openclaw_agent_id == "planning"
-        assert service._openclaw_config_path_override != config_path
-    finally:
-        service._release_dedicated_strict_planning_agent()
 
 
 # ---------------------------------------------------------------------------

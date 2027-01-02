@@ -17,6 +17,7 @@ from app.services.agents.agent_backends import ExecutionTopology
 from app.services.orchestration.operations.file_ops_contract import (
     strip_current_directory_prefix,
 )
+from app.services.orchestration.validation.candidate_checks import required_tests
 from app.services.orchestration.validation.integrity import is_python_test_path
 from app.services.orchestration.validation.validator import ValidatorService
 
@@ -58,31 +59,6 @@ def _is_only_a_look(command: str, project_dir: Path) -> bool:
         or _is_simple_verification_command(command, project_dir=project_dir)
         or bool(_PYTEST_COMMAND.match(command))
     )
-
-
-def required_tests(task_text: str, project_dir: Path) -> list[str]:
-    """What the Task's required acceptance commands run, as far as it can run here.
-
-    Completion runs these commands itself and decides; it also reports a file
-    that is missing or was changed.
-    """
-
-    from app.services.orchestration.validation.candidate_checks import (
-        independent_acceptance_pytest_commands,
-    )
-
-    targets = [
-        argument
-        for command in independent_acceptance_pytest_commands(task_text).admitted
-        for argument in command.pytest_args
-        if not argument.startswith("-")
-    ]
-    return [
-        target
-        for target in targets
-        if (project_dir / target.partition("::")[0]).is_file()
-        and _runs_tests(f"python -m pytest {target}", project_dir)
-    ]
 
 
 def _tests_left_out(

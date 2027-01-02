@@ -769,7 +769,9 @@ def _only_required_tests_do_not_load(ctx: Any, project_dir: Path, output: str) -
     not change. The model did not choose it and cannot choose another.
     """
 
-    from app.services.orchestration.planning.plan_checks import required_tests
+    from app.services.orchestration.validation.candidate_checks import (
+        required_tests,
+    )
 
     text = getattr(ctx, "acceptance_task_prompt", None) or getattr(ctx, "prompt", "")
     required = {

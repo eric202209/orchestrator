@@ -7,12 +7,24 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 import re
-import shutil
-import subprocess
 from typing import Any, Callable, Mapping
 
 from app.config import settings
 from app.services.agents.runtime_invocation import RuntimeInvocationOptions
+from app.services.orchestration.execution import project_observation
+from app.services.orchestration.execution.project_observation import (
+    DiscoveryContractError,
+    DiscoveryObservation,
+    DiscoveryRequest,
+    DiscoveryUnproductiveError,
+    MAX_FILE_BYTES,
+    MAX_FILE_LINES,
+    SearchHit,
+    bounded_text,
+    validate_declared_path,
+    validate_query,
+    validate_search_scope,
+)
 from app.services.orchestration.invocation_provenance import (
     current_invocation_reference,
 )
@@ -66,21 +78,13 @@ from app.services.workspace.control_state_paths import (
     FAMILY_DISCOVERY_CONTRACT_CAPTURE,
     control_state_family_dir,
 )
-from app.services.workspace.workspace_paths import HYDRATION_EXCLUDED_NAMES
 from app.task_intent import (
     TaskIntentMode,
     normalize_task_intent,
 )
 
-MAX_DISCOVERY_QUERY_CHARS = 256
 MAX_DISCOVERY_PATHS = 4
-MAX_DISCOVERY_PATH_CHARS = 256
-MAX_SEARCH_RESULTS = 20
-MAX_OBSERVATION_BYTES = 8192
-MAX_FILE_BYTES = 4096
-MAX_FILE_LINES = 200
 MAX_STRUCTURAL_READ_BYTES = 256 * 1024
-MAX_SNIPPET_CHARS = 240
 MAX_ORIENTATION_BLOCK_BYTES = 4096
 DISCOVERY_PROVIDER_TIMEOUT_SECONDS = 120
 DISCOVERY_MAX_OUTPUT_TOKENS = 2048
@@ -97,11 +101,7 @@ PARTIAL_SOURCE_SHOWN = "partial_source_shown"
 CURRENT_SOURCE_INCOMPLETE = "current_source_is_missing_or_truncated"
 
 OBSERVATION_FAILED = "failed"
-DISCOVERY_PATH_MISSING = "discovery_path_missing"
 
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_COMMAND_SYNTAX_RE = re.compile(r"(?:&&|\|\||;|\$\(|`|[<>])")
-_SEARCH_LINE_RE = re.compile(r"^(.+?):([0-9]+):(.*)$")
 _DISCOVERY_POSIX_ABSOLUTE_PATH_RE = re.compile(r"(?<![\w:\\])/(?:[^\s\"'`<>]+)")
 _DISCOVERY_WINDOWS_ABSOLUTE_PATH_RE = re.compile(
     r"(?<![\w])[A-Za-z]:[\\/](?:[^\s\"'`<>]+)"
@@ -113,100 +113,6 @@ _CREATION_REQUEST_RE = re.compile(
 _IMPLEMENTATION_FILE_TOKEN_RE = re.compile(
     r"\b[\w./-]+\.(?:py|js|jsx|ts|tsx|css|html)\b", re.IGNORECASE
 )
-
-
-class DiscoveryContractError(ValueError):
-    """A bounded discovery failure that must terminate the current attempt."""
-
-    failure_category = "discovery_terminal_failure"
-    terminal_failure = True
-
-
-class DiscoveryUnproductiveError(DiscoveryContractError):
-    """A safe action that yielded no observation and may be answered once more.
-
-    Only two failures qualify: a declared relative path that does not exist, and
-    a response whose sole defect is its representation.  Every other contract
-    error stays terminal.
-    """
-
-    def __init__(self, reason: str, *, missing_paths: tuple[str, ...] = ()) -> None:
-        super().__init__(reason)
-        self.missing_paths = missing_paths
-        self.request: DiscoveryRequest | None = None
-
-
-@dataclass(frozen=True)
-class DiscoveryRequest:
-    action: str
-    query: str | None = None
-    paths: tuple[str, ...] = ()
-    path: str | None = None
-
-
-@dataclass(frozen=True)
-class SearchHit:
-    path: str
-    line_number: int
-    snippet: str
-
-
-@dataclass(frozen=True)
-class DiscoveryObservation:
-    action: str
-    status: str
-    paths: tuple[str, ...] = ()
-    hits: tuple[SearchHit, ...] = ()
-    content: str | None = None
-    truncated: bool = False
-    # Factual, body-free structure derived from the same read-only file
-    # descriptor.  It is advisory metadata and never enters source budgets or
-    # grants mutation authority.
-    structural_outline: str | None = None
-    structural_outline_status: str | None = None
-    reason: str | None = None
-    query: str | None = None
-    query_history: tuple[str, ...] = ()
-    history: tuple["DiscoveryObservation", ...] = ()
-    missing_paths: tuple[str, ...] = ()
-
-    @property
-    def has_evidence(self) -> bool:
-        items = self.history or (self,)
-        return any(
-            item.status == "completed"
-            and (
-                bool(item.hits) if item.action == "search_text" else bool(item.content)
-            )
-            for item in items
-        )
-
-    @property
-    def result_count(self) -> int:
-        if self.history:
-            return sum(item.result_count for item in self.history)
-        return (
-            len(self.hits)
-            if self.action == "search_text"
-            else (1 if self.content is not None else 0)
-        )
-
-    def materialization_paths(self) -> tuple[str, ...]:
-        if self.history:
-            return tuple(
-                dict.fromkeys(
-                    path
-                    for item in self.history
-                    for path in item.materialization_paths()
-                    if path
-                )
-            )
-        values = (
-            [hit.path for hit in self.hits]
-            if self.action == "search_text"
-            else list(self.paths)
-        )
-        return tuple(dict.fromkeys(value for value in values if value))
 
 
 def merge_discovery_observations(
@@ -773,7 +679,7 @@ def _recovery_prompt_context(
                 facts.extend(
                     (
                         "bounded_structural_outline (advisory, may be incomplete):",
-                        _bounded_text(item.structural_outline, 1200),
+                        bounded_text(item.structural_outline, 1200),
                     )
                 )
                 break
@@ -792,7 +698,7 @@ def _recovery_prompt_context(
         lines.append("already_observed_relative_paths: " + ", ".join(paths))
     # Facts are last: the bound below may shorten them, never the instruction.
     lines.extend(facts)
-    return _bounded_text("\n".join(lines), 1800)
+    return bounded_text("\n".join(lines), 1800)
 
 
 def _unshown_test_contract_target(
@@ -1015,7 +921,7 @@ def prepare_discovery_context(
                     emit_recovery_decision(
                         DiscoveryAdmission(
                             DISCOVERY_ADMISSION_TERMINAL,
-                            _bounded_text(exc, 500) or type(exc).__name__,
+                            bounded_text(exc, 500) or type(exc).__name__,
                         ),
                         sequence,
                     )
@@ -1317,8 +1223,8 @@ def build_discovery_prompt(
     action_sequence: int = 1,
     recovery_context: str = "",
 ) -> str:
-    task = _bounded_text(task_description, 1800)
-    context = _bounded_text(project_context, 700)
+    task = bounded_text(task_description, 1800)
+    context = bounded_text(project_context, 700)
     # Project context is advisory and may contain absolute runtime/workspace
     # paths from the workspace-review producer.  Discovery path fields are
     # strictly workspace-relative; redact those incidental locations at the
@@ -1329,12 +1235,12 @@ def build_discovery_prompt(
     context = _DISCOVERY_POSIX_ABSOLUTE_PATH_RE.sub("<absolute-path-redacted>", context)
     # The orientation block carries its own explicit budget so it can never be
     # silently displaced by the 700-char planning-context field.
-    orientation_block = _bounded_text(
+    orientation_block = bounded_text(
         render_repository_orientation(orientation), MAX_ORIENTATION_BLOCK_BYTES
     )
     recovery_block = ""
     if action_sequence > 1 or recovery_context:
-        bounded_recovery = _bounded_text(recovery_context, 1800)
+        bounded_recovery = bounded_text(recovery_context, 1800)
         bounded_recovery = _DISCOVERY_WINDOWS_ABSOLUTE_PATH_RE.sub(
             "<absolute-path-redacted>", bounded_recovery
         )
@@ -1438,13 +1344,13 @@ def parse_discovery_request(output_text: str) -> DiscoveryRequest:
     if action == "search_text":
         if set(payload) != {"action", "query", "paths"}:
             raise DiscoveryContractError("discovery_search_shape_invalid")
-        query = _validate_query(payload.get("query"))
+        query = validate_query(payload.get("query"))
         raw_paths = payload.get("paths")
         if not isinstance(raw_paths, list) or not raw_paths:
             raise DiscoveryContractError("discovery_search_paths_invalid")
         if len(raw_paths) > MAX_DISCOVERY_PATHS:
             raise DiscoveryContractError("discovery_search_path_count_exceeded")
-        paths = tuple(_validate_search_scope(value) for value in raw_paths)
+        paths = tuple(validate_search_scope(value) for value in raw_paths)
         if len(set(paths)) != len(paths):
             raise DiscoveryContractError("discovery_search_paths_duplicated")
         return DiscoveryRequest(action=action, query=query, paths=paths)
@@ -1452,7 +1358,7 @@ def parse_discovery_request(output_text: str) -> DiscoveryRequest:
         if set(payload) != {"action", "path"}:
             raise DiscoveryContractError("discovery_read_shape_invalid")
         return DiscoveryRequest(
-            action=action, path=_validate_declared_path(payload.get("path"))
+            action=action, path=validate_declared_path(payload.get("path"))
         )
     raise DiscoveryContractError("discovery_action_unsupported")
 
@@ -1461,14 +1367,9 @@ def execute_discovery_request(
     project_dir: Path,
     request: DiscoveryRequest,
 ) -> DiscoveryObservation:
-    root = Path(project_dir).resolve()
-    if request.action == "stop":
-        return DiscoveryObservation("stop", "stopped", reason="provider_stop")
-    if request.action == "search_text":
-        return _execute_search(root, request)
-    if request.action == "read_file":
-        return _execute_read_file(root, request)
-    raise DiscoveryContractError("discovery_action_unsupported")
+    return project_observation.execute_discovery_request(
+        project_dir, request, outline=_read_structural_outline
+    )
 
 
 def _read_structural_outline(
@@ -2036,233 +1937,3 @@ def discovery_output_text(
     if isinstance(text, str) and text.strip():
         return text
     raise DiscoveryContractError("discovery_provider_output_missing")
-
-
-def _validate_query(value: Any) -> str:
-    if not isinstance(value, str):
-        raise DiscoveryContractError("discovery_query_invalid")
-    query = value.strip()
-    if not query or len(query) > MAX_DISCOVERY_QUERY_CHARS:
-        raise DiscoveryContractError("discovery_query_bound_exceeded")
-    if _CONTROL_RE.search(query) or _COMMAND_SYNTAX_RE.search(query):
-        raise DiscoveryContractError("discovery_query_command_syntax")
-    return query
-
-
-def _validate_declared_path(value: Any) -> str:
-    if not isinstance(value, str) or len(value) > MAX_DISCOVERY_PATH_CHARS:
-        raise DiscoveryContractError("discovery_path_bound_exceeded")
-    import app.services.orchestration.validation.path_authority as path_authority
-
-    try:
-        return path_authority.declare(value).value
-    except (path_authority.PathAuthorityError, TypeError, ValueError) as exc:
-        raise DiscoveryContractError("discovery_path_unsafe") from exc
-
-
-def _validate_search_scope(value: Any) -> str:
-    if not isinstance(value, str) or len(value) > MAX_DISCOVERY_PATH_CHARS:
-        raise DiscoveryContractError("discovery_path_bound_exceeded")
-    # A search scope is read-only orientation, never a declared mutation path.
-    if value == ".":
-        return value
-    normalized = value.rstrip("/")
-    if not normalized:
-        raise DiscoveryContractError("discovery_path_unsafe")
-    return _validate_declared_path(normalized)
-
-
-def _observe_entry(
-    root: Path, relative_path: str, *, require_file: bool = False
-) -> Any:
-    import app.services.orchestration.validation.path_authority as path_authority
-
-    try:
-        canonical = path_authority.declare(relative_path)
-        evidence = path_authority.observe(root, canonical)
-    except path_authority.PathAuthorityError as exc:
-        raise DiscoveryContractError("discovery_path_observation_failed") from exc
-    if evidence.symlink_segment:
-        raise DiscoveryContractError("discovery_path_symlink")
-    if evidence.trust_class is not path_authority.TrustClass.PRODUCT:
-        raise DiscoveryContractError("discovery_path_excluded")
-    if not evidence.exists:
-        raise DiscoveryContractError(DISCOVERY_PATH_MISSING)
-    if require_file and evidence.entry_type != path_authority.EntryType.REGULAR_FILE:
-        raise DiscoveryContractError("discovery_path_not_regular_file")
-    if not require_file and evidence.entry_type not in {
-        path_authority.EntryType.REGULAR_FILE,
-        path_authority.EntryType.DIRECTORY,
-    }:
-        raise DiscoveryContractError("discovery_scope_not_readable")
-    return evidence
-
-
-def _observe_requested(
-    root: Path, paths: tuple[str, ...], *, require_file: bool = False
-) -> None:
-    """Check every requested path; a refusal outranks a merely missing path."""
-
-    missing: list[str] = []
-    for relative_path in paths:
-        try:
-            _observe_entry(root, relative_path, require_file=require_file)
-        except DiscoveryContractError as exc:
-            if str(exc) != DISCOVERY_PATH_MISSING:
-                raise
-            missing.append(relative_path)
-    if missing:
-        raise DiscoveryUnproductiveError(
-            DISCOVERY_PATH_MISSING, missing_paths=tuple(missing)
-        )
-
-
-def _execute_search(root: Path, request: DiscoveryRequest) -> DiscoveryObservation:
-    assert request.query is not None
-    _observe_requested(root, tuple(path for path in request.paths if path != "."))
-    executable = shutil.which("rg")
-    if executable is None:
-        raise DiscoveryContractError("discovery_search_execution_failed")
-    argv = [
-        executable,
-        "-n",
-        "--no-heading",
-        "--with-filename",
-        "--color",
-        "never",
-        "--max-count",
-        str(MAX_SEARCH_RESULTS),
-        "--max-columns",
-        str(MAX_SNIPPET_CHARS),
-        "--max-columns-preview",
-        "--sort",
-        "path",
-        *(
-            item
-            for name in sorted(HYDRATION_EXCLUDED_NAMES)
-            for item in ("--glob", f"!**/{name}", "--glob", f"!**/{name}/**")
-        ),
-        "--",
-        request.query,
-        *request.paths,
-    ]
-    try:
-        completed = subprocess.run(
-            argv,
-            cwd=str(root),
-            capture_output=True,
-            shell=False,
-            timeout=settings.READ_ONLY_INSPECTION_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise DiscoveryContractError("discovery_search_execution_failed") from exc
-    if completed.returncode not in (0, 1):
-        raise DiscoveryContractError("discovery_search_failed")
-    raw = bytes(completed.stdout or b"")
-    truncated = len(raw) > MAX_OBSERVATION_BYTES
-    text = raw[:MAX_OBSERVATION_BYTES].decode("utf-8", errors="replace")
-    hits: list[SearchHit] = []
-    for line in text.splitlines():
-        match = _SEARCH_LINE_RE.match(line)
-        if not match:
-            if line.strip():
-                raise DiscoveryContractError("discovery_search_output_invalid")
-            continue
-        relative_path, raw_line_number, snippet = match.groups()
-        # rg prefixes root-scope hits with ./; only its output is normalized.
-        if "." in request.paths and relative_path.startswith("./"):
-            relative_path = relative_path[2:]
-        normalized_path = _validate_declared_path(relative_path)
-        _observe_entry(root, normalized_path, require_file=True)
-        try:
-            line_number = int(raw_line_number)
-        except ValueError as exc:
-            raise DiscoveryContractError("discovery_search_line_invalid") from exc
-        if line_number < 1:
-            raise DiscoveryContractError("discovery_search_line_invalid")
-        hits.append(
-            SearchHit(
-                path=normalized_path,
-                line_number=line_number,
-                snippet=_bounded_text(snippet, MAX_SNIPPET_CHARS),
-            )
-        )
-        if len(hits) >= MAX_SEARCH_RESULTS:
-            truncated = True
-            break
-    return DiscoveryObservation(
-        action="search_text",
-        status="completed",
-        paths=tuple(request.paths),
-        hits=tuple(hits),
-        truncated=truncated,
-        reason="no_matches" if not hits else None,
-        query=request.query,
-    )
-
-
-def _execute_read_file(root: Path, request: DiscoveryRequest) -> DiscoveryObservation:
-    assert request.path is not None
-    _observe_requested(root, (request.path,), require_file=True)
-    full_path = root.joinpath(*request.path.split("/"))
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(full_path, flags)
-    except OSError as exc:
-        raise DiscoveryContractError("discovery_file_open_failed") from exc
-    truncated = False
-    structural_outline: str | None = None
-    structural_outline_status: str | None = None
-    try:
-        before = os.fstat(descriptor)
-        chunks: list[bytes] = []
-        total = 0
-        while total <= MAX_FILE_BYTES:
-            chunk = os.read(descriptor, min(64 * 1024, MAX_FILE_BYTES + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > MAX_FILE_BYTES:
-                truncated = True
-                break
-        after = os.fstat(descriptor)
-        if (before.st_dev, before.st_ino, before.st_size) != (
-            after.st_dev,
-            after.st_ino,
-            before.st_size,
-        ):
-            raise DiscoveryContractError("discovery_source_changed_during_read")
-        structural_outline, structural_outline_status = _read_structural_outline(
-            descriptor, request.path, before
-        )
-    except OSError as exc:
-        raise DiscoveryContractError("discovery_file_read_failed") from exc
-    finally:
-        os.close(descriptor)
-    content = b"".join(chunks)[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
-    lines = content.splitlines(keepends=True)
-    if len(lines) > MAX_FILE_LINES:
-        content = "".join(lines[:MAX_FILE_LINES])
-        truncated = True
-    return DiscoveryObservation(
-        action="read_file",
-        status="completed",
-        paths=(request.path,),
-        content=content,
-        truncated=truncated,
-        structural_outline=structural_outline,
-        structural_outline_status=structural_outline_status,
-    )
-
-
-def _bounded_text(value: Any, maximum: int) -> str:
-    text = str(value or "")
-    encoded = text.encode("utf-8")
-    if len(encoded) <= maximum:
-        return text
-    end = maximum
-    while end > 0 and (encoded[end] & 0xC0) == 0x80:
-        end -= 1
-    return encoded[:end].decode("utf-8", errors="ignore")

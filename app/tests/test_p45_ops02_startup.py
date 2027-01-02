@@ -418,7 +418,7 @@ def test_health_treats_enabled_test_backend_as_admitted(monkeypatch):
     monkeypatch.setattr(health, "get_pool_status", lambda: {})
     monkeypatch.setattr("redis.Redis", lambda **_kwargs: _Redis())
     monkeypatch.setattr(health.settings, "ENABLE_TEST_RUNTIME_BACKENDS", True)
-    monkeypatch.setattr(health.settings, "AGENT_BACKEND", "stub_success")
+    monkeypatch.setattr(health.settings, "EXECUTION_BACKEND", "stub_success")
 
     payload, status_code = health.health_payload()
 

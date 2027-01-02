@@ -8,6 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.services.orchestration.execution.project_observation import (
+    MAX_DISCOVERY_QUERY_CHARS,
+)
 from app.services.orchestration.planning import read_only_discovery as rod
 from app.services.orchestration.planning.source_materialization import (
     MAX_SOURCE_CONTENT_TOTAL_CHARS,
@@ -171,7 +174,7 @@ def test_oversized_recovery_facts_never_displace_the_instruction():
         action="search_text",
         status="completed",
         paths=tuple(f"{letter}/{'d' * 250}" for letter in "abcd"),
-        query="q" * rod.MAX_DISCOVERY_QUERY_CHARS,
+        query="q" * MAX_DISCOVERY_QUERY_CHARS,
         reason="no_matches",
     )
     context = _recovery(observation)

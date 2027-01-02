@@ -11,13 +11,15 @@ import uuid
 
 import pytest
 
+from app.services.orchestration.execution.project_observation import (
+    MAX_OBSERVATION_BYTES,
+    MAX_SEARCH_RESULTS,
+)
 from app.services.orchestration.planning.change_prompt import (
     render_observation_for_change,
 )
 from app.services.orchestration.planning.read_only_discovery import (
     MAX_FILE_BYTES,
-    MAX_OBSERVATION_BYTES,
-    MAX_SEARCH_RESULTS,
     DiscoveryContractError,
     DiscoveryObservation,
     SearchHit,
@@ -126,7 +128,7 @@ def test_empty_search_is_bounded_no_result_evidence():
 
 def test_search_fails_closed_without_ripgrep(monkeypatch):
     monkeypatch.setattr(
-        "app.services.orchestration.planning.read_only_discovery.shutil.which",
+        "app.services.orchestration.execution.project_observation.shutil.which",
         lambda _executable: None,
     )
     monkeypatch.setenv("PATH", "")
@@ -147,11 +149,11 @@ def test_search_uses_shell_false_and_caps_many_results(monkeypatch):
         return SimpleNamespace(returncode=0, stdout=output, stderr=b"")
 
     monkeypatch.setattr(
-        "app.services.orchestration.planning.read_only_discovery.subprocess.run",
+        "app.services.orchestration.execution.project_observation.subprocess.run",
         fake_run,
     )
     monkeypatch.setattr(
-        "app.services.orchestration.planning.read_only_discovery.shutil.which",
+        "app.services.orchestration.execution.project_observation.shutil.which",
         lambda _executable: "/usr/bin/rg",
     )
     request = parse_discovery_request(
@@ -181,11 +183,11 @@ def test_invented_search_result_fails_closed_without_materialization(monkeypatch
         )
 
     monkeypatch.setattr(
-        "app.services.orchestration.planning.read_only_discovery.subprocess.run",
+        "app.services.orchestration.execution.project_observation.subprocess.run",
         fake_run,
     )
     monkeypatch.setattr(
-        "app.services.orchestration.planning.read_only_discovery.shutil.which",
+        "app.services.orchestration.execution.project_observation.shutil.which",
         lambda _executable: "/usr/bin/rg",
     )
     request = parse_discovery_request(
@@ -302,7 +304,7 @@ def test_search_requires_ripgrep_for_regex_matching(tmp_path, monkeypatch):
         '"paths":["source.py"]}'
     )
     monkeypatch.setattr(
-        "app.services.orchestration.planning.read_only_discovery.shutil.which",
+        "app.services.orchestration.execution.project_observation.shutil.which",
         lambda _executable: None,
     )
 
@@ -480,11 +482,11 @@ def test_search_rejects_special_scope_and_rg_timeout(monkeypatch, tmp_path):
         raise subprocess.TimeoutExpired("rg", 30)
 
     monkeypatch.setattr(
-        "app.services.orchestration.planning.read_only_discovery.subprocess.run",
+        "app.services.orchestration.execution.project_observation.subprocess.run",
         timeout,
     )
     monkeypatch.setattr(
-        "app.services.orchestration.planning.read_only_discovery.shutil.which",
+        "app.services.orchestration.execution.project_observation.shutil.which",
         lambda _executable: "/usr/bin/rg",
     )
     with pytest.raises(DiscoveryContractError, match="execution_failed"):

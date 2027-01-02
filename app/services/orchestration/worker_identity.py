@@ -124,6 +124,7 @@ DEFAULT_AFFECTED_MODULES = (
     "app.services.agents.agent_backends",
     "app.services.agents.runtime_adapters.openclaw_adapter",
     "app.services.agents.runtime_invocation",
+    "app.services.orchestration.execution.sandbox_gateway",
     "app.services.orchestration.execution.runtime",
     "app.services.orchestration.policy",
     "app.services.orchestration.coordinators.completion_coordinator",
@@ -204,7 +205,6 @@ DEFAULT_AFFECTED_MODULES = (
     "app.services.orchestration.reporting",
     "app.services.orchestration.reporting.policy_simulation",
     "app.services.orchestration.reporting.replay",
-    "app.services.orchestration.stage_engine",
     "app.services.orchestration.types",
     "app.services.orchestration.validation",
     # Source-backed parent package initializers executed before the bounded
@@ -2839,7 +2839,6 @@ def collect_worker_configuration(
         "route.planning_backend": getattr(settings_object, "PLANNING_BACKEND", None),
         "route.execution_backend": getattr(settings_object, "EXECUTION_BACKEND", None),
         "route.agent_backend": getattr(settings_object, "AGENT_BACKEND", None),
-        "route.planning_provider": getattr(settings_object, "PLANNING_PROVIDER", None),
         "route.planning_model": getattr(settings_object, "PLANNER_MODEL", None),
         "route.execution_model": getattr(settings_object, "EXECUTION_MODEL", None),
         "route.repair_model": getattr(settings_object, "PLANNING_REPAIR_MODEL", None),

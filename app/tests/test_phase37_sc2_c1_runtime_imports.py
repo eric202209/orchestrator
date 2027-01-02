@@ -14,18 +14,9 @@ from app.services.orchestration.worker_identity import (
 from app.tasks import worker as worker_tasks
 
 FORMER_EXPORT_TARGETS = (
-    "input_manifest",
-    "operator_review",
-    "operator_review_persistence",
     "plan_commit_service",
     "planner_service",
-    "planning_brief",
-    "planning_brief_stage_support",
     "planning_session_service",
-    "protocol_persistence",
-    "providers",
-    "structured_task_plan",
-    "structured_task_plan_stage_support",
 )
 
 

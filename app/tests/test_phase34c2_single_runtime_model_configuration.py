@@ -18,9 +18,6 @@ from app.services.agents.providers.openai_chat_adapter import (
     OpenAIChatCompletionsRuntime,
 )
 from app.services.orchestration.planning.planner import PlannerService
-from app.services.planning.providers.direct_openai_compatible import (
-    _load_configuration,
-)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GENERATION_ROLES = (
@@ -197,16 +194,6 @@ def test_low_resource_direct_planning_uses_canonical_model(monkeypatch):
         is True
     )
     assert PlannerService._direct_no_thinking_model(runtime_service) == "model-x"
-
-
-def test_low_resource_direct_planning_provider_uses_canonical_model_and_endpoint(
-    monkeypatch,
-):
-    _set_low_resource_settings(monkeypatch, backend="direct_ollama")
-    configuration = _load_configuration()
-
-    assert configuration.model == "model-x"
-    assert configuration.endpoint == ("http://single-runtime:11434/v1/chat/completions")
 
 
 def test_hybrid_role_routing_remains_unchanged(db_session, monkeypatch):
